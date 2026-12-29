@@ -21,12 +21,13 @@ Select `cli` for process latency, `warm` for in-process expression timing, or `g
 
 ## Build & Run
 
-Requires **Blood `0.0.22`** and Babashka (`bb`):
+Requires **Blood `0.0.26`** and Babashka (`bb`):
 
 ```sh
 cd experiments/blood-jolt
 blood pkg fetch
-blood --db ../../target/blood-jolt/store build jolt.cli.main --opt 3 --lto thin -o ../../target/blood-jolt/jolt
+mkdir -p ../../target/blood-jolt
+blood build jolt.cli.main --opt 3 --lto thin -o ../../target/blood-jolt/jolt
 
 cd ../..
 bb bench/chez-gaps.bb all

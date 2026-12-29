@@ -1,34 +1,32 @@
 # Verifying Blood Jolt
 
-Run these commands in `experiments/blood-jolt` with Blood 0.0.22. The lockfile
+Run these commands in `experiments/blood-jolt` with Blood 0.0.26. The lockfile
 pins Blood's `verify` package as a test-only dependency (`test_deps` in
 `package.blood`), so production binaries are unaffected.
 
-If your default Blood version differs, put the installed 0.0.22 toolchain on
-your shell's `PATH` before running these commands or the performance gate.
-For a standard install, use `export PATH="$HOME/.blood/toolchains/v0.0.22:$PATH"`.
+The manifest pins Blood 0.0.26. Use `blood toolchain install 0.0.26` if you
+need that version. Blood now keeps the workspace store in the user cache.
+You can leave an existing 0.0.22 store in place.
 
 Run `make bloodlint` from the repository root to reproduce the
 [lint gate](../../ci/blood-lint.sh). It uses `jq` to fail on advisories as
 well as warnings. One Linux test shard runs it in full CI and on PRs that
 change Blood Jolt sources, the package manifest, the lockfile or the lint
-script. CI downloads Blood 0.0.22 and checks the archive's SHA-256 digest.
+script. CI downloads Blood 0.0.26 and checks the archive's SHA-256 digest.
 
 ```sh
 blood pkg fetch
-blood --db ../../target/blood-jolt/store check --all-errors
-blood --db ../../target/blood-jolt/store lint src/
-blood --db ../../target/blood-jolt/store test src/vm/spine_property_tests.blood src/vm/value_hash_property_tests.blood src/vm/fiber_lifecycle_spec.blood src/rt/reentrant_map_spec.blood --engine native --timeout 30
-blood --db ../../target/blood-jolt/store test src/vm/spine_property_tests.blood src/vm/value_hash_property_tests.blood src/vm/fiber_lifecycle_spec.blood src/rt/reentrant_map_spec.blood --release --timeout 30
-blood --db ../../target/blood-jolt/store test --all-reaching --timeout 30
-blood --db ../../target/blood-jolt/store test -k jolt_jit_ --release --timeout 30
-blood --db ../../target/blood-jolt/store build jolt.cli.main --opt 3 --lto thin -o ../../target/blood-jolt/jolt
+blood check --all-errors
+blood lint src/
+blood test src/vm/spine_property_tests.blood src/vm/value_hash_property_tests.blood src/vm/fiber_lifecycle_spec.blood src/rt/reentrant_map_spec.blood --engine native --timeout 30
+blood test src/vm/spine_property_tests.blood src/vm/value_hash_property_tests.blood src/vm/fiber_lifecycle_spec.blood src/rt/reentrant_map_spec.blood --release --timeout 30
+blood test --all-reaching --timeout 30
+blood test -k jolt_jit_ --release --timeout 30
+mkdir -p ../../target/blood-jolt
+blood build jolt.cli.main --opt 3 --lto thin -o ../../target/blood-jolt/jolt
 ```
 
-Note: `blood pkg` does not accept `--db`.
-
-`lint src/` checks the project, including tests. Running `lint` without a
-path also checks the fetched `verify` sources. Keep test fixtures in
+`lint src/` checks the project, including tests. Keep test fixtures in
 `*_tests.blood` or `*_spec.blood` files so Blood can distinguish helpers
 used only by tests from production exports.
 
