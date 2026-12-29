@@ -1208,7 +1208,7 @@ priv fn stm_prepare_shared(
                     _ => jolt.vm.value.JVal.nil()
                 }
             } else { jolt.vm.value.JVal.nil() }
-            let ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(v) { v.to_owned() } else { 0u64 }
+            let ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(v) { v } else { 0u64 }
             tx.commute_vals.insert(cid, cur)
             tx.commute_base_cps.insert(cid, ver)
             tx.old_vals.insert(cid, cur)
@@ -1244,18 +1244,18 @@ priv fn stm_commit_shared(
     // against `vm.heap.local_ref_versions` (prevents mixed shared+local transactions from skipping local checks!).
     for eid in tx.ensure_ids {
         if vm.heap.local_ref_versions.get_view(eid) is .Some(ver) {
-            if ver.to_owned() > tx.read_point { return jolt.vm.value.JVal.false_val() }
+            if ver > tx.read_point { return jolt.vm.value.JVal.false_val() }
         }
     }
     for wid in tx.write_order {
         if vm.heap.local_ref_versions.get_view(wid) is .Some(ver) {
-            if ver.to_owned() > tx.read_point { return jolt.vm.value.JVal.false_val() }
+            if ver > tx.read_point { return jolt.vm.value.JVal.false_val() }
         }
     }
     for cid in tx.commute_order {
         if !vm.heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(vm.heap, cid)) {
-            let cur_ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(ver) { ver.to_owned() } else { 0u64 }
-            let exp_ver = if tx.commute_base_cps.get_view(cid) is .Some(ev) { ev.to_owned() } else { 0u64 }
+            let cur_ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(ver) { ver } else { 0u64 }
+            let exp_ver = if tx.commute_base_cps.get_view(cid) is .Some(ev) { ev } else { 0u64 }
             if cur_ver != exp_ver { return jolt.vm.value.JVal.false_val() }
         }
     }

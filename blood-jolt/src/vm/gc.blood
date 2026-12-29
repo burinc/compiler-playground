@@ -1159,7 +1159,7 @@ priv fn sweep(
                         if heap.local_str_to_shared.remove(sk) is .Some(sh_id) {
                             heap.released_strs.push(sh_id)
                             if heap.shared_str_to_local.get_view(sh_id) is .Some(mapped_sid) {
-                                if mapped_sid.to_owned() == i.to_u32() {
+                                if mapped_sid == i.to_u32() {
                                     let _ = heap.shared_str_to_local.remove(sh_id)
                                 }
                             }

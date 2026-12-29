@@ -1040,21 +1040,21 @@ pub fn dispatch_compiler_host(
                         .RecordInstance { type_id, fields, .. } => {
                             let tu = type_id.to_u64()
                             if vm.env.types[tu].field_index.get_view(fname) is .Some(fi) {
-                                return .Ok(fields[fi.to_owned().to_u64()])
+                                return .Ok(fields[fi.to_u64()])
                             }
                             let mreq = munge_name(fname.to_owned())
                             if vm.env.types[tu].field_index.get_view(mreq) is .Some(fi) {
-                                return .Ok(fields[fi.to_owned().to_u64()])
+                                return .Ok(fields[fi.to_u64()])
                             }
                         }
                         .DeftypeInstance { type_id, fields } => {
                             let tu = type_id.to_u64()
                             if vm.env.types[tu].field_index.get_view(fname) is .Some(fi) {
-                                return .Ok(fields[fi.to_owned().to_u64()])
+                                return .Ok(fields[fi.to_u64()])
                             }
                             let mreq = munge_name(fname.to_owned())
                             if vm.env.types[tu].field_index.get_view(mreq) is .Some(fi) {
-                                return .Ok(fields[fi.to_owned().to_u64()])
+                                return .Ok(fields[fi.to_u64()])
                             }
                         }
                         _ => ()
@@ -1077,11 +1077,11 @@ pub fn dispatch_compiler_host(
             }
             let tu = tid.to_u64()
             let fidx: Option<u64> = if vm.env.types[tu].field_index.get_view(fname) is .Some(fi) {
-                .Some(fi.to_owned().to_u64())
+                .Some(fi.to_u64())
             } else {
                 let mreq = munge_name(fname.to_owned())
                 if vm.env.types[tu].field_index.get_view(mreq) is .Some(fi) {
-                    .Some(fi.to_owned().to_u64())
+                    .Some(fi.to_u64())
                 } else {
                     .None
                 }
@@ -1167,10 +1167,10 @@ pub fn dispatch_compiler_host(
                     match vm.heap.objs[u].obj {
                         .RecordInstance { fields, .. } | .DeftypeInstance { fields, .. } => {
                             if vm.env.types[tu].field_index.get_view(mname) is .Some(fi) {
-                                return .Ok(fields[fi.to_owned().to_u64()])
+                                return .Ok(fields[fi.to_u64()])
                             }
                             if vm.env.types[tu].field_index.get_view(mreq) is .Some(fi) {
-                                return .Ok(fields[fi.to_owned().to_u64()])
+                                return .Ok(fields[fi.to_u64()])
                             }
                         }
                         _ => ()
@@ -2213,7 +2213,7 @@ priv fn get_or_add_field_ic(mut vm: jolt.vm.eval.Vm, mut cs: CompState, type_id:
     let t = cur_top(cs)
     let key = (type_id.to_u64() << 16u64) | field_idx.to_u64()
     if cs.frames[t].field_ic_cache.get_view(key) is .Some(slot) {
-        return .Some(slot.to_owned())
+        return .Some(slot)
     }
     // Keep the finite IC tables single-writer. Worker eval can use
     // the same generic paths as a full table without overflowing on merge.
@@ -2335,7 +2335,7 @@ priv fn resolve_var_id_q(env: jolt.vm.var_ns.VmEnv, cur_ns_id: u32, ns_raw: str,
     let cu = cur_ns_id.to_u64()
     let target_id: Option<u32> = if cu < env.namespaces.len() {
         if env.namespaces[cu].aliases.get_view(ns_raw) is .Some(tid) {
-            .Some(tid.to_owned())
+            .Some(tid)
         } else {
             jolt.vm.var_ns.find_ns(env, ns_raw)
         }
@@ -2344,7 +2344,7 @@ priv fn resolve_var_id_q(env: jolt.vm.var_ns.VmEnv, cur_ns_id: u32, ns_raw: str,
     }
     if target_id is .Some(tid) {
         if env.namespaces[tid.to_u64()].mappings.get_view(name) is .Some(vid) {
-            return .Some(vid.to_owned())
+            return .Some(vid)
         }
     }
     .None
@@ -2355,10 +2355,10 @@ priv fn resolve_var_id_unq(env: jolt.vm.var_ns.VmEnv, cur_ns_id: u32, name: str)
     if cu < env.namespaces.len() {
         let ns_obj = env.namespaces[cu]
         if ns_obj.mappings.get_view(name) is .Some(vid) {
-            return .Some(vid.to_owned())
+            return .Some(vid)
         }
         if ns_obj.refers.get_view(name) is .Some(vid) {
-            return .Some(vid.to_owned())
+            return .Some(vid)
         }
         if ns_obj.exclusions.contains(name) {
             return .None
@@ -2367,7 +2367,7 @@ priv fn resolve_var_id_unq(env: jolt.vm.var_ns.VmEnv, cur_ns_id: u32, name: str)
     let core_u = env.core_ns_id.to_u64()
     if core_u < env.namespaces.len() {
         if env.namespaces[core_u].mappings.get_view(name) is .Some(vid_v) {
-            let vid = vid_v.to_owned()
+            let vid = vid_v
             if cur_ns_id != env.core_ns_id && env.vars[vid.to_u64()].is_private {
                 return .None
             }
@@ -2395,7 +2395,7 @@ priv fn resolve_jvm_class_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) 
     }
     if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
         if env.namespaces[cnid.to_u64()].imports.get_view(name) is .Some(cid_v) {
-            let cid = cid_v.to_owned()
+            let cid = cid_v
             if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT
                 || (cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE)
             {
@@ -2411,11 +2411,11 @@ priv fn resolve_jvm_class_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) 
     }
     let qn = "$cur_ns/$name"
     if env.type_by_name.get_view(qn) is .Some(tid) {
-        let ti = tid.to_owned()
+        let ti = tid
         return .Some(env.types[ti.to_u64()].class_id)
     }
     if env.type_by_name.get_view(name) is .Some(tid) {
-        let ti = tid.to_owned()
+        let ti = tid
         return .Some(env.types[ti.to_u64()].class_id)
     }
     .None
@@ -2427,7 +2427,7 @@ priv fn resolve_std_jvm_fqcn(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) 
     }
     if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
         if env.namespaces[cnid.to_u64()].imports.get_view(name) is .Some(cid_v) {
-            let cid = cid_v.to_owned()
+            let cid = cid_v
             if cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
                 return jolt.rt.jvm_classes.std_class_fqcn_by_id(cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE)
             }
@@ -2458,12 +2458,12 @@ priv fn resolve_user_type_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) 
         let nm_p: view str = name[(pos + 1)..name.len()]
         let key = "$ns_p/$nm_p"
         if env.type_by_name.get_view(key) is .Some(tid) {
-            return .Some(tid.to_owned())
+            return .Some(tid)
         }
         let unmunged_ns = ns_p.to_owned().replace("_", "-")
         let key2 = "$unmunged_ns/$nm_p"
         if env.type_by_name.get_view(key2) is .Some(tid) {
-            return .Some(tid.to_owned())
+            return .Some(tid)
         }
         for i in 0..env.types.len() {
             if env.types[i].name == nm_p && env.types[i].ns_name.replace("-", "_") == ns_p {
@@ -3480,7 +3480,7 @@ priv fn is_unshadowed_in_cur_ns_cached(env: jolt.vm.var_ns.VmEnv, cnid: u32, nam
             return false
         }
         if ns_obj.refers.get_view(name) is .Some(vid) {
-            let vi = vid.to_owned().to_u64()
+            let vi = vid.to_u64()
             if vi < env.vars.len() && env.vars[vi].ns_name != "clojure.core" {
                 return false
             }
@@ -6605,7 +6605,7 @@ priv fn compile_ns_star(
                             let _ = vm.env.namespaces[nsu].exclusions.insert(en.clone())
                             let from_core = match vm.env.namespaces[nsu].refers.get_view(en) {
                                 .Some(vid_v) => {
-                                    let vi = vid_v.to_owned().to_u64()
+                                    let vi = vid_v.to_u64()
                                     vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
                                 }
                                 .None => false
@@ -6645,7 +6645,7 @@ priv fn compile_ns_star(
                 let vn = map_keys[k].clone()
                 if vm.env.namespaces[req_id.to_u64()].mappings.get_view(vn) is .Some(vv) {
                     let target_name = if req.rename.get_view(vn) is .Some(rn) { rn.to_owned() } else { vn.clone() }
-                    vm.env.namespaces[ns_id.to_u64()].refers.insert(move target_name, vv.to_owned())
+                    vm.env.namespaces[ns_id.to_u64()].refers.insert(move target_name, vv)
                 }
             }
         } else {
@@ -6937,7 +6937,7 @@ pub fn populate_read_ctx_imports(env: jolt.vm.var_ns.VmEnv, ns_name: str, mut rc
     for i in 0..ikeys.len() {
         let ik = ikeys[i].clone()
         if ns_obj.imports.get_view(ik) is .Some(cid_v) {
-            let cid = cid_v.to_owned()
+            let cid = cid_v
             if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
                 let tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
                 if tid.to_u64() < env.types.len() {
@@ -6976,7 +6976,7 @@ pub fn read_ctx_for_forms(
         for i in 0..akeys.len() {
             let ak = akeys[i].clone()
             if ns_obj.aliases.get_view(ak) is .Some(tid) {
-                let ti = tid.to_owned()
+                let ti = tid
                 let target_name = env.namespaces[ti.to_u64()].name.clone()
                 rctx.aliases.insert(move ak, move target_name)
             }
@@ -6991,7 +6991,7 @@ pub fn read_ctx_for_forms(
         for i in 0..rkeys.len() {
             let rk = rkeys[i].clone()
             if ns_obj.refers.get_view(rk) is .Some(vid) {
-                let vi = vid.to_owned()
+                let vi = vid
                 let vns = env.vars[vi.to_u64()].ns_name.clone()
                 rctx.refers.insert(move rk, move vns)
             }
@@ -7008,7 +7008,7 @@ pub fn read_ctx_for_forms(
             let ck = ckeys[i].clone()
             if !is_core_ns {
                 if env.namespaces[core_nid.to_u64()].mappings.get_view(ck) is .Some(vid_v) {
-                    if env.vars[vid_v.to_owned().to_u64()].is_private {
+                    if env.vars[vid_v.to_u64()].is_private {
                         continue
                     }
                 }

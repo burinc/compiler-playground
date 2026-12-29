@@ -1697,7 +1697,7 @@ priv fn decode_host_fn_remap(sec: [u8], host_lookup: Map<str, u32>) -> Result<Ma
         let .Some(new_id_v) = host_lookup.get_view(name) else {
             return .Err("missing required symbolic host function: '$name'")
         }
-        let new_id = new_id_v.to_owned()
+        let new_id = new_id_v
         if new_id == jolt.vm.value.NO_ID {
             return .Err("invalid host function id NO_ID mapped for '$name'")
         }
@@ -3103,7 +3103,7 @@ priv fn validate_and_remap_val(
             let .Some(new_id_v) = host_remap.get_view(old_id) else {
                 return .Err("unmapped HostFnId $old_id in $ctx")
             }
-            .Ok(jolt.vm.value.JVal.host_fn_id(new_id_v.to_owned()))
+            .Ok(jolt.vm.value.JVal.host_fn_id(new_id_v))
         }
         .Invalid => .Err("invalid JVal tag in $ctx")
     }
@@ -3161,7 +3161,7 @@ priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, p
             let .Some(new_id_v) = host_remap.get_view(old_id) else {
                 return .Err("unmapped OP_CALL_HOST id $old_id in proto[$proto_idx] pc=$pc")
             }
-            let new_id = new_id_v.to_owned()
+            let new_id = new_id_v
             if new_id > 255u32 {
                 return .Err("remapped host fn id $new_id exceeds 8-bit OP_CALL_HOST operand in proto[$proto_idx]")
             }
@@ -3175,7 +3175,7 @@ priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, p
                 let .Some(new_id_v) = host_remap.get_view(old_id) else {
                     return .Err("unmapped wide OP_CALL_HOST id $old_id in proto[$proto_idx] pc=$pc")
                 }
-                let new_id = new_id_v.to_owned()
+                let new_id = new_id_v
                 if new_id > 65535u32 {
                     return .Err("remapped host fn id $new_id exceeds 16-bit wide OP_CALL_HOST operand in proto[$proto_idx]")
                 }
@@ -3450,7 +3450,7 @@ priv fn validate_and_remap_val_fast(
             let .Some(new_id_v) = host_remap.get_view(old_id) else {
                 return .Err("unmapped HostFnId $old_id in $ctx")
             }
-            .Ok(jolt.vm.value.JVal.host_fn_id(new_id_v.to_owned()))
+            .Ok(jolt.vm.value.JVal.host_fn_id(new_id_v))
         }
         .Invalid => .Err("invalid JVal tag in $ctx")
     }

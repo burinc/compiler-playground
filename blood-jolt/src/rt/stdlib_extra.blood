@@ -1399,7 +1399,7 @@ priv fn dispatch_core_extra(
         }
         for k in keys {
             if vm.env.ns_by_name.get_view(k) is .Some(nid_v) {
-                let nid = nid_v.to_owned()
+                let nid = nid_v
                 items.push(jolt.rt.core_natives.make_ns_obj(mut vm, rt, nid))
             }
         }
@@ -4120,7 +4120,7 @@ priv fn dispatch_test(
             jolt.rt.seq_transduce.seq_items_pure(vm.heap, of)
         } else { [] }
         let hook_opt: Option<jolt.vm.value.JVal> = if vm.env.namespaces[nu].mappings.get_view("test-ns-hook") is .Some(hv_v) {
-            let hv = hv_v.to_owned().to_u64()
+            let hv = hv_v.to_u64()
             if hv < vm.env.vars.len() && vm.env.vars[hv].is_bound { .Some(vm.env.vars[hv].root) } else { .None }
         } else { .None }
         let run_err: Option<jolt.vm.value.JVal> = .None
@@ -7023,7 +7023,7 @@ priv fn start_test_ns_resumable(
         jolt.rt.seq_transduce.seq_items_pure(vm.heap, of)
     } else { [] }
     let hook_opt: Option<jolt.vm.value.JVal> = if vm.env.namespaces[nu].mappings.get_view("test-ns-hook") is .Some(hv_v) {
-        let hv = hv_v.to_owned().to_u64()
+        let hv = hv_v.to_u64()
         if hv < vm.env.vars.len() && vm.env.vars[hv].is_bound { .Some(vm.env.vars[hv].root) } else { .None }
     } else { .None }
     let body_callee = nil_v
@@ -7400,7 +7400,7 @@ pub fn dispatch_stdlib_resumable(
                         } else {
                             let cu = cur_nid.to_u64()
                             if cu < vm.env.namespaces.len() && vm.env.namespaces[cu].aliases.get_view(ns_s) is .Some(aid) {
-                                let tname = vm.env.namespaces[aid.to_owned().to_u64()].name.clone()
+                                let tname = vm.env.namespaces[aid.to_u64()].name.clone()
                                 jolt.vm.var_ns.find_var(vm.env, tname, nm)
                             } else {
                                 Option.None
@@ -7410,9 +7410,9 @@ pub fn dispatch_stdlib_resumable(
                     .None => {
                         let nu = cur_nid.to_u64()
                         if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].mappings.get_view(nm) is .Some(vv) {
-                            Option.Some(vv.to_owned())
+                            Option.Some(vv)
                         } else if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].refers.get_view(nm) is .Some(vv) {
-                            Option.Some(vv.to_owned())
+                            Option.Some(vv)
                         } else if nu < vm.env.namespaces.len() && !vm.env.namespaces[nu].exclusions.contains(nm) {
                             jolt.vm.var_ns.find_var(vm.env, "clojure.core", nm)
                         } else {

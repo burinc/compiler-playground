@@ -338,14 +338,14 @@ priv fn find_keyword_id(tbl: jolt.vm.intern.KeywordTable, ns: Option<str>, name:
     match ns {
         .None => {
             if tbl.bare_index.get_view(name) is .Some(id) {
-                return .Some(id.to_owned())
+                return .Some(id)
             }
             .None
         }
         .Some(ns_s) => {
             let key = "${ns_s.len()}:$ns_s/$name"
             if tbl.qual_index.get_view(key) is .Some(id) {
-                return .Some(id.to_owned())
+                return .Some(id)
             }
             .None
         }

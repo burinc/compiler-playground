@@ -237,7 +237,7 @@ priv fn is_unshadowed_core(env: jolt.vm.var_ns.VmEnv, cnid: u32, name: str) -> b
             return false
         }
         if ns_obj.refers.get_view(name) is .Some(vid) {
-            let vi = vid.to_owned().to_u64()
+            let vi = vid.to_u64()
             if vi < env.vars.len() && env.vars[vi].ns_name != "clojure.core" {
                 return false
             }

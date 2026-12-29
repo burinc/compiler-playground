@@ -1151,7 +1151,7 @@ pub fn register_proto(mut vm: Vm, move proto: jolt.vm.bytecode.FnProto) -> Resul
 
 pub fn register_host_fn(mut vm: Vm, name: str) -> u32 {
     if vm.host_fn_by_name.get_view(name) is .Some(id) {
-        return id.to_owned()
+        return id
     }
     let id = if vm.host_fns.len().to_u32() < jolt.vm.fiber.HFN_USER_BASE {
         while vm.host_fns.len().to_u32() < jolt.vm.fiber.HFN_USER_BASE {
@@ -1169,7 +1169,7 @@ pub fn register_host_fn(mut vm: Vm, name: str) -> u32 {
 
 pub fn find_host_fn(vm: Vm, name: str) -> Option<u32> {
     if vm.host_fn_by_name.get_view(name) is .Some(id) {
-        .Some(id.to_owned())
+        .Some(id)
     } else {
         .None
     }
@@ -8414,7 +8414,7 @@ priv fn dispatch_lazy_eq_host_fallback(
     if vm.host_fn_by_name.get_view("__rt/apply-eq-lazy") is .Some(h) {
         return .Some(make_external_host_slice(
             [jolt.vm.value.JVal.bool_val(hid == HFN_CORE_EQ), acc, x, rem_fixed, rest_tail],
-            h.to_owned(),
+            h,
             ret_reg,
             false
         ))
@@ -9384,7 +9384,7 @@ priv fn exec_inner_op(
             }
             if needs_host_jvm_eq(vm.heap, lhs, rhs) {
                 if vm.host_fn_by_name.get_view("clojure.core/=") is .Some(eq_hid) {
-                    return make_external_host_slice([lhs, rhs], eq_hid.to_owned(), a.to_u16(), false)
+                    return make_external_host_slice([lhs, rhs], eq_hid, a.to_u16(), false)
                 }
             }
             match eval_equiv_lazy(mut vm, lhs, rhs) {
@@ -9399,7 +9399,7 @@ priv fn exec_inner_op(
                 .NeedRealize(lz) => push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
                 .NeedHost => {
                     if vm.host_fn_by_name.get_view("clojure.core/=") is .Some(eq_hid) {
-                        make_external_host_slice([lhs, rhs], eq_hid.to_owned(), a.to_u16(), false)
+                        make_external_host_slice([lhs, rhs], eq_hid, a.to_u16(), false)
                     } else {
                         vm.fibers[su].regs[au] = jolt.vm.value.JVal.false_val()
                         .Continue

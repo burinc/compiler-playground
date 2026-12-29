@@ -2007,7 +2007,7 @@ priv fn re_replace_all_fast(
 
 pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
     if cache.by_pattern.get_view(pattern) is .Some(id) {
-        return .Ok(id.to_owned())
+        return .Ok(id)
     }
     let js_pat = translate_java_pattern(pattern)?
     let (pat, ops) = compile_bbp_pattern(js_pat)?

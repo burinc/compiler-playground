@@ -714,7 +714,7 @@ priv fn intern_var_ref(mut tab: EncodeSymTab, vm: jolt.vm.eval.Vm, var_id: u32) 
         return .Err("cannot cache JBC1 referencing out-of-bounds var_id $var_id")
     }
     if tab.var_map.get_view(var_id) is .Some(idx) {
-        return .Ok(idx.to_owned())
+        return .Ok(idx)
     }
     let idx = tab.var_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
@@ -742,7 +742,7 @@ priv fn host_ref_name(vm: jolt.vm.eval.Vm, host_id: u32) -> Option<str> {
 
 priv fn intern_host_ref(mut tab: EncodeSymTab, vm: jolt.vm.eval.Vm, host_id: u32) -> Result<u32, str> {
     if tab.host_map.get_view(host_id) is .Some(idx) {
-        return .Ok(idx.to_owned())
+        return .Ok(idx)
     }
     let .Some(hname) = host_ref_name(vm, host_id) else {
         return .Err("cannot cache JBC1 referencing unregistered host_fn_id $host_id")
@@ -765,7 +765,7 @@ priv fn intern_kw_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, kw_id: u32
         return .Err("cannot cache JBC1 referencing out-of-bounds keyword id $kw_id")
     }
     if tab.kw_map.get_view(kw_id) is .Some(idx) {
-        return .Ok(idx.to_owned())
+        return .Ok(idx)
     }
     let idx = tab.kw_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
@@ -784,7 +784,7 @@ priv fn intern_sym_spelling_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, 
         return .Err("cannot cache JBC1 referencing out-of-bounds sym_spelling id $sp_id")
     }
     if tab.sym_map.get_view(sp_id) is .Some(idx) {
-        return .Ok(idx.to_owned())
+        return .Ok(idx)
     }
     let idx = tab.sym_spelling_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
@@ -803,7 +803,7 @@ priv fn intern_str_ref(mut tab: EncodeSymTab, heap: jolt.vm.heap.Heap, str_id: u
         return .Err("cannot cache JBC1 referencing invalid string id $str_id")
     }
     if tab.str_map.get_view(str_id) is .Some(idx) {
-        return .Ok(idx.to_owned())
+        return .Ok(idx)
     }
     let idx = tab.str_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
@@ -821,7 +821,7 @@ priv fn is_valid_builtin_class_id(class_id: u32) -> bool {
 
 priv fn intern_class_ref(mut tab: EncodeSymTab, env: jolt.vm.var_ns.VmEnv, class_id: u32) -> Result<u32, str> {
     if tab.class_map.get_view(class_id) is .Some(idx) {
-        return .Ok(idx.to_owned())
+        return .Ok(idx)
     }
     let idx = tab.class_refs.len().to_u32()
     if idx == jolt.vm.value.NO_ID {
@@ -850,7 +850,7 @@ priv fn relocate_obj_encode(
     obj_id: u32
 ) -> Result<u32, str> {
     if tab.obj_map.get_view(obj_id) is .Some(local_idx) {
-        return .Ok(local_idx.to_owned())
+        return .Ok(local_idx)
     }
     if tab.visiting.contains(obj_id) {
         return .Err("cannot cache JBC1 with cyclic constant heap object $obj_id")
@@ -1101,7 +1101,7 @@ priv fn collect_reachable_protos(
             return .Err("entry proto_id $pid out of bounds")
         }
         if proto_map.get_view(pid) is .Some(local_idx) {
-            entry_indices.push(local_idx.to_owned())
+            entry_indices.push(local_idx)
         } else {
             let local_idx = captured.len().to_u32()
             captured.push(pid)
@@ -1232,7 +1232,7 @@ priv fn rewrite_code_encode(
                         }
                         out.push(word)
                         out.push(w1)
-                        out.push(local_pid.to_owned())
+                        out.push(local_pid)
                     }
                     jolt.vm.bytecode.OP_CALL_HOST | jolt.vm.bytecode.OP_NEW_INSTANCE
                     | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC => {
@@ -1318,7 +1318,7 @@ priv fn rewrite_code_encode(
                 let .Some(local_pid) = proto_map.get_view(child) else {
                     return .Err("missing relocated proto for OP_MAKE_CLOSURE target $child")
                 }
-                let lp = local_pid.to_owned()
+                let lp = local_pid
                 if lp > 65535u32 {
                     return .Err("JBC1 local proto index overflow for narrow OP_MAKE_CLOSURE")
                 }
@@ -3788,7 +3788,7 @@ priv fn install_cached_ns_under_tx(
         let .Some(hid) = vm.host_fn_by_name.get_view(hname) else {
             return .Err("JBC1 references missing host fn: $hname")
         }
-        host_ids.push(hid.to_owned())
+        host_ids.push(hid)
     }
 
     let class_ids: Vec<u32> = Vec.with_capacity(entry.class_refs.len())
@@ -3803,7 +3803,7 @@ priv fn install_cached_ns_under_tx(
             let .Some(tid) = vm.env.type_by_name.get_view(cr.type_key) else {
                 return .Err("JBC1 references missing user type: ${cr.type_key}")
             }
-            let tu = tid.to_owned().to_u64()
+            let tu = tid.to_u64()
             if tu >= vm.env.types.len() {
                 return .Err("JBC1 user type id out of bounds: ${cr.type_key}")
             }
@@ -3818,7 +3818,7 @@ priv fn install_cached_ns_under_tx(
         let d = entry.def_vars[i]
         let key = "${d.ns_name.len()}:${d.ns_name}/${d.name}"
         if planned_def_var_map.get_view(key) is .Some(existing_p) {
-            planned_def_var_ids.push(existing_p.to_owned())
+            planned_def_var_ids.push(existing_p)
         } else if jolt.vm.var_ns.find_var(vm.env, d.ns_name, d.name) is .Some(existing_vid) {
             planned_def_var_ids.push(existing_vid)
             planned_def_var_map.insert(move key, existing_vid)
@@ -3838,7 +3838,7 @@ priv fn install_cached_ns_under_tx(
         let vnm = entry.var_refs[i].1
         let key = "${vns.len()}:$vns/$vnm"
         if planned_def_var_map.get_view(key) is .Some(vid) {
-            resolved_var_ids.push(vid.to_owned())
+            resolved_var_ids.push(vid)
         } else {
             let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, vns, vnm) else {
                 return .Err("JBC1 references missing external var: $vns/$vnm")

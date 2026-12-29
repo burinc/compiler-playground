@@ -845,7 +845,7 @@ pub fn get_canonical_hash(heap: Heap, v: jolt.vm.value.JVal) -> Option<i32> {
     if u < heap.objs.len() && heap.objs[u].alive {
         let gk = heap_obj_gen_key(oid, heap.objs[u].gen)
         if heap.canonical_hashes.get_view(gk) is .Some(h) {
-            return .Some(h.to_owned())
+            return .Some(h)
         }
     }
     .None

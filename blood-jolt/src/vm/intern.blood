@@ -377,7 +377,7 @@ pub fn intern_keyword(mut tbl: KeywordTable, ns: Option<str>, name: str) -> u32 
     match ns {
         .None => {
             if tbl.bare_index.get_view(name) is .Some(id) {
-                return id.to_owned()
+                return id
             }
             let id = tbl.entries.len().to_u32()
             assert id != jolt.vm.value.NO_ID
@@ -394,7 +394,7 @@ pub fn intern_keyword(mut tbl: KeywordTable, ns: Option<str>, name: str) -> u32 
         .Some(ns_s) => {
             let key = make_qual_key(ns_s, name)
             if tbl.qual_index.get_view(key) is .Some(id) {
-                return id.to_owned()
+                return id
             }
             let id = tbl.entries.len().to_u32()
             assert id != jolt.vm.value.NO_ID
@@ -437,7 +437,7 @@ pub fn intern_sym_spelling(mut tbl: SymSpellingTable, ns: Option<str>, name: str
     match ns {
         .None => {
             if tbl.bare_index.get_view(name) is .Some(id) {
-                return id.to_owned()
+                return id
             }
             let id = tbl.entries.len().to_u32()
             assert id != jolt.vm.value.NO_ID
@@ -454,7 +454,7 @@ pub fn intern_sym_spelling(mut tbl: SymSpellingTable, ns: Option<str>, name: str
         .Some(ns_s) => {
             let key = make_qual_key(ns_s, name)
             if tbl.qual_index.get_view(key) is .Some(id) {
-                return id.to_owned()
+                return id
             }
             let id = tbl.entries.len().to_u32()
             assert id != jolt.vm.value.NO_ID

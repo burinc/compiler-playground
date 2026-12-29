@@ -3102,7 +3102,7 @@ priv fn resolve_ns_imported_class_name(vm: jolt.vm.eval.Vm, rt: RuntimeHost, cna
     let nid = active_ns_id(vm, rt).to_u64()
     if nid < vm.env.namespaces.len() {
         if vm.env.namespaces[nid].imports.get_view(cname) is .Some(cid_v) {
-            let raw_cid = cid_v.to_owned()
+            let raw_cid = cid_v
             if raw_cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
                 let jcid = raw_cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
                 if jolt.rt.jvm_classes.std_class_fqcn_by_id(jcid) is .Some(fqcn) {
@@ -6315,7 +6315,7 @@ pub fn dispatch_host(
                             let tu = type_id.to_u64()
                             if tu < vm.env.types.len() {
                                 if vm.env.types[tu].field_index.get_view(fname_v) is .Some(fi) {
-                                    return .Ok(fields[fi.to_owned().to_u64()])
+                                    return .Ok(fields[fi.to_u64()])
                                 }
                             }
                         }
@@ -7227,10 +7227,10 @@ priv fn dispatch_rt_internal(
 priv fn resolve_user_type_by_name(vm: jolt.vm.eval.Vm, cur_ns: str, cname: str) -> Option<u32> {
     let qn = "$cur_ns/$cname"
     if vm.env.type_by_name.get_view(qn) is .Some(tid) {
-        return .Some(tid.to_owned())
+        return .Some(tid)
     }
     if vm.env.type_by_name.get_view(cname) is .Some(tid) {
-        return .Some(tid.to_owned())
+        return .Some(tid)
     }
     for i in 0..vm.env.types.len() {
         let td_nm: view str = vm.env.types[i].name
@@ -10940,7 +10940,7 @@ priv fn dispatch_clojure_core(
             let nu = ns_id.to_u64()
             if nu < vm.env.namespaces.len() {
                 if vm.env.namespaces[nu].aliases.get_view(qns) is .Some(tid_v) {
-                    let tname = vm.env.namespaces[tid_v.to_owned().to_u64()].name.clone()
+                    let tname = vm.env.namespaces[tid_v.to_u64()].name.clone()
                     if jolt.vm.var_ns.find_var(vm.env, tname, nm) is .Some(vid) { return .Ok(jolt.vm.value.JVal.var_id(vid)) }
                 }
             }
@@ -10956,13 +10956,13 @@ priv fn dispatch_clojure_core(
         let nu = ns_id.to_u64()
         let cns = if nu < vm.env.namespaces.len() { vm.env.namespaces[nu].name.clone() } else { "user" }
         if nu < vm.env.namespaces.len() {
-            if vm.env.namespaces[nu].mappings.get_view(nm) is .Some(vid_v) { return .Ok(jolt.vm.value.JVal.var_id(vid_v.to_owned())) }
-            if vm.env.namespaces[nu].refers.get_view(nm) is .Some(vid_v) { return .Ok(jolt.vm.value.JVal.var_id(vid_v.to_owned())) }
+            if vm.env.namespaces[nu].mappings.get_view(nm) is .Some(vid_v) { return .Ok(jolt.vm.value.JVal.var_id(vid_v)) }
+            if vm.env.namespaces[nu].refers.get_view(nm) is .Some(vid_v) { return .Ok(jolt.vm.value.JVal.var_id(vid_v)) }
             if !vm.env.namespaces[nu].exclusions.contains(nm) {
                 if jolt.vm.var_ns.find_var(vm.env, "clojure.core", nm) is .Some(vid) { return .Ok(jolt.vm.value.JVal.var_id(vid)) }
             }
             if vm.env.namespaces[nu].imports.get_view(nm) is .Some(imp_v) {
-                let raw_c = imp_v.to_owned()
+                let raw_c = imp_v
                 if raw_c >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
                     return .Ok(jolt.vm.value.JVal.class_id(raw_c - jolt.vm.var_ns.STD_JVM_IMPORT_BASE))
                 }
@@ -11097,7 +11097,7 @@ priv fn dispatch_clojure_core(
                     if jolt.vm.var_ns.find_var(vm.env, qns, snm) is .Some(v) { .Some(v) } else {
                         let nu = nid.to_u64()
                         if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].aliases.get_view(qns) is .Some(tv) {
-                            let tn = vm.env.namespaces[tv.to_owned().to_u64()].name.clone()
+                            let tn = vm.env.namespaces[tv.to_u64()].name.clone()
                             jolt.vm.var_ns.find_var(vm.env, tn, snm)
                         } else { .None }
                     }
@@ -11105,9 +11105,9 @@ priv fn dispatch_clojure_core(
                 .None => {
                     let nu = nid.to_u64()
                     if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].mappings.get_view(snm) is .Some(vv) {
-                        .Some(vv.to_owned())
+                        .Some(vv)
                     } else if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].refers.get_view(snm) is .Some(vv) {
-                        .Some(vv.to_owned())
+                        .Some(vv)
                     } else {
                         jolt.vm.var_ns.find_var(vm.env, "clojure.core", snm)
                     }
@@ -15593,7 +15593,7 @@ priv fn step_macroexpand_resumable(
                 if jolt.vm.var_ns.find_var(vm.env, qns, snm) is .Some(v) { Option.Some(v) } else {
                     let nu = nid.to_u64()
                     if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].aliases.get_view(qns) is .Some(tv) {
-                        let tn = vm.env.namespaces[tv.to_owned().to_u64()].name.clone()
+                        let tn = vm.env.namespaces[tv.to_u64()].name.clone()
                         jolt.vm.var_ns.find_var(vm.env, tn, snm)
                     } else { Option.None }
                 }
@@ -15601,9 +15601,9 @@ priv fn step_macroexpand_resumable(
             .None => {
                 let nu = nid.to_u64()
                 if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].mappings.get_view(snm) is .Some(vv) {
-                    Option.Some(vv.to_owned())
+                    Option.Some(vv)
                 } else if nu < vm.env.namespaces.len() && vm.env.namespaces[nu].refers.get_view(snm) is .Some(vv) {
-                    Option.Some(vv.to_owned())
+                    Option.Some(vv)
                 } else {
                     jolt.vm.var_ns.find_var(vm.env, "clojure.core", snm)
                 }
@@ -17431,7 +17431,7 @@ pub fn stm_txn_read_ref_local(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid:
             _ => jolt.vm.value.JVal.nil()
         }
     } else { jolt.vm.value.JVal.nil() }
-    let local_ver = if vm.heap.local_ref_versions.get_view(oid) is .Some(ver) { ver.to_owned() } else { 0u64 }
+    let local_ver = if vm.heap.local_ref_versions.get_view(oid) is .Some(ver) { ver } else { 0u64 }
     if rt.active_txns.remove(tid) is .Some(tx) {
         if local_ver > tx.read_point {
             tx.aborted = true
@@ -17553,7 +17553,7 @@ pub fn stm_prepare_local(vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64) {
                 _ => jolt.vm.value.JVal.nil()
             }
         } else { jolt.vm.value.JVal.nil() }
-        let ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(v) { v.to_owned() } else { 0u64 }
+        let ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(v) { v } else { 0u64 }
         tx.commute_vals.insert(cid, cur)
         tx.commute_base_cps.insert(cid, ver)
         tx.old_vals.insert(cid, cur)
@@ -17570,17 +17570,17 @@ pub fn stm_commit_local(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64) 
     // Validate no ensured or written ref was modified since read_point.
     for eid in tx.ensure_ids {
         if vm.heap.local_ref_versions.get_view(eid) is .Some(ver) {
-            if ver.to_owned() > tx.read_point { return jolt.vm.value.JVal.false_val() }
+            if ver > tx.read_point { return jolt.vm.value.JVal.false_val() }
         }
     }
     for wid in tx.write_order {
         if vm.heap.local_ref_versions.get_view(wid) is .Some(ver) {
-            if ver.to_owned() > tx.read_point { return jolt.vm.value.JVal.false_val() }
+            if ver > tx.read_point { return jolt.vm.value.JVal.false_val() }
         }
     }
     for cid in tx.commute_order {
-        let cur_ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(ver) { ver.to_owned() } else { 0u64 }
-        let exp_ver = if tx.commute_base_cps.get_view(cid) is .Some(ev) { ev.to_owned() } else { 0u64 }
+        let cur_ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(ver) { ver } else { 0u64 }
+        let exp_ver = if tx.commute_base_cps.get_view(cid) is .Some(ev) { ev } else { 0u64 }
         if cur_ver != exp_ver { return jolt.vm.value.JVal.false_val() }
     }
     let watch_quads: Vec<jolt.vm.value.JVal> = []

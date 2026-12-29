@@ -1604,7 +1604,7 @@ pub fn identity_hash_code_in_heap(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.
         if !heap.canonical_hashes.is_empty() {
             let gk = jolt.vm.heap.obj_gen_key(heap, oid)
             if heap.canonical_hashes.get_view(gk) is .Some(ch) {
-                return ch.to_owned()
+                return ch
             }
         }
         let h = jolt.vm.ops.identity_hash_for_oid(oid)

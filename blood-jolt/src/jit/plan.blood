@@ -204,7 +204,7 @@ pub fn multimethod_receiver_tag(plan: JitPlan, hid: u32, argc: u16) -> Option<u6
 
 priv fn intern_u32_slot(mut items: Vec<u32>, mut index: Map<u32, u32>, val: u32) -> u32 {
     if index.get_view(val) is .Some(slot) {
-        return slot.to_owned()
+        return slot
     }
     let slot = items.len().to_u32()
     items.push(val)
@@ -268,7 +268,7 @@ priv fn decode_inner_op(
                 let .Some(slot) = var_index.get_view(bx) else {
                     return .Err("jit.plan pc=$pc: missing var_id $bx slot")
                 }
-                .Ok(.GetVarSlot { dst: a, var_slot: slot.to_owned() })
+                .Ok(.GetVarSlot { dst: a, var_slot: slot })
             }
         }
         jolt.vm.bytecode.OP_GET_VAR_IC => {
@@ -278,7 +278,7 @@ priv fn decode_inner_op(
                 let .Some(slot) = var_ic_index.get_view(bx) else {
                     return .Err("jit.plan pc=$pc: missing var_ic slot $bx")
                 }
-                .Ok(.GetVarSlot { dst: a, var_slot: var_count + slot.to_owned() })
+                .Ok(.GetVarSlot { dst: a, var_slot: var_count + slot })
             }
         }
         jolt.vm.bytecode.OP_GET_UPVAL => .Ok(.GetUpval { dst: a, idx: bx })

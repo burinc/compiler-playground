@@ -265,7 +265,7 @@ priv fn promote_visit_val(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, v: 
             return v
         }
         if st.obj_map.get_view(oid) is .Some(mapped) {
-            return jolt.vm.value.JVal.obj_id(mapped.to_owned())
+            return jolt.vm.value.JVal.obj_id(mapped)
         }
         let idx = st.objs.len()
         let new_id = (st.frame.obj_mark + idx).to_u32()
@@ -303,7 +303,7 @@ priv fn promote_visit_val(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, v: 
             return v
         }
         if st.str_map.get_view(sid) is .Some(mapped) {
-            return jolt.vm.value.JVal.string_id(mapped.to_owned())
+            return jolt.vm.value.JVal.string_id(mapped)
         }
         let idx = st.strs.len()
         let new_id = (st.frame.str_mark + idx).to_u32()
@@ -337,7 +337,7 @@ priv fn promote_visit_vec_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap
     if nid == jolt.vm.value.NO_ID { return nid }
     let nu = nid.to_u64()
     if nu < st.frame.vec_mark || nu >= heap.vec_nodes.len() { return nid }
-    if st.vec_map.get_view(nid) is .Some(mapped) { return mapped.to_owned() }
+    if st.vec_map.get_view(nid) is .Some(mapped) { return mapped }
     let idx = st.vecs.len()
     let new_id = (st.frame.vec_mark + idx).to_u32()
     st.vec_map.insert(nid, new_id)
@@ -357,7 +357,7 @@ priv fn promote_visit_hamt_node(mut st: PromoteState, mut heap: jolt.vm.heap.Hea
     if nid == jolt.vm.value.NO_ID { return nid }
     let nu = nid.to_u64()
     if nu < st.frame.hamt_mark || nu >= heap.hamt_nodes.len() { return nid }
-    if st.hamt_map.get_view(nid) is .Some(mapped) { return mapped.to_owned() }
+    if st.hamt_map.get_view(nid) is .Some(mapped) { return mapped }
     let idx = st.hamts.len()
     let new_id = (st.frame.hamt_mark + idx).to_u32()
     st.hamt_map.insert(nid, new_id)
@@ -377,7 +377,7 @@ priv fn promote_visit_btree_node(mut st: PromoteState, mut heap: jolt.vm.heap.He
     if nid == jolt.vm.value.NO_ID { return nid }
     let nu = nid.to_u64()
     if nu < st.frame.btree_mark || nu >= heap.btree_nodes.len() { return nid }
-    if st.btree_map.get_view(nid) is .Some(mapped) { return mapped.to_owned() }
+    if st.btree_map.get_view(nid) is .Some(mapped) { return mapped }
     let idx = st.btrees.len()
     let new_id = (st.frame.btree_mark + idx).to_u32()
     st.btree_map.insert(nid, new_id)

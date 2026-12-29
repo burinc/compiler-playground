@@ -348,7 +348,7 @@ priv fn refresh_read_ctx(
         for i in 0..akeys.len() {
             let ak = akeys[i].clone()
             if ns_obj.aliases.get_view(ak) is .Some(tid) {
-                let ti = tid.to_owned()
+                let ti = tid
                 let target_name = env.namespaces[ti.to_u64()].name.clone()
                 rctx.aliases.insert(move ak, move target_name)
             }
@@ -365,7 +365,7 @@ priv fn refresh_read_ctx(
         for i in 0..rkeys.len() {
             let rk = rkeys[i].clone()
             if ns_obj.refers.get_view(rk) is .Some(vid) {
-                let vi = vid.to_owned()
+                let vi = vid
                 let vns = env.vars[vi.to_u64()].ns_name.clone()
                 rctx.refers.insert(move rk, move vns)
             }
@@ -696,7 +696,7 @@ priv fn resolve_jvm_class_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) 
     }
     if jolt.vm.var_ns.find_ns(env, cur_ns) is .Some(cnid) {
         if env.namespaces[cnid.to_u64()].imports.get_view(name) is .Some(cid_v) {
-            let cid = cid_v.to_owned()
+            let cid = cid_v
             if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT
                 || (cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE)
             {
@@ -712,11 +712,11 @@ priv fn resolve_jvm_class_id(env: jolt.vm.var_ns.VmEnv, cur_ns: str, name: str) 
     }
     let qn = "$cur_ns/$name"
     if env.type_by_name.get_view(qn) is .Some(tid) {
-        let ti = tid.to_owned()
+        let ti = tid
         return .Some(env.types[ti.to_u64()].class_id)
     }
     if env.type_by_name.get_view(name) is .Some(tid) {
-        let ti = tid.to_owned()
+        let ti = tid
         return .Some(env.types[ti.to_u64()].class_id)
     }
     .None
@@ -769,7 +769,7 @@ priv fn compute_dep_source_hash_full(
         let _ = seen.insert(req.ns_name.clone())
         h = fnv_mix_str(h, req.ns_name)
         let fp = match loader.source_fingerprints.get_view(req.ns_name) {
-            .Some(v) => v.to_owned()
+            .Some(v) => v
             .None => 0u64
         }
         h = fnv_mix_u64(h, fp)
@@ -783,7 +783,7 @@ priv fn compute_dep_source_hash_full(
         let _ = seen.insert(dep.clone())
         h = fnv_mix_str(h, dep)
         let fp = match loader.source_fingerprints.get_view(dep) {
-            .Some(v) => v.to_owned()
+            .Some(v) => v
             .None => 0u64
         }
         h = fnv_mix_u64(h, fp)
@@ -831,7 +831,7 @@ priv fn compute_dep_macro_hash_full(
         let _ = seen.insert(req.ns_name.clone())
         h = fnv_mix_str(h, req.ns_name)
         let fp = match loader.macro_fingerprints.get_view(req.ns_name) {
-            .Some(v) => v.to_owned()
+            .Some(v) => v
             .None => 0u64
         }
         h = fnv_mix_u64(h, fp)
@@ -845,7 +845,7 @@ priv fn compute_dep_macro_hash_full(
         let _ = seen.insert(dep.clone())
         h = fnv_mix_str(h, dep)
         let fp = match loader.macro_fingerprints.get_view(dep) {
-            .Some(v) => v.to_owned()
+            .Some(v) => v
             .None => 0u64
         }
         h = fnv_mix_u64(h, fp)
@@ -1317,7 +1317,7 @@ priv fn wire_single_require(
                 continue
             }
             let vid_opt: Option<u32> = match vm.env.namespaces[req_id.to_u64()].mappings.get_view(vn) {
-                .Some(vv) => .Some(vv.to_owned())
+                .Some(vv) => .Some(vv)
                 .None => .None
             }
             if vid_opt is .Some(vid) {
@@ -1381,7 +1381,7 @@ pub fn apply_ns_spec_wiring(
         let _ = vm.env.namespaces[nsu].exclusions.insert(ex.clone())
         let from_core = match vm.env.namespaces[nsu].refers.get_view(ex) {
             .Some(vid_v) => {
-                let vi = vid_v.to_owned().to_u64()
+                let vi = vid_v.to_u64()
                 vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
             }
             .None => false
@@ -1396,7 +1396,7 @@ pub fn apply_ns_spec_wiring(
         let _ = vm.env.namespaces[nsu].exclusions.insert(rks[i].clone())
         let from_core = match vm.env.namespaces[nsu].refers.get_view(rks[i]) {
             .Some(vid_v) => {
-                let vi = vid_v.to_owned().to_u64()
+                let vi = vid_v.to_u64()
                 vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
             }
             .None => false
@@ -1960,7 +1960,7 @@ priv fn try_eval_loader_directive(
                             let _ = vm.env.namespaces[nsu].exclusions.insert(en.clone())
                             let from_core = match vm.env.namespaces[nsu].refers.get_view(en) {
                                 .Some(vid_v) => {
-                                    let vi = vid_v.to_owned().to_u64()
+                                    let vi = vid_v.to_u64()
                                     vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
                                 }
                                 .None => false
@@ -1994,7 +1994,7 @@ priv fn try_eval_loader_directive(
                             let _ = vm.env.namespaces[nsu].exclusions.insert(ck.clone())
                             let from_core = match vm.env.namespaces[nsu].refers.get_view(ck) {
                                 .Some(vid_v) => {
-                                    let vi = vid_v.to_owned().to_u64()
+                                    let vi = vid_v.to_u64()
                                     vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
                                 }
                                 .None => false
@@ -2016,7 +2016,7 @@ priv fn try_eval_loader_directive(
                                 let _ = vm.env.namespaces[nsu].exclusions.insert(from_s.clone())
                                 let from_core = match vm.env.namespaces[nsu].refers.get_view(from_s) {
                                     .Some(vid_v) => {
-                                        let vi = vid_v.to_owned().to_u64()
+                                        let vi = vid_v.to_u64()
                                         vi < vm.env.vars.len() && vm.env.vars[vi].ns_name == "clojure.core"
                                     }
                                     .None => false

@@ -440,7 +440,7 @@ priv fn intern_shared_keyword(w: SharedWorld, ns: Option<str>, name: str) -> u64
         match ns {
             .None => {
                 if st.canon_kw_bare.get_view(name) is .Some(id) {
-                    return id.to_owned()
+                    return id
                 }
                 let id = st.canon_keywords.len()
                 st.canon_keywords.push((.None, name.clone()))
@@ -450,7 +450,7 @@ priv fn intern_shared_keyword(w: SharedWorld, ns: Option<str>, name: str) -> u64
             .Some(ns_s) => {
                 let key = make_shared_qual_key(ns_s, name)
                 if st.canon_kw_qual.get_view(key) is .Some(id) {
-                    return id.to_owned()
+                    return id
                 }
                 let id = st.canon_keywords.len()
                 st.canon_keywords.push((.Some(ns_s.clone()), name.clone()))
@@ -466,7 +466,7 @@ priv fn intern_shared_sym(w: SharedWorld, ns: Option<str>, name: str) -> u64 {
         match ns {
             .None => {
                 if st.canon_sym_bare.get_view(name) is .Some(id) {
-                    return id.to_owned()
+                    return id
                 }
                 let id = st.canon_syms.len()
                 st.canon_syms.push((.None, name.clone()))
@@ -476,7 +476,7 @@ priv fn intern_shared_sym(w: SharedWorld, ns: Option<str>, name: str) -> u64 {
             .Some(ns_s) => {
                 let key = make_shared_qual_key(ns_s, name)
                 if st.canon_sym_qual.get_view(key) is .Some(id) {
-                    return id.to_owned()
+                    return id
                 }
                 let id = st.canon_syms.len()
                 st.canon_syms.push((.Some(ns_s.clone()), name.clone()))
@@ -498,7 +498,7 @@ priv fn record_shared_str_mapping(mut heap: jolt.vm.heap.Heap, local_sid: u32, s
     jolt.vm.heap.touch_arena_str(mut heap, local_sid)
     heap.local_str_to_shared.insert(sk, tag)
     let keep_existing = if heap.shared_str_to_local.get_view(tag) is .Some(prev_sid_v) {
-        let prev_sid = prev_sid_v.to_owned()
+        let prev_sid = prev_sid_v
         let pu = prev_sid.to_u64()
         pu < heap.intern.strings.entries.len() && heap.intern.strings.entries[pu].alive
     } else {
@@ -657,7 +657,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
         let sgen = heap.intern.strings.entries[su].gen
         let sk = jolt.vm.heap.heap_str_gen_key(sid_local, sgen)
         if heap.local_str_to_shared.get_view(sk) is .Some(existing_tag_v) {
-            let tag = existing_tag_v.to_owned()
+            let tag = existing_tag_v
             if (tag & SHARED_STR_LARGE_BIT) != 0u64 {
                 return .LargeStrSlab(tag & SHARED_STR_ID_MASK)
             }
@@ -734,7 +734,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
 
     // O(1) short-circuit for already-published objects (O(new delta) + cycle termination, Astra C2/H2/M2)!
     if heap.local_to_shared.get_view(gk) is .Some(existing_sid_v) {
-        let existing_sid = existing_sid_v.to_owned()
+        let existing_sid = existing_sid_v
         // If a previously exported Delay has since been realized locally, propagate realized state!
         if heap.objs[ou].obj is .Delay { val, err, realized: true, .. } {
             let cid_opt = w.imm.with_mutex { st =>
@@ -1396,11 +1396,11 @@ priv fn clone_shared_obj_kind(k: SharedObjKind) -> SharedObjKind {
 priv fn import_shared_str_by_tag(mut heap: jolt.vm.heap.Heap, w: SharedWorld, tag: u64, is_large: bool) -> jolt.vm.value.JVal {
     // C11: Reuse local StringId if already mapped, alive, and generation-verified!
     if heap.shared_str_to_local.get_view(tag) is .Some(existing_sid_v) {
-        let local_sid = existing_sid_v.to_owned()
+        let local_sid = existing_sid_v
         let su = local_sid.to_u64()
         if su < heap.intern.strings.entries.len() && heap.intern.strings.entries[su].alive {
             let sk = jolt.vm.heap.heap_str_gen_key(local_sid, heap.intern.strings.entries[su].gen)
-            if heap.local_str_to_shared.get_view(sk) is .Some(back_tag_v) && back_tag_v.to_owned() == tag {
+            if heap.local_str_to_shared.get_view(sk) is .Some(back_tag_v) && back_tag_v == tag {
                 return jolt.vm.value.JVal.string_id(local_sid)
             }
         }
@@ -1477,7 +1477,7 @@ pub fn import_shared_val(mut heap: jolt.vm.heap.Heap, w: SharedWorld, shared: Sh
         .Obj(sid) => {
             // Canonical local representative lookup (guarantees `identical?` = pure `word == word`, Astra C2/C3!).
             if heap.shared_to_local.get_view(sid) is .Some(existing_oid) {
-                let oid = existing_oid.to_owned()
+                let oid = existing_oid
                 let ou = oid.to_u64()
                 if ou < heap.objs.len() && heap.objs[ou].alive {
                     return jolt.vm.value.JVal.obj_id(oid)
@@ -1951,7 +1951,7 @@ pub fn lookup_shared_cell_id(heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm
     if ou >= heap.objs.len() || !heap.objs[ou].alive { return .None }
     let gk = jolt.vm.heap.heap_obj_gen_key(oid, heap.objs[ou].gen)
     let .Some(sid_v) = heap.local_to_shared.get_view(gk) else { return .None }
-    let sid = sid_v.to_owned()
+    let sid = sid_v
     let cid_opt = w.imm.with_mutex { st =>
         if sid < st.objs.len() {
             match st.objs[sid].kind {
@@ -2865,22 +2865,22 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
         let maps: Vec<(str, u32)> = []
         let mks = ns_o.mappings.keys_view()
         for k in mks {
-            if ns_o.mappings.get_view(k) is .Some(v) { maps.push((k.clone(), v.to_owned())) }
+            if ns_o.mappings.get_view(k) is .Some(v) { maps.push((k.clone(), v)) }
         }
         let als: Vec<(str, u32)> = []
         let aks = ns_o.aliases.keys_view()
         for k in aks {
-            if ns_o.aliases.get_view(k) is .Some(v) { als.push((k.clone(), v.to_owned())) }
+            if ns_o.aliases.get_view(k) is .Some(v) { als.push((k.clone(), v)) }
         }
         let imps: Vec<(str, u32)> = []
         let iks = ns_o.imports.keys_view()
         for k in iks {
-            if ns_o.imports.get_view(k) is .Some(v) { imps.push((k.clone(), v.to_owned())) }
+            if ns_o.imports.get_view(k) is .Some(v) { imps.push((k.clone(), v)) }
         }
         let refs: Vec<(str, u32)> = []
         let rks = ns_o.refers.keys_view()
         for k in rks {
-            if ns_o.refers.get_view(k) is .Some(v) { refs.push((k.clone(), v.to_owned())) }
+            if ns_o.refers.get_view(k) is .Some(v) { refs.push((k.clone(), v)) }
         }
         new_nss.push(SharedNsSnap {
             id: ns_o.id
@@ -3022,7 +3022,7 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
         if mu < vm.heap.objs.len() && vm.heap.objs[mu].alive {
             let gk = jolt.vm.heap.heap_obj_gen_key(mm_oid, vm.heap.objs[mu].gen)
             if vm.heap.local_to_shared.get_view(gk) is .Some(sid_v) {
-                let sid = sid_v.to_owned()
+                let sid = sid_v
                 let mm_info: Option<(jolt.vm.value.JVal, jolt.vm.value.JVal, u64)> = match vm.heap.objs[mu].obj {
                     .Multimethod(mb) => .Some((mb.view().method_table, mb.view().prefer_table, mb.view().version))
                     _ => .None
@@ -3490,7 +3490,7 @@ pub fn sync_worker_vm_code(mut vm: jolt.vm.eval.Vm, w: SharedWorld, mut synced_e
         for sid in c.multimethods.keys_view() {
             if c.multimethods.get_view(sid) is .Some(ms) {
                 if vm.heap.shared_to_local.get_view(sid) is .Some(loid_v) {
-                    let lou = loid_v.to_owned().to_u64()
+                    let lou = loid_v.to_u64()
                     if lou < vm.heap.objs.len() && vm.heap.objs[lou].alive {
                         if vm.heap.objs[lou].obj is .Multimethod(mb) {
                             if ms.version > mb.view().version {
@@ -3743,7 +3743,7 @@ pub fn sync_worker_vm_code(mut vm: jolt.vm.eval.Vm, w: SharedWorld, mut synced_e
         let l_mt = import_shared_val(mut vm.heap, w, ms.method_table, ref_tid)
         let l_pt = import_shared_val(mut vm.heap, w, ms.prefer_table, ref_tid)
         if vm.heap.shared_to_local.get_view(ms.sid) is .Some(loid_v) {
-            let loid = loid_v.to_owned()
+            let loid = loid_v
             let lou = loid.to_u64()
             if lou < vm.heap.objs.len() && vm.heap.objs[lou].alive {
                 let should_upd = match vm.heap.objs[lou].obj {
@@ -3815,7 +3815,7 @@ pub fn register_local_shared_future(mut heap: jolt.vm.heap.Heap, w: SharedWorld,
 pub fn lookup_shared_cell(heap: jolt.vm.heap.Heap, w: SharedWorld, local_oid: u32) -> Option<(u64, u8, u64)> {
     let gk = jolt.vm.heap.obj_gen_key(heap, local_oid)
     let .Some(sid_v) = heap.local_to_shared.get_view(gk) else { return .None }
-    let sid = sid_v.to_owned()
+    let sid = sid_v
     w.imm.with_mutex { st =>
         if sid >= st.objs.len() { return Option<(u64, u8, u64)>.None }
         let pair: (u8, u64) = match st.objs[sid].kind {

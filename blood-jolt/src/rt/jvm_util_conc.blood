@@ -2727,7 +2727,7 @@ priv fn ensure_matcher_slot_for_deftype(heap: jolt.vm.heap.Heap, mut store: jolt
     let gen = if u < heap.objs.len() && heap.objs[u].alive { heap.objs[u].gen } else { 0u32 }
     let gkey = jolt.rt.jvm_nio_util.obj_gen_key(oid, gen)
     if store.matcher_ext.get_view(gkey) is .Some(p) {
-        return p.to_owned()
+        return p
     }
     let (pat, txt, pos_cp) = match heap.objs[u].obj {
         .DeftypeInstance { fields, .. } => {

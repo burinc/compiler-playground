@@ -366,7 +366,7 @@ pub fn VmEnv.new(mut heap: jolt.vm.heap.Heap) -> VmEnv {
 
 pub fn intern_ns(mut env: VmEnv, name: str) -> u32 {
     if env.ns_by_name.get_view(name) is .Some(id) {
-        return id.to_owned()
+        return id
     }
     let id = env.namespaces.len().to_u32()
     assert id != jolt.vm.value.NO_ID
@@ -387,7 +387,7 @@ pub fn intern_ns(mut env: VmEnv, name: str) -> u32 {
 
 pub fn find_ns(env: VmEnv, name: str) -> Option<u32> {
     if env.ns_by_name.get_view(name) is .Some(id) {
-        .Some(id.to_owned())
+        .Some(id)
     } else {
         .None
     }
@@ -397,7 +397,7 @@ pub fn intern_var(mut env: VmEnv, ns_name: str, name: str) -> u32 {
     let ns_id = intern_ns(mut env, ns_name)
     let ns_u = ns_id.to_u64()
     if env.namespaces[ns_u].mappings.get_view(name) is .Some(vid) {
-        return vid.to_owned()
+        return vid
     }
     let id = env.vars.len().to_u32()
     assert id != jolt.vm.value.NO_ID
@@ -435,7 +435,7 @@ pub fn find_var(env: VmEnv, ns_name: str, name: str) -> Option<u32> {
         return .None
     }
     if env.namespaces[ns_id.to_u64()].mappings.get_view(name) is .Some(vid) {
-        .Some(vid.to_owned())
+        .Some(vid)
     } else {
         .None
     }

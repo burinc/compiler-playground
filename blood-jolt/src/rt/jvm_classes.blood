@@ -398,7 +398,7 @@ priv fn add_parent_with_ancestors(mut reg: ClassRegistry, sub_id: u32, parent_id
 
 pub fn find_class(reg: ClassRegistry, name: str) -> Option<u32> {
     if reg.by_name.get_view(name) is .Some(id) {
-        return .Some(id.to_owned())
+        return .Some(id)
     }
     .None
 }
@@ -908,7 +908,7 @@ pub fn resolve_class_name(reg: ClassRegistry, name: str) -> Option<u32> {
         return .Some(id)
     }
     if reg.aliases.get_view(name) is .Some(id) {
-        return .Some(id.to_owned())
+        return .Some(id)
     }
     if find_class(reg, "java.lang.$name") is .Some(id) {
         return .Some(id)

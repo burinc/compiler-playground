@@ -225,7 +225,7 @@ priv fn dispatch_reentrant_lock_resumable(
 // ============================================================================
 
 priv fn rw_cur_read_holds(store: jolt.rt.jvm_nio_util.JvmStore, u: u64, fid: u64) -> i32 {
-    if store.rw_locks[u].read_holders.get_view(fid) is .Some(v) { v.to_owned() } else { 0i32 }
+    if store.rw_locks[u].read_holders.get_view(fid) is .Some(v) { v } else { 0i32 }
 }
 
 priv fn rw_add_read_hold(mut store: jolt.rt.jvm_nio_util.JvmStore, u: u64, fid: u64, delta: i32) {

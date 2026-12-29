@@ -653,7 +653,7 @@ priv fn apply_refer_all(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, target_ns
     for k in tkeys {
         if exclude.contains(k) { continue }
         if env.namespaces[target_nid.to_u64()].mappings.get_view(k) is .Some(vid) {
-            let v = vid.to_owned()
+            let v = vid
             let local_name = match rename.get_view(k) {
                 .Some(rn) => rn.to_owned()
                 .None => k.clone()
@@ -674,7 +674,7 @@ priv fn apply_refer_subset(
     let .Some(target_nid) = jolt.vm.var_ns.find_ns(env, target_ns) else { return }
     for nm in names {
         if env.namespaces[target_nid.to_u64()].mappings.get_view(nm) is .Some(vid) {
-            let v = vid.to_owned()
+            let v = vid
             let local_name = match rename.get_view(nm) {
                 .Some(rn) => rn.to_owned()
                 .None => nm.clone()
@@ -1141,7 +1141,7 @@ priv fn apply_refer_clojure_cli(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, a
                 let _ = env.namespaces[nsu].exclusions.insert(ck.clone())
                 let from_core = match env.namespaces[nsu].refers.get_view(ck) {
                     .Some(vid_v) => {
-                        let vi = vid_v.to_owned().to_u64()
+                        let vi = vid_v.to_u64()
                         vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
                     }
                     .None => false
@@ -1156,7 +1156,7 @@ priv fn apply_refer_clojure_cli(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, a
         let _ = env.namespaces[nsu].exclusions.insert(ex.clone())
         let from_core = match env.namespaces[nsu].refers.get_view(ex) {
             .Some(vid_v) => {
-                let vi = vid_v.to_owned().to_u64()
+                let vi = vid_v.to_u64()
                 vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
             }
             .None => false
@@ -1171,7 +1171,7 @@ priv fn apply_refer_clojure_cli(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, a
                 let _ = env.namespaces[nsu].exclusions.insert(k.clone())
                 let from_core = match env.namespaces[nsu].refers.get_view(k) {
                     .Some(vid_v) => {
-                        let vi = vid_v.to_owned().to_u64()
+                        let vi = vid_v.to_u64()
                         vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
                     }
                     .None => false
@@ -1180,7 +1180,7 @@ priv fn apply_refer_clojure_cli(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, a
                     let _ = env.namespaces[nsu].refers.remove(k)
                 }
                 if env.namespaces[core_nid].mappings.get_view(k) is .Some(vid) {
-                    let v = vid.to_owned()
+                    let v = vid
                     env.namespaces[nsu].refers.insert(rn.to_owned(), v)
                 }
             }

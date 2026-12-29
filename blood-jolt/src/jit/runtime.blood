@@ -6234,7 +6234,7 @@ priv fn stamp_seq_intrinsic_entries(mut engine: JitEngine, vm: jolt.vm.eval.Vm) 
 
 priv fn lookup_hid_opt(vm: jolt.vm.eval.Vm, name: str) -> u32 {
     if vm.host_fn_by_name.get_view(name) is .Some(id) {
-        id.to_owned()
+        id
     } else {
         jolt.vm.value.NO_ID
     }
@@ -7635,7 +7635,7 @@ priv fn sp_resolve_class_name_pure(vm: jolt.vm.eval.Vm, slot: u32, cname_raw: st
     }
     if nid < vm.env.namespaces.len() {
         if vm.env.namespaces[nid].imports.get_view(cname_raw) is .Some(cid_v) {
-            let raw_cid = cid_v.to_owned()
+            let raw_cid = cid_v
             if raw_cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
                 let jcid = raw_cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
                 if jolt.rt.jvm_classes.std_class_fqcn_by_id(jcid) is .Some(fqcn) {
@@ -8346,7 +8346,7 @@ priv fn fast_sp_user_host_leaf(
                 let tu = type_id.to_u64()
                 if tu < vm.env.types.len() {
                     if vm.env.types[tu].field_index.get_view(fname_v) is .Some(fi) {
-                        let fi_u = fi.to_owned().to_u64()
+                        let fi_u = fi.to_u64()
                         .Some((type_id, fi_u.to_u16(), fields[fi_u].word))
                     } else {
                         .None
@@ -8381,7 +8381,7 @@ priv fn fast_sp_user_host_leaf(
         let tu = tid.to_u64()
         let fname_v = jolt.vm.intern.get_str_view(vm.heap.intern.strings, a1.as_string_id())
         let .Some(fi_view) = vm.env.types[tu].field_index.get_view(fname_v) else { return 0u8 }
-        let fi = fi_view.to_owned().to_u64()
+        let fi = fi_view.to_u64()
         if !vm.env.types[tu].is_record && (fi >= vm.env.types[tu].mutable_fields.len() || !vm.env.types[tu].mutable_fields[fi]) {
             return 0u8
         }
@@ -9720,7 +9720,7 @@ priv fn fast_sp_call_host_leaf(
                             match vm.heap.objs[u].obj {
                                 .RecordInstance { fields, .. } | .DeftypeInstance { fields, .. } => {
                                     if vm.env.types[tu].field_index.get_view(fname_v) is .Some(fi) {
-                                        engine.burst_regs[cur_local_base + op_a] = fields[fi.to_owned().to_u64()].word
+                                        engine.burst_regs[cur_local_base + op_a] = fields[fi.to_u64()].word
                                         return 1u8
                                     }
                                 }
@@ -10564,7 +10564,7 @@ priv fn fast_sp_other_leaf(
                     if fni < vm.heap.intern.sym_spellings.entries.len() && tu < vm.env.types.len() {
                         let want: view str = vm.heap.intern.sym_spellings.entries[fni].name
                         if vm.env.types[tu].field_index.get_view(want) is .Some(fi_v) {
-                            let fi = fi_v.to_owned().to_u64()
+                            let fi = fi_v.to_u64()
                             if fi < fields.len() {
                                 let fword = fields[fi].word
                                 vm.ics.get_field[icu] = jolt.vm.bytecode.GetFieldIC {
@@ -12959,7 +12959,7 @@ priv fn dispatch_sparkplug_helper(
                         if fni < vm.heap.intern.sym_spellings.entries.len() && tu < vm.env.types.len() {
                             let want: view str = vm.heap.intern.sym_spellings.entries[fni].name
                             if vm.env.types[tu].field_index.get_view(want) is .Some(fi_v) {
-                                let fi = fi_v.to_owned().to_u64()
+                                let fi = fi_v.to_u64()
                                 if fi < fields.len() {
                                     let fword = fields[fi].word
                                     vm.ics.get_field[icu] = jolt.vm.bytecode.GetFieldIC {
