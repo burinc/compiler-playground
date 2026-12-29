@@ -43,7 +43,7 @@
 
 (let [[project executable input iterations & extra] *command-line-args*]
   (when (or (nil? executable) (seq extra))
-    (throw (ex-info "Usage: bb bench/clj200k/check.bb PROJECT JOLT-BINARY [INPUT [ITERATIONS]]" {})))
+    (throw (ex-info "Usage: bb benchmarks/clj200k/check.bb PROJECT JOLT-BINARY [INPUT [ITERATIONS]]" {})))
   (let [input (or input "42")
         iterations (or iterations "1")
         project (fs/absolutize project)

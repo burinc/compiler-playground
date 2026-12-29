@@ -10,7 +10,7 @@
 (def modulus 1000003)
 (def common-ns "workload.common")
 (def defaults {:seed 42 :lines 200000 :namespace-lines 400 :categories (vec features/leaves)})
-(def usage "Usage: bb bench/clj200k/generate.bb OUTPUT [--seed N] [--lines 200k] [--namespace-lines 400]")
+(def usage "Usage: bb benchmarks/clj200k/generate.bb OUTPUT [--seed N] [--lines 200k] [--namespace-lines 400]")
 (defn size-number [s]
   (when-let [[_ digits suffix] (and s (re-matches #"([0-9]+)([kKmM]?)" s))]
     (when-let [n (parse-long digits)]

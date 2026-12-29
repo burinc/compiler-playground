@@ -20,7 +20,7 @@
 (def defaults {:seed 42 :lines 20000 :namespace-lines 400 :pipelines true})
 
 (def help
-  "Usage: bb bench/generated-project/generate.bb OUTPUT [OPTIONS]
+  "Usage: bb code-generators/generated-project/generate.bb OUTPUT [OPTIONS]
 
   --seed N               Signed 64-bit generation seed (default 42)
   --lines N              Approximate nonblank code lines, e.g. 5k, 20k, 50k, 200k (default 20k)

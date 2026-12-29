@@ -7,7 +7,7 @@
 (alias 'policy 'blood-gate.policy)
 
 (def root (-> *file* fs/absolutize fs/parent fs/parent fs/parent))
-(def source "experiments/blood-jolt")
+(def source "blood-jolt")
 (def flags ["build" "jolt.cli.main" "--opt" "3" "--lto" "thin"])
 
 (defn command!

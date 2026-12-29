@@ -5,16 +5,16 @@ Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-st
 ## Combined Chez comparison
 
 For a regression check against pinned Blood as well as Chez, run
-`bb bench/blood-gate.bb quick --suite micro`. See the
+`bb benchmarks/blood-gate.bb quick --suite micro`. See the
 [gate guide](../blood-gate/README.md) for focused runs and raw samples.
 
 From the repository root, run the expression benchmarks together with the collection and runtime gap benchmarks:
 
 ```sh
-bb bench/chez-gaps.bb all
-bb bench/chez-gaps.bb --list
-bb bench/chez-gaps.bb gaps
-bb bench/chez-gaps.bb "map kw-get 500k"
+bb benchmarks/chez-gaps.bb all
+bb benchmarks/chez-gaps.bb --list
+bb benchmarks/chez-gaps.bb gaps
+bb benchmarks/chez-gaps.bb "map kw-get 500k"
 ```
 
 Select `cli` for process latency, `warm` for in-process expression timing, or `gaps` for in-process batches that include a final explicit GC. The combined runner uses `jolt` on PATH for Chez and `target/blood-jolt/jolt` for Blood. Set `CHEZ_JOLT` and `BLOOD_JOLT` to override them.
@@ -24,13 +24,13 @@ Select `cli` for process latency, `warm` for in-process expression timing, or `g
 Requires **Blood `0.0.26`** and Babashka (`bb`):
 
 ```sh
-cd experiments/blood-jolt
+cd blood-jolt
 blood pkg fetch
-mkdir -p ../../target/blood-jolt
-blood build jolt.cli.main --opt 3 --lto thin -o ../../target/blood-jolt/jolt
+mkdir -p ../target/blood-jolt
+blood build jolt.cli.main --opt 3 --lto thin -o ../target/blood-jolt/jolt
 
-cd ../..
-bb bench/chez-gaps.bb all
+cd ..
+bb benchmarks/chez-gaps.bb all
 ```
 
 ## Baseline (`spike/blood-jolt` `e38eea4f8` vs. Chez Jolt `v0.8.37-39-g3b6a8af19`)

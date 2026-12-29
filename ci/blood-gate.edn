@@ -1,6 +1,6 @@
-;; See bench/blood-gate/README.md. No wall-clock samples belong in this file.
-{:baseline "382cd6d5c5826a3433142469a442dc7ed3f5e576"
- :tree "7775a476ff123387b7da7a2946185566fd0cc465"
+;; See benchmarks/blood-gate/README.md. No wall-clock samples belong in this file.
+{:baseline "07ab72049c4574b2e2dda3fda26d3de5c008a5fd"
+ :tree "cde296837088bc8d9a066b5b3a063ffc9e27d8dd"
  :baseline-compiler "0.0.22"
  :compiler "0.0.26"
  :accept []

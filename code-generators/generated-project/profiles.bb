@@ -330,8 +330,8 @@
     (for [[nm {:keys [code desc]}] (sort-by key presets)]
       (format "  %-23s %-28s %s" nm code desc))
     ["" "Examples:"
-     "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --preset spa-penpot"
-     "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --code M0D3B3P0U0G1R2"
-     "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --code T3-C3"
-     "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --preset the-unspeakable"
-     "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --preset spa-penpot --code M0U0J2"])))
+     "  bb code-generators/generated-project/generate.bb /tmp/w --lines 20k --preset spa-penpot"
+     "  bb code-generators/generated-project/generate.bb /tmp/w --lines 20k --code M0D3B3P0U0G1R2"
+     "  bb code-generators/generated-project/generate.bb /tmp/w --lines 20k --code T3-C3"
+     "  bb code-generators/generated-project/generate.bb /tmp/w --lines 20k --preset the-unspeakable"
+     "  bb code-generators/generated-project/generate.bb /tmp/w --lines 20k --preset spa-penpot --code M0U0J2"])))

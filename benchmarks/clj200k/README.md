@@ -3,8 +3,8 @@
 Generate the canonical seed-42 project and measure a release binary from the repository root.
 
 ```sh
-bb bench/clj200k/generate.bb target/clj200k
-bb bench/clj200k/check.bb target/clj200k target/release/jolt
+bb benchmarks/clj200k/generate.bb target/clj200k
+bb benchmarks/clj200k/check.bb target/clj200k jolt/target/release/jolt
 ```
 
 Generate once into an empty directory. Reuse that directory when comparing Chez and Blood binaries. The runner uses a fresh namespace cache for each invocation. It obtains the expected answer from the Babashka interpreter of the generated model before starting the clock. It then launches Jolt in strict `run` mode, requires the full worker graph, and measures wall time through receipt of the first verified result. It runs the same input again in the same process and reports the execution time in milliseconds. A hang fails the run after five minutes.

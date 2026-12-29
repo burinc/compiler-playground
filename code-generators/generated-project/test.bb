@@ -1,5 +1,5 @@
 #!/usr/bin/env bb
-;; Self-test suite for bench/generated-project:
+;; Self-test suite for code-generators/generated-project:
 ;;   - Hunt-code parsing, presets, overrides, and error handling
 ;;   - Byte-for-byte generation determinism
 ;;   - Every preset generates valid readable Clojure + runnable oracle.bb

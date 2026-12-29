@@ -71,7 +71,7 @@
     :body '(:id (meta (with-meta v {:id i})))}])
 
 (defn usage []
-  (println "Usage: bb bench/chez-gaps.bb [all | cli | warm | gaps | CASE | --list | --help]")
+  (println "Usage: bb benchmarks/chez-gaps.bb [all | cli | warm | gaps | CASE | --list | --help]")
   (println "BLOOD_JOLT defaults to target/blood-jolt/jolt. CHEZ_JOLT defaults to jolt on PATH.")
   (println "cli includes startup, warm times expressions in-process, gaps includes a final GC.")
   (println "Use an exact name from --list to run one case."))

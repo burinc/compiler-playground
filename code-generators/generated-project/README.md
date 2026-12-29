@@ -5,7 +5,7 @@ head-to-head benchmarking and differential correctness testing of **Blood Jolt**
 against **Chez Jolt**, adapted from `isaksky/light-cljs`'s
 `benchmarks/generated-project` suite plus Jolt-native runtime operations.
 
-Use [the Blood performance gate](../blood-gate/README.md) to check a change
+Use [the Blood performance gate](../../benchmarks/blood-gate/README.md) to check a change
 against both pinned Blood and Chez. The standalone sweep's `--strict` flag
 checks correctness and does not fail on timing ratios.
 
@@ -13,28 +13,28 @@ checks correctness and does not fail on timing ratios.
 
 ```sh
 # List all 14 axes and 26 named presets:
-bb bench/generated-project/generate.bb --list-codes
+bb code-generators/generated-project/generate.bb --list-codes
 
 # Generate a single profiled workload:
-bb bench/generated-project/generate.bb /tmp/jolt-penpot --seed 42 --lines 20k --preset spa-penpot
-bb bench/generated-project/generate.bb /tmp/jolt-custom --seed 42 --lines 20k --code M3D3P3U3J2
+bb code-generators/generated-project/generate.bb /tmp/jolt-penpot --seed 42 --lines 20k --preset spa-penpot
+bb code-generators/generated-project/generate.bb /tmp/jolt-custom --seed 42 --lines 20k --code M3D3P3U3J2
 
 # Run the head-to-head Blood vs. Chez sweep across all 16 core + Jolt presets:
-bb bench/generated-project/profile-sweep.bb --lines 20k --runs 3 --iters 10
+bb code-generators/generated-project/profile-sweep.bb --lines 20k --runs 3 --iters 10
 
 # Exercise the eight new profiles without changing the original sweep or gate:
-bb bench/generated-project/profile-sweep.bb --presets expanded --lines 20k --runs 3 --iters 10 --strict
+bb code-generators/generated-project/profile-sweep.bb --presets expanded --lines 20k --runs 3 --iters 10 --strict
 
 # Isolate all four levels of a dimension or combine dimensions:
-bb bench/generated-project/profile-sweep.bb --codes T0,T1,T2,T3,T3C3 --lines 20k --runs 3 --iters 10 --strict
+bb code-generators/generated-project/profile-sweep.bb --codes T0,T1,T2,T3,T3C3 --lines 20k --runs 3 --iters 10 --strict
 
 # Sweep a targeted subset with incremental AOT-cache reload tiers:
-bb bench/generated-project/profile-sweep.bb \
+bb code-generators/generated-project/profile-sweep.bb \
   --presets the-unspeakable,csp-sicko \
   --lines 20k --runs 3 --iters 10 --reload --strict
 
 # Run the self-test suite (generation, oracle, AOT cache, and watch-stream invalidation):
-bb bench/generated-project/test.bb --chez jolt --blood target/blood-jolt/jolt
+bb code-generators/generated-project/test.bb --chez jolt --blood target/blood-jolt/jolt
 ```
 
 ## The 14 hunt-code axes

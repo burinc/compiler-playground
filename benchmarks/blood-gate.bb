@@ -7,10 +7,12 @@
             [clojure.string :as str]))
 
 (def bench (fs/parent (fs/absolutize *file*)))
-(doseq [script ["chez-gaps" "generated-project/profile-sweep"
-                "generated-project/reload-bench" "generated-project/oracle"
-                "blood-gate/policy" "blood-gate/runtime" "blood-gate/micro" "blood-gate/projects"]]
-  (load-file (str (fs/path bench (str script ".bb")))))
+(def kit (fs/path (fs/parent bench) "code-generators" "generated-project"))
+(doseq [[dir scripts] [[bench ["chez-gaps"]]
+                       [kit ["profile-sweep" "reload-bench" "oracle"]]
+                       [(fs/path bench "blood-gate") ["policy" "runtime" "micro" "projects"]]]
+        script scripts]
+  (load-file (str (fs/path dir (str script ".bb")))))
 (alias 'sweep 'generated-project.profile-sweep)
 (alias 'policy 'blood-gate.policy)
 (alias 'runtime 'blood-gate.runtime)
@@ -18,7 +20,7 @@
 (alias 'projects 'blood-gate.projects)
 
 (def usage
-  "Usage: bb bench/blood-gate.bb quick|full|stress [options]
+  "Usage: bb benchmarks/blood-gate.bb quick|full|stress [options]
   quick   44 cases and representative 20k profiles
   full    44 cases, all 16 profiles at 20k, 10k reloads and watch stream
   stress  all profiles, reloads and streams at 50k/seed 7 and 200k/seed 13

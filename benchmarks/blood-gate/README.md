@@ -1,6 +1,6 @@
 # Blood Jolt performance gate
 
-Run `bb bench/blood-gate.bb quick` on a quiet machine before submitting a change.
+Run `bb benchmarks/blood-gate.bb quick` on a quiet machine before submitting a change.
 The gate builds the working copy and a pinned Blood Jolt release from source.
 Each timing has two independent limits. A large lead over Chez cannot hide a
 slowdown against Blood.
@@ -13,7 +13,8 @@ macOS arm64. Run from a checkout containing the pinned commit and tree in
 [`ci/blood-gate.edn`](../../ci/blood-gate.edn). Shallow CI checkouts need
 that history. Use `--chez /path/to/jolt` or `CHEZ_JOLT` to select Chez.
 
-The archived baseline needs Blood 0.0.22. If it is missing, run
+The archived baseline preserves the Blood Jolt source tree from
+`jolt-lang/jolt` commit `382cd6d5c`. It needs Blood 0.0.22. If it is missing, run
 `blood toolchain install 0.0.22` once. The gate selects that version with
 `BLOOD_TOOLCHAIN` only for the archived build. It checks the working copy's
 compiler against the candidate pin and records both versions in the report.
@@ -21,28 +22,28 @@ The comparison therefore includes the effect of the compiler upgrade.
 
 | Command | Coverage |
 | --- | --- |
-| `bb bench/blood-gate.bb quick` | All 44 small cases and seven 20k projects including all four that lost cache hits |
-| `bb bench/blood-gate.bb full` | All 44 cases, all 16 profiles at 20k, three 10k profiles with reloads, and a 12-edit `watch-chaos` stream at 10k |
-| `bb bench/blood-gate.bb stress` | All 16 profiles and three reload plans at both 50k with seed 7 and 200k with seed 13. Watch streams cover `macro-hater` at 50k and `biz-maxxer` at 200k |
+| `bb benchmarks/blood-gate.bb quick` | All 44 small cases and seven 20k projects including all four that lost cache hits |
+| `bb benchmarks/blood-gate.bb full` | All 44 cases, all 16 profiles at 20k, three 10k profiles with reloads, and a 12-edit `watch-chaos` stream at 10k |
+| `bb benchmarks/blood-gate.bb stress` | All 16 profiles and three reload plans at both 50k with seed 7 and 200k with seed 13. Watch streams cover `macro-hater` at 50k and `biz-maxxer` at 200k |
 
 Use `--list` with any mode to inspect the plan without building. To focus a run,
 select within that mode. A case selects only microbenchmarks. A project filter
 skips microbenchmarks. Unknown names and empty selections fail.
 
 ```sh
-bb bench/blood-gate.bb quick --case "edit-chain update/cond-> 100k"
-bb bench/blood-gate.bb quick --case gaps
-bb bench/blood-gate.bb quick --suite guards --presets macro-hater,biz-maxxer
-bb bench/blood-gate.bb full --suite profile --lines 20k --presets dsl-malli
-bb bench/blood-gate.bb full --suite reload --presets reload-storm
-bb bench/blood-gate.bb full --suite watch
-bb bench/blood-gate.bb stress --lines 200k --presets biz-maxxer
-bb bench/blood-gate.bb stress --suite profile --lines 50k --seed 13
+bb benchmarks/blood-gate.bb quick --case "edit-chain update/cond-> 100k"
+bb benchmarks/blood-gate.bb quick --case gaps
+bb benchmarks/blood-gate.bb quick --suite guards --presets macro-hater,biz-maxxer
+bb benchmarks/blood-gate.bb full --suite profile --lines 20k --presets dsl-malli
+bb benchmarks/blood-gate.bb full --suite reload --presets reload-storm
+bb benchmarks/blood-gate.bb full --suite watch
+bb benchmarks/blood-gate.bb stress --lines 200k --presets biz-maxxer
+bb benchmarks/blood-gate.bb stress --suite profile --lines 50k --seed 13
 ```
 
 Use `--suite micro` for all 44 cases. The groups are `cli`, `warm` and `gaps`.
 The existing [Chez comparison](../blood-jolt-expr/README.md) and
-[profile sweep](../generated-project/README.md) remain standalone. The sweep's
+[profile sweep](../../code-generators/generated-project/README.md) remain standalone. The sweep's
 `--strict` flag still checks correctness only.
 
 ## Reading a result
@@ -87,7 +88,7 @@ triggers a fresh paired measurement.
 
 - Both Blood builds use `blood build jolt.cli.main --opt 3 --lto thin` in
   separate temporary directories and stores. The baseline comes from
-  `git archive`. The candidate includes local edits in `experiments/blood-jolt/src`,
+  `git archive`. The candidate includes local edits in `blood-jolt/src`,
   `package.blood` and `package.lock`. The usual `BLOOD_JOLT` binary override
   is ignored. Local JIT, profiling and cache overrides are cleared.
 - The gate generates each project once using the current checkout. All three
@@ -130,7 +131,7 @@ those counts.
 
 ## CI and baseline review
 
-Run `bb bench/blood-gate/test.bb` anywhere Babashka is installed. These tests
+Run `bb benchmarks/blood-gate/test.bb` anywhere Babashka is installed. These tests
 simulate a repeat slowdown, a noisy first measurement, missing data and
 incorrect answers without launching a compiler.
 
@@ -154,7 +155,7 @@ maximum ratio and a review reference explaining the benefit. For example,
 a hypothetical allowance could look like this
 
 ```clojure
-{:baseline "382cd6d5c5826a3433142469a442dc7ed3f5e576"
+{:baseline "07ab72049c4574b2e2dda3fda26d3de5c008a5fd"
  :row "profile/20k/42/calibrated/cold-ms"
  :max-ratio 1.18
  :reason "Replace with the review link and measured benefit"}

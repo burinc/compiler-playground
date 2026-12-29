@@ -10,7 +10,7 @@
 ;;   5. Optional --reload incremental AOT-cache invalidation tiers
 ;;
 ;; Usage:
-;;   bb bench/generated-project/profile-sweep.bb [OPTIONS]
+;;   bb code-generators/generated-project/profile-sweep.bb [OPTIONS]
 (ns generated-project.profile-sweep
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
@@ -44,7 +44,7 @@
    "jolt-runtime-maxxer"])
 
 (def usage
-  "Usage: bb bench/generated-project/profile-sweep.bb [OPTIONS]
+  "Usage: bb code-generators/generated-project/profile-sweep.bb [OPTIONS]
   --blood BIN          Blood Jolt executable (default $BLOOD_JOLT or target/blood-jolt/jolt)
   --chez BIN           Chez Jolt executable (default $CHEZ_JOLT or jolt on PATH)
   --lines N            Target nonblank code lines per preset (default 20k)
