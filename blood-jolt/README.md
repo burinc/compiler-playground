@@ -1,6 +1,6 @@
 # Blood Jolt
 
-Experimental Blood-hosted Jolt compiler, explicit-stack Scheme-style bytecode VM, runtime, and Tier 1 ARM64/x86-64 JIT.
+Experimental Blood-hosted Jolt compiler, explicit-stack Scheme-style register bytecode VM (Tier 0), Sparkplug-style ARM64/x86-64 baseline JIT (Tier 1), and experimental optimizing SSA IR -> ARM64 compiler spike (`compile`, `src/opt/`).
 
 Build, check, test, and run from this directory with **Blood `0.0.26`**:
 
@@ -20,6 +20,41 @@ performance against pinned Blood and Chez. The [performance gate guide](../bench
 covers targeted checks, full and stress runs, and baseline review.
 
 See [VERIFICATION.md](VERIFICATION.md) for bounded model checks and property tests, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party table licenses.
+
+## Architecture & Inspirations
+
+Blood Jolt combines V8-style tiered compilation and inline caches with register-VM, Scheme, Clojure, and modern fast-compiling SSA ideas.
+
+### Baseline VM, Runtime & Sparkplug Tier 1 (Existing Stack)
+
+| Layer | Inspiration | Implementation in `blood-jolt/` |
+| --- | --- | --- |
+| **Bytecode VM & Inline Caches** | **V8 Ignition**, **Self**, **HotSpot** | Tier 0 register bytecode VM with per-prototype inline caches (`GetVarIC`, `CallDirectIC`, `GetKeywordIC`, `GetFieldIC`, `ProtocolCallIC`, `InvokeMethodIC`, plus displaced protocol caches for alternating receiver types) ([bytecode.blood](src/vm/bytecode.blood), [eval.blood](src/vm/eval.blood)). |
+| **Baseline JIT & Loop OSR** | **V8 Sparkplug** | Direct bytecode-to-native ARM64 and x86-64 compilation with no optimizing IR, flat-stack BR-threaded execution, uniform `fn(ctx_ptr) -> i64` entry/OSR/call/tail-call stubs, write-through register frames, exact deoptimization at bytecode boundaries, engine-owned flat mirror tables (`obj_fast`), a hardware-call Tier 2 fast path for pure self-recursive fixnum kernels (`SelfRecInfo`), and lightweight local passes (frame liveness, single-read temp elision, adjacent projection scalar replacement, bounded loop partial evaluation, two-word wide-int chains) ([plan.blood](src/jit/plan.blood), [compiler_arm64.blood](src/jit/compiler_arm64.blood), [compiler_x64.blood](src/jit/compiler_x64.blood), [runtime.blood](src/jit/runtime.blood), [live.blood](src/jit/live.blood), [temps.blood](src/jit/temps.blood), [projection.blood](src/jit/projection.blood), [local_state.blood](src/jit/local_state.blood), [wide_int.blood](src/jit/wide_int.blood)). |
+| **Register ISA & NaN-Boxing** | **Lua / LuaJIT** | Fixed-width 32-bit `ABC`/`ABx`/`AsBx`/`Ax` register bytecode with wide-escape encodings and 64-bit NaN-boxed `JVal` words (inline `f64`, 48-bit signed fixnums, immediates, stable 32-bit IDs, and `RawDouble` boxes preserving colliding NaN payloads and identity) ([bytecode.blood](src/vm/bytecode.blood), [value.blood](src/vm/value.blood)). |
+| **Continuations & Ownership Passes** | **Chez Scheme** & **Chez Jolt** | Explicit-stack dynamic-extent unwinding, strict proper tail calls, one-shot escape continuations (`call/1cc`), and multi-shot `call/cc` stack snapshots ([stack.blood](src/vm/stack.blood), [cont.blood](src/vm/cont.blood)); static ownership, edit-chain fusion, linear loop-builder, and local-escape passes inspired by Chez Jolt's `jolt.passes.{facts,edit_chains,loop_maps}` ([ownership.blood](src/comp/ownership.blood), [edit_chains.blood](src/comp/edit_chains.blood), [linear.blood](src/comp/linear.blood), [escape.blood](src/comp/escape.blood)); plus checksummed persistent `JBC1` bytecode caches and `JIMG` heap snapshots ([cache.blood](src/comp/cache.blood), [loader.blood](src/comp/loader.blood), [image.blood](src/vm/image.blood)). |
+| **Collections, STM, Fibers & Arenas** | **Clojure / JVM**, **Go / Erlang-style green threads**, **region memory** | 32-way persistent vectors and HAMTs, array maps, B-tree sorted collections, and chunked seqs ([heap.blood](src/vm/heap.blood), [chunk.blood](src/vm/chunk.blood), [ops.blood](src/vm/ops.blood)); MVCC STM and canonical shared-world values across worker domains ([shared_world.blood](src/vm/shared_world.blood), [domain_pool.blood](src/rt/domain_pool.blood)); step-budget preemptive fibers and channels ([fiber.blood](src/vm/fiber.blood), [channel.blood](src/vm/channel.blood)); iterative mark-sweep GC over stable-ID pools ([gc.blood](src/vm/gc.blood)); and LIFO opt-in request arenas with write-barrier promotion ([arena.blood](src/vm/arena.blood), [cells.blood](src/jit/cells.blood)). |
+
+### Optimizing IR -> Machine Code Compiler (`compile`, `src/opt/`)
+
+| Layer | Inspiration | Implementation in `blood-jolt/src/opt/` |
+| --- | --- | --- |
+| **IR Representation** | **V8 Turboshaft**, **V8 Maglev**, **Shopify ZJIT**, **Cranelift (CLIF)** | Flat-array RPO CFG + SSA with block parameters using packed `u32` indices in contiguous `Vec`s ([ir.blood](src/opt/ir.blood)). |
+| **SSA Construction** | **Braun et al. (2013)** (adapted to block parameters, Cranelift/ZJIT style) | Single-pass lifting from verified `FnProto` bytecode with on-the-fly trivial-phi elimination for functions and single-entry natural loops ([ssa.blood](src/opt/ssa.blood)). |
+| **Dominators & CFG** | **Cooper, Harvey & Kennedy (2001)** | Iterative RPO dominators for natural-loop detection, dominator-scoped GVN, LICM, and SSA/safepoint verification ([decode.blood](src/opt/decode.blood), [verify.blood](src/opt/verify.blood)). |
+| **Type Inference & Range Analysis** | **Julia**, **SBCL**, **Chez Scheme** (`cptypes` / `jolt.passes.numeric`) | Worklist abstract interpretation over `(TypeTag, shape_id, IntRange, known_const, non_nil)` with `PiRefine` branch narrowing and bounded loop widening to prove fixnum bounds and feed BCE ([optimize.blood](src/opt/optimize.blood)). |
+| **Deferred Representation Selection (Unboxing)** | **V8 Maglev** (`PhiUntagging`), **LuaJIT 2** | Keeps loop-carried block parameters unboxed (`I64`, `F64`, `F32`, `Bool`) after inlining, scalar replacement, and abstract interpretation, pushing boxing to returns and cold exit stubs ([optimize.blood](src/opt/optimize.blood)). |
+| **Scalar Replacement & Allocation Sinking** | **Graal Partial Escape Analysis (PEA)**, **LuaJIT 2** | Eliminates non-escaping `MakeVec(3)`, records, and dead capture-free closures, lazily materializing them from snapshot metadata (`.VirtualVec3`, `.VirtualRecord`, `.VirtualClosure`) on cold exits ([optimize.blood](src/opt/optimize.blood), [runtime.blood](src/opt/runtime.blood)). |
+| **Closed-World Devirtualization & Dependencies** | **Chez Jolt** (`--closed-world`), **Self / HotSpot / V8** code dependencies | Monomorphic protocol devirtualization and immutable record-field hoisting backed by revocable `VarDep`/`ProtocolDep`/`BuiltinDep`/`ShapeDep`/`ProtoDep` guards ([module.blood](src/opt/module.blood), [runtime.blood](src/opt/runtime.blood)). |
+| **Machine LIR, Register Allocation & Verification** | **Wimmer & Franz (2010)**, **Cranelift** (`regalloc2` checker) | Constrained ARM64 LIR with fixed-register/clobber annotations and compare-branch fusion ([lir.blood](src/opt/lir.blood)), SSA linear scan with live-range splitting and cycle-breaking parallel copies ([regalloc.blood](src/opt/regalloc.blood)), checked by an independent symbolic verifier ([alloc_check.blood](src/opt/alloc_check.blood)). |
+| **Direct Emission, Private ABI & Scoped Bridge** | **TPDE**, **Chez Scheme** | Direct single-pass ARM64 emission, private internal calling convention with direct `BL` self-recursion and cold out-of-line exit stubs ([abi.blood](src/opt/abi.blood), [arm64_emit.blood](src/opt/arm64_emit.blood)), statically verified scoped raw-pointer array/field binding (`verify_no_ptr_across_safepoints` in [verify.blood](src/opt/verify.blood)), and bit-exact `@c_fn` `std.f64.*` math wrappers ([math.blood](src/opt/math.blood)). |
+
+### Deliberately Rejected Alternatives
+
+- **Sea-of-Nodes** (V8 TurboFan, HotSpot C2, Graal): pointer-heavy graph scheduling and cache misses hurt compile latency and maintainability compared to a flat-array CFG (the same reason V8 moved to Turboshaft).
+- **Pure trace JIT** (LuaJIT 2): strong on straight-line loops, but brittle on recursive/branching workloads; method + single-entry natural-loop regions cover both loops and recursion cleanly.
+- **Heavy multi-pass Nanopass AST / LLVM pipelines**: orders of magnitude slower compile times than flat-array SSA + linear scan.
+- **A separate Clojure frontend**: lifting already-verified `FnProto` bytecode avoids semantic drift against the Tier 0 VM.
 
 ## Embedded Clojure sources
 
