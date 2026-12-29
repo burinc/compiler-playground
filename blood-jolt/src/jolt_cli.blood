@@ -2682,6 +2682,10 @@ pub fn run_jolt_cli_in_dir(
     let init_live = jolt.vm.heap.total_live_count(vm.heap)
     vm.heap.next_gc_threshold = init_live + vm.heap.gc_headroom_min
     vm.heap.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
+    // Reserve room for a full allocation window plus surviving objects.
+    // Growing the slot vector repeatedly during load keeps old buffers
+    // resident. Unused slots stay uninitialized on short CLI runs.
+    vm.heap.objs.reserve(256u64 * 1024u64)
     let loader = make_cli_loader(cfg)
     let cur_ns = "user"
     let exit_code: u8 = 0
