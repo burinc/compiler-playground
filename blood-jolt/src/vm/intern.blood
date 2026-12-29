@@ -499,6 +499,7 @@ pub fn bits_ensure_words(mut bits: Vec<u64>, slot_count: u64) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 pub fn bit_set(mut bits: Vec<u64>, idx: u64) {
     let w = idx >> 6u64
