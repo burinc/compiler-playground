@@ -1,7 +1,8 @@
 ;; See bench/blood-gate/README.md. No wall-clock samples belong in this file.
 {:baseline "382cd6d5c5826a3433142469a442dc7ed3f5e576"
  :tree "7775a476ff123387b7da7a2946185566fd0cc465"
- :compiler "0.0.22"
+ :baseline-compiler "0.0.22"
+ :compiler "0.0.26"
  :accept []
 
  ;; Minimum warm hits and total loaded namespaces for the recovered projects.

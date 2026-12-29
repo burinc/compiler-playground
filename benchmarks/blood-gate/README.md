@@ -7,11 +7,17 @@ slowdown against Blood.
 
 ## Running it
 
-Use Babashka, Blood 0.0.22 with its standard library and native build tools,
+Use Babashka, Blood 0.0.26 with its standard library and native build tools,
 an installed Chez Jolt, Git, tar and `/usr/bin/time`. The reference host is
 macOS arm64. Run from a checkout containing the pinned commit and tree in
 [`ci/blood-gate.edn`](../../ci/blood-gate.edn). Shallow CI checkouts need
 that history. Use `--chez /path/to/jolt` or `CHEZ_JOLT` to select Chez.
+
+The archived baseline needs Blood 0.0.22. If it is missing, run
+`blood toolchain install 0.0.22` once. The gate selects that version with
+`BLOOD_TOOLCHAIN` only for the archived build. It checks the working copy's
+compiler against the candidate pin and records both versions in the report.
+The comparison therefore includes the effect of the compiler upgrade.
 
 | Command | Coverage |
 | --- | --- |
@@ -138,9 +144,9 @@ The script needs no credentials and does not publish results.
 The baseline never advances automatically. To promote it, compare a reviewed
 commit against the old pin, inspect the full report and relevant stress results,
 and verify the counters. Obtain its full IDs with `git show -s --format='%H %T'
-REV`. Update `:baseline` and `:tree` together in `ci/blood-gate.edn`, remove
-old allowances and rerun against the new pin. Keep the evidence and reason
-in the review.
+REV`. Update `:baseline`, `:tree` and `:baseline-compiler` together in
+`ci/blood-gate.edn`, remove old allowances and rerun against the new pin.
+Keep the evidence and reason in the review.
 
 To accept a specific tradeoff, add one map to `:accept` in that file. Use
 the exact row ID from the report, the current full baseline SHA, an explicit

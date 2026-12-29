@@ -60,12 +60,25 @@
     (fs/copy-tree (fs/path root source "src") (fs/path candidate "src"))
     {:baseline base :candidate candidate}))
 
-(defn build! [tmp role dir]
+(defn compiler! [dir role config]
+  ;; The archived package predates toolchain pins and needs its original compiler.
+  ;; The candidate selects its own toolchain through package.blood.
+  (let [baseline? (= role :baseline)
+        expected (if baseline? (:baseline-compiler config) (:compiler config))
+        _ (policy/ensure! (re-matches #"\d+\.\d+\.\d+" (str expected))
+                          "Missing or invalid Blood compiler pin" {:role role :required expected})
+        env (if baseline? {"BLOOD_TOOLCHAIN" expected} {})
+        version (str/trim (:out (command! dir ["blood" "--version"] env)))]
+    (policy/ensure! (= ["blood" expected] (take 2 (str/split version #"\s+")))
+                    "Blood compiler differs from the pin" {:role role :version version :required expected})
+    {:dir dir :env env :version version}))
+
+(defn build! [tmp role {:keys [dir env version]}]
   (let [exe (str (fs/path dir "jolt"))
         db (str (fs/path tmp (str "store-" (name role))))]
-    (println "Building" (name role) (str/join " " flags))
+    (println "Building" (name role) "with" version (str/join " " flags))
     (flush)
-    (command! dir (into ["blood" "--db" db] (concat flags ["-o" exe])))
+    (command! dir (into ["blood" "--db" db] (concat flags ["-o" exe])) env)
     {:bin exe :db db :dir dir}))
 
 (def guard-tests
@@ -91,23 +104,21 @@
 
 (defn runtimes! [tmp config chez guards?]
   (let [dirs (prepare! tmp config)
-        versions (update-vals dirs #(output % "blood" "--version"))
-        compiler (:candidate versions)
+        baseline-compiler (compiler! (:baseline dirs) :baseline config)
+        compiler (compiler! (:candidate dirs) :candidate config)
         chez-bin (some-> (fs/which chez) fs/absolutize str)]
-    (policy/ensure! (and (apply = (vals versions))
-                         (= (:compiler config) (second (str/split compiler #"\s+"))))
-                    "Blood compiler differs from the pin" {:versions versions :required (:compiler config)})
     (policy/ensure! chez-bin "Chez Jolt executable unavailable" {:chez chez})
     (let [version (output root chez-bin "--version")
           _ (policy/ensure! (and (str/includes? (str/lower-case version) "jolt")
                                  (not (str/includes? (str/lower-case version) "blood")))
                             "Expected a Chez Jolt installation" {:version version})
-          base (build! tmp :baseline (:baseline dirs))
-          candidate (build! tmp :candidate (:candidate dirs))
+          base (build! tmp :baseline baseline-compiler)
+          candidate (build! tmp :candidate compiler)
           bins {:baseline (:bin base) :candidate (:bin candidate) :chez chez-bin}]
       {:bins bins
        :metadata
-       {:compiler compiler :flags flags :chez version :os (output root "uname" "-smr")
+       {:compiler (:version compiler) :baseline-compiler (:version baseline-compiler)
+        :flags flags :chez version :os (output root "uname" "-smr")
         :head (output root "git" "rev-parse" "HEAD")
         :changes (output root "git" "status" "--porcelain" "--"
                          (str source "/src") (str source "/package.blood") (str source "/package.lock"))

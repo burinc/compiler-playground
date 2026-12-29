@@ -26,6 +26,26 @@
   (with-redefs [runtime/output (fn [& _] (throw (ex-info "missing" {})))]
     (is (thrown-with-msg? Exception #"checkout history" (runtime/verify-pin! config)))))
 
+(deftest compiler-pins
+  (let [calls (atom [])
+        base-env {"BLOOD_TOOLCHAIN" (:baseline-compiler config)}]
+    (with-redefs [runtime/command! (fn [dir cmd env]
+                                     (swap! calls conj [dir (second cmd) env])
+                                     {:out (str "blood " (if (= "base" dir)
+                                                           (:baseline-compiler config)
+                                                           (:compiler config)) " (test)")})]
+      (quiet #(doseq [[role dir] [[:baseline "base"] [:candidate "current"]]]
+                (runtime/build! "tmp" role (runtime/compiler! dir role config))))
+      (is (= [["base" "--version" base-env] ["base" "--db" base-env]
+              ["current" "--version" {}] ["current" "--db" {}]]
+             @calls))
+      (doseq [[role dir pin] [[:baseline "base" :baseline-compiler]
+                              [:candidate "current" :compiler]]]
+        (is (thrown-with-msg? Exception #"differs from the pin"
+                              (runtime/compiler! dir role (assoc config pin "9.9.9"))))
+        (is (thrown-with-msg? Exception #"invalid Blood compiler pin"
+                              (runtime/compiler! dir role (dissoc config pin))))))))
+
 (deftest selections
   (let [quick (planned "quick") full (planned "full") stress (planned "stress")]
     (is (= {:cli 6 :warm 21 :gaps 17} (update-vals (:micro quick) count) (update-vals (:micro full) count)))
