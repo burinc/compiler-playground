@@ -974,3 +974,135 @@ test "opt_runtime_profitability_gate_and_internal_callee" {
     }
     }
 }
+
+test "opt_runtime_multi_entry_proto_live_index_and_partial_retire" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(def k 10)
+(defn ma
+  ([x] (loop [i 0 acc 0] (if (< i x) (recur (+ i 1) (+ acc i k)) acc)))
+  ([x y] (loop [i 0 acc y] (if (< i x) (recur (+ i 1) (+ acc i)) acc))))
+(defn run-both []
+  (let [a (ma 10)
+        b (ma 10 5)
+        _ (alter-var-root #'k (fn [_] 20))
+        c (ma 10)
+        d (ma 10 7)]
+    [a b c d]))
+""")
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let expected = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "run-both", []) {
+                .Ok(v) => v
+                .Err(_) => {
+                    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+                    assert false
+                    return
+                }
+            }
+            jolt.vm.heap.push_root(mut vm.heap, expected)
+            let _ = eval_clj(mut vm, mut rt, "(alter-var-root #'k (fn [_] 10))")
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved)
+                assert false
+                return
+            }
+            defer opt.destroy()
+            let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved)
+                assert false
+                return
+            }
+            assert n_comp >= 2u64
+
+            let ma_pid = find_var_proto_id(vm, "user", "ma")
+            let ma_units: u64 = 0u64
+            for ui in 0u64..opt.units.len() {
+                if opt.units[ui].proto_id == ma_pid {
+                    ma_units += 1u64
+                }
+            }
+            assert ma_units >= 2u64
+
+            let (got, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "run-both", [], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, got)
+            assert jolt.vm.ops.equiv(vm.heap, got, expected)
+            assert opt.stats.exits_dep_invalid >= 1u64
+            assert opt.stats.exits_ok >= 3u64
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), ma_pid)
+
+            let ok_before = opt.stats.exits_ok
+            let a10 = jolt.vm.value.JVal.fixnum(10i64)
+            let a7 = jolt.vm.value.JVal.fixnum(7i64)
+            let (got_d, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "ma", [a10, a7], 100_000u64)
+            assert got_d.is_fixnum() && got_d.as_fixnum() == 52i64
+            assert opt.stats.exits_ok > ok_before
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}
+
+test "opt_runtime_loop_header_no_fusion_skip" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn preamble-loop [n]
+  (let [base (try 1 (catch Exception _ 0))
+        start (+ base 1)]
+    (loop [i start acc 0]
+      (if (< i n)
+        (recur (+ i 1) (+ acc i))
+        acc))))
+""")
+            let n50 = jolt.vm.value.JVal.fixnum(50i64)
+            let expected = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "preamble-loop", [n50]) {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else {
+                assert false
+                return
+            }
+            defer opt.destroy()
+            let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else {
+                assert false
+                return
+            }
+            assert n_comp >= 1u64
+
+            let pid = find_var_proto_id(vm, "user", "preamble-loop")
+            let saw_loop = false
+            let saw_fn = false
+            for ui in 0u64..opt.units.len() {
+                if opt.units[ui].proto_id == pid {
+                    if opt.units[ui].kind is .NaturalLoop { saw_loop = true }
+                    if opt.units[ui].kind is .Function { saw_fn = true }
+                }
+            }
+            assert saw_loop
+            assert !saw_fn
+
+            let (got, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "preamble-loop", [n50], 100_000u64)
+            assert got.word == expected.word
+            assert opt.stats.entries >= 1u64
+            assert opt.stats.exits_ok >= 1u64
+        }
+    }
+    }
+}

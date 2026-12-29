@@ -968,3 +968,107 @@ test "opt_pass_branch_falsy_and_nil_folding" {
     assert saw_bn_jval
     assert jolt.opt.verify.verify_graph(bn_jv).is_ok()
 }
+
+// ---------------------------------------------------------------------------
+// 9. is_builtin_impls_empty rejects non-maps and non-atoms
+// ---------------------------------------------------------------------------
+
+test "opt_pass_builtin_impls_empty_rejects_non_maps" {
+    let vm = jolt.vm.eval.Vm.new()
+    let empty_m = jolt.vm.ops.map_from_pairs(mut vm.heap, [])
+    let nonempty_m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.value.JVal.fixnum(1i64), jolt.vm.value.JVal.fixnum(2i64))])
+    let empty_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [])
+
+    let a_empty_canon = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: vm.heap.empty_map_val, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_empty_map = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: empty_m, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_nonempty_map = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: nonempty_m, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_fixnum = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: jolt.vm.value.JVal.fixnum(0i64), meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_nil = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_true = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: jolt.vm.value.JVal.true_val(), meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_vec = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: empty_v, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+
+    assert jolt.opt.module.is_builtin_impls_empty(vm, a_empty_canon.as_obj_id())
+    assert jolt.opt.module.is_builtin_impls_empty(vm, a_empty_map.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_nonempty_map.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_fixnum.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_nil.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_true.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_vec.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, empty_v.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, 999999u32)
+}
+
+// ---------------------------------------------------------------------------
+// 10. VM invalidation epochs increment strictly on mutations
+// ---------------------------------------------------------------------------
+
+test "opt_pass_vm_epochs_increment_on_mutations" {
+    let vm = jolt.vm.eval.Vm.new()
+
+    let ve0 = vm.env.var_epoch
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "ep_test")
+    assert vm.env.var_epoch > ve0
+
+    let ve1 = vm.env.var_epoch
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.fixnum(1i64))
+    assert vm.env.var_epoch > ve1
+
+    let ve2 = vm.env.var_epoch
+    jolt.vm.var_ns.mark_var_ever_bound(mut vm.env, vid)
+    assert vm.env.var_epoch > ve2
+
+    let ve3 = vm.env.var_epoch
+    jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, true)
+    assert vm.env.var_epoch > ve3
+
+    let ve4 = vm.env.var_epoch
+    jolt.vm.var_ns.unbind_var_root(mut vm.env, vid)
+    assert vm.env.var_epoch > ve4
+
+    let pe0 = vm.env.protocol_epoch
+    let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "EpRec", true, ["a"], [false])
+    assert vm.env.protocol_epoch > pe0
+
+    let pe1 = vm.env.protocol_epoch
+    let pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "EpProto", ["m"])
+    assert vm.env.protocol_epoch > pe1
+
+    let .Ok(impl_pid) = jolt.vm.eval.register_proto(mut vm, make_dummy_proto("ep_impl", "user", 1u16)) else {
+        assert false
+        return
+    }
+    let dummy_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: impl_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
+    })
+    let pe2 = vm.env.protocol_epoch
+    let .Ok(_) = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, pid, tid, [dummy_cl]) else {
+        assert false
+        return
+    }
+    assert vm.env.protocol_epoch > pe2
+
+    let ce0 = vm.proto_cache_epoch
+    jolt.vm.eval.Vm.invalidate_proto_caches(mut vm)
+    assert vm.proto_cache_epoch > ce0
+}

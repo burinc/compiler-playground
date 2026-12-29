@@ -943,7 +943,13 @@ test "jolt_jit_tail_seq_primitive_resumes_request_arena" {
     } }
 }
 
+priv fn opt_host_supported() -> bool {
+    let target = jolt.jit.host.detect_target()
+    (target.arch is .Arm64) && target.is_supported()
+}
+
 test "cli_compile_main_sum_squares_and_stats" {
+    if !opt_host_supported() { return }
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt_compile_main_")?
@@ -972,6 +978,7 @@ test "cli_compile_main_sum_squares_and_stats" {
 }
 
 test "cli_compile_only_main_skips_exec" {
+    if !opt_host_supported() { return }
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt_compile_only_")?
@@ -1012,6 +1019,7 @@ test "cli_compile_only_rejects_file" {
 }
 
 test "cli_compile_file_executes_once" {
+    if !opt_host_supported() { return }
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt_compile_file_")?
@@ -1037,6 +1045,7 @@ test "cli_compile_file_executes_once" {
 }
 
 test "cli_compile_dump_ir" {
+    if !opt_host_supported() { return }
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt_compile_dump_")?
@@ -1066,6 +1075,7 @@ test "cli_compile_dump_ir" {
 }
 
 test "cli_compile_script_top_level_defn_native" {
+    if !opt_host_supported() { return }
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt_compile_defn_")?
@@ -1086,6 +1096,7 @@ test "cli_compile_script_top_level_defn_native" {
 }
 
 test "cli_compile_script_dynamic_require_native" {
+    if !opt_host_supported() { return }
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt_compile_req_")?
@@ -1111,6 +1122,120 @@ test "cli_compile_script_dynamic_require_native" {
         assert_msg(out == "499500\n", "got stdout='$out' stderr='$err'")
         assert_msg(err.contains("regions="), "missing regions= in stderr: $err")
         assert_msg(err.contains("entries="), "missing entries= in stderr: $err")
+        tmp.close()?
+    }
+    } }
+}
+
+test "cli_compile_non_arm64_reports_unsupported" {
+    if opt_host_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_compile_unsupported_")?
+        let src = std.path.join(tmp.path(), "src")
+        let _ = try std.sys.Fs.make_dir_all(src)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+        write_text_checked(std.path.join(src, "demo.clj"), """
+          (ns demo)
+          (defn -main [] (println "ok"))
+        """)
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let (code, _out, err) = run_captured(["compile", "--compile-only", "-m", "demo"], tmp.path(), cfg, "")
+        assert_msg(code == 1, "expected exit 1, got $code stderr=$err")
+        assert_msg(err.contains("requires supported ARM64 host"), "unexpected stderr: $err")
+        tmp.close()?
+    }
+    } }
+}
+
+test "cli_compile_runtime_load_string_opt_sync" {
+    if !opt_host_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_compile_optsync_")?
+        let src = std.path.join(tmp.path(), "src")
+        let _ = try std.sys.Fs.make_dir_all(src)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+        write_text_checked(std.path.join(src, "demo.clj"), """
+          (ns demo)
+          (defn -main []
+            (let [f (load-string "(fn dyn-sum [n] (loop [i 0 acc 0] (if (< i n) (recur (+ i 1) (+ acc i)) acc)))")]
+              (prn (f 1000))))
+        """)
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let (code, out, err) = run_captured(["compile", "--stats", "--require-native", "-m", "demo"], tmp.path(), cfg, "")
+        assert_msg(code == 0, "expected exit 0, got $code stderr=$err")
+        assert_msg(out == "499500\n", "got stdout='$out' stderr='$err'")
+        assert_msg(err.contains("regions="), "missing regions= in stderr: $err")
+        assert_msg(err.contains("entries="), "missing entries= in stderr: $err")
+        tmp.close()?
+    }
+    } }
+}
+
+test "cli_compile_macroexpanded_require_native" {
+    if !opt_host_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_compile_macroreq_")?
+        let helper_dir = std.path.join(std.path.join(tmp.path(), "src"), "helper")
+        let _ = try std.sys.Fs.make_dir_all(helper_dir)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+        write_text_checked(std.path.join(helper_dir, "math.clj"), """
+          (ns helper.math)
+          (defn sum-loop [n]
+            (loop [i 0 acc 0]
+              (if (< i n)
+                (recur (+ i 1) (+ acc i))
+                acc)))
+        """)
+        let script = std.path.join(tmp.path(), "script.clj")
+        write_text_checked(script, """
+          (defmacro load-helper! [] '(require '[helper.math :as hm]))
+          (load-helper!)
+          (println (hm/sum-loop 500))
+        """)
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let (code, out, err) = run_captured(["compile", "--stats", "--require-native", script], tmp.path(), cfg, "")
+        assert_msg(code == 0, "expected exit 0, got $code stderr=$err")
+        assert_msg(out == "124750\n", "got stdout='$out' stderr='$err'")
+        assert_msg(err.contains("regions="), "missing regions= in stderr: $err")
+        assert_msg(err.contains("entries="), "missing entries= in stderr: $err")
+        tmp.close()?
+    }
+    } }
+}
+
+test "cli_compile_require_native_failure_modes" {
+    if !opt_host_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_compile_reqfail_")?
+        let src = std.path.join(tmp.path(), "src")
+        let _ = try std.sys.Fs.make_dir_all(src)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+        write_text_checked(std.path.join(src, "trivial.clj"), """
+          (ns trivial)
+          (defn -main [] (println "hi"))
+        """)
+        write_text_checked(std.path.join(src, "unused.clj"), """
+          (ns unused)
+          (defn dead-loop [n]
+            (loop [i 0 acc 0]
+              (if (< i n)
+                (recur (+ i 1) (+ acc i))
+                acc)))
+          (defn -main [] (println "ran"))
+        """)
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let (c1, _o1, e1) = run_captured(["compile", "--compile-only", "--require-native", "-m", "trivial"], tmp.path(), cfg, "")
+        assert_msg(c1 == 1, "expected exit 1, got $c1 stderr=$e1")
+        assert_msg(e1.contains("--require-native: no regions compiled"), "unexpected stderr: $e1")
+
+        let (c2, o2, e2) = run_captured(["compile", "--require-native", "-m", "unused"], tmp.path(), cfg, "")
+        assert_msg(c2 == 1, "expected exit 1, got $c2 stderr=$e2")
+        assert_msg(o2 == "ran\n", "got stdout='$o2' stderr='$e2'")
+        assert_msg(e2.contains("--require-native: no compiled regions were entered"), "unexpected stderr: $e2")
         tmp.close()?
     }
     } }
