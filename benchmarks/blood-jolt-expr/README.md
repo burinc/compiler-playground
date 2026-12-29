@@ -19,15 +19,19 @@ bb benchmarks/chez-gaps.bb "map kw-get 500k"
 
 Select `cli` for process latency, `warm` for in-process expression timing, or `gaps` for in-process batches that include a final explicit GC. The combined runner uses `jolt` on PATH for Chez and `target/blood-jolt/jolt` for Blood. Set `CHEZ_JOLT` and `BLOOD_JOLT` to override them.
 
-Run `bb bench/chez-gaps.bb "gc live object arrays 100k"` to measure explicit collection latency with 100,000 live object arrays. Each array holds sixteen references to a single vector unique to that array. The first warm-up builds the fixture. Each timed sample requests one collection, then checks the array count, first array length, and last payload (checksum 200,015).
+Run `bb benchmarks/chez-gaps.bb "gc live object arrays 100k"` to measure explicit collection latency with 100,000 live object arrays. Each array holds sixteen references to a single vector unique to that array. The first warm-up builds the fixture. Each timed sample requests one collection, then checks the array count, first array length, and last payload (checksum 200,015).
+
+## Protocol dispatch under AOT
+
+Run `bb benchmarks/chez-gaps.bb "protocol dispatch 500k AOT"` to compare Blood run, Chez run, Chez release build, and Chez build with `--opt --closed-world`. Each mode calls the same protocol method on one record 500,000 times per sample. The runner builds both Chez executables first and rotates execution order across three rounds. Every process warms up twice and times five batches internally. All 60 samples must return 125,020,750,000.
 
 ## Sustained requests per second
 
-Run `bb bench/chez-gaps.bb "threaded request throughput"` for natural-GC throughput. Four warmed workers serve 8,192 requests each. A single wall clock spans barrier release through the last join. The hot loop accumulates a checked scalar and leaves GC scheduling to the runtime throughout the run. The runner prints the five-process median for Chez, ordinary Blood, and Blood with a request arena.
+Run `bb benchmarks/chez-gaps.bb "threaded request throughput"` for natural-GC throughput. Four warmed workers serve 8,192 requests each. A single wall clock spans barrier release through the last join. The hot loop accumulates a checked scalar and leaves GC scheduling to the runtime throughout the run. The runner prints the five-process median for Chez, ordinary Blood, and Blood with a request arena.
 
 ## Threaded request throughput and p99
 
-Run `bb bench/chez-gaps.bb threaded` from the repository root. Four persistent futures each retain 4,096 reference arrays, warm up, meet at a start barrier, and serve 1,024 requests back to back. Each request constructs 64 small arrays and returns a checked scalar. The Blood arena variant wraps the request in `jolt.arena/call-with-arena`. The ordinary Blood mode uses the runtime’s default worker policy.
+Run `bb benchmarks/chez-gaps.bb threaded` from the repository root. Four persistent futures each retain 4,096 reference arrays, warm up, meet at a start barrier, and serve 1,024 requests back to back. Each request constructs 64 small arrays and returns a checked scalar. The Blood arena variant wraps the request in `jolt.arena/call-with-arena`. The ordinary Blood mode uses the runtime’s default worker policy.
 
 The runner compares normal collection with an explicit worker-side `System/gc` every 32 requests, staggered by worker. Throughput includes worker completion, result transfer, and a final coordinator GC call. Request p99 uses the nearest rank over all 4,096 service times, including any collection inside the request interval. It excludes queueing, result transfer, and the final coordinator call. Runs use fresh processes in shuffled order and report medians across five rounds. Explicit GC has runtime-specific scope; these measurements describe application-visible behavior under each policy.
 

@@ -71,7 +71,7 @@
     :body '(:id (meta (with-meta v {:id i})))}])
 
 (defn usage []
-  (println "Usage: bb benchmarks/chez-gaps.bb [all | cli | warm | gaps | threaded | CASE | --list | --help]")
+  (println "Usage: bb benchmarks/chez-gaps.bb [all | cli | warm | gaps | threaded | aot | CASE | --list | --help]")
   (println "BLOOD_JOLT defaults to target/blood-jolt/jolt. CHEZ_JOLT defaults to jolt on PATH.")
   (println "cli includes startup, warm times expressions in-process, gaps includes a final GC.")
   (println "Use an exact name from --list to run one case."))
@@ -245,6 +245,34 @@
 (def suite-path
   (str (fs/path (fs/parent (fs/canonicalize *file*)) "blood-jolt-expr" "suite.clj")))
 
+(def protocol-aot-label "protocol dispatch 500k AOT")
+
+(defn run-protocol-aot [blood chez]
+  (let [project (fs/path (fs/parent suite-path) "protocol-aot")
+        invoke (fn [cmd] (:out (apply proc/shell {:dir (str project) :out :string} cmd)))
+        binaries (fs/create-temp-dir)]
+    (try
+      (let [plain (str (fs/path binaries "plain"))
+            closed (str (fs/path binaries "closed"))
+            modes [["Blood run" [blood "run" "-m" "protocol-dispatch"]]
+                   ["Chez run" [chez "run" "-m" "protocol-dispatch"]]
+                   ["Chez build" [plain]]
+                   ["Chez build --opt --closed-world" [closed]]]]
+        (doseq [[exe flags] [[plain []] [closed ["--opt" "--closed-world"]]]]
+          (invoke (into [chez "build" "-m" "protocol-dispatch" "-o" exe] flags)))
+        (let [runs (for [round (range 3)
+                         [mode cmd] (take 4 (drop round (cycle modes)))]
+                     (let [rows (str/split-lines (str/trim (invoke cmd)))
+                           times (keep #(some-> (re-matches #"SAMPLE (\d+) 125020750000" %) second parse-long) rows)]
+                       (when-not (= 5 (count times) (count rows))
+                         (throw (ex-info "Protocol benchmark checksum or sample count mismatch" {:mode mode :rows rows})))
+                       [mode times]))
+              samples (group-by first runs)]
+          (println protocol-aot-label "(median of 15 warm samples, checksum 125020750000)")
+          (doseq [[mode] modes]
+            (println (format "%-32s %.3f ms" mode (/ (median (mapcat second (samples mode))) 1e6))))))
+      (finally (fs/delete-tree binaries)))))
+
 (def threaded-cases [["threaded request throughput" "rps"]
                      ["threaded request latency" "latency"]
                      ["threaded request periodic GC" "periodic"]])
@@ -284,7 +312,8 @@
             groups [["cli" (mapv first cli-exprs)]
                     ["warm" (warm-labels)]
                     ["gaps" (mapv :id cases)]
-                    ["threaded" (mapv first threaded-cases)]]]
+                    ["threaded" (mapv first threaded-cases)]
+                    ["aot" [protocol-aot-label]]]]
         (if (= selection "--list")
           (doseq [[group labels] groups]
             (println (str "[" group "]"))
@@ -299,6 +328,7 @@
               (doseq [[group labels] matches]
                 (let [label (some #{selection} labels)]
                   (case group
+                    "aot" (run-protocol-aot blood chez)
                     "threaded" (run-threaded blood chez label)
                     "cli" (run-cli chez blood label)
                     "warm" (run-warm chez blood suite-path label)
