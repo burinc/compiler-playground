@@ -214,3 +214,15 @@
 (bench "dynamic binding 50k"          2 5 #(dyn-binding-bench 50000))
 (bench "edit-chain assoc/dissoc 100k" 2 5 #(edit-chain-assoc-dissoc 100000))
 (bench "edit-chain update/cond-> 100k" 2 5 #(edit-chain-update-cond 100000))
+
+;; Each small array holds sixteen references to one row-specific vector.
+;; Force the fixture during warm-up and keep it reachable through every GC.
+(def gc-object-arrays
+  (delay (mapv (fn [i] (object-array (repeat 16 [i]))) (range 100000))))
+
+(defn collect-live-object-arrays []
+  (let [arrays @gc-object-arrays]
+    (System/gc)
+    (+ (count arrays) (alength (first arrays)) (first (aget (peek arrays) 15)))))
+
+(bench "gc live object arrays 100k" 2 5 collect-live-object-arrays)

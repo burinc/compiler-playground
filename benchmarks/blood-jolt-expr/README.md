@@ -1,6 +1,6 @@
 # Blood Jolt vs. Chez Jolt Expression Benchmarks
 
-Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-state execution (21 expressions, including 2 collection edit-chain benchmarks) between Chez Jolt and Blood Jolt, asserting exact stdout/checksum equality on every row.
+Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-state execution (22 expressions, including 2 collection edit-chain benchmarks) between Chez Jolt and Blood Jolt, asserting exact stdout/checksum equality on every row.
 
 ## Combined Chez comparison
 
@@ -18,6 +18,8 @@ bb benchmarks/chez-gaps.bb "map kw-get 500k"
 ```
 
 Select `cli` for process latency, `warm` for in-process expression timing, or `gaps` for in-process batches that include a final explicit GC. The combined runner uses `jolt` on PATH for Chez and `target/blood-jolt/jolt` for Blood. Set `CHEZ_JOLT` and `BLOOD_JOLT` to override them.
+
+Run `bb bench/chez-gaps.bb "gc live object arrays 100k"` to measure explicit collection latency with 100,000 live object arrays. Each array holds sixteen references to a single vector unique to that array. The first warm-up builds the fixture. Each timed sample requests one collection, then checks the array count, first array length, and last payload (checksum 200,015).
 
 ## Build & Run
 
