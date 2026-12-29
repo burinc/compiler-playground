@@ -1406,10 +1406,10 @@ priv fn retain_slab(capacity: u64, used: u64, byte_limit: u64) -> bool {
     capacity <= std.num.min(byte_limit / 16u64, 4_194_304u64) && used >= capacity / 4u64
 }
 
-// When almost every entry dies, repeated compactions otherwise have to
-// grow the slab again from a handful of words. Copy the small live prefix
-// back after packing if the slab was well used. Cap reuse at half the GC
-// byte budget per slab, up to 32 MiB. A zero budget disables reuse.
+// When at least three quarters of the entries die, copying the live
+// prefix back once avoids repeated growth on the next batch of edits.
+// Only reuse well-used buffers up to half the GC byte budget per slab,
+// capped at 32 MiB. A zero budget disables reuse.
 priv fn finish_slab_compaction(
     mut dest: buf<u64>,
     mut capacity: u64,
@@ -1418,7 +1418,7 @@ priv fn finish_slab_compaction(
     packed_cap: u64,
     byte_limit: u64
 ) {
-    if retain_slab(capacity, old.len(), byte_limit) && packed.len() <= old.len() / 8 {
+    if retain_slab(capacity, old.len(), byte_limit) && packed.len() <= old.len() / 4 {
         old.truncate(0)
         old.copy_from_slice(0, packed.view_of(), 0, packed.len())
         dest = move old

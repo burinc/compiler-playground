@@ -2437,6 +2437,34 @@ test "jolt_vm_sparse_slab_reuse_after_compaction" {
     }
 }
 
+test "jolt_vm_hamt_slab_reuses_capacity_for_repeated_short_lived_edits" {
+    let heap = jolt.vm.heap.Heap.new()
+    let x = jolt.vm.value.JVal.fixnum(42)
+    let m = heap.empty_map_val
+    for i in 0..1536i64 {
+        let .Ok(next) = jolt.vm.ops.map_assoc(mut heap, m, jolt.vm.value.JVal.fixnum(i), x) else { assert false; return }
+        m = next
+    }
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [m])
+    let live = heap.hamt_entry_slab.len()
+    assert live > 2048u64
+    heap.gc_byte_threshold = 1024u64 * 1024u64
+    // Leave one quarter live for two collections, then one third.
+    for pass in 0..3 {
+        let extra = if pass == 2 { live } else { live * 3u64 / 2u64 }
+        let prior = heap.hamt_slab_cap
+        for _ in 0..extra {
+            let _ = jolt.vm.heap.alloc_hamt_entries_1(mut heap, x.word, x.word)
+        }
+        let cap = heap.hamt_slab_cap
+        if pass != 0 { assert cap == prior }
+        let _ = jolt.vm.gc.collect_with_roots(mut heap, [m])
+        assert heap.hamt_entry_slab.len() == live
+        assert (heap.hamt_slab_cap == cap) == (pass != 2)
+        assert jolt.vm.ops.map_get(heap, m, jolt.vm.value.JVal.fixnum(1234), m) == x
+    }
+}
+
 test "jolt_vm_slab_compaction_shared_offsets_then_packed_prefix" {
     let heap = jolt.vm.heap.Heap.new()
     let x = jolt.vm.value.JVal.fixnum(42)
