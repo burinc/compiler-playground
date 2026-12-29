@@ -1,5 +1,5 @@
 (def workers 4)
-(def requests 1024)
+(def requests REQUEST-COUNT)
 
 (defn request [seed]
   ;; Same reference-array shape as the single-threaded GC case.
@@ -11,15 +11,20 @@
     (dotimes [i 64] (RUN-REQUEST i))
     (deliver ready true)
     @start
-    (loop [i 0 sum 0 samples []]
-      (if (< i requests)
-        (let [t (System/nanoTime)
-              answer (RUN-REQUEST i)
-              ;; Stagger explicit collections across workers.
-              _ (when (and FORCE-GC (= (mod (+ i (* worker-id 8)) 32) 31)) (System/gc))
-              elapsed (- (System/nanoTime) t)]
-          (recur (inc i) (+ sum answer) (conj samples elapsed)))
-        [(+ sum (first (aget (peek live) 15))) samples]))))
+    (if THROUGHPUT-ONLY
+      (loop [i 0 sum 0]
+        (if (< i requests)
+          (recur (inc i) (+ sum (RUN-REQUEST i)))
+          [(+ sum (first (aget (peek live) 15))) nil]))
+      (loop [i 0 sum 0 samples []]
+        (if (< i requests)
+          (let [t (System/nanoTime)
+                answer (RUN-REQUEST i)
+                ;; Stagger explicit collections across workers.
+                _ (when (and FORCE-GC (= (mod (+ i (* worker-id 8)) 32) 31)) (System/gc))
+                elapsed (- (System/nanoTime) t)]
+            (recur (inc i) (+ sum answer) (conj samples elapsed)))
+          [(+ sum (first (aget (peek live) 15))) samples])))))
 
 (let [start (promise)
       ready (mapv (fn [_] (promise)) (range workers))
@@ -28,10 +33,10 @@
   (let [t (System/nanoTime)
         _ (deliver start true)
         results (mapv deref jobs)
-        _ (System/gc)
+        _ FINAL-GC
         elapsed (- (System/nanoTime) t)]
     (println "WALL" elapsed)
     (doseq [[checksum times] results]
-      (println "WORKER" checksum (count times))
+      (println "WORKER" checksum requests)
       (doseq [ns times] (println "NS" ns)))))
 (shutdown-agents)

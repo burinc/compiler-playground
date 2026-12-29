@@ -21,6 +21,10 @@ Select `cli` for process latency, `warm` for in-process expression timing, or `g
 
 Run `bb bench/chez-gaps.bb "gc live object arrays 100k"` to measure explicit collection latency with 100,000 live object arrays. Each array holds sixteen references to a single vector unique to that array. The first warm-up builds the fixture. Each timed sample requests one collection, then checks the array count, first array length, and last payload (checksum 200,015).
 
+## Sustained requests per second
+
+Run `python3 bench/blood-jolt-expr/threaded-gc.py --rps` for natural-GC throughput. Four warmed workers serve 8,192 requests each. A single wall clock spans barrier release through the last join. The hot loop accumulates a checked scalar and leaves GC scheduling to the runtime throughout the run. The runner prints each round and the five-process median for Chez, ordinary Blood, and Blood with a request arena.
+
 ## Threaded request throughput and p99
 
 Run `python3 bench/blood-jolt-expr/threaded-gc.py` from the repository root. Four persistent futures each retain 4,096 reference arrays, warm up, meet at a start barrier, and serve 1,024 requests back to back. Each request constructs 64 small arrays and returns a checked scalar. The Blood arena variant wraps the request in `jolt.arena/call-with-arena`. The ordinary Blood mode uses the runtime’s default worker policy.
