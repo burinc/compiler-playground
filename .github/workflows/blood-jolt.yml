@@ -1,0 +1,27 @@
+name: Blood Jolt
+
+on:
+  pull_request:
+    paths:
+      - 'blood-jolt/**'
+      - 'ci/blood-lint.sh'
+      - 'Makefile'
+      - '.github/workflows/blood-jolt.yml'
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Blood Jolt lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: make bloodlint

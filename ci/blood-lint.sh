@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../experiments/blood-jolt"
+cd "$(dirname "$0")/../blood-jolt"
 
-# The test shards run on x86-64 Ubuntu. Keep their toolchain local to this
+# CI runs on x86-64 Ubuntu. Keep its toolchain local to this
 # gate. Developers running make bloodlint use the Blood installation on PATH.
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   version=0.0.26
