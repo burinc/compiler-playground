@@ -8008,7 +8008,7 @@ priv fn btree_reserve(mut heap: jolt.vm.heap.Heap, entries: u64) -> u64 {
     let base = heap.btree_entry_slab.len()
     let words = 2u64 * entries
     assert base <= std.u32.MAX_U64 - words
-    heap.btree_entry_slab.reserve(words)
+    jolt.vm.heap.ensure_btree_slab_room(mut heap, words)
     base
 }
 

@@ -1341,6 +1341,7 @@ priv fn compact_btree_entries(mut heap: jolt.vm.heap.Heap) {
     if used == 0u64 { return }
     if heap.live_btree_nodes == 0u64 {
         heap.btree_entry_slab = std.buf.new<u64>()
+        heap.btree_slab_cap = 0u64
         return
     }
     if used <= 8192u64 { return }
@@ -1355,8 +1356,10 @@ priv fn compact_btree_entries(mut heap: jolt.vm.heap.Heap) {
     }
     if live * 4u64 >= used * 3u64 { return }
     let packed = std.buf.new<u64>()
-    packed.reserve(live + std.num.min(live / 4u64, 16384u64))
-    let old = heap.btree_entry_slab.view_of()
+    let cap = live + std.num.min(live / 4u64, 16384u64)
+    packed.reserve(cap)
+    let old_slab = std.mem.replace(mut heap.btree_entry_slab, std.buf.new<u64>())
+    let old = old_slab.view_of()
     for wi in 0..heap.btree_alive_bits.len() {
         let bits = heap.btree_alive_bits[wi]
         while bits != 0u64 {
@@ -1368,7 +1371,7 @@ priv fn compact_btree_entries(mut heap: jolt.vm.heap.Heap) {
             heap.btree_nodes[i].off = dst.to_u32()
         }
     }
-    heap.btree_entry_slab = move packed
+    finish_slab_compaction(mut heap.btree_entry_slab, mut heap.btree_slab_cap, move old_slab, move packed, cap, heap.gc_byte_threshold)
 }
 
 // Both vector tails and array-map pairs are owned by object slots. Count

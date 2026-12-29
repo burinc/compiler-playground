@@ -1182,7 +1182,7 @@ test "jolt_vm_btree_compaction_preserves_aliases_iterators_and_object_values" {
     }
     assert iter.is_nil()
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
-    assert heap.btree_entry_slab.len() == 0u64
+    assert heap.btree_entry_slab.len() == 0u64 && heap.btree_slab_cap == 0u64
 }
 
 test "jolt_vm_qw3_btree_sorted_map_and_set_invariants_and_gc" {
@@ -2377,27 +2377,54 @@ test "jolt_vm_gc_charges_owned_payloads_without_inflating_live_counts" {
     assert !jolt.vm.heap.should_gc(heap)
 }
 
+test "jolt_vm_gc_charges_btree_entries_once_in_adaptive_mode" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil = jolt.vm.value.JVal.nil()
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    let base = jolt.vm.heap.total_live_count(heap)
+    heap.gc_adaptive = true
+    heap.next_gc_threshold = base + 5
+    for i in 0..4i64 {
+        assert !jolt.vm.heap.should_gc(heap)
+        let _ = jolt.vm.ops.btree_singleton(mut heap, jolt.vm.value.JVal.fixnum(i), nil)
+    }
+    assert heap.payload_bytes_since_gc == 64 && heap.alloc_bytes_since_gc == 128
+    assert jolt.vm.heap.total_live_count(heap) == base + 4
+    assert jolt.vm.heap.should_gc(heap)
+    heap.gc_adaptive = false
+    assert !jolt.vm.heap.should_gc(heap)
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.payload_bytes_since_gc == 0
+}
+
 test "jolt_vm_sparse_slab_reuse_after_compaction" {
     let heap = jolt.vm.heap.Heap.new()
     heap.gc_byte_threshold = 1024u64 * 1024u64
     let x = jolt.vm.value.JVal.fixnum(42)
     let v = jolt.vm.ops.vec_from_slice(mut heap, [x])
     let m = jolt.vm.ops.map_from_pairs(mut heap, [(x, v)])
+    let empty = jolt.vm.ops.sorted_map_empty(mut heap)
+    let .Ok(sm) = jolt.vm.ops.map_assoc(mut heap, empty, x, v) else { assert false; return }
     let h = heap.empty_map_val
     for i in 0..16i64 {
         h = jolt.vm.ops.map_assoc(mut heap, h, jolt.vm.value.JVal.fixnum(i), x).ok() ?? h
     }
     for pass in 0..2 {
         for _ in 0..5000 {
+            let _ = jolt.vm.ops.btree_singleton(mut heap, x, v)
             let _ = jolt.vm.heap.alloc_jval_slice_1(mut heap, x)
             let _ = jolt.vm.heap.alloc_pair_slice_1(mut heap, x, v)
             let _ = jolt.vm.heap.alloc_hamt_entries_1(mut heap, x.word, v.word)
         }
+        let b = heap.btree_slab_cap
         let j = heap.jval_slab_cap
         let p = heap.pair_slab_cap
         let t = heap.hamt_slab_cap
         if pass == 1 { heap.gc_byte_threshold = 4096 }
-        let _ = jolt.vm.gc.collect_with_roots(mut heap, [m, h])
+        let _ = jolt.vm.gc.collect_with_roots(mut heap, [m, h, sm])
+        assert heap.btree_entry_slab.len() == 2
+        assert (heap.btree_slab_cap == b) == (pass == 0)
+        assert jolt.vm.ops.map_get(heap, sm, x, x) == v
         assert heap.jval_slab.len() == 1
         assert heap.pair_slab.len() == 2
         assert heap.hamt_entry_slab.len() < 100

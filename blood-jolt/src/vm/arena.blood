@@ -791,6 +791,7 @@ priv fn restore_slabs(mut heap: jolt.vm.heap.Heap, st: PromoteState) {
         heap.hamt_entry_slab.copy_from_slice(st.frame.hamt_slab_mark, st.hamt_words.view_of(), 0u64, st.hamt_words.len())
     }
     if st.btree_words.len() > 0u64 {
+        jolt.vm.heap.ensure_btree_slab_room(mut heap, st.btree_words.len())
         heap.btree_entry_slab.copy_from_slice(st.frame.btree_slab_mark, st.btree_words.view_of(), 0u64, st.btree_words.len())
     }
 }
@@ -1047,7 +1048,7 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
     // Phase 3: Re-install ONLY the small promoted delta cleanly at `[mark .. mark + K)`.
     let promoted_objs_cnt = st.objs.len() + st.strs.len() + st.vecs.len() + st.hamts.len() + st.btrees.len()
 
-    heap.payload_bytes_since_gc = st.frame.payload_bytes_mark
+    heap.payload_bytes_since_gc = st.frame.payload_bytes_mark + st.btree_words.len() * 8u64
     for d in move st.objs {
         let payload = jolt.vm.heap.owned_payload_bytes(d.obj)
         heap.payload_bytes_since_gc += payload

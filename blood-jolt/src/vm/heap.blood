@@ -568,6 +568,7 @@ pub struct Heap {
     pub btree_alive_bits: Vec<u64>
     pub btree_marked_bits: Vec<u64>
     pub btree_entry_slab: buf<u64>
+    pub btree_slab_cap: u64
 
     pub intern: jolt.vm.intern.InternTables
     pub host_roots: Vec<jolt.vm.value.JVal>
@@ -668,6 +669,7 @@ pub fn Heap.new() -> Heap {
         btree_alive_bits: []
         btree_marked_bits: []
         btree_entry_slab: std.buf.new<u64>()
+        btree_slab_cap: 0u64
         intern: jolt.vm.intern.InternTables.new()
         host_roots: []
         jvm_val_ids: Map.new()
@@ -1127,7 +1129,11 @@ pub fn alloc_btree_node(mut heap: Heap, leaf: bool, off: u32, len: u64) -> u32 {
     jolt.vm.intern.bit_set(mut heap.btree_alive_bits, id.to_u64())
     heap.live_btree_nodes += 1
     heap.total_allocs += 1
-    heap.alloc_bytes_since_gc += 16u64 + 16u64 * len
+    // B-tree splits give the two nodes disjoint ranges. Charge each
+    // entry once, even though its storage lives outside the node slot.
+    let payload = 16u64 * len
+    heap.alloc_bytes_since_gc += 16u64 + payload
+    heap.payload_bytes_since_gc += payload
     id
 }
 
@@ -1183,54 +1189,38 @@ pub fn take_jval_vec(mut heap: Heap, cap: u64) -> Vec<jolt.vm.value.JVal> {
 // Flat compacting JVal slab helpers (Vector tails & VecNodeKind.Leaf)
 // ============================================================================
 
+@inline(always)
+priv fn grow_slab(mut slab: buf<u64>, mut capacity: u64, extra: u64) -> bool {
+    let need = slab.len() + extra
+    if need <= capacity { return false }
+    let next = std.num.max(need, if capacity == 0u64 { 1024u64 } else { capacity * 2u64 })
+    slab.reserve(next - slab.len())
+    capacity = next
+    true
+}
+
 @inline
 pub fn ensure_jval_slab_room(mut heap: Heap, extra: u64) {
-    let need = heap.jval_slab.len() + extra
-    if need > heap.jval_slab_cap {
-        let cur = heap.jval_slab_cap
-        let next = if cur == 0u64 {
-            if need > 1024u64 { need } else { 1024u64 }
-        } else {
-            let doubled = cur * 2u64
-            if doubled > need { doubled } else { need }
-        }
-        heap.jval_slab.reserve(next - heap.jval_slab.len())
-        heap.jval_slab_cap = next
+    if grow_slab(mut heap.jval_slab, mut heap.jval_slab_cap, extra) {
         heap.jval_slab_ptr_gen += 1u64
     }
 }
 
 @inline
 pub fn ensure_pair_slab_room(mut heap: Heap, extra: u64) {
-    let need = heap.pair_slab.len() + extra
-    if need > heap.pair_slab_cap {
-        let cur = heap.pair_slab_cap
-        let next = if cur == 0u64 {
-            if need > 1024u64 { need } else { 1024u64 }
-        } else {
-            let doubled = cur * 2u64
-            if doubled > need { doubled } else { need }
-        }
-        heap.pair_slab.reserve(next - heap.pair_slab.len())
-        heap.pair_slab_cap = next
+    if grow_slab(mut heap.pair_slab, mut heap.pair_slab_cap, extra) {
         heap.pair_slab_ptr_gen += 1u64
     }
 }
 
 @inline
 pub fn ensure_hamt_slab_room(mut heap: Heap, extra: u64) {
-    let need = heap.hamt_entry_slab.len() + extra
-    if need > heap.hamt_slab_cap {
-        let cur = heap.hamt_slab_cap
-        let next = if cur == 0u64 {
-            if need > 1024u64 { need } else { 1024u64 }
-        } else {
-            let doubled = cur * 2u64
-            if doubled > need { doubled } else { need }
-        }
-        heap.hamt_entry_slab.reserve(next - heap.hamt_entry_slab.len())
-        heap.hamt_slab_cap = next
-    }
+    let _ = grow_slab(mut heap.hamt_entry_slab, mut heap.hamt_slab_cap, extra)
+}
+
+@inline
+pub fn ensure_btree_slab_room(mut heap: Heap, extra: u64) {
+    let _ = grow_slab(mut heap.btree_entry_slab, mut heap.btree_slab_cap, extra)
 }
 
 pub fn alloc_jval_slice_empty() -> u32 {
