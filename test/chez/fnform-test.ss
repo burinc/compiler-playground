@@ -9,9 +9,6 @@
 ;;   chez --script test/chez/fnform-test.ss
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
-;; These rows pin what the compiled back end emits (the code a cache hit or a
-;; tier-up runs), so their evals run on it rather than on Tier-0.
-(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred) (set! total (+ total 1)) (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))
@@ -104,17 +101,24 @@
 (ok "...and its name resolves to a registration" (vector? (image-fn-form-lookup pn)))
 
 
-;; a macro can splice a LIVE value (here the namespace object) into a fn body;
-;; emit-quoted has no rendering for it, so the literal compiles UNREGISTERED
-;; instead of failing the compilation (the Selmer regression)
-(jolt-eval "(defmacro spliced-ns-fn [] (list 'fn '[x] (list 'str 'x *ns*)))" "app")
+;; a macro can splice a LIVE value into a fn body. A namespace or a var has a
+;; rendering, by name, so the literal is registered...
+(jolt-eval "(defmacro spliced-ns-fn [] (list 'fn '[x] (list 'str 'x *ns* (var clojure.core/inc))))" "app")
 (jolt-eval "(def spliced {:f (spliced-ns-fn)})" "app")
-(define spl (var-deref "app" "spliced"))
-(define spl-f (jolt-get spl (keyword #f "f") jolt-nil))
-(ok "spliced-live-value literal compiles and runs"
-    (string? (jolt-invoke spl-f "pfx")))
-(ok "spliced-live-value literal is unregistered (skipped, not fatal)"
+(define spl-f (jolt-get (var-deref "app" "spliced") (keyword #f "f") jolt-nil))
+(ok "a spliced namespace and var compile and run"
+    (equal? (jolt-invoke spl-f "pfx ") "pfx app#'clojure.core/inc"))
+(ok "...and their literal is registered"
     (let ((nm (closure-name spl-f)))
+      (and nm (vector? (image-fn-form-lookup nm)))))
+;; ...where emit-quoted has none for a fn, so that literal compiles UNREGISTERED
+;; instead of failing the compilation (the Selmer regression)
+(jolt-eval "(defmacro spliced-fn-fn [] (list 'fn '[x] (list inc 'x)))" "app")
+(jolt-eval "(def spliced2 {:f (spliced-fn-fn)})" "app")
+(define spl2-f (jolt-get (var-deref "app" "spliced2") (keyword #f "f") jolt-nil))
+(ok "spliced-live-value literal compiles and runs" (eqv? (jolt-invoke spl2-f 1) 2))
+(ok "spliced-live-value literal is unregistered (skipped, not fatal)"
+    (let ((nm (closure-name spl2-f)))
       (or (not nm) (not (image-fn-form-lookup nm)))))
 
 ;; --- registrations are SOURCE TEXT, parsed on the first lookup -------------
@@ -250,9 +254,7 @@
 ;; directly, since that is how an unusual ns name reaches the emitter.
 (define (reg-form-text name)
   (let ((e (image-fn-form-lookup name))) (and e (jolt-pr-str (vector-ref e 0)))))
-;; the procedure a var's fn runs: a def deferred to its first call (rt.ss) is a
-;; stand-in until then, and this compiles it, as any look inside one does
-(define (closure-of ns nm) (jolt-procedure-body (var-deref ns nm)))
+(define (closure-of ns nm) (var-deref ns nm))
 (jolt-eval "(def c (let [f (fn [x] (* x 10))] f))" "a$")
 (jolt-eval "(def $c (let [f (fn [x] (* x 20))] f))" "a")
 (ok "a `$` in a namespace name cannot forge the ns/def separator"
@@ -325,6 +327,74 @@
 (ok "display: splicer rename stripped from the name part"
     (string=? (srcreg-display-name "jfn$app.core/-main$0/step-boom__il22") "app.core/-main/step-boom"))
 (ok "display: splicer rename stripped from a bare frame" (string=? (srcreg-display-name "step-boom__il7") "step-boom"))
+
+;; --- a runtime eval's literals last as long as their code ----------------------
+;; clojure.core/eval in a loop mints a fresh name per literal per call. A strong
+;; registry kept every one of them, and the code its maker holds, for good; the
+;; registration of a closure still alive must survive, and the code a load
+;; compiled keeps its registration whether or not anything still holds it.
+(define core-eval (var-deref "clojure.core" "eval"))
+(define (full-collect) (collect (collect-maximum-generation)) (collect (collect-maximum-generation)))
+(define (tbl-size sym) (if (top-level-bound? sym) (hashtable-size (top-level-value sym)) 0))
+(define (registered-count)
+  (apply + (map tbl-size '(fn-form-tbl fn-form-tbl/w fn-pos-tbl fn-pos-tbl/w))))
+(define (eval-fresh-literal! i)
+  (set-chez-ns! "app")
+  (core-eval (jolt-ce-read (string-append "(let [k " (number->string i) "] (fn [x] (+ x k)))"))))
+(define held (eval-fresh-literal! -1))
+(define held-name (closure-name held))
+(define held-class (fn-literal-class held))
+(full-collect)
+(let ((before (registered-count)))
+  (let loop ((i 0)) (when (< i 300) (eval-fresh-literal! i) (loop (+ i 1))))
+  (full-collect)
+  (ok "eval'd literals nothing holds are not kept registered"
+      (< (- (registered-count) before) 30)))
+(ok "a held eval'd closure is still registered"
+    (and (string? held-name) (image-fn-form-lookup held-name) #t))
+(ok "...and still reports its class"
+    (and (string? held-class) (equal? held-class (fn-literal-class held))))
+(ok "...and still runs" (eqv? (held 1) 0))
+(full-collect)
+(ok "a load's registration stays with no closure held"
+    (and (image-fn-form-lookup "jfn$app/config$0") #t))
+
+;; A literal registered again moves from the transient tables to the strong ones,
+;; and its closures stay registered at every moment of that: an unlocked lookup
+;; that straddles the move sees the entry in neither table, and (class f) would
+;; memoize the miss.
+(define race-n 40000)
+(define race-names
+  (let ((v (make-vector race-n)))
+    (do ((i 0 (+ i 1))) ((= i race-n) v)
+      (vector-set! v i (symbol->string (string->symbol (string-append "jfn$race/f$" (number->string i))))))))
+(define (race-register! nm)
+  (image-register-fn-form! nm (image-fn-form-src "(fn* [x] x)") "race" (jolt-vector) #f #f "race$f"))
+(jolt-with-fn-forms-transient #t
+  (lambda () (vector-for-each race-register! race-names)))
+(define race-at 0)
+(define race-misses 0)
+(define race-done? #f)
+(define race-mu (make-mutex))
+(define race-cv (make-condition))
+(fork-thread
+  (lambda ()
+    (let loop ()
+      (let ((i race-at))
+        (when (< i race-n)
+          (unless (fn-literal-class-of-name (vector-ref race-names i))
+            (set! race-misses (+ race-misses 1)))
+          (loop))))
+    (with-mutex race-mu (set! race-done? #t) (condition-signal race-cv))))
+(do ((i 0 (+ i 1))) ((= i race-n))
+  (set! race-at i)
+  (race-register! (vector-ref race-names i)))
+(set! race-at race-n)
+(with-mutex race-mu (let wait () (unless race-done? (condition-wait race-cv race-mu) (wait))))
+(ok "a literal registered again is never seen unregistered" (= race-misses 0))
+(ok "...and ends in the strong table"
+    (and (hashtable-ref fn-form-tbl (vector-ref race-names 0) #f)
+         (not (hashtable-contains? fn-form-tbl/w (vector-ref race-names 0)))))
 
 (printf "\nfnform gate: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))

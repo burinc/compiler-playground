@@ -392,6 +392,30 @@
         nil
         (invalid-key-exception c)))))
 
+(defn- callback-resumed []
+  (throw (IllegalStateException.
+          "JSON error (a key-fn or value-fn returned again after the read went on: a continuation captured in one cannot be resumed)")))
+
+;; jolt: a key-fn or value-fn is user code, which can capture a continuation,
+;; and the read cannot be resumed: the stream has moved on, the read has
+;; returned, or it has thrown. Each call takes the next number from the read's
+;; counter (-read1 puts it in options), and moves the counter on again as it
+;; returns, so a second return of the same call finds the counter moved on,
+;; whatever the read did meanwhile, and is refused rather than read on from the
+;; wrong place. A call that captured and then threw out of the read never
+;; returned, the input has not moved past it, and resuming it carries on as the
+;; read would have. A fiber or go block resumes its continuation once, in place,
+;; and never meets this.
+(defn- guarded-call
+  ([options f a]
+   (if-let [g (::calls options)]
+     (let [n (vswap! g inc) r (f a)] (when-not (== n @g) (callback-resumed)) (vswap! g inc) r)
+     (f a)))
+  ([options f a b]
+   (if-let [g (::calls options)]
+     (let [n (vswap! g inc) r (f a b)] (when-not (== n @g) (callback-resumed)) (vswap! g inc) r)
+     (f a b))))
+
 (defn- read-object [^InternalPBR stream options]
   ;; Expects to be called with the head of the stream AFTER the
   ;; opening bracket.
@@ -399,10 +423,10 @@
         value-fn (get options :value-fn)]
     (loop [result (transient {})]
       (if-let [key (read-key stream)]
-        (let [key (cond-> key key-fn key-fn)
+        (let [key (if key-fn (guarded-call options key-fn key) key)
               value (-read stream true nil options)
               r (if value-fn
-                  (let [out-value (value-fn key value)]
+                  (let [out-value (guarded-call options value-fn key value)]
                     (if-not (= value-fn out-value)
                       (assoc! result key out-value)
                       result))
@@ -466,7 +490,9 @@
 
 (defn- -read1
   [^InternalPBR stream eof-error? eof-value options]
-  (let [val (-read stream eof-error? eof-value options)]
+  (let [calls (when (or (:key-fn options) (:value-fn options)) (volatile! 0))
+        options (if calls (assoc options ::calls calls) options)
+        val (-read stream eof-error? eof-value options)]
     (if-let [extra-data-fn (:extra-data-fn options)]
       (if (or eof-error? (not (identical? eof-value val)))
         (let [c (.readChar stream)]
@@ -563,14 +589,16 @@
   ([string & {:as options}]
    (let [{:keys [eof-error? eof-value bigdec key-fn value-fn extra-data-fn]
           :or {eof-error? true}} options]
+     ;; The native parser reads a literal true key-fn as "keyword keys" (cheshire's
+     ;; meaning); to data.json it is a non-fn, which the reader fails to call.
      (if (and (string? string)
               (not bigdec)
-              (nil? value-fn)
-              (nil? extra-data-fn))
-       (let [kf (cond (or (nil? key-fn) (identical? key-fn identity)) false
+              (nil? extra-data-fn)
+              (not (true? key-fn)))
+       (let [kf (cond (or (not key-fn) (identical? key-fn identity)) false
                       (identical? key-fn keyword) true
                       :else key-fn)]
-         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true))
+         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true value-fn))
        (->> options
             (merge default-read-options)
             (-read1 (string-pbr string) eof-error? eof-value))))))
@@ -920,6 +948,11 @@
   [x ^Writer writer & {:as options}]
   (-write x writer (merge default-write-options options)))
 
+(defn- generator-flags [options default]
+  (+ 256 (if (get options :escape-slash default) 1 0)
+     (if (get options :escape-unicode default) 2 0)
+     (if (get options :escape-js-separators default) 4 0)))
+
 (defn write-str
   "Converts x to a JSON-formatted string. Options are the same as
   write."
@@ -929,16 +962,18 @@
          (-write x sw default-write-options)
          (.toString sw))))
   (^String [x & {:as options}]
-   (or (when (and (not (:indent options))
-                  (identical? (:key-fn options default-write-key-fn) default-write-key-fn)
-                  (identical? (:value-fn options default-value-fn) default-value-fn))
-         (let [flags (+ 256 (if (:escape-slash options true) 1 0)
-                        (if (:escape-unicode options true) 2 0)
-                        (if (:escape-js-separators options true) 4 0))]
-           (jolt.host/json-generate-string x flags default-json-writer-guard)))
-       (let [sw (StringWriter.)]
-         (-write x sw (merge default-write-options options))
-         (.toString sw)))))
+   (let [default-hooks? (and (identical? (:key-fn options default-write-key-fn) default-write-key-fn)
+                             (identical? (:value-fn options default-value-fn) default-value-fn))]
+     (or (when (and (not (:indent options)) default-hooks?)
+           (jolt.host/json-generate-string x (generator-flags options true) default-json-writer-guard))
+         (let [sw (StringWriter.)
+               opts (merge default-write-options options)]
+           (or (when (and (not default-hooks?) (not (:indent opts)))
+                 (jolt.host/json-generate-string
+                   x (generator-flags opts false) default-json-writer-guard (:key-fn opts) (:value-fn opts)
+                   sw (fn [value out] (-write value out opts))))
+               (do (-write x sw opts)
+                   (.toString sw))))))))
 
 ;;; JSON PRETTY-PRINTER
 

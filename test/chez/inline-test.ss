@@ -7,9 +7,6 @@
 
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
-;; These rows pin what the compiled back end emits (the code a cache hit or a
-;; tier-up runs), so their evals run on it rather than on Tier-0.
-(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred) (set! total (+ total 1)) (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))
@@ -497,6 +494,35 @@
 (let ((e (code-part (emitf "u" "(fn* ([a] (let [m {:x [a] :y (nil? a)}] (+ (count (:x m)) (if (:y m) 1 2) (if (:y m) 3 4)))))"))))
   (ok "a non-allocating field read twice is still scalar-replaced" (not (has? e "amap-slots->pmap"))))
 (ok "a nested map read twice computes the same value" (= 4 (jnum->exact (ev "((fn* ([a] (let [m {:p {:x a :y 2} :q 1}] (+ (:x (:p m)) (:y (:p m)) (:q m))))) 1)"))))
+
+;; Taking a struct apart keeps what building it would have thrown, whether or not
+;; the field is read, and a field read under another field's cast is no escape.
+(ev "(defrecord Cast [^double x ^double y ^long n])")
+(ev "(defrecord Plain [a b])")
+(define (thrown-by src)
+  (ev (string-append "(try " src " (catch Throwable e (.getSimpleName (class e))))")))
+(for-each
+  (lambda (row)
+    (ok (string-append "an unread field value that throws still throws: " (car row))
+        (equal? (thrown-by (car row)) (cadr row))))
+  '(("(let [s (str 1)] (:y (->Cast s 1 2)))" "ClassCastException")
+    ("(let [s (str 1) c (->Cast 1 2 s)] (:y c))" "ClassCastException")
+    ("(let [s (str 1) c (->Cast 1 2 s)] (if (= s \"1\") 7 (:n c)))" "ClassCastException")
+    ("(let [s (str 1) p (->Plain (+ 1 s) 2)] (:b p))" "ClassCastException")
+    ("(let [s (str 1)] (:a (->Plain 1 (->Cast s 1 2))))" "ClassCastException")
+    ("(let [s (str 1) m {:o 1 :c (->Cast s 1 2)}] (:o m))" "ClassCastException")))
+(ok "a field taken apart holds what its cast made"
+    (clj= (ev "(let [z (count []) c (->Cast z 1/2 2.5)] [(:x c) (:y c) (:n c)])") (ev "[0.0 0.5 2]")))
+;; on the emitter's own unit, so the passes run to their fixpoint as in a build
+(define (emit-to-fixpoint src)
+  (let ((ctx (make-analyze-ctx "u")))
+    (code-part (jolt-ce-emit ((var-deref "jolt.passes" "run-passes")
+                              (jolt-ce-analyze ctx (jolt-ce-read src)) ctx
+                              (jolt-deref (var-deref "jolt.op-registry" "current-unit-box")))))))
+(let ((e (emit-to-fixpoint "(fn* ([a b] (let [p (->Cast a b 1)] (let [q (->Cast (:x p) (:y p) (:n p))] (+ (:x q) (:y q))))))")))
+  (ok "records read under a cast are still taken apart" (not (has? e "make-jrec"))))
+(let ((e (code-part (emitf "u" "(fn* ([a b] (let [m {:x (+ a 1) :y (* b 2)}] (- (:x m) (:y m)))))"))))
+  (ok "a map whose values may throw is taken apart" (not (has? e "amap-slots->pmap"))))
 
 ;; Check executable bodies and run the same forms with and without the passes.
 (define (compare-map-scalarization name src args expected removes-map?)
@@ -1537,9 +1563,16 @@
         (clj= (ev "(let [f (fn [a]
                            (loop* [again true m {:x 0.0}]
                              (if again (recur false (assoc m :x 0.0))
-                               (let [x (get m :x)] (/ a (+ x 0.0))))))]
+                               (let [x (get m :x)] (/ a (+ x x))))))]
                      (try (f 1.0) (catch ArithmeticException _ :arithmetic)))")
               (ev ":arithmetic")))
+    (ok "a projected get plus a double literal is a primitive double"
+        (clj= (ev "(let [f (fn [a]
+                           (loop* [again true m {:x 0.0}]
+                             (if again (recur false (assoc m :x 0.0))
+                               (let [x (get m :x)] (/ a (+ x 0.0))))))]
+                     (try (f 1.0) (catch ArithmeticException _ :arithmetic)))")
+              (ev "##Inf")))
     (ok "an explicit double cast of a projected field keeps primitive division"
         (clj= (ev "(let [f (fn [a]
                            (loop* [again true m {:x 0.0}]

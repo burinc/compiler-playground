@@ -134,15 +134,15 @@
       origins)))
 
 (defn- once-body-env [node env]
-  ;; Match the emitter's capture box, including the spliced-closure exception.
+  ;; Match the emitter's capture box.
   ;; On a retry a slot may have been cleared to nil. Keep both the binder and
   ;; the original possibility, which can still flow out on the first call.
-  (if (and (:once node) (nil? (:live-names node)))
+  (if (:once node)
     (reduce (fn [env name]
               (if-let [[binder origins owner] (get env name)]
                 (assoc env name [binder (if origins (join-origins origins unknown) unknown) owner])
                 env))
-            env (:free-names node))
+            env (ir/once-captures node))
     env))
 
 (defn- walk-fn [state node path env]
@@ -238,7 +238,7 @@
 
 (defn- walk-record [state path shape args]
   (let [stored (mapv (fn [i origins]
-                       (if (= "double" (nth (:tags shape) i nil))
+                       (if (ir/field-cast-kinds (nth (:tags shape) i nil))
                          (join-origins origins unknown)
                          origins))
                      (range (count args)) args)
@@ -1060,7 +1060,7 @@
 
   A proof identifies the :step assoc occurrence. :guard is nil for a source
   proven to be a native map, or specifies the host predicate pmap? on the
-  evaluated third operand. This is the exact branch in jolt-reduce-kv-walk,
+  evaluated third operand. This is the exact branch in jolt-reduce-kv,
   ahead of IKVReduce lookup. Map interfaces and type hints cannot prove it.
   The two call heads must reach the core intrinsics, which do not read a
   Var root. Calls through locals or other values have no such proof.

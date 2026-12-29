@@ -160,35 +160,44 @@
 ;; there would misread as EOF, since the pipe fd is genuinely
 ;; non-blocking by then). On a fiber the same #f is only reachable when
 ;; the autoload itself failed.
+;;
+;; After an autoload it answers #t without waiting: the caller's retry looks at
+;; the port again, so a shut made while the poller was loading -- which had no
+;; poller to cancel with -- is seen before anything waits on the fd.
 (define (proc-poller-wait-ready fd filt-kw)
-  (let* ((f0 (var-deref "jolt.io-poller" "wait-ready"))
-         (f (if (and (jolt-var-unbound? f0) (jolt-current-fiber))
-                (begin (proc-poller-autoload!)
-                       (var-deref "jolt.io-poller" "wait-ready"))
-                f0)))
-    (if (jolt-var-unbound? f)
-        #f
-        (begin (jolt-invoke2 f fd filt-kw) #t))))
+  (let ((f (var-deref "jolt.io-poller" "wait-ready")))
+    (cond
+      ((not (jolt-var-unbound? f)) (jolt-invoke2 f fd filt-kw) #t)
+      ((jolt-current-fiber) (proc-poller-autoload!) (proc-poller-loaded?))
+      (else #f))))
+;; wait-ready is the last thing io_poller.clj defines, so it is bound once all of
+;; it is. cancel! and forget! are bound well before that, and one called by a
+;; second carrier mid-load reached a fn the file had only declared. Until it is
+;; loaded the poller holds no fd, so there is nothing to cancel or forget. A
+;; tree-shaken build keeps cancel! and forget! whenever it keeps any of the
+;; poller (dce-runtime-gated-roots in dce.ss).
+(define (proc-poller-loaded?)
+  (not (jolt-var-unbound? (var-deref "jolt.io-poller" "wait-ready"))))
 
 ;; Bridge to jolt.io-poller/cancel!: a port being shut wakes every wait on its fd,
 ;; parked fiber or blocked thread, and makes any later wait return at once until
 ;; the release forgets the fd. Without it a thread blocked in the poller's private
 ;; wait never learned of the shut, and a fiber that registered just after the shut
-;; slept on a quiet pipe for good. Same unbound-var guard as proc-poller-forget!.
+;; slept on a quiet pipe for good. Same loaded check as proc-poller-forget!.
 (define (proc-poller-cancel! fd)
-  (let ((f (var-deref "jolt.io-poller" "cancel!")))
-    (unless (jolt-var-unbound? f) (jolt-invoke1 f fd))))
+  (when (proc-poller-loaded?)
+    (jolt-invoke1 (var-deref "jolt.io-poller" "cancel!") fd)))
 
 ;; Bridge to jolt.io-poller/forget!, same shape as proc-poller-wait-ready above.
 ;; Run by the release, just before the close: the poller's table is keyed by bare
 ;; fd number and shared with jolt.socket, so anything it still holds for this fd
 ;; -- a ready=true tombstone, the cancelled mark -- would otherwise answer the
 ;; first wait of whatever socket or pipe is handed the number next. jolt.socket's
-;; release does the same. Same unbound-var guard as proc-poller-wait-ready, and
+;; release does the same. Same loaded check as proc-poller-cancel!, and
 ;; no autoload: a poller that was never loaded holds nothing for this fd.
 (define (proc-poller-forget! fd)
-  (let ((f (var-deref "jolt.io-poller" "forget!")))
-    (unless (jolt-var-unbound? f) (jolt-invoke1 f fd))))
+  (when (proc-poller-loaded?)
+    (jolt-invoke1 (var-deref "jolt.io-poller" "forget!") fd)))
 
 ;; A jolt that spawns children has to be able to reap them, so SIGCHLD must not be
 ;; left at an INHERITED SIG_IGN: with that disposition the kernel reaps every child
@@ -245,7 +254,7 @@
 
 ;; --- shell command construction ----------------------------------------------
 (define (proc-sh-quote s)      ; single-quote a token for /bin/sh
-  (let ((s (if (string? s) s (jolt-str-render-one s))))
+  (let ((s (jolt-str-piece s)))
     (string-append "'"
       (apply string-append
         (map (lambda (c) (if (char=? c #\') "'\\''" (string c))) (string->list s)))
@@ -368,15 +377,14 @@
                       ;; found but not exec'able as an image: the shell decides
                       ((file-exists? p) #f)
                       (else (loop (cdr dirs)))))))))))
-(define (proc-render-arg s) (if (string? s) s (jolt-str-render-one s)))
+(define (proc-render-arg s) (jolt-str-piece s))
 
 ;; What a spawn runs: the program path, its argv, its environment (an alist),
 ;; the directory to start in (or #f), and whether stderr is stdout (dup2 1 2).
 ;; proc-spawn-spec fills in the last two from the builder: what a failure to
-;; start says it could not run, and whether the child leads a process group of
-;; its own.
+;; start says it could not run.
 (define (make-proc-spawn-spec path argv env dir merge? files)
-  (vector path argv env dir merge? files "" #f))
+  (vector path argv env dir merge? files ""))
 (define (proc-spec-path s) (vector-ref s 0))
 (define (proc-spec-argv s) (vector-ref s 1))
 (define (proc-spec-env s)  (vector-ref s 2))
@@ -387,7 +395,6 @@
 (define (proc-spec-files s) (vector-ref s 5))
 ;; `Cannot run program "x" (in directory "d")`, the head of every start() failure
 (define (proc-spec-what s) (vector-ref s 6))
-(define (proc-spec-new-pgroup? s) (vector-ref s 7))
 
 ;; The file redirects go in here too, though the command line redirects as well:
 ;; the parent opening them is what makes an unopenable target throw from start()
@@ -484,7 +491,6 @@
 (define (proc-spawn-spec st)
   (let ((spec (or (proc-direct-spec st) (proc-shell-spec st))))
     (vector-set! spec 6 (proc-cannot-run-what st))
-    (vector-set! spec 7 (proc-pb-new-pgroup? st))
     spec))
 ;; The JDK's head for a start() that fails (ProcessBuilder.start): the program
 ;; as given, and the directory as given when one was set. The cause follows it
@@ -579,7 +585,7 @@
         ((nio-path? x) (make-proc-redirect kind (nio-path-str x)))
         (else (throw-jvm (quote IllegalArgumentException)
                 (string-append "ProcessBuilder." who ": expected a ProcessBuilder$Redirect or a File, got "
-                               (jolt-str-render-one x))))))
+                               (jolt-str-piece x))))))
 
 ;; --- environment map (ProcessBuilder.environment()) --------------------------
 ;; A live mutable Map<String,String>, seeded from the parent environment. jolt's
@@ -607,25 +613,23 @@
   (let ((h (jhost-state em)))
     (unless (jolt-nil? m)
       (for-each (lambda (e)
-                  (hashtable-set! h (jolt-str-render-one (jolt-nth e 0))
-                                    (jolt-str-render-one (jolt-nth e 1))))
+                  (hashtable-set! h (jolt-str-piece (jolt-nth e 0))
+                                    (jolt-str-piece (jolt-nth e 1))))
                 (seq->list (jolt-seq m))))))
 (register-host-methods! "jolt-env-map"
   (list (cons "clear"  (lambda (self) (hashtable-clear! (jhost-state self)) jolt-nil))
         (cons "putAll" (lambda (self m) (proc-env-put-all! self m) jolt-nil))
         (cons "put"    (lambda (self k v)
-                         (hashtable-set! (jhost-state self) (jolt-str-render-one k) (jolt-str-render-one v)) jolt-nil))
+                         (hashtable-set! (jhost-state self) (jolt-str-piece k) (jolt-str-piece v)) jolt-nil))
         (cons "get"    (lambda (self k)
-                         (let ((v (hashtable-ref (jhost-state self) (jolt-str-render-one k) #f))) (or v jolt-nil))))
-        (cons "remove" (lambda (self k) (hashtable-delete! (jhost-state self) (jolt-str-render-one k)) jolt-nil))
-        (cons "containsKey" (lambda (self k) (and (hashtable-contains? (jhost-state self) (jolt-str-render-one k)) #t)))))
+                         (let ((v (hashtable-ref (jhost-state self) (jolt-str-piece k) #f))) (or v jolt-nil))))
+        (cons "remove" (lambda (self k) (hashtable-delete! (jhost-state self) (jolt-str-piece k)) jolt-nil))
+        (cons "containsKey" (lambda (self k) (and (hashtable-contains? (jhost-state self) (jolt-str-piece k)) #t)))))
 
 ;; --- java.lang.ProcessBuilder ------------------------------------------------
-;; state: #(cmd env-map dir redir-in redir-out redir-err merge-err? new-pgroup?)
-;; new-pgroup? has no ProcessBuilder method: only the runtime's own workers set
-;; it (proc-spawn-worker).
+;; state: #(cmd env-map dir redir-in redir-out redir-err merge-err?)
 (define (make-proc-builder cmd)
-  (make-jhost "process-builder" (vector cmd #f #f #f #f #f #f #f)))
+  (make-jhost "process-builder" (vector cmd #f #f #f #f #f #f)))
 (define (proc-pb-cmd st)         (vector-ref (jhost-state st) 0))
 (define (proc-pb-env st)         (vector-ref (jhost-state st) 1))
 (define (proc-pb-dir st)         (vector-ref (jhost-state st) 2))
@@ -633,8 +637,6 @@
 (define (proc-pb-redir-out st)   (vector-ref (jhost-state st) 4))
 (define (proc-pb-redir-err st)   (vector-ref (jhost-state st) 5))
 (define (proc-pb-merge-err? st)  (vector-ref (jhost-state st) 6))
-(define (proc-pb-new-pgroup? st)
-  (let ((v (jhost-state st))) (and (> (vector-length v) 7) (vector-ref v 7))))
 (define (proc-pb-set! st i v)    (vector-set! (jhost-state st) i v))
 
 ;; the ProcessBuilder ctor: (java.lang.ProcessBuilder. cmd) where cmd is a jolt
@@ -643,8 +645,8 @@
   (let ((cmd (cond ((null? args) '())
                    ((and (null? (cdr args)) (not (string? (car args))) (not (jolt-nil? (car args))))
                     ;; a single collection argument -> its elements
-                    (map jolt-str-render-one (seq->list (jolt-seq (car args)))))
-                   (else (map jolt-str-render-one args)))))
+                    (map jolt-str-piece (seq->list (jolt-seq (car args)))))
+                   (else (map jolt-str-piece args)))))
     (make-proc-builder cmd)))
 (register-class-ctor! "java.lang.ProcessBuilder" proc-builder-ctor)
 (register-class-ctor! "ProcessBuilder" proc-builder-ctor)
@@ -653,7 +655,7 @@
   (list (cons "command" (lambda (self . args)
           (if (null? args)
               (apply jolt-vector (proc-pb-cmd self))               ; getter
-              (begin (proc-pb-set! self 0 (map jolt-str-render-one (seq->list (jolt-seq (car args))))) self))))
+              (begin (proc-pb-set! self 0 (map jolt-str-piece (seq->list (jolt-seq (car args))))) self))))
         ;; directory(null) is the default again (this process's directory), and
         ;; directory() reads it back, null when unset. A nil used to be
         ;; rendered as "" and fail the start.
@@ -829,18 +831,6 @@
   (and proc-attr-init proc-attr-setflags proc-attr-destroy proc-attr-setsigmask
        proc-c-sigemptyset #t))
 
-;; A child in a process group of its own, which the terminal's ^C (SIGINT to the
-;; foreground group) does not reach. Only the runtime's workers ask for it: an
-;; AOT worker outlives the run it serves and cleans up after itself, so a ^C that
-;; killed it with the run left its manifest and partial fasl behind for good.
-;; POSIX_SPAWN_SETPGROUP is 2 on every host that spawns here, and pgroup 0 means
-;; the child's own pid.
-(define proc-attr-setpgroup
-  (jolt-foreign-proc-safe "posix_spawnattr_setpgroup" '(void* int) 'int))
-(define proc-POSIX-SPAWN-SETPGROUP #x02)
-(define (proc-pgroup-attr-ok?)
-  (and proc-attr-init proc-attr-setflags proc-attr-destroy proc-attr-setpgroup #t))
-
 ;; What posix_spawn-with-pipes needs, and nothing more. The R8 fiber-parking
 ;; extension's own bindings (fcntl, errno) are gated separately by
 ;; proc-nonblock-ok? above: losing parking is a performance story, losing this
@@ -948,14 +938,18 @@
           (proc-fd-life-busy-set! l (fx- (proc-fd-life-busy l) 1))
           (proc-fd-claim-release! l))
     (proc-fd-release! l)))
+;; The wake counts as an operation: without it, the last operation out could
+;; claim the release and close the fd between the shut and the wake, and the
+;; wake would then cancel a number the next pipe or socket may already hold.
 (define (proc-fd-shut! l)
   (let ((first? (jolt-with-mutex (proc-fd-life-mutex l)
                   (and (not (proc-fd-life-shut? l))
-                       (begin (proc-fd-life-shut?-set! l #t) #t)))))
+                       (begin (proc-fd-life-shut?-set! l #t)
+                              (proc-fd-life-busy-set! l (fx+ (proc-fd-life-busy l) 1))
+                              #t)))))
     (when first?
       ((proc-fd-life-wake l))
-      (when (jolt-with-mutex (proc-fd-life-mutex l) (proc-fd-claim-release! l))
-        (proc-fd-release! l)))))
+      (proc-fd-leave! l))))
 ;; OP inside a counted operation; SHUT is the answer for a port already shut
 (define (proc-fd-op l shut op)
   (if (proc-fd-enter! l)
@@ -1362,8 +1356,7 @@
              (cloexec? (proc-cloexec-default?))
              (sigdef? (proc-sigdefault-ok?))
              (sigmask? (proc-sigmask-attr-ok?))
-             (pgroup? (and (proc-spec-new-pgroup? spec) (proc-pgroup-attr-ok?)))
-             (attr (and (or cloexec? sigdef? sigmask? pgroup?) (sa-foreign-alloc proc-attr-bytes)))
+             (attr (and (or cloexec? sigdef? sigmask?) (sa-foreign-alloc proc-attr-bytes)))
              (pidbuf (sa-foreign-alloc 8)))
         (proc-fa-init fa)
         (when attr
@@ -1371,9 +1364,7 @@
           (proc-attr-setflags attr
             (fxior (if cloexec? proc-POSIX-SPAWN-CLOEXEC-DEFAULT 0)
                    (if sigdef? proc-POSIX-SPAWN-SETSIGDEF 0)
-                   (if sigmask? proc-POSIX-SPAWN-SETSIGMASK 0)
-                   (if pgroup? proc-POSIX-SPAWN-SETPGROUP 0)))
-          (when pgroup? (proc-attr-setpgroup attr 0))
+                   (if sigmask? proc-POSIX-SPAWN-SETSIGMASK 0)))
           (when sigmask?
             (let ((set (sa-foreign-alloc proc-sigset-bytes)))
               (proc-c-sigemptyset set)
@@ -1634,7 +1625,7 @@
       (else (proc-on-path-found windows? pathext (getenv "PATH") prog proc-which-candidate?)))))
 
 (define (proc-program-resolvable? prog effective-dir)
-  (let ((prog (if (string? prog) prog (jolt-str-render-one prog))))
+  (let ((prog (jolt-str-piece prog)))
     (proc-program-resolvable-for?
      (eq? (sa-os-family) 'windows) (getenv "PATHEXT") (getenv "PATH")
      (or effective-dir (getenv "JOLT_PWD") ".") prog file-exists?)))
@@ -1731,7 +1722,6 @@
 ;; --- Win32 constants ---------------------------------------------------------
 (define proc-win-STARTF-USESTDHANDLES       #x100)
 (define proc-win-CREATE-NO-WINDOW           #x08000000)
-(define proc-win-CREATE-NEW-PROCESS-GROUP   #x00000200)
 (define proc-win-CREATE-UNICODE-ENVIRONMENT #x00000400)
 (define proc-win-HANDLE-FLAG-INHERIT        1)
 (define proc-win-STD-INPUT-HANDLE  -10)
@@ -1890,7 +1880,7 @@
   (list->string (map (lambda (c) (if (char=? c #\/) #\\ c)) (string->list s))))
 
 (define (proc-win-command-line cmd)
-  (let* ((argv (map (lambda (x) (if (string? x) x (jolt-str-render-one x))) cmd))
+  (let* ((argv (map (lambda (x) (jolt-str-piece x)) cmd))
          (exe  (proc-win-program-spelling (car argv)))
          (head (if (proc-win-needs-escaping? exe) (proc-win-quote-program exe) exe)))
     (let loop ((rest (cdr argv)) (acc head))
@@ -1976,8 +1966,7 @@
   (let ((open (proc-win-create-file)))
     (and open
          ;; FILE_SHARE_DELETE as well, as a POSIX descriptor never stops an
-         ;; unlink: a worker removing its own log (loader.ss
-         ;; aot-worker-cleanup!) holds it open as its stdout while it does
+         ;; unlink: a child may remove the file it holds open as its stdout
          (let* ((share (bitwise-ior proc-win-FILE-SHARE-READ proc-win-FILE-SHARE-WRITE
                                     proc-win-FILE-SHARE-DELETE))
                 (h (case kind
@@ -2236,7 +2225,7 @@
            (unless h
              (fail! (string-append "ProcessBuilder: cannot open redirect target "
                                    (if (proc-redirect-file redir)
-                                       (jolt-str-render-one (proc-redirect-file redir))
+                                       (jolt-str-piece (proc-redirect-file redir))
                                        "NUL"))))
            (keep-child! h)
            (cons h #f)))
@@ -2274,9 +2263,6 @@
                        (and g (proc-win-handle-ok? (g)))))
            (flags (bitwise-ior
                    proc-win-CREATE-UNICODE-ENVIRONMENT
-                   ;; a worker's group of its own: Ctrl+C is off in it, as SIGINT
-                   ;; does not reach one on POSIX (proc-attr-setpgroup)
-                   (if (proc-pb-new-pgroup? st) proc-win-CREATE-NEW-PROCESS-GROUP 0)
                    (if hlist proc-win-EXTENDED-STARTUPINFO-PRESENT 0)
                    (if (and console? (or (inherit? rin) (inherit? rout) (inherit? rerr)))
                        0
@@ -2835,6 +2821,8 @@
                              (proc-record-exit! self c) (->num c)))
                           (else (throw-jvm (quote IllegalThreadStateException) "process has not exited")))))))))
         (cons "toHandle" (lambda (self) (make-proc-handle (proc-p-pid self))))
+        (cons "info"     (lambda (self) (make-proc-info (proc-p-pid self))))
+        (cons "supportsNormalTermination" (lambda (self) (and proc-kill #t)))
         (cons "onExit"   (lambda (self) (make-proc-completable self)))
         (cons "toString"
               (lambda (self)
@@ -2921,6 +2909,7 @@
                     ((eq? (sa-os-family) 'linux)
                      (let ((tbl (proc-linux-ppid-map)))
                        (lambda (p) (hashtable-ref tbl p '()))))
+                    (proc-win? (proc-win-children-map))
                     (else (lambda (p) '()))))
         (seen (make-eqv-hashtable)))
     (let walk ((frontier (kids pid)) (acc '()))
@@ -2953,81 +2942,415 @@
         (or (= 0 rc) (= err proc-EPERM)))
       #t)))
 
-;; --- liveness locks ------------------------------------------------------------
-;; A process says it is alive by holding a lock on a file, and another asks
-;; whether anyone holds it. The OS drops the lock when the holder dies, however
-;; it dies, so unlike a pid probe the answer cannot be fooled by a pid that was
-;; reused (Wine hands every top-level process the same one). POSIX: flock(2)
-;; on a descriptor opened O_CLOEXEC, so no child inherits the lock. Windows: the
-;; file held open with no sharing, which a second open fails with
-;; ERROR_SHARING_VIOLATION; a CreateFileW handle is not inheritable.
-(define proc-c-flock (jolt-foreign-proc-safe "flock" '(int int) 'int))
-(define proc-LOCK-SH 1)
-(define proc-LOCK-EX 2)
-(define proc-LOCK-NB 4)
-(define proc-win-ERROR-FILE-NOT-FOUND 2)
-(define proc-win-ERROR-PATH-NOT-FOUND 3)
-(define proc-win-ERROR-SHARING-VIOLATION 32)
-(define proc-win-FILE-SHARE-DELETE #x00000004)
+;; --- ProcessHandle.parent / ProcessHandle.info ----------------------------------
+;; What the OS says about a pid, read fresh on every call as the JVM's
+;; ProcessHandleImpl does. proc-os-info answers #f when nothing can be read (the
+;; pid is gone, or this OS has no arm), else
+;;   #(ppid uid start-ms cpu-nanos command args)
+;; where any field past ppid may be #f for unknown: another user's process
+;; answers its ppid and start time but not its arguments. start-ms is the JVM's
+;; resolution, milliseconds since the epoch.
+;;
+;; macOS (ProcessHandleImpl_macosx.c): proc_pidinfo PROC_PIDTBSDINFO for ppid,
+;; uid and start (struct proc_bsdinfo, 136 bytes: pbi_ppid u32@16, pbi_uid
+;; u32@20, pbi_start_tvsec u64@120, pbi_start_tvusec u64@128, offsets checked
+;; against <sys/proc_info.h> with cc), PROC_PIDTASKINFO for CPU time
+;; (pti_total_user u64@16, pti_total_system u64@24, in Mach absolute time units,
+;; scaled by mach_timebase_info: 125/3 on Apple silicon), and sysctl
+;; KERN_PROCARGS2 for the executable and argv (int argc, exec path, NUL
+;; padding, argv[0..argc-1]).
+(define proc-PIDTBSDINFO 3)
+(define proc-PIDTASKINFO 4)
+(define proc-pidinfo
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "proc_pidinfo" '(int int unsigned-64 u8* int) 'int)))
+(define proc-c-sysctl
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "sysctl" '(u8* unsigned-32 u8* u8* void* size_t) 'int)))
+(define proc-c-mach-timebase
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "mach_timebase_info" '(u8*) 'int)))
+;; (numer . denom), asked once; 1/1 (Intel's) when it cannot be asked
+(define proc-mach-timebase
+  (let ((tb #f))
+    (lambda ()
+      (or tb
+          (let ((buf (make-bytevector 8 0)))
+            (set! tb (if (and proc-c-mach-timebase (= 0 (proc-c-mach-timebase buf))
+                              (> (bytevector-u32-native-ref buf 4) 0))
+                         (cons (bytevector-u32-native-ref buf 0) (bytevector-u32-native-ref buf 4))
+                         (cons 1 1)))
+            tb)))))
 
-;; Take the lock on PATH (created if missing) and keep it. -> a token for
-;; proc-lock-release!, or #f when it could not be taken.
-(define proc-lock-hold!
-  (if proc-win?
-      (lambda (path)
-        (let ((open (proc-win-create-file)))
-          (and open
-               (let ((h (win32-with-path-wstr path
-                          (lambda (w) (open w proc-win-GENERIC-WRITE 0 0 proc-win-OPEN-ALWAYS
-                                            proc-win-FILE-ATTRIBUTE-NORMAL 0)))))
-                 (and (proc-win-handle-ok? h) h)))))
-      (lambda (path)
-        (and proc-c-flock proc-c-open
-             (let ((fd (proc-c-open path (proc-open-flags 'append) #o666)))
-               (and (>= fd 0)
-                    (if (= 0 (proc-c-flock fd (fxior proc-LOCK-EX proc-LOCK-NB)))
-                        fd
-                        (begin (proc-c-close fd) #f))))))))
-(define proc-lock-release!
-  (if proc-win?
-      (lambda (token) ((proc-win-close-handle) token))
-      (lambda (token) (proc-c-close token))))
-;; -> 'held, 'free (the file is there and nobody holds it), 'missing, or
-;; 'unknown (the host could not say: no flock, a filesystem without locks).
-(define proc-lock-state
-  (if proc-win?
-      (lambda (path)
-        (let ((open (proc-win-create-file)) (err (proc-win-last-error)))
-          (if (not (and open err))
-              'unknown
-              (let ((h (win32-with-path-wstr path
-                         (lambda (w)
-                           (open w proc-win-GENERIC-READ
-                                 (bitwise-ior proc-win-FILE-SHARE-READ proc-win-FILE-SHARE-WRITE
-                                              proc-win-FILE-SHARE-DELETE)
-                                 0 proc-win-OPEN-EXISTING proc-win-FILE-ATTRIBUTE-NORMAL 0)))))
-                (if (proc-win-handle-ok? h)
-                    (begin ((proc-win-close-handle) h) 'free)
-                    (let ((e (err)))
-                      (cond ((= e proc-win-ERROR-SHARING-VIOLATION) 'held)
-                            ((memv e (list proc-win-ERROR-FILE-NOT-FOUND proc-win-ERROR-PATH-NOT-FOUND))
-                             'missing)
-                            (else 'unknown))))))))
-      (lambda (path)
-        (cond
-          ((not (file-exists? path)) 'missing)
-          ((not (and proc-c-flock proc-c-open)) 'unknown)
-          (else
-           (let ((fd (proc-c-open path (proc-open-flags 'read) 0)))
-             (if (< fd 0)
-                 (if (file-exists? path) 'unknown 'missing)
-                 (let-values (((r err) (io-call+errno (proc-c-flock fd (fxior proc-LOCK-SH proc-LOCK-NB)))))
-                   (proc-c-close fd)
-                   (cond ((= r 0) 'free)
-                         ((= err proc-EAGAIN) 'held)   ; EWOULDBLOCK is EAGAIN on both
-                         (else 'unknown))))))))))
+;; the NUL-terminated UTF-8 string at START -> (values string index-after-NUL)
+(define (proc-bv-cstr bv start end)
+  (let scan ((i start))
+    (if (or (>= i end) (= 0 (bytevector-u8-ref bv i)))
+        (let ((out (make-bytevector (- i start))))
+          (bytevector-copy! bv start out 0 (- i start))
+          (values (utf8->string out) (+ i 1)))
+        (scan (+ i 1)))))
 
+;; sysctl on a two- or three-int MIB into BUF -> the byte count, or #f
+(define (proc-sysctl-mib a b c buf)
+  (let ((mib (make-bytevector 12 0)) (len (make-bytevector 8 0)))
+    (bytevector-s32-native-set! mib 0 a)
+    (bytevector-s32-native-set! mib 4 b)
+    (when c (bytevector-s32-native-set! mib 8 c))
+    (bytevector-u64-native-set! len 0 (bytevector-length buf))
+    (and (= 0 (proc-c-sysctl mib (if c 3 2) buf len 0 0))
+         (bytevector-u64-native-ref len 0))))
+
+;; (values command args) from KERN_PROCARGS2, or (values #f #f): the kernel
+;; answers it for this user's processes only. argv[0] is how the program was
+;; invoked, which the JVM drops from arguments().
+(define (proc-darwin-cmdline pid)
+  (guard (e (#t (values #f #f)))
+    (let* ((am (make-bytevector 4 0))
+           (argmax (if (proc-sysctl-mib 1 8 #f am)          ; CTL_KERN, KERN_ARGMAX
+                       (bytevector-s32-native-ref am 0)
+                       (* 1024 1024)))
+           (buf (make-bytevector (max argmax 4096) 0))
+           (n (proc-sysctl-mib 1 49 pid buf)))              ; KERN_PROCARGS2
+      (if (not (and n (> n 4)))
+          (values #f #f)
+          (let ((argc (bytevector-s32-native-ref buf 0)))
+            (let-values (((exe i) (proc-bv-cstr buf 4 n)))
+              (let skip ((i i))
+                (if (and (< i n) (= 0 (bytevector-u8-ref buf i)))
+                    (skip (+ i 1))
+                    (let gather ((k 0) (i i) (acc '()))
+                      (if (or (= k argc) (>= i n))
+                          (let ((argv (reverse acc)))
+                            (values exe (if (pair? argv) (cdr argv) '())))
+                          (let-values (((s j) (proc-bv-cstr buf i n)))
+                            (gather (+ k 1) j (cons s acc)))))))))))))
+
+(define (proc-info-darwin pid)
+  (let* ((b (make-bytevector 136 0))
+         (n (proc-pidinfo pid proc-PIDTBSDINFO 0 b 136)))
+    (and (fixnum? n) (= n 136)
+         (let* ((t (make-bytevector 96 0))
+                (cpu (and (eqv? 96 (proc-pidinfo pid proc-PIDTASKINFO 0 t 96))
+                          (let ((tb (proc-mach-timebase))
+                                (ticks (+ (bytevector-u64-native-ref t 16)
+                                          (bytevector-u64-native-ref t 24))))
+                            (quotient (* ticks (car tb)) (cdr tb))))))
+           (let-values (((cmd args) (proc-darwin-cmdline pid)))
+             (vector (bytevector-u32-native-ref b 16)
+                     (bytevector-u32-native-ref b 20)
+                     (+ (* 1000 (bytevector-u64-native-ref b 120))
+                        (quotient (bytevector-u64-native-ref b 128) 1000))
+                     cpu cmd args))))))
+
+;; Linux (ProcessHandleImpl_linux.c): /proc/<pid>/stat, parsed after the LAST
+;; ')' as proc-linux-ppid-map does: ppid is field 4, utime 14, stime 15 and
+;; starttime 22, in clock ticks (starttime since boot, put on the epoch with
+;; /proc/stat's btime). The real uid is /proc/<pid>/status's Uid: line; the
+;; command is the /proc/<pid>/exe link and the arguments /proc/<pid>/cmdline
+;; (NUL-separated, argv[0] dropped).
+;; ticks per second: sysconf's answer (thread-probe.ss), 100 when it has none
+(define proc-linux-clk-tck
+  (let ((tck #f))
+    (lambda ()
+      (or tck (let ((t (or (linux-sysconf-clk-tck) 100))) (set! tck t) t)))))
+(define (proc-file-line-value path prefix)   ; the rest of the first line with PREFIX, or #f
+  (guard (e (#t #f))
+    (call-with-input-file path
+      (lambda (port)
+        (let ((pl (string-length prefix)))
+          (let loop ()
+            (let ((line (get-line port)))
+              (cond ((eof-object? line) #f)
+                    ((and (>= (string-length line) pl) (string=? (substring line 0 pl) prefix))
+                     (substring line pl (string-length line)))
+                    (else (loop))))))))))
+(define (proc-words s)
+  (filter (lambda (t) (> (string-length t) 0))
+          (str-literal-split (list->string (map (lambda (c) (if (char=? c #\tab) #\space c))
+                                                (string->list s)))
+                             " ")))
+(define proc-linux-btime
+  (let ((bt #f))
+    (lambda ()
+      (or bt
+          (let* ((v (proc-file-line-value "/proc/stat" "btime "))
+                 (n (and v (string->number (car (proc-words v))))))
+            (set! bt n)
+            n)))))
+(define (proc-linux-uid pid)
+  (let ((v (proc-file-line-value (string-append "/proc/" (number->string pid) "/status") "Uid:")))
+    (and v (pair? (proc-words v)) (string->number (car (proc-words v))))))
+(define (proc-linux-cmdline pid)   ; -> (values command args)
+  (let* ((dir (string-append "/proc/" (number->string pid)))
+         (exe (guard (e (#t #f)) (nio-posix-readlink (string-append dir "/exe"))))
+         (bv (guard (e (#t #f))
+               (call-with-port (open-file-input-port (string-append dir "/cmdline"))
+                 get-bytevector-all)))
+         (argv (and (bytevector? bv)
+                    (let loop ((i 0) (acc '()))
+                      (if (>= i (bytevector-length bv))
+                          (reverse acc)
+                          (let-values (((s j) (proc-bv-cstr bv i (bytevector-length bv))))
+                            (loop j (cons s acc))))))))
+    (values exe (and exe argv (if (pair? argv) (cdr argv) '())))))
+(define (proc-info-linux pid)
+  (guard (e (#t #f))
+    (let* ((s (call-with-port (open-input-file (string-append "/proc/" (number->string pid) "/stat"))
+                get-string-all))
+           (rp (let scan ((i (- (string-length s) 1)))
+                 (cond ((< i 0) #f)
+                       ((char=? (string-ref s i) #\)) i)
+                       (else (scan (- i 1))))))
+           ;; the words after the comm: the first is field 3, the state
+           (f (proc-words (substring s (+ rp 1) (string-length s))))
+           (fld (lambda (n) (string->number (list-ref f (- n 3)))))
+           (tck (proc-linux-clk-tck))
+           (bt (proc-linux-btime)))
+      (let-values (((cmd args) (proc-linux-cmdline pid)))
+        (vector (fld 4)
+                (proc-linux-uid pid)
+                (and bt (+ (* 1000 bt) (quotient (* 1000 (fld 22)) tck)))
+                (quotient (* 1000000000 (+ (fld 14) (fld 15))) tck)
+                cmd args)))))
+
+;; Windows (ProcessHandleImpl_windows.c): a pid's times and image come from a
+;; handle opened for PROCESS_QUERY_LIMITED_INFORMATION, which any user's
+;; process grants; the user needs PROCESS_QUERY_INFORMATION's token, so another
+;; user's process answers its times and command but not its user. There is no
+;; parent pid on the handle: it is the th32ParentProcessID of a Toolhelp
+;; snapshot, which Windows does not clear when the parent exits, so a parent
+;; that started after the child is a reused pid and no parent (parent0's check).
+;; The JVM reads no arguments on Windows, so arguments and commandLine are empty.
+(define-win32-proc proc-win-toolhelp-snapshot
+  "kernel32.dll" "CreateToolhelp32Snapshot" (unsigned-32 unsigned-32) void*)
+(define-win32-proc proc-win-process32-first
+  "kernel32.dll" "Process32FirstW" (void* void*) int)
+(define-win32-proc proc-win-process32-next
+  "kernel32.dll" "Process32NextW" (void* void*) int)
+(define-win32-proc proc-win-get-process-times
+  "kernel32.dll" "GetProcessTimes" (void* void* void* void* void*) int)
+(define-win32-proc proc-win-query-image-name
+  "kernel32.dll" "QueryFullProcessImageNameW" (void* unsigned-32 u8* u8*) int)
+(define-win32-proc proc-win-open-process-token
+  "advapi32.dll" "OpenProcessToken" (void* unsigned-32 u8*) int)
+(define-win32-proc proc-win-get-token-information
+  "advapi32.dll" "GetTokenInformation" (void* int void* unsigned-32 u8*) int)
+(define proc-win-TH32CS-SNAPPROCESS 2)
+(define proc-win-TOKEN-QUERY 8)
+(define proc-win-TokenUser 1)
+(define proc-win-PROCESS-QUERY-INFORMATION #x0400)
+;; FILETIME is 100ns ticks since 1601-01-01; the epoch is 11644473600 s later
+(define proc-win-epoch-ticks 116444736000000000)
+
+;; PROCESSENTRY32W: DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR
+;; th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID;
+;; LONG pcPriClassBase; DWORD dwFlags; WCHAR szExeFile[260] -- 568 bytes on
+;; x64 and arm64 (the heap id aligned to 16), 556 on x86.
+(define proc-win-pe-heap-off (if (eqv? proc-win-ptr-size 8) 16 12))
+(define proc-win-pe-ppid-off (+ proc-win-pe-heap-off proc-win-ptr-size 8))
+(define proc-win-pe-size
+  (let ((n (+ proc-win-pe-ppid-off 12 520)))
+    (* proc-win-ptr-size (quotient (+ n proc-win-ptr-size -1) proc-win-ptr-size))))
+
+;; every (pid . ppid) the system lists, or '() when nothing can be listed
+(define (proc-win-process-list)
+  (let ((snap (proc-win-toolhelp-snapshot)) (first (proc-win-process32-first))
+        (next (proc-win-process32-next)))
+    (if (not (and snap first next))
+        '()
+        (let ((h (snap proc-win-TH32CS-SNAPPROCESS 0)))
+          (if (not (proc-win-handle-ok? h))
+              '()
+              (let ((pe (sa-foreign-alloc proc-win-pe-size)))
+                (dynamic-wind
+                  (lambda () #f)
+                  (lambda ()
+                    (sa-foreign-set! 'unsigned-32 pe 0 proc-win-pe-size)
+                    (let loop ((ok (first h pe)) (acc '()))
+                      (if (= ok 0)
+                          acc
+                          (loop (next h pe)
+                                (cons (cons (sa-foreign-ref 'unsigned-32 pe 8)
+                                            (sa-foreign-ref 'unsigned-32 pe proc-win-pe-ppid-off))
+                                      acc)))))
+                  (lambda () (sa-foreign-free pe) ((proc-win-close-handle) h)))))))))
+
+;; GetProcessTimes on an open handle -> (values start-ms cpu-nanos), each #f
+;; when unknown
+(define (proc-win-times h)
+  (let ((gt (proc-win-get-process-times)) (ft (sa-foreign-alloc 32)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (if (and gt (not (= 0 (gt h ft (+ ft 8) (+ ft 16) (+ ft 24)))))
+            (let ((created (sa-foreign-ref 'unsigned-64 ft 0)))
+              (values (and (> created proc-win-epoch-ticks)
+                           (quotient (- created proc-win-epoch-ticks) 10000))
+                      (* 100 (+ (sa-foreign-ref 'unsigned-64 ft 16)
+                                (sa-foreign-ref 'unsigned-64 ft 24)))))
+            (values #f #f)))
+      (lambda () (sa-foreign-free ft)))))
+
+;; a pid's start in ms, or #f when it cannot be opened
+(define (proc-win-start-ms pid)
+  (proc-win-with-pid-handle pid proc-win-PROCESS-QUERY-LIMITED-INFORMATION
+    (lambda (hs) (let-values (((start cpu) (proc-win-times (car hs)))) start))))
+
+(define (proc-win-image-name h)
+  (let ((q (proc-win-query-image-name)) (buf (make-bytevector 2048 0)) (len (make-bytevector 4 0)))
+    (bytevector-u32-set! len 0 1024 (endianness little))
+    (and q (not (= 0 (q h 0 buf len)))
+         (win32-wide-bv->string buf (bytevector-u32-ref len 0 (endianness little))))))
+
+;; DOMAIN\name of the process's token user, as procToUser builds it. The
+;; TOKEN_USER goes in foreign memory: its first field points at the SID inside
+;; that same buffer, which a bytevector could move away from.
+(define (proc-win-user pid)
+  (let ((opt (proc-win-open-process-token)) (gti (proc-win-get-token-information))
+        (look (win32-lookup-account-sid-w)))
+    (and opt gti look
+         (proc-win-with-pid-handle pid proc-win-PROCESS-QUERY-INFORMATION
+           (lambda (hs)
+             (let ((tokp (make-bytevector 8 0)))
+               (and (not (= 0 (opt (car hs) proc-win-TOKEN-QUERY tokp)))
+                    (let ((tok (proc-win-bv-ptr tokp)) (tu (sa-foreign-alloc 512)))
+                      (dynamic-wind
+                        (lambda () #f)
+                        (lambda ()
+                          (and (not (= 0 (gti tok proc-win-TokenUser tu 512 (make-bytevector 4 0))))
+                               (proc-win-sid-name look (sa-foreign-ref 'uptr tu 0))))
+                        (lambda () (sa-foreign-free tu) ((proc-win-close-handle) tok)))))))))))
+(define (proc-win-bv-ptr bv)
+  (if (= proc-win-ptr-size 8)
+      (bytevector-u64-ref bv 0 (endianness little))
+      (bytevector-u32-ref bv 0 (endianness little))))
+(define (proc-win-sid-name look sid)
+  (let ((name (make-bytevector 1024 0)) (nlen (make-bytevector 4 0))
+        (dom (make-bytevector 1024 0)) (dlen (make-bytevector 4 0))
+        (use (make-bytevector 4 0)))
+    (bytevector-u32-set! nlen 0 512 (endianness little))
+    (bytevector-u32-set! dlen 0 512 (endianness little))
+    (and (not (= 0 (look 0 sid name nlen dom dlen use)))
+         (let ((d (win32-wide-bv->string dom 512)) (u (win32-wide-bv->string name 512)))
+           (if (string=? d "") u (string-append d "\\" u))))))
+
+;; #(ppid user start-ms cpu-nanos command args) for a running pid, ppid and args
+;; #f (parent reads the snapshot itself); #f when the pid cannot be opened or
+;; has exited, as a reaped pid answers on the other hosts
+(define (proc-info-windows pid)
+  (let ((w (proc-win-wait-single)))
+    (and w
+         (proc-win-with-pid-handle pid
+           (bitwise-ior proc-win-PROCESS-QUERY-LIMITED-INFORMATION proc-win-SYNCHRONIZE-ACCESS)
+           (lambda (hs)
+             (let ((h (car hs)))
+               (and (not (= (w h 0) proc-win-WAIT-OBJECT-0))
+                    (let-values (((start cpu) (proc-win-times h)))
+                      (vector #f (proc-win-user pid) start cpu (proc-win-image-name h) #f)))))))))
+
+;; the parent pid from a snapshot, or #f: the entry's ppid, unless that process
+;; started after this one (a reused pid)
+(define (proc-win-ppid pid)
+  (let ((e (assv pid (proc-win-process-list))))
+    (and e (> (cdr e) 0)
+         (let ((ps (proc-win-start-ms (cdr e))) (cs (proc-win-start-ms pid)))
+           (and (not (and ps cs (> ps cs))) (cdr e))))))
+
+;; children by parent from one snapshot, dropping a child that started before
+;; its listed parent (that parent's pid was reused)
+(define (proc-win-children-map)
+  (let ((tbl (make-eqv-hashtable)) (starts (make-eqv-hashtable)))
+    (define (start p)
+      (let ((v (hashtable-ref starts p 'none)))
+        (if (eq? v 'none)
+            (let ((s (proc-win-start-ms p))) (hashtable-set! starts p s) s)
+            v)))
+    (for-each
+      (lambda (e)
+        (let ((pid (car e)) (pp (cdr e)))
+          (when (and (> pp 0) (not (= pid pp)))
+            (hashtable-set! tbl pp (cons pid (hashtable-ref tbl pp '()))))))
+      (proc-win-process-list))
+    (lambda (p)
+      (let ((ps (start p)))
+        (filter (lambda (c) (let ((cs (start c))) (not (and ps cs (< cs ps)))))
+                (hashtable-ref tbl p '()))))))
+(define (proc-os-info pid)
+  (and (> pid 0)
+       (cond (proc-pidinfo (proc-info-darwin pid))
+             ((eq? (sa-os-family) 'linux) (proc-info-linux pid))
+             (proc-win? (proc-info-windows pid))
+             (else #f))))
+
+;; ProcessHandle.parent: empty when the ppid is unknown or 0, or names nothing
+;; alive (the JVM's get(ppid)). A pid that is gone has no ppid to read.
+(define (proc-handle-parent pid)
+  (let ((pp (if proc-win?
+                (and (> pid 0) (proc-win-ppid pid))
+                (let ((r (proc-os-info pid))) (and r (vector-ref r 0))))))
+    (if (and (fixnum? pp) (> pp 0) (proc-pid-alive? pp))
+        (jt-optional #t (make-proc-handle pp))
+        jt-optional-empty)))
+
+;; ProcessHandle.Info: a snapshot taken when info() is called, as on the JVM.
+;; State: #(user command args start-ms cpu-nanos), each #f when unknown.
+(define (make-proc-info pid)
+  (let ((r (proc-os-info pid)))
+    (make-jhost "process-handle-info"
+      (if r
+          ;; a uid on POSIX, already the account name on Windows
+          (vector (let ((uid (vector-ref r 1)))
+                    (cond ((string? uid) uid)
+                          (uid (or (nio-uid->name uid) (number->string uid)))
+                          (else #f)))
+                  (vector-ref r 4) (vector-ref r 5) (vector-ref r 2) (vector-ref r 3))
+          (vector #f #f #f #f #f)))))
+(define (proc-info-field self i) (vector-ref (jhost-state self) i))
+(define (proc-opt x) (if x (jt-optional #t x) jt-optional-empty))
+(define (proc-info-start self)
+  (let ((ms (proc-info-field self 3)))
+    (and ms (> ms 0) (mk-instant ms))))
+(define (proc-info-cpu self)
+  (let ((ns (proc-info-field self 4)))
+    (and ns (host-static-call "java.time.Duration" "ofNanos" ns))))
+;; commandLine: the command and arguments joined with spaces when both are
+;; known (ProcessHandleImpl.Info.commandLine)
+(define (proc-info-cmdline self)
+  (let ((c (proc-info-field self 1)) (a (proc-info-field self 2)))
+    (and c a (string-append c " " (proc-join " " a)))))
+
+(register-host-methods! "process-handle-info"
+  (list (cons "user"             (lambda (self) (proc-opt (proc-info-field self 0))))
+        (cons "command"          (lambda (self) (proc-opt (proc-info-field self 1))))
+        (cons "arguments"        (lambda (self)
+                                   (let ((a (proc-info-field self 2)))
+                                     (if a
+                                         (jt-optional #t (make-jolt-array (list->vector a) na-string-kind))
+                                         jt-optional-empty))))
+        (cons "commandLine"      (lambda (self) (proc-opt (proc-info-cmdline self))))
+        (cons "startInstant"     (lambda (self) (proc-opt (proc-info-start self))))
+        (cons "totalCpuDuration" (lambda (self) (proc-opt (proc-info-cpu self))))
+        ;; ProcessHandleImpl.Info.toString: the fields it knows, bracketed
+        (cons "toString"
+          (lambda (self)
+            (let ((u (proc-info-field self 0)) (c (proc-info-field self 1))
+                  (a (proc-info-field self 2)) (i (proc-info-start self)) (d (proc-info-cpu self)))
+              (string-append "["
+                (proc-join ", "
+                  (filter values
+                    (list (and u (string-append "user: Optional[" u "]"))
+                          (and c (string-append "cmd: " c))
+                          (and a (pair? a) (string-append "args: [" (proc-join ", " a) "]"))
+                          (and i (string-append "startTime: Optional[" (jolt-str-piece i) "]"))
+                          (and d (string-append "totalTime: Optional[" (jolt-str-piece d) "]")))))
+                "]"))))))
+
+;; ProcessHandleImpl.destroyProcess refuses the caller's own process: a handle is
+;; not a way to exit, and the signal would skip the shutdown hooks' ordering.
 (define (proc-handle-destroy! pid sig)
+  (when (and proc-c-getpid (eqv? pid (proc-c-getpid)))
+    (throw-jvm (quote IllegalStateException) "destroy of current process not allowed"))
   (cond (proc-win? (proc-win-pid-terminate! pid))
         (proc-kill (proc-kill pid sig) #t)
         (else #t)))
@@ -3041,12 +3364,26 @@
         ;; binding and TerminateProcess is unconditional, which is exactly what
         ;; the JVM reports there.
         (cons "supportsNormalTermination" (lambda (self) (and proc-kill #t)))
-        (cons "equals"  (lambda (self o) (and (proc-handle? o) (eqv? (jhost-state self) (jhost-state o)))))
+        (cons "equals"  (lambda (self o) (and (proc-handle? o) (proc-handle=? self o))))
         (cons "hashCode" (lambda (self) (->num (jhost-state self))))
+        (cons "compareTo" (lambda (self o)
+          (unless (proc-handle? o) (jolt-compare-to-fail o "java.lang.ProcessHandleImpl"))
+          (proc-handle-compare self o)))
         ;; ProcessHandleImpl.toString is the pid and nothing else
         (cons "toString" (lambda (self) (number->string (jhost-state self))))
         (cons "descendants" (lambda (self)
-          (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))))
+          (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))
+        (cons "parent" (lambda (self) (proc-handle-parent (jhost-state self))))
+        (cons "info"   (lambda (self) (make-proc-info (jhost-state self))))))
+
+;; Two handles on one pid are the same handle: =, hash and compare go by it, as
+;; ProcessHandleImpl's equals, hashCode and compareTo do.
+(define (proc-handle=? a b) (eqv? (jhost-state a) (jhost-state b)))
+(define (proc-handle-compare a b)
+  (let ((x (jhost-state a)) (y (jhost-state b))) (cond ((< x y) -1) ((> x y) 1) (else 0))))
+(register-eq-arm! (lambda (a b) (and (proc-handle? a) (proc-handle? b))) proc-handle=?)
+(register-hash-arm! proc-handle? jhost-state)
+(register-compare-arm! (lambda (a b) (and (proc-handle? a) (proc-handle? b))) proc-handle-compare)
 
 ;; ...and the CLASS. Everything above has answered since #600, and
 ;; Process.toHandle builds one, but java.lang.ProcessHandle had a tag row
@@ -3106,13 +3443,13 @@
   (if (string? x)
       (filter (lambda (s) (> (string-length s) 0))
               (str-literal-split x " "))
-      (map jolt-str-render-one (seq->list (jolt-seq x)))))
+      (map jolt-str-piece (seq->list (jolt-seq x)))))
 ;; envp: a String[] of "K=V" -> a fully-specified env-map (no parent seed), so it
 ;; reproduces exactly the given environment (Runtime.exec envp semantics).
 (define (make-proc-env-from-strings envp)
   (let ((h (make-hashtable string-hash string=?)))
     (for-each (lambda (kv)
-                (let* ((s (jolt-str-render-one kv))
+                (let* ((s (jolt-str-piece kv))
                        (eq (let scan ((i 0))
                              (cond ((= i (string-length s)) #f)
                                    ((char=? (string-ref s i) #\=) i)
@@ -3121,15 +3458,12 @@
               (seq->list (jolt-seq envp)))
     (make-jhost "jolt-env-map" h)))
 
-;; A copy of jolt doing work for this one (the AOT cache's worker, `jolt build`'s
-;; compile workers): ARGV run directly, stdin the null device, stdout and stderr
+;; A copy of jolt doing work for this one (`jolt build`'s compile workers): ARGV run directly, stdin the null device, stdout and stderr
 ;; written to LOG (truncated first). It runs where this process runs and with
 ;; its whole environment, JOLT_PWD included: it is the runtime's child, not a
 ;; user program's, so neither the user directory nor proc-child-env-pairs
-;; applies. DETACHED? puts it in a process group of its own, for a worker that
-;; outlives its parent: a ^C at the terminal then stops the run and not it.
-;; -> the Process; waitFor it (proc-wait-blocking) or let it run on.
-(define (proc-spawn-worker argv log detached?)
+;; applies. -> the Process; waitFor it (proc-wait-blocking).
+(define (proc-spawn-worker argv log)
   (let ((pb (make-proc-builder argv))
         (env (make-hashtable string-hash string=?)))
     (for-each (lambda (p) (hashtable-set! env (car p) (cdr p))) (all-env-pairs))
@@ -3140,7 +3474,6 @@
     ;; the reader of it expects
     (proc-pb-set! pb 4 (make-proc-redirect 'write log))
     (proc-pb-set! pb 6 #t)
-    (proc-pb-set! pb 7 (and detached? #t))
     (proc-pb-start pb)))
 
 ;; ARGV run directly in this process's directory and environment, stdin the null

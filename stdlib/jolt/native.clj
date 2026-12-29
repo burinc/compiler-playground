@@ -22,10 +22,11 @@
   subset of Clojure: let, if, when, do, loop/recur, dotimes, and/or/not,
   arithmetic and comparisons, quot/rem/mod, bit-and/bit-or/bit-xor/bit-not and
   the three shifts, long/double, aget/aset/alength,
-  double-array/long-array/aclone (arrays the region owns), and Math/sqrt, sin,
-  cos, tan, exp, log, floor, ceil, pow, atan2. It returns a long, double,
-  boolean, nil, or an array it owns, which arrives as a fresh double-array or
-  long-array.
+  double-array/long-array/aclone (arrays the region owns), max/min/abs and
+  Math/max, min, abs (over longs or over doubles, each answering as the same
+  call outside a region does), and Math/sqrt, sin, cos, tan, exp, log, floor,
+  ceil, pow, atan2. It returns a long, double, boolean, nil, or an array it
+  owns, which arrives as a fresh double-array or long-array.
 
   The region is checked when it is compiled — in the REPL too — and a program
   that would use an array after giving it away, or let one escape, is a compile
@@ -214,16 +215,24 @@
   them, through defextern.
 
   Outside a region, name is an ordinary fn over the same body (the :default
-  one, or the first), with Jolt's own semantics."
-  [name params & body]
-  (let [variants (on-variants name body)
+  one, or the first), with Jolt's own semantics. As with defn, a docstring may
+  come before the parameters."
+  {:arglists '([name doc-string? params & body])}
+  [name & more]
+  (let [[doc [params & body]] (if (string? (first more)) [(first more) (rest more)] [nil more])
+        _ (when-not (vector? params)
+            (throw (ex-info (str "defnative " name ": expected a parameter vector, got " (pr-str params))
+                            ast/error-data)))
+        variants (on-variants name body)
         default (or (first (filter #(= :default (:guard %)) variants)) (first variants))
         helper (cond-> {:params (mapv #(with-meta % nil) params)
                         :body (if variants (:body default) (vec body))
                         :ns (ns-name *ns*)
                         :ret (:tag (meta name))}
                  variants (assoc :variants variants))]
-    `(def ~(vary-meta name assoc :jolt.native/helper (list 'quote helper))
+    `(def ~(vary-meta name #(cond-> (merge {:arglists (list 'quote (list params))} %
+                                           {:jolt.native/helper (list 'quote helper)})
+                              doc (assoc :doc doc)))
        (fn ~(mapv #(with-meta % nil) params) ~@(:body helper)))))
 
 (def ^:private extern-types {'long :long 'double :double 'boolean :bool})

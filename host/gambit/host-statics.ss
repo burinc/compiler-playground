@@ -183,6 +183,12 @@
                  (string-append "(new " class ") is unsupported on the gambit target: "
                                 "no shim registers the class (host/gambit/host-statics.ss)")))))))))
 (def-var! "clojure.core" "host-new" (lambda (c . a) (apply host-new c a)))
+;; The reader's #Class[args] arm (reader.ss rdr-record-literal-value) asks this
+;; before it calls host-new. Chez answers from its class registries
+;; (java/host-static.ss); here a class is known when host-new above can build
+;; it, which is when a ctor is registered under the name.
+(define (host-class-known? class)
+  (and (lookup-class class-ctors-tbl class) #t))
 
 ;; ---- the statics the seed reaches -----------------------------------------------
 ;; Each is the member Chez registers in host-static-methods.ss, with the same
@@ -222,13 +228,13 @@
 (register-class-statics! "Character"
   (list (cons "valueOf" (lambda (ch) (if (or (char? ch) (jsurr? ch)) ch (jolt-char ch))))))
 (register-class-statics! "String"
-  (list (cons "valueOf" (lambda (x) (if (jolt-nil? x) "null" (jolt-str-render-one x))))
+  (list (cons "valueOf" java-string-of)
         ;; the char[] overload a nil literal resolves to (records-interop.ss)
         (cons "valueOf([C)" (lambda (x)
                               (if (jolt-nil? x)
                                   (throw-jvm (quote NullPointerException)
                                              "Cannot read the array length because \"value\" is null")
-                                  (jolt-str-render-one x))))))
+                                  (jolt-str-piece x))))))
 (register-class-statics! "java.util.UUID"
   (list (cons "randomUUID" (lambda () (jolt-random-uuid)))
         (cons "fromString" uuid-from-string-jvm)))
@@ -271,8 +277,8 @@
                                              (not (string? (car parts))))
                                         (seq->list (jolt-seq (car parts)))
                                         parts)))
-                         (jolt-str-join-strs (map jolt-str-render-one items)
-                                             (jolt-str-render-one delim)))))))
+                         (jolt-str-join-strs (map java-string-of items)
+                                             (jolt-str-piece delim)))))))
 (let ((util-statics
        (list (cons "hash" (lambda (x) (if (jolt-nil? x) 0 (record-method-dispatch x "hashCode" jolt-nil))))
              (cons "hasheq" (lambda (x) (jolt-hash x)))

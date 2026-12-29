@@ -106,8 +106,8 @@ fi
 if ! grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$out.build/runtime.ss"; then
   echo "  FAIL: the default build of an image-reading app dropped the compiler"; exit 1
 fi
-if ! grep -qF '(define (jolt-tier0-try-eval ' "$out.build/runtime.ss"; then
-  echo "  FAIL: the compiler-keeping build dropped interp.ss definitions"; exit 1
+if ! grep -qF '(define (jolt-compile-eval-form ' "$out.build/runtime.ss"; then
+  echo "  FAIL: the compiler-keeping build dropped the strict evaluation entry point"; exit 1
 fi
 
 # Startup profiling is one opt-in switch on the same binary. The ordinary run
@@ -578,9 +578,7 @@ fi
 # reads nor writes the user's ~/.jolt cache.
 fwd_cache="$(dirname "$out")/aot-cache"
 warm_out="$(dirname "$out")/app-warm"
-# JOLT_AOT_ASYNC=0: the check below reads the artifact as soon as the run exits,
-# and a built jolt otherwise hands the compile to a worker that may still be at it.
-(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$fwd_cache" \
+(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$fwd_cache" \
    "$joltabs" run -m app.core --fwdref >/dev/null 2>&1)
 # ...and the run has to have actually cached something, or this case proves
 # nothing while still passing — the failure mode a warm-cache gate is most
@@ -600,6 +598,34 @@ if [ "$got_warm" != "$want_fwd" ]; then
   echo "--- warm binary ----"; echo "$got_warm"
   echo "--- jolt run -------"; echo "$want_fwd"; exit 1
 fi
+
+# The stdlib namespaces a build loads come from the cache too. A build emits
+# from source, so it takes no embedded fasl, and the install-owned namespaces it
+# loads (jolt.time, which the class scan pulls in for LocalDate) were compiled
+# from source on every build: 8.7s of a 49s rebuild of jolt-lsp.
+echo "build smoke: a rebuild loads the stdlib namespaces it emits from the AOT cache"
+std_app="$(dirname "$out")/std-app"
+std_cache="$(dirname "$out")/std-cache"
+mkdir -p "$std_app/src/std"
+printf '{:paths ["src"]}\n' > "$std_app/deps.edn"
+cat > "$std_app/src/std/core.clj" <<'STD_EOF'
+(ns std.core)
+(defn -main [& _] (println "date:" (str (.plusDays (java.time.LocalDate/of 2024 2 28) 2))))
+STD_EOF
+for pass in cold warm; do
+  if ! JOLT_PWD="$std_app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$std_cache" \
+       "$jolt" build -m std.core -o "$std_app/bin-$pass" >"$std_app/$pass.log" 2>&1; then
+    echo "  FAIL: $pass stdlib-cache build exited non-zero"; tail -5 "$std_app/$pass.log"; exit 1
+  fi
+  got_std="$(cd / && "$std_app/bin-$pass" 2>&1)"
+  if [ "$got_std" != "date: 2024-03-01" ]; then
+    echo "  FAIL: $pass stdlib-cache build — want 'date: 2024-03-01', got \`$got_std\`"; exit 1
+  fi
+  if ! ls "$std_cache"/*/*/jolt.time*.so >/dev/null 2>&1; then
+    echo "  FAIL: a build compiled jolt.time from source without caching it ($pass)"
+    ls -R "$std_cache" 2>/dev/null | head -20; exit 1
+  fi
+done
 
 echo "build smoke: a loaded file is part of the binary"
 # (load "x") with a literal path, at top level or as (:load "x") in the ns form,
@@ -740,7 +766,20 @@ cat > "$mfn_app/src/mf/util.clj" <<'MFN_EOF'
 ;; compiled BEFORE the (load) below, whose file redefines `second`
 (defn fwd-second [coll] (second coll))
 
+;; a macro defined more than once: each use expands with the version above it,
+;; in this file and in the one it loads; and a fn that becomes a macro is called
+;; as a fn until then
+(defmacro ver [] 1)
+(defn ver-first [] (ver))
+(defmacro ver [] 2)
+(defn turns-macro [] :fn)
+(def before-macro (turns-macro))
+(defmacro turns-macro [] :macro)
+
 (load "util_extra")
+
+(defmacro ver [] 3)
+(defn vers [] [(ver-first) (ver-loaded) (ver) before-macro (turns-macro)])
 
 ;; ...and after it: the ns-local redefinition and the loaded helper both win
 (defn after-load [req] [(second req) (extra-helper 4)])
@@ -749,18 +788,21 @@ cat > "$mfn_app/src/mf/util_extra.clj" <<'MFN_EOF'
 (in-ns 'mf.util)
 
 (defn extra-helper [n] (* n 10))
+(defn ver-loaded [] (ver))
 (defn second [req] (assoc req :seen-second true))
 MFN_EOF
 cat > "$mfn_app/src/mf/core.clj" <<'MFN_EOF'
 (ns mf.core (:require [mf.util :as u]))
 (defn -main [& _]
   (println "mfn-second:" (u/fwd-second [7 8]))
-  (println "mfn-after: " (u/after-load {:req "K"})))
+  (println "mfn-after: " (u/after-load {:req "K"}))
+  (println "mfn-macro: " (u/vers)))
 MFN_EOF
 mfn_out="$(dirname "$out")/mfn-bin"
 # twice over one private AOT cache: the second build's pass 1 loads mf.util from
 # the artifact the first one cached, so its outer-frame stamps (the loaded file's
-# defs, stamped against mf.util at the (load) form) come from the replay
+# defs, stamped against mf.util at the (load) form) come from the replay, and so
+# do its macros' versions
 mfn_cache="$(dirname "$out")/mfn-aot-cache"
 for mfn_i in 1 2; do
   if ! JOLT_PWD="$mfn_app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$mfn_cache" \
@@ -777,11 +819,12 @@ want_mfn="$(cd "$mfn_app" && JOLT_PWD="$mfn_app" "$joltabs" run -m mf.core 2>&1 
 for mfn_i in 1 2; do
   got_mfn="$(cd / && "$mfn_out.$mfn_i" 2>&1)"
   if [ "$got_mfn" != "$want_mfn" ]; then
-    echo "  FAIL: a (load)ed redefinition resolves differently in binary $mfn_i and under jolt run"
+    echo "  FAIL: a redefinition resolves differently in binary $mfn_i and under jolt run"
     echo "--- binary ----"; echo "$got_mfn"
     echo "--- jolt run --"; echo "$want_mfn"; exit 1
   fi
-  for line in 'mfn-second: 8' 'mfn-after:  [{:req K, :seen-second true} 40]'; do
+  for line in 'mfn-second: 8' 'mfn-after:  [{:req K, :seen-second true} 40]' \
+              'mfn-macro:  [1 2 3 :fn :macro]'; do
     if ! printf '%s' "$got_mfn" | grep -qF "$line"; then
       echo "  FAIL: (load)ed redefinition (build $mfn_i) — want '$line'"
       echo "--- got ----"; echo "$got_mfn"; exit 1
@@ -1268,9 +1311,9 @@ fi
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$doout.build/runtime.ss"; then
   echo "  FAIL: --tree-shake kept the compiler image in a no-eval app"; exit 1
 fi
-if grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)' "$doout.build/runtime.ss" || \
-   appsrc "$doout.build" | grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)'; then
-  echo "  FAIL: --tree-shake kept interp.ss definitions in a compiler-dropped app"; exit 1
+if grep -Eq '\(define (\()?(jolt-ondemand-try-eval|od-)' "$doout.build/runtime.ss" || \
+   appsrc "$doout.build" | grep -Eq '\(define (\()?(jolt-ondemand-try-eval|od-)'; then
+  echo "  FAIL: --tree-shake kept the on-demand evaluator in a compiler-dropped app"; exit 1
 fi
 # A shaken app that KEEPS the compiler without bailing — it writes an image
 # (jolt.image/dump! needs the fasl writer and the backend's munge-name) or
@@ -1327,9 +1370,9 @@ fi
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$drout.build/runtime.ss"; then
   echo "  FAIL: the default build of a no-eval app kept the compiler image"; exit 1
 fi
-if grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)' "$drout.build/runtime.ss" || \
-   appsrc "$drout.build" | grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)'; then
-  echo "  FAIL: the default build of a no-eval app kept interp.ss definitions"; exit 1
+if grep -Eq '\(define (\()?(jolt-ondemand-try-eval|od-)' "$drout.build/runtime.ss" || \
+   appsrc "$drout.build" | grep -Eq '\(define (\()?(jolt-ondemand-try-eval|od-)'; then
+  echo "  FAIL: the default build of a no-eval app kept the on-demand evaluator"; exit 1
 fi
 got_dr="$(cd / && "$drout" 2>&1)"
 dr_want='42
@@ -1455,6 +1498,19 @@ fi
 got_nb_bin="$(cd / && "$nbout" 2>&1 | tail -1)"
 if [ "$got_nb_bin" != "$nbwant" ]; then
   echo "  FAIL: negative bignum constants in a built binary — want \`$nbwant\`, got \`$got_nb_bin\`"; exit 1
+fi
+
+# A fn's reference to itself is the fn: the vfasl writer gave it a copy, so a
+# built binary missed a map keyed by the fn (chez-patches/0018).
+scapp="$root/test/chez/self-closure-app"
+scwant="true :hit 6765 21"
+scout="$(dirname "$out")/self-closure-bin"
+if ! JOLT_PWD="$scapp" "$jolt" build -m scapp.main -o "$scout" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build of the self-closure app exited non-zero"; exit 1
+fi
+got_sc_bin="$(cd / && "$scout" 2>&1 | tail -1)"
+if [ "$got_sc_bin" != "$scwant" ]; then
+  echo "  FAIL: a fn's identity in a built binary — want \`$scwant\`, got \`$got_sc_bin\`"; exit 1
 fi
 
 # -main is user code after the load, so both the CLI's `run -m` and a built
@@ -1667,6 +1723,50 @@ got_psp="$(cd / && "$psp_out" 2>&1)"
 rm -rf "$(dirname "$psp_app")"
 if [ "$got_psp" != "split: 42" ]; then
   echo "  FAIL: class-scan provider emitted before the dependency the entry loaded — want 'split: 42', got \`$got_psp\`"; exit 1
+fi
+
+# A provider that claims only MEMBERS of a runtime class (jolt#2421): no class
+# reference reaches it, so the scan has to pull it in for a claimed static
+# (java.util.TimeZone/PMSTATIC) and for a claimed method, which it can only
+# recognize by name (.getPmName, or java.util.TimeZone/.getPmQual). Three
+# providers, so that each spelling has to pull in its own.
+echo "build smoke: member-claim provider pulled into the binary"
+pmb_app="$(mktemp -d)/pmb-app"
+mkdir -p "$pmb_app/src/pmb" "$pmb_app/lib/src/provmb"
+cat > "$pmb_app/deps.edn" <<'PMB_EOF'
+{:paths ["src"] :deps {local/provmb {:local/root "lib"}}}
+PMB_EOF
+cat > "$pmb_app/lib/deps.edn" <<'PMB_EOF'
+{:paths ["src"] :jolt/provides {provmb.method ["java.util.TimeZone#getPmName"]
+                                provmb.static ["java.util.TimeZone#PMSTATIC"]
+                                provmb.qual ["java.util.TimeZone#getPmQual"]}}
+PMB_EOF
+cat > "$pmb_app/lib/src/provmb/method.clj" <<'PMB_EOF'
+(ns provmb.method)
+(jolt.host/extend-class! "java.util.TimeZone" {:methods {"getPmName" (fn [tz] (str "pm:" (.getID tz)))}})
+PMB_EOF
+cat > "$pmb_app/lib/src/provmb/static.clj" <<'PMB_EOF'
+(ns provmb.static)
+(__register-class-statics! "java.util.TimeZone" {"PMSTATIC" 7})
+PMB_EOF
+cat > "$pmb_app/lib/src/provmb/qual.clj" <<'PMB_EOF'
+(ns provmb.qual)
+(jolt.host/extend-class! "java.util.TimeZone" {:methods {"getPmQual" (fn [tz] (str "pq:" (.getID tz)))}})
+PMB_EOF
+cat > "$pmb_app/src/pmb/core.clj" <<'PMB_EOF'
+(ns pmb.core)
+(defn -main [& _]
+  (let [tz (java.util.TimeZone/getTimeZone "UTC")]
+    (println "member:" (.getPmName tz) java.util.TimeZone/PMSTATIC (java.util.TimeZone/.getPmQual tz))))
+PMB_EOF
+pmb_out="$(dirname "$out")/pmb-bin"
+if ! JOLT_PWD="$pmb_app" "$jolt" build -m pmb.core -o "$pmb_out" >"$pmb_out.log" 2>&1; then
+  echo "  FAIL: member-claim provider app build exited non-zero"; tail -5 "$pmb_out.log"; exit 1
+fi
+got_pmb="$(cd / && "$pmb_out" 2>&1)"
+rm -rf "$(dirname "$pmb_app")"
+if [ "$got_pmb" != "member: pm:UTC 7 pq:UTC" ]; then
+  echo "  FAIL: member-claim provider missing from the binary — want 'member: pm:UTC 7 pq:UTC', got \`$got_pmb\`"; exit 1
 fi
 
 # A live VALUE a macro put in its expansion has to reach the BINARY. jolt rebuilds
@@ -2392,6 +2492,21 @@ if [ "$got_ls" != "$want_ls" ]; then
   echo "--- got ----"; echo "$got_ls"
   exit 1
 fi
+# A shim the source names brings the shims it depends on, named or not:
+# PriorityBlockingQueue's is written over jutil-concurrent.ss.
+mkdir -p "$ls_d/src/lsdep"
+cat > "$ls_d/src/lsdep/core.clj" <<'LS_EOF'
+(ns lsdep.core)
+(defn -main [& _]
+  (println (.take (doto (java.util.concurrent.PriorityBlockingQueue.) (.add 2) (.add 1)))))
+LS_EOF
+if ! JOLT_PWD="$ls_d" "$jolt" build -m lsdep.core -o "$ls_d/depbin" >"$ls_d/build.log" 2>&1; then
+  echo "  FAIL: lazy-shim deps app build"; tail -5 "$ls_d/build.log"; exit 1
+fi
+got_ls="$("$ls_d/depbin" 2>&1)"
+if [ "$got_ls" != "1" ]; then
+  echo "  FAIL: a linked host shim without the shim it depends on (got: $got_ls)"; exit 1
+fi
 rm -rf "$ls_d"
 
-echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent)"
+echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + member-claim-provider + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"

@@ -162,7 +162,7 @@
 ;; clojure.lang.LazilyPersistentVector/createOwning: build a vector from an array
 ;; (malli's -vmap fills an object-array then hands it over). jolt has no array
 ;; ownership transfer, so copy the array's elements into a persistent vector.
-(define (lpv-create-owning arr) (apply jolt-vector (seq->list (jolt-seq arr))))
+(define (lpv-create-owning arr) (jolt-vec arr))
 (register-class-statics! "LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 (register-class-statics! "clojure.lang.LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 
@@ -206,7 +206,7 @@
     (if (jolt-nil? s)
         h
         (let ((e (seq-first s)))
-          (loop (jolt-seq (seq-more s))
+          (loop (seq-step s)
                 (i32 (+ h (bitwise-xor (jolt-java-hashcode (jolt-nth e 0))
                                        (jolt-java-hashcode (jolt-nth e 1))))))))))
 (define ap-map-statics
@@ -298,7 +298,7 @@
     (if (null? xs) s
         (let ((e (car xs)))
           (if (jolt-truthy? (jolt-contains? s e))
-              (throw-jvm (quote IllegalArgumentException) (string-append "Duplicate key: " (jolt-str-render-one e)))
+              (throw-jvm (quote IllegalArgumentException) (string-append "Duplicate key: " (jolt-str-piece e)))
               (loop (cdr xs) (jolt-conj1 s e)))))))
 (register-class-statics! "PersistentHashSet" (list (cons "createWithCheck" phs-create-with-check)))
 (register-class-statics! "clojure.lang.PersistentHashSet" (list (cons "createWithCheck" phs-create-with-check)))
@@ -318,12 +318,12 @@
         (let loop ((s (jolt-seq x)) (m empty))
           (if (jolt-nil? s) m
               (let ((e (seq-first s)))
-                (loop (jolt-seq (seq-more s)) (assoc m (jolt-nth e 0) (jolt-nth e 1))))))
+                (loop (seq-step s) (assoc m (jolt-nth e 0) (jolt-nth e 1))))))
         (let loop ((xs (if (jolt-nil? x) '() (seq->list (jolt-seq x)))) (m empty))
           (cond ((null? xs) m)
                 ((null? (cdr xs)) (throw-jvm (quote IllegalArgumentException)
                                              (string-append "No value supplied for key: "
-                                                            (jolt-str-render-one (car xs)))))
+                                                            (jolt-str-piece (car xs)))))
                 (else (loop (cddr xs) (assoc m (car xs) (cadr xs)))))))))
 (define (coll-create-into empty x)
   (jolt-invoke (var-deref "clojure.core" "into") empty x))
@@ -401,6 +401,7 @@
       -1
       (let ((d (or (char-nd-value cp) (char-latin-value cp))))
         (if (and d (fx<? d radix)) d -1))))
+(set-java-other-digit! (lambda (cp radix) (or (char-nd-value cp) (char-latin-value cp))))
 ;; Character.forDigit: the digit's char in the radix (lower-case past 9), or the
 ;; NUL char when the radix is outside 2..36 or the digit outside 0..radix-1.
 (define (char-for-digit digit radix)
@@ -630,7 +631,10 @@
         (cons "unchecked_multiply" jolt-uncmul2) (cons "remainder" jolt-rem)
         (cons "lt" jolt-lt2) (cons "gt" jolt-gt2)
         (cons "lte" jolt-le2) (cons "gte" jolt-ge2)
-        (cons "equiv" jolt-num-equiv)))
+        (cons "equiv" jolt-num-equiv)
+        ;; Numbers.compare(x, y): -1 when x < y, 1 when y < x, else 0, by lt both
+        ;; ways as the JVM does, so a NaN on either side answers 0.
+        (cons "compare" (lambda (x y) (cond ((jolt-lt2 x y) -1) ((jolt-lt2 y x) 1) (else 0))))))
 
 (define (now-millis)
   (let ((t (current-time 'time-utc)))
@@ -786,9 +790,9 @@
   (when (or (jolt-nil? src) (jolt-nil? dst))
     (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))
   (unless (jolt-array? src)
-    (arraycopy-store-throw (string-append "source type " (jolt-class-name src) " is not an array")))
+    (arraycopy-store-throw (string-append "source type " (jolt-class-label src) " is not an array")))
   (unless (jolt-array? dst)
-    (arraycopy-store-throw (string-append "destination type " (jolt-class-name dst) " is not an array")))
+    (arraycopy-store-throw (string-append "destination type " (jolt-class-label dst) " is not an array")))
   ;; A copy between different element kinds is the JVM's ArrayStoreException;
   ;; only reference arrays may differ, and then each element is checked as it is
   ;; stored (arraycopy-checked! below).
@@ -856,6 +860,24 @@
           (loop (fx+ i 1)
                 (bitwise-ior (bitwise-arithmetic-shift-left r 1)
                              (bitwise-and (bitwise-arithmetic-shift-right v i) 1)))))))
+;; At most eight decimal digits fit a fixnum even on 32-bit Chez.
+;; Let the shared parser handle longer strings and report all failures.
+(define (parse-long-decimal s)
+  (or (and (string? s)
+           (let ((n (string-length s)))
+             (and (fx<=? 1 n 8)
+                  (let* ((c (string-ref s 0))
+                         (negative? (char=? c #\-))
+                         (start (if (or negative? (char=? c #\+)) 1 0)))
+                    (and (fx<? start n)
+                         (let loop ((i start) (acc 0))
+                           (if (fx=? i n)
+                               (if negative? (fx- 0 acc) acc)
+                               (let ((digit (fx- (char->integer (string-ref s i)) 48)))
+                                 (and (fx<=? 0 digit 9)
+                                      (loop (fx+ i 1) (fx+ (fx* acc 10) digit)))))))))))
+      (parse-int-or-throw s 10 "long")))
+
 (register-class-statics! "Long"
   (list (cons "TYPE" "long")
         (cons "MAX_VALUE" (->num 9223372036854775807))
@@ -884,7 +906,7 @@
         (cons "remainderUnsigned" (lambda (a b) (unsigned-divide remainder (jolt-unbox-long a) (jolt-unbox-long b) 64)))
         (cons "toUnsignedString" (case-lambda ((a) (unsigned-string (jolt-unbox-long a) '() 64)) ((a r) (unsigned-string (jolt-unbox-long a) (list r) 64))))
         (cons "parseLong" (case-lambda
-                            ((s) (parse-int-or-throw s 10 "long"))
+                            ((s) (parse-long-decimal s))
                             ((s r) (parse-int-or-throw s (jolt-unbox-int r) "long"))
                             ((s b e r) (parse-int-range s b e r "long"))))
         (cons "decode" (lambda (s) (decode-or-throw s "long")))
@@ -960,7 +982,7 @@
 ;; parses at the radix
 (define (parse-int-range s b e radix type)
   (when (jolt-nil? s) (throw-jvm 'NullPointerException jolt-nil))
-  (let* ((str (if (string? s) s (jolt-str-render-one s)))
+  (let* ((str (jolt-str-piece s))
          (b (jolt-unbox-int b)) (e (jolt-unbox-int e)) (radix (jolt-unbox-int radix))
          (len (string-length str)))
     (unless (and (<= 0 b) (<= b e) (<= e len))
@@ -1112,7 +1134,7 @@
 (register-class-statics! "Boolean"
   (list (cons "TYPE" "boolean")
         ;; null and any text but "true" (in any case) are false
-        (cons "parseBoolean" (lambda (s) (jolt-parse-boolean (if (or (string? s) (jolt-nil? s)) s (jolt-str-render-one s)))))
+        (cons "parseBoolean" (lambda (s) (jolt-parse-boolean (if (or (string? s) (jolt-nil? s)) s (jolt-str-piece s)))))
         ;; Boolean.valueOf(boolean) and valueOf(String); there is no other overload
         (cons "valueOf" (lambda (x)
                           (cond ((boolean? x) x)
@@ -1240,16 +1262,15 @@
   (list (cons "getBoolean"
               (lambda (k) (let ((v (sys-prop-value k))) (and v (jvm-string-ci=? v "true") #t))))))
 
-(register-class-ctor! "Double" ->double)
 (register-class-ctor! "Float" (lambda (x) (jolt-parse-float x)))
 (register-class-statics! "Double"
   (list (cons "TYPE" "double")
-        (cons "parseDouble" parse-double-or-throw)
-        (cons "valueOf" ->double)
+        (cons "parseDouble" (lambda (x) (jvm-new-double (parse-double-or-throw x))))
+        (cons "valueOf" (lambda (x) (jvm-new-double (->double x))))
         (cons "valueOf(reflect)" jolt-reflect-double-value-of)
         ;; a Float argument widens, as the double parameter takes it:
         ;; (Double/toString (float 0.1)) is "0.10000000149011612"
-        (cons "toString" (lambda (x) (jolt-str-render-one (jolt-unbox-double x))))
+        (cons "toString" (lambda (x) (jolt-str-piece (jolt-unbox-double x))))
         ;; isNaN(double) and its kin have one overload, which the JVM compiler
         ;; resolves whatever the argument: a Float widens, a long converts, nil
         ;; fails unboxing and a String is no Number
@@ -1368,7 +1389,7 @@
                          (if (and (jsurr-high? c) (< (+ idx 1) (ja-len s)) (jsurr-low? (ja-ref s (+ idx 1))))
                              (char->integer (surrogates->char (jsurr-unit c) (jsurr-unit (ja-ref s (+ idx 1)))))
                              (char->cp c))))
-                      (jolt-str-code-point-at (jolt-str-render-one s) idx)))))
+                      (jolt-str-code-point-at (jolt-str-piece s) idx)))))
         ;; codePointOf, getName and the Unicode properties Chez has no data for
         ;; (directionality, mirroring, emoji, the Unicode identifier rules) are
         ;; char-props.ss and char-names.ss, which load on first reference.
@@ -1450,7 +1471,7 @@
 (define (char-seq-text x npe)
   (cond ((string? x) x)
         ((jolt-nil? x) (throw-jvm 'NullPointerException npe))
-        ((jch-isa? (jolt-cast-class-name x) "java.lang.CharSequence") (jolt-str-render-one x))
+        ((jch-isa? (jolt-cast-class-name x) "java.lang.CharSequence") (jolt-str-piece x))
         (else #f)))
 ;; ...and of an overload the compiler resolves, where anything else fails the cast
 (define (char-seq-cast x npe)
@@ -1598,7 +1619,7 @@
 ;; Core has no Locale class, so it reads the rendering (RFC 0008); the points
 ;; narrow a missed key to its language.
 (define (jolt-locale-key l)
-  (let* ((s (jolt-str-render-one l))
+  (let* ((s (jolt-str-piece l))
          (h (let loop ((i 0)) (cond ((fx>=? (fx+ i 1) (string-length s)) #f)
                                     ((and (char=? (string-ref s i) #\_) (char=? (string-ref s (fx+ i 1)) #\#)) i)
                                     (else (loop (fx+ i 1))))))
@@ -1636,14 +1657,12 @@
 ;; file and resolved at call time.
 (define string-value-of
   (case-lambda
-    ((x) (cond ((jolt-nil? x) "null")
-               ((char-array-arg? x) (char-array->string x))
-               (else (jolt-str-render-one x))))
+    ((x) (if (char-array-arg? x) (char-array->string x) (java-string-of x)))
     ((x offset count)
      (string-chars-null-check x)
      (unless (char-array-arg? x)
        (throw-jvm (quote ClassCastException)
-                  (string-append "class " (jolt-class-name x) " cannot be cast to class [C")))
+                  (string-append "class " (jolt-class-label x) " cannot be cast to class [C")))
      (char-array-chunk x (jnum->exact offset) (jnum->exact count)
                        (quote StringIndexOutOfBoundsException)))))
 (define (string-chars-null-check x)
@@ -1670,8 +1689,8 @@
                                              (not (string? (car parts))))
                                         (seq->list (jolt-seq (car parts)))
                                         parts)))
-                         (str-join-strs (map jolt-str-render-one items)
-                                        (jolt-str-render-one delim)))))
+                         (str-join-strs (map java-string-of items)
+                                        (jolt-str-piece delim)))))
         ;; String.format([Locale] fmt, Object...): jvm-format-string below
         ;; a nil first argument is the format, not a Locale, unless a format
         ;; string follows it
@@ -1771,7 +1790,7 @@
 ;; jolt-lang/time owns java.util.Locale and registers the rest (RFC 0008).
 ;;
 ;; The key is a locale ID STRING, not a Locale: core has no Locale class, and
-;; rendering the argument through jolt-str-render-one reaches the library's Locale
+;; rendering the argument through jolt-str-piece reaches the library's Locale
 ;; (registered with a :str yielding its id) without core naming the class.
 (let ((kw (lambda (n) (keyword #f n))))
   (jolt-register-extension-point! (kw "currency-data")
@@ -1810,48 +1829,6 @@
                         (cons "getCurrencyInstance" nf-currency-instance))))
   (register-class-statics! "NumberFormat" nf-statics)
   (register-class-statics! "java.text.NumberFormat" nf-statics))
-
-;; ---- java.text.Normalizer ----------------------------------------------------
-;; Unicode normalization: identifier comparison, path equality on filesystems
-;; that store decomposed accents, and search/fuzzy matching all go through it.
-;; Chez implements all four Unicode normalization forms natively, so the Form
-;; constant only has to pick one of them; java/text-normalize.ss is what stands
-;; between that and the call, so text that needs no normalizing does not get
-;; rebuilt character by character to prove it.
-;;
-;; Form is an enum (java/enums.ss): each constant a jhost carrying its name,
-;; declared under the binary name (Normalizer$Form), which is how the analyzer
-;; spells a nested class.
-(define (normalizer-form? x) (and (jhost? x) (string=? (jhost-tag x) "normalizer-form")))
-(define (normalizer-form-name f) (vector-ref (jhost-state f) 0))
-(define normalizer-form-constants
-  (map (lambda (nm) (cons nm (make-jhost "normalizer-form" (vector nm))))
-       '("NFD" "NFC" "NFKD" "NFKC")))
-(register-enum-class! "java.text.Normalizer$Form" normalizer-form-constants)
-;; The JVM's normalize(CharSequence, Form) rejects a null form with an NPE and
-;; has no other failure mode. A form that is not one of the four constants can
-;; only come from jolt code that built one by hand, so it names itself in the
-;; message rather than reading as a missing method.
-(define (normalizer-form-index form)
-  (let ((nm (if (normalizer-form? form) (normalizer-form-name form) (jolt-str-render-one form))))
-    (cond ((string=? nm "NFC")  0)
-          ((string=? nm "NFD")  1)
-          ((string=? nm "NFKC") 2)
-          ((string=? nm "NFKD") 3)
-          (else (throw-jvm (quote IllegalArgumentException)
-                           (string-append "Normalizer/normalize: not a Normalizer.Form: " nm))))))
-;; Both entry points run over java/text-normalize.ss's per-character
-;; classification rather than straight at Chez: text that is already normalized
-;; is recognized by a scan and returned as it came in, and isNormalized answers
-;; at the first character that disagrees instead of normalizing the whole string
-;; to compare it (gh-1066).
-(define (normalizer-normalize s form)
-  (jtn-normalize (jolt-str-render-one s) (normalizer-form-index form)))
-(register-class-statics! "java.text.Normalizer"
-  (list (cons "normalize" normalizer-normalize)
-        (cons "isNormalized"
-              (lambda (s form)
-                (jtn-normalized? (jolt-str-render-one s) (normalizer-form-index form))))))
 
 ;; Class.forName: an array descriptor ("[C") is its own class token; a class Jolt
 ;; can back (registered statics/ctor, or a java.*/clojure.* core class) yields a
@@ -1947,6 +1924,19 @@
               (make-static-deferred (lambda () (jolt-invoke (var-deref "clojure.core" "sorted-set")))))))
 (register-class-ctor! "SeqIterator" (lambda (s) (make-jiterator (jolt-seq s))))
 (register-class-ctor! "clojure.lang.SeqIterator" (lambda (s) (make-jiterator (jolt-seq s))))
+;; new Cons(first, more) / new Cons(meta, first, more): always a Cons cell,
+;; even over a nil rest (clojure.core/cons makes a PersistentList there). The
+;; constructor an ISeq deftype's cons method reaches for, as on the JVM.
+(register-class-ctor! "clojure.lang.Cons"
+  (case-lambda
+    ((x more) (make-cseq x (jolt-seq (cons-more more)) sk-cons jolt-nil))
+    ((m x more) (make-cseq x (jolt-seq (cons-more more)) sk-cons m))))
+;; the ISeq parameter's cast, which a nil passes
+(define cons-iseq-sym (jolt-symbol #f "clojure.lang.ISeq"))
+(define (cons-more x)
+  (if (or (jolt-nil? x) (cseq? x) (jolt-truthy? (instance-check cons-iseq-sym x)))
+      x
+      (jolt-checkcast-fail x "clojure.lang.ISeq")))
 (register-class-statics! "RT"
   (list (cons "classForName" class-for-name) (cons "classForNameNonLoading" class-for-name)))
 (register-class-statics! "clojure.lang.RT"
@@ -2165,7 +2155,7 @@
 (define (sys-set-property k v)
   (jolt-with-mutex sys-prop-mu
     (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
-      (hashtable-set! sys-prop-table k (if (string? v) v (jolt-str-render-one v)))
+      (hashtable-set! sys-prop-table k (jolt-str-piece v))
       prev)))
 (define (sys-clear-property k)
   (jolt-with-mutex sys-prop-mu
@@ -2339,7 +2329,7 @@
 (register-host-methods! "object"
   (list (cons "hashCode" (lambda (o) (jolt-hasheq o)))
         (cons "equals" (lambda (o x) (eq? o x)))
-        (cons "toString" (lambda (o) (jolt-str-render-one o)))))
+        (cons "toString" (lambda (o) (jolt-str-piece o)))))
 
 ;; ---- clojure.lang.LispReader$StringReader -----------------------------------
 ;; The JVM reader's string-literal handler. It is package-private, but a library

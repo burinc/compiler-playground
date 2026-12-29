@@ -9,6 +9,7 @@
                      form-bigdec-value? form-bigdec-value-source form-inst-value? form-inst-value-source
                      form-uuid-value? form-uuid-value-source form-float-value? form-float-value-double]]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
+            [jolt.backend-scheme.calls :refer [ordered-call row-orderer]]
             [jolt.backend-scheme.hoist :refer [hoist-const hoisted-line-text]]))
 
 (defn emit-const [v]
@@ -46,6 +47,71 @@
 ;; contract (the portable seam the analyzer uses), NOT host-native predicates, so
 ;; this stays host-neutral — the contract walks the host's reader forms.
 (declare emit-quoted quoted-same? quoted-same-coll?)
+
+;; --- large literals -----------------------------------------------------------
+;; Chez reads and compiles a call on a stack as deep as its argument list is
+;; long, so a literal of a million elements rendered as one constructor call
+;; overflowed the stack limit (#2433). Past rows-limit the elements go out in
+;; rows of at most that many, the rows in rows of their own, and the constructor
+;; that takes them as a list is handed (jolt-rows depth tree) (collections.ss):
+;; no call has more than rows-limit arguments, however large the literal.
+(def ^:private rows-limit 512)
+;; spelled out, so each runtime name appears as itself (deadhost)
+(def ^:private list-ctors
+  {"jolt-list" "list->jolt-list"
+   "jolt-vector" "list->jolt-vector"
+   "jolt-hash-map" "kvs->jolt-hash-map"
+   "jolt-hash-map-checked" "kvs->jolt-hash-map-checked"
+   "jolt-hash-set" "list->jolt-hash-set"
+   "jolt-hash-set-checked" "list->jolt-hash-set-checked"})
+(defn- rows-text [args]
+  (loop [depth 0 args args]
+    (let [rows (mapv #(str "(vector " (str/join " " %) ")") (partition-all rows-limit args))]
+      (if (= 1 (count rows))
+        (str "(jolt-rows " depth " " (nth rows 0) ")")
+        (recur (inc depth) rows)))))
+(defn- large-ctor-call
+  "The text of CTOR applied to the texts ARGS in rows, or nil when they are few
+  enough for a plain call or CTOR has no list-taking twin."
+  [ctor args]
+  (when (> (bounded-count (inc rows-limit) args) rows-limit)
+    (when-let [f (get list-ctors ctor)]
+      (str "(" f " " (rows-text args) ")"))))
+;; Elements whose evaluation order shows are let*-bound in source order, and Chez
+;; compiles one long let* in time quadratic in its length. So a large literal of
+;; those is cut into rows of ordered-row-size, each a thunk with a let* of its
+;; own that Chez compiles as its own procedure; jolt-run-rows (collections.ss)
+;; calls them in order.
+(def ^:private ordered-row-size 32)
+(defn- large-ordered-call
+  "As large-ctor-call, for ARGS evaluated in order. ORDER-ROW takes the start and
+  end index of a row and a fn of its operand texts, and answers the row's text
+  with the operands bound in order."
+  [ctor args order-row]
+  (let [n (count args)]
+    (when (> n rows-limit)
+      (when-let [f (get list-ctors ctor)]
+        (str "(" f " (jolt-run-rows "
+             (rows-text (mapv (fn [i]
+                                (str "(lambda () "
+                                     (order-row i (min n (+ i ordered-row-size))
+                                                (fn [strs] (str "(vector " (str/join " " strs) ")")))
+                                     ")"))
+                              (range 0 n ordered-row-size)))
+             "))")))))
+(defn ordered-literal
+  "The text of CTOR applied to the vector STRS, the emitted texts of vector NODES,
+  with the elements evaluated left to right: in rows when there are many."
+  [ctor nodes strs]
+  (or (when-let [order-row (row-orderer nodes strs)]
+        (large-ordered-call ctor strs order-row))
+      (ordered-call nodes strs
+        (fn [strs]
+          (or (large-ctor-call ctor strs)
+              (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")"))))))
+(defn- quoted-call [ctor args]
+  (or (large-ctor-call ctor args)
+      (str "(" ctor " " (str/join " " args) ")")))
 
 ;; --- sharing the quoted constructions ----------------------------------------
 ;; emit-quoted renders a form as the constructor calls that rebuild it, and it
@@ -118,9 +184,8 @@
 (defn- emit-quoted-map [pairs]
   ;; pairs: a jolt vector of [k-form v-form] pairs (form-map-pairs)
   (q-intern
-   (str "(jolt-hash-map "
-        (str/join " " (mapcat (fn [p] [(emit-quoted (nth p 0)) (emit-quoted (nth p 1))]) pairs))
-        ")")))
+   (quoted-call "jolt-hash-map"
+                (mapcat (fn [p] [(emit-quoted (nth p 0)) (emit-quoted (nth p 1))]) pairs))))
 (defn- emit-quoted-map-value [m]
   ;; A jolt map VALUE (def/symbol metadata is a value, not a reader form). (keys m)
   ;; iterates in host-hash order, which is not stable across Chez versions, so emit
@@ -128,7 +193,7 @@
   ;; regardless of the host hash (jolt-8479).
   (let [pairs (binding [*quote-pool* nil]
                 (vec (sort (map (fn [k] (str (emit-quoted k) " " (emit-quoted (get m k)))) (keys m)))))]
-    (q-intern (str "(jolt-hash-map " (str/join " " pairs) ")"))))
+    (q-intern (quoted-call "jolt-hash-map" pairs))))
 ;; A quoted symbol, carrying its reader metadata (^:foo bar) so (meta 'x) sees it.
 (defn- emit-quoted-sym [form]
   (let [m (form-sym-meta form) sns (form-sym-ns form) nm (form-sym-name form)]
@@ -143,10 +208,9 @@
 ;; unpooled, or the sort would be over binding names handed out in that same
 ;; unstable order. See the pool comment above.
 (defn- emit-quoted-set [items]
-  (q-intern (str "(jolt-hash-set "
-                 (str/join " " (binding [*quote-pool* nil]
-                                 (vec (sort (map emit-quoted items)))))
-                 ")")))
+  (q-intern (quoted-call "jolt-hash-set"
+                         (binding [*quote-pool* nil]
+                           (vec (sort (map emit-quoted items)))))))
 
 ;; The reader forms whose value the reader builds from a source string. None
 ;; is interned: each is a construction from its own literal text.
@@ -161,6 +225,11 @@
     ;; a Class value inside quoted structure (a macro spliced (resolve 'C) under
     ;; a quote) reconstructs through the interner, like #inst/#uuid.
     (form-class-value? form) (str "(jolt-class-for " (chez-str-lit (form-class-value-name form)) ")")
+    ;; ...and so do a Var and a namespace, by name
+    (jolt.host/form-var-value? form)
+    (str "(jolt-var " (chez-str-lit (jolt.host/form-var-value-ns form)) " "
+         (chez-str-lit (jolt.host/form-var-value-name form)) ")")
+    (jolt.host/form-ns-value? form) (str "(intern-ns! " (chez-str-lit (jolt.host/form-ns-value-name form)) ")")
     (form-uuid? form) (str "(jolt-uuid-from-string " (chez-str-lit (form-uuid-source form)) ")")
     ;; ...and a quoted 1.5M builds its BigDecimal the same way (the :bigdec IR
     ;; leaf's emit). Without this arm the raw reader form went out as the datum:
@@ -214,17 +283,40 @@
                    (apply str (map #(str " " (emit-quoted %)) (jolt.host/deftype-value-fields form)))
                    ")"))))
 
+;; A value a data reader made is made again by calling the reader on the form it
+;; was given.
+(defn- emit-quoted-reader-value [form]
+  (when-let [[rns rname inner] (jolt.host/reader-value-call form)]
+    (q-intern (str "((var-deref " (chez-str-lit rns) " " (chez-str-lit rname) ") "
+                   (emit-quoted inner) ")"))))
+
+;; A java.util collection is a new one of its class holding the same elements,
+;; which is what the JVM compiler makes of one: it embeds the object as its
+;; print-dup text, #=(java.util.ArrayList. [1 2]). The text names no live object,
+;; so it caches and builds like any other constant. Not interned: two of these in
+;; one form are two mutable objects. A map is filled by put, which keeps a
+;; LinkedHashMap's order.
+(defn- emit-quoted-java-coll [form class]
+  (let [items (map emit-quoted (jolt.host/java-coll-value-items form))]
+    (if (jolt.host/java-coll-value-map? form)
+      (let [m (str "(host-new " (chez-str-lit class) ")")]
+        (if (> (bounded-count (inc rows-limit) items) rows-limit)
+          (str "(jolt-java-map-fill-kvs! " m " " (rows-text items) ")")
+          (str "(jolt-java-map-fill! " m " " (str/join " " items) ")")))
+      (str "(host-new " (chez-str-lit class) " " (quoted-call "jolt-vector" items) ")"))))
+
 ;; plain jolt VALUES (metadata maps and anything nested in them), after the
 ;; reader forms: a record and a tagged literal first, since both are maps too.
 (defn- emit-quoted-value [form]
   (cond
     (jolt.host/record-value-tag form) (emit-quoted-record form (jolt.host/record-value-tag form))
     (jolt.host/deftype-value-tag form) (emit-quoted-deftype form (jolt.host/deftype-value-tag form))
+    (jolt.host/java-coll-value-class form) (emit-quoted-java-coll form (jolt.host/java-coll-value-class form))
     (and (map? form) (= :jolt/tagged (get form :jolt/type))) (emit-quoted-tagged form)
     (map? form) (emit-quoted-map-value form)
-    (vector? form) (q-intern (str "(jolt-vector " (str/join " " (map emit-quoted form)) ")"))
+    (vector? form) (q-intern (quoted-call "jolt-vector" (map emit-quoted form)))
     (set? form) (emit-quoted-set form)
-    (seq? form) (q-intern (str "(jolt-list " (str/join " " (map emit-quoted form)) ")"))
+    (seq? form) (q-intern (quoted-call "jolt-list" (map emit-quoted form)))
     :else (throw (ex-info (str "emit-quoted: unsupported quoted form " (pr-str form)) {}))))
 
 ;; emit-quoted reconstructs both raw reader forms (from :quote) AND plain jolt
@@ -279,14 +371,16 @@
             [l c]))))))
 
 (defn- quoted-ctor-text [form ctor items]
-  (let [pos (quoted-pos-only form)
-        body (str/join " " (map emit-quoted items))]
+  (let [args (map emit-quoted items)
+        large (large-ctor-call ctor args)
+        pos (when-not large (quoted-pos-only form))
+        body (when-not large (str/join " " args))]
     (if pos
       ;; spelled out, so each runtime name appears as itself (deadhost)
       (str "(" (if (= ctor "jolt-list") "jolt-list-pos" "jolt-vector-pos")
            " " (hoisted-line-text (nth pos 0)) " " (nth pos 1) " " body ")")
       ;; byte-identical to the rendering before positions, the bare one included
-      (quoted-meta-text form (str "(" ctor " " body ")")))))
+      (quoted-meta-text form (or large (str "(" ctor " " body ")"))))))
 ;; A set or map arrives already pooled (its sorted rendering interns itself);
 ;; its metadata, when it has any, is one more pooled construction around it.
 (defn- with-quoted-meta [form ctor]
@@ -310,7 +404,7 @@
         (q-intern (quoted-ctor-text form "jolt-list" (form-elements form))))
     (form-vec? form) (q-intern (quoted-ctor-text form "jolt-vector" (form-vec-items form)))
     (form-map? form) (with-quoted-meta form (emit-quoted-map (form-map-pairs form)))
-    :else (or (emit-quoted-sourced form) (emit-quoted-value form))))
+    :else (or (emit-quoted-reader-value form) (emit-quoted-sourced form) (emit-quoted-value form))))
 
 
 ;; Whether A and B quote to the same construction: (= (emit-quoted a)

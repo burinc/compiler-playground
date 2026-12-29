@@ -95,7 +95,7 @@
     (if (string? dest)
         (begin
           (call-with-output-file dest
-            (lambda (p) (display (jolt-str-render-one content) p)))
+            (lambda (p) (display (jolt-str-piece content) p)))
           jolt-nil)
         (jolt-throw
           (jolt-host-throwable "java.lang.IllegalArgumentException"
@@ -374,7 +374,9 @@
 (def-var! "jolt.host" "identity-hash" (lambda (x) (jolt-identity-hasheq x)))
 ;; the next number from a name-frame slot (converters.ss), nil outside a frame
 (def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
+(def-var! "jolt.host" "def-literal-next!" (lambda (key) (or (jolt-def-literal-next! key) jolt-nil)))
 (def-var! "jolt.host" "emit-line-base" (lambda () (or (jolt-emit-line-base) jolt-nil)))
+(def-var! "jolt.host" "emit-form-hash" jolt-emit-form-hash)
 
 ;; ---- the streams and reader tables the printer and reader consult ----------
 ;; *out* / *err* hold the same default port-writer jhosts Chez binds
@@ -413,8 +415,8 @@
 (define jolt-vaset (gambit-unsupported-fn "aset" "arrays are not wired up on this target (java/natives-array.ss)"))
 (define jolt-vaclone (gambit-unsupported-fn "aclone" "arrays are not wired up on this target (java/natives-array.ss)"))
 (define jolt-flaget (gambit-unsupported-fn "aget" "arrays are not wired up on this target (java/natives-array.ss)"))
+(define jolt-fl-backing (gambit-unsupported-fn "aget" "arrays are not wired up on this target (java/natives-array.ss)"))
 (define jolt-flaset (gambit-unsupported-fn "aset" "arrays are not wired up on this target (java/natives-array.ss)"))
-(define jolt-flaset-float (gambit-unsupported-fn "aset-float" "arrays are not wired up on this target (java/natives-array.ss)"))
 ;; The interop entry points (host-new, host-static-call / -ref, static-member)
 ;; and the shims behind them are host-statics.ss.
 (degrade-core-vars! '("make-proxy") "there are no JVM class shims on this target")

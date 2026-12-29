@@ -98,20 +98,30 @@
 
 (def ^:private inline-budget 120)
 
-(defn- body-size*
-  "Node count of a body whose every op passes ok?. A disallowed op contributes a
-  number larger than any budget, so the caller's (<= size budget) test fails and
-  we never try to inline (or alpha-rename) such a body. Only reached for allowed
-  ops, so the shared child fold covers it exactly (leaves fold to 1)."
-  [node ok?]
-  (if (not (ok? (get node :op)))
-    100000
-    (reduce-ir-children (fn [acc c] (+ acc (body-size* c ok?))) 1 node)))
+(defn- size-up-to
+  "Node count of a body whose every op passes ok?, when that is at most limit;
+  limit + 1 otherwise, which fails the caller's (<= size limit) test so we never
+  try to inline (or alpha-rename) such a body. A disallowed op counts as over the
+  limit. The walk stops once the count passes the limit: a callee is weighed at
+  every candidate call site in every inline round, and a big one used to be
+  walked whole each time to learn it was more than 120 nodes."
+  [node ok? limit]
+  (let [n (volatile! 0)
+        over (inc limit)
+        walk (fn walk [_ c]
+               (when (<= @n limit)
+                 (if (ok? (get c :op))
+                   (do (vswap! n inc) (reduce-ir-children walk nil c))
+                   (vreset! n over)))
+               nil)]
+    (walk nil node)
+    (min @n over)))
 
 (defn- body-size
-  "Node count of an inline-eligible body (body-size*, over safe-ops)."
+  "Node count of an inline-eligible body over safe-ops, or more than
+  inline-budget when it is not one or is bigger (size-up-to)."
   [node]
-  (body-size* node safe-op?))
+  (size-up-to node safe-op? inline-budget))
 
 ;; Growth budget per top-level form. The per-site check above bounds one splice;
 ;; nothing bounded how many a form takes, so a mid-size callee at many sites grew
@@ -147,9 +157,11 @@
 
 (defn end-growth-budget! [] (reset! growth-left nil))
 
-(defn- growth-of [body args]
+(defn- growth-from [size args]
   ;; a call is the invoke node, its fn node and one node per arg
-  (max 0 (- (body-size body) (+ 2 (count args)))))
+  (max 0 (- size (+ 2 (count args)))))
+
+(defn- growth-of [body args] (growth-from (body-size body) args))
 
 (defn- growth-fits? [g]
   (let [left @growth-left] (or (nil? left) (<= g left))))
@@ -218,9 +230,7 @@
   (let [res (thread-bindings node env fresh
                              (fn [e nm f _] (assoc e nm {:op :local :name f}))
                              (fn [e init] [(subst init e cns) nil]))]
-    ;; a spliced :loop's names are renamed: its source no longer names them
-    (-> (assoc node :bindings (nth res 1) :body (subst (get node :body) (nth res 0) cns))
-        (dissoc :src-form :reenv))))
+    (assoc node :bindings (nth res 1) :body (subst (get node :body) (nth res 0) cns))))
 
 (defn- renamed [e nm] (get (get e nm) :name))
 
@@ -307,9 +317,7 @@
         arities (mapv (fn [a] (subst-arity a env cns)) (get node :arities))
         node (assoc node :arities arities)
         node (if self (assoc node :name (renamed env self)) node)]
-    ;; a copy's binders are renamed, so its :reenv no longer describes the env
-    ;; its source analyzes in: Tier-0 leaves a spliced fn interpreted
-    (dissoc (respliced-registration node outer cns) :reenv)))
+    (respliced-registration node outer cns)))
 
 (defn- subst
   "Substitute locals in node per env (a map name -> replacement IR node), and
@@ -466,21 +474,36 @@
                          (conj seen e))))
         false))))
 
+(defn- splice-size
+  "The node count of a stashed body some call site could take, else nil: it is in
+  budget, closed over its params, and holds no recur targeting the callee's own
+  arity, which has no target once the body leaves it."
+  [stash]
+  (let [body (get stash :body)
+        size (body-size body)]
+    (when (and (<= size inline-budget)
+               (body-closed? body (reduce conj #{} (get stash :params)))
+               (recur-bound? body false))
+      size)))
+
 (defn- spliceable?
   "Can the stashed body of callee f splice at a call with these args?"
   [stash f args ctx]
-  (let [params (get stash :params)
-        body (get stash :body)]
-    (and (= (count params) (count args))
-         (<= (body-size body) inline-budget)
-         (growth-fits? (growth-of body args))
-         (body-closed? body (reduce conj #{} params))
-         ;; a recur targeting the callee's own arity has no target
-         ;; once the body leaves it
-         (recur-bound? body false)
-         ;; cheapest checks first; the graph walk only runs on a
-         ;; stash that would otherwise splice.
-         (not (splice-cycle-member? ctx (get f :ns) (get f :name))))))
+  (and (= (count (get stash :params)) (count args))
+       (let [size (splice-size stash)]
+         (and size (growth-fits? (growth-from size args))))
+       ;; cheapest checks first; the graph walk only runs on a
+       ;; stash that would otherwise splice.
+       (not (splice-cycle-member? ctx (get f :ns) (get f :name)))))
+
+(defn splice-view
+  "All a call to NSN/NM can learn from the callee's stash: the stash, or nil when
+  there is none or no call can splice it. `jolt build` keys a cached emission on
+  this (host/chez/emit-cache.ss)."
+  [ctx nsn nm]
+  (let [stash (inline-ir ctx nsn nm)]
+    (when (and stash (splice-size stash) (not (splice-cycle-member? ctx nsn nm)))
+      stash)))
 
 (defn- builds-closure? [node]
   (or (= :fn (get node :op))
@@ -679,13 +702,16 @@
   guarded, and only a stash that carries a token can take one."
   [node ctx]
   (let [f (get node :fn)
-        stash (when (and (= :var (get f :op)) (not (get node :no-inline))
-                         ;; a protocol method's var holds defprotocol's generic
-                         ;; dispatcher, a plain one-arity fn; the back end calls
-                         ;; it through the receiver's dispatch vector, which its
-                         ;; spliced body (a by-name lookup) would replace
-                         (not (protocol-call-key ctx (get f :ns) (get f :name) (count (get node :args)))))
-                (inline-ir ctx (get f :ns) (get f :name)))]
+        ;; the stash first: most call sites have none, and it is one table
+        ;; read where the protocol question takes a lock
+        stash (when (and (= :var (get f :op)) (not (get node :no-inline)))
+                (let [st (inline-ir ctx (get f :ns) (get f :name))]
+                  ;; a protocol method's var holds defprotocol's generic
+                  ;; dispatcher, a plain one-arity fn; the back end calls it
+                  ;; through the receiver's dispatch vector, which its spliced
+                  ;; body (a by-name lookup) would replace
+                  (when (and st (not (protocol-call-key ctx (get f :ns) (get f :name) (count (get node :args)))))
+                    st)))]
     (cond
       (not (and stash (spliceable? stash f (get node :args) ctx))) node
       (guarded-inline? ctx) (if (get stash :token)
@@ -770,7 +796,8 @@
 ;; value at :k and drop the allocation. Two forms:
 ;;   (a) direct:    (:k {:k a ..})            -> a
 ;;   (b) let-bound: (let [m {:k a ..}] .. (:k m) ..) -> .. a ..   (m non-escaping)
-;; Both require the dropped sibling values to be pure (we duplicate/discard them).
+;; Both require the values to be pure, since we move them; one that may throw is
+;; bound first, never dropped.
 ;; ---------------------------------------------------------------------------
 
 ;; Pure = no side effects AND total (never throws), so a fold may duplicate or
@@ -805,7 +832,7 @@
 ;; forward ref: a record ctor (allocating an immutable struct from its args) is
 ;; side-effect-free, so pure? treats (->Rec pure-args..) as pure — which lets a
 ;; nested record (a Ray holding a Vec3) fold bottom-up.
-(declare ctor-shape)
+(declare ctor-shape ctor-casts-held?)
 
 (defn- pure?
   "Conservative: true only for expressions with no side effects that are safe to
@@ -851,14 +878,14 @@
 (defn- total?
   "Stronger than pure?: no side effects AND never throws, so the expression is safe
   to DISCARD entirely (a merely-pure expression that throws would swallow the
-  exception if dropped). A record ctor is total when its args are — the alloc
-  itself doesn't throw."
+  exception if dropped). A record ctor is total when its args are and no field
+  casts what it is given; a cast throws on a value it can't take."
   [node]
   (let [op (get node :op)]
     (cond
       ;; :throw always throws — discarding it swallows the exception.
-      (= op :throw) false
-      (= op :invoke) (and (or (total-fn? (get node :fn)) (ctor-shape node))
+      (contains? #{:throw :coerce} op) false
+      (= op :invoke) (and (or (total-fn? (get node :fn)) (ctor-casts-held? node))
                           (invoke-arity-ok? node)
                           (every? total? (get node :args)))
       (safe-op? op) (and (case op
@@ -873,10 +900,13 @@
     (and (> (count prs) 0)
          (distinct-scalar-keys? (map first prs)))))
 
-;; total variant — for a map whose unread values would be DISCARDED when the map
-;; binding is dropped, so they must not throw.
-(defn- all-vals-total? [node]
-  (every? (fn [pr] (total? (nth pr 1))) (get node :pairs)))
+(defn- all-vals-pure? [node]
+  (every? (fn [pr] (pure? (nth pr 1))) (get node :pairs)))
+
+;; The field value V standing where a lookup read it. The lookup answered an
+;; Object on the JVM, so a flonum there is a boxed one: (/ (:x (->P 1.5)) 0)
+;; raises (jolt.passes.numeric boxed-result?).
+(defn- read-val [v] (assoc v :boxed-param true))
 
 (defn- map-val
   "The value IR at scalar key k in a const-key map node, or a nil constant when k
@@ -886,7 +916,7 @@
     (loop [i 0]
       (if (< i n)
         (let [pr (nth prs i)]
-          (if (= (get (nth pr 0) :val) k) (nth pr 1) (recur (inc i))))
+          (if (= (get (nth pr 0) :val) k) (read-val (nth pr 1)) (recur (inc i))))
         {:op :const :val nil}))))
 
 (defn lookup-key
@@ -999,7 +1029,7 @@
               (local-escapes? (get node :else) nm))
       :do (or (any-escapes? (get node :statements) nm)
               (local-escapes? (get node :ret) nm))
-      :throw (local-escapes? (get node :expr) nm)
+      (:throw :coerce) (local-escapes? (get node :expr) nm)
       :invoke (or (local-escapes? (get node :fn) nm)
                   (any-escapes? (get node :args) nm))
       (:vector :set) (any-escapes? (get node :items) nm)
@@ -1023,7 +1053,10 @@
 ;;     vals), and the arg count must equal the field count (a positional call);
 ;;   - a record answers the virtual :jolt/deftype key with its type tag and any
 ;;     other non-field key with nil — neither is a positional arg, so we only
-;;     fold DECLARED-field reads and keep the allocation otherwise.
+;;     fold DECLARED-field reads and keep the allocation otherwise;
+;;   - only a defrecord: a bare deftype has no key lookup of its own, so
+;;     (:k (->T a)) is not a read of a (rec-ctor-shape). Its ctor is still a
+;;     pure, allocating call (ctor-shape).
 
 (defn- ctor-shape
   "If node is a record-constructor :invoke (its :fn a :var whose ns/name is a
@@ -1040,10 +1073,39 @@
         nil))
     nil))
 
+(defn- rec-ctor-shape
+  "ctor-shape, for a defrecord's ctor only: what a keyword lookup on the value
+  may fold through."
+  [node]
+  (let [rs (ctor-shape node)]
+    (if (get rs :record) rs nil)))
+
 (defn- ctor-all-args-pure? [node] (every? pure? (get node :args)))
-;; total variant — for the (:k (->Rec …)) fold, where every arg EXCEPT the one at k
-;; is discarded, so a discarded sibling must not throw.
-(defn- ctor-all-args-total? [node] (every? total? (get node :args)))
+
+(defn- field-casts
+  "The [kind arg] of each arg of a ctor of shape rs, kind the cast its field makes
+  of it (ir/field-cast-kinds). nil for no cast, or for a literal that is already
+  that kind."
+  [rs args]
+  (let [tags (vec (get rs :tags))]
+    (mapv (fn [i]
+            (let [v (nth args i) kind (ir/field-cast-kinds (nth tags i nil))]
+              [(when-not (and (= :const (get v :op))
+                              ((if (= :double kind) float? int?) (get v :val)))
+                 kind)
+               v]))
+          (range (count args)))))
+
+(defn- ctor-casts-held?
+  "Is node a record ctor call none of whose fields casts its arg?"
+  [node]
+  (when-let [rs (ctor-shape node)]
+    (not-any? first (field-casts rs (get node :args)))))
+
+(defn- field-vals
+  "The args of a ctor of shape rs as its fields hold them."
+  [rs args]
+  (mapv (fn [[kind v]] (if kind (coerce-node kind v) v)) (field-casts rs args)))
 
 (defn- field-index
   "Index of scalar key k in the declared field tuple fields, or nil."
@@ -1055,10 +1117,10 @@
         nil))))
 
 (defn- ctor-val
-  "The positional arg IR at declared field k of record ctor node (shape rs). Only
-  called for a key known to be a field, so the index is always present."
+  "The value at declared field k of record ctor node (shape rs). Only called for
+  a key known to be a field, so the index is always present."
   [ctor rs k]
-  (nth (get ctor :args) (field-index (get rs :fields) k)))
+  (read-val (nth (field-vals rs (get ctor :args)) (field-index (get rs :fields) k))))
 
 (defn- collect-keys!
   "Accumulate (into atom acc) every constant-keyword lookup key applied to local
@@ -1100,7 +1162,7 @@
   [node nm src hoisted]
   (let [k (lookup-key node nm)]
     (if k
-      (let [h (get hoisted k)] (if h h (src-val src k)))
+      (let [h (get hoisted k)] (if h (read-val h) (src-val src k)))
       ;; the caller's escape check guarantees nm is never rebound below, so we
       ;; recurse uniformly into every child — leaving any lookup of nm
       ;; un-substituted would dangle.
@@ -1130,19 +1192,21 @@
   [src]
   (if (= :map (get src :op))
     (mapv (fn [pr] [(get (nth pr 0) :val) (nth pr 1)]) (get src :pairs))
-    (let [fields (get (ctor-shape src) :fields) args (get src :args)]
-      (mapv (fn [i] [(nth fields i) (nth args i)]) (range (count args))))))
+    (let [rs (ctor-shape src)]
+      (mapv vector (get rs :fields) (field-vals rs (get src :args))))))
 
-(defn- hoist-allocating
-  "[bindings hoisted]: a fresh binding for each field of src that is read (in
-  nodes) and whose value allocates, in source order, and the map from its key to
-  the :local that reads it."
+(defn- hoist-field-vals
+  "[bindings hoisted]: a fresh binding, in source order, for each field of src
+  whose value can't move to its reads, and the map from its key to the :local
+  that reads it. Those are a value that may throw, since the struct threw whether
+  or not the field was read, and one that allocates and is read (in nodes)."
   [src nm nodes]
   (let [acc (atom #{})]
     (reduce (fn [_ n] (collect-keys! n nm acc) nil) nil nodes)
     (reduce (fn [r e]
               (let [k (nth e 0) v (nth e 1)]
-                (if (and (contains? @acc k) (not (get (nth r 1) k)) (allocates? v))
+                (if (and (not (get (nth r 1) k))
+                         (or (not (total? v)) (and (contains? @acc k) (allocates? v))))
                   (let [f (fresh nm)]
                     [(conj (nth r 0) [f v]) (assoc (nth r 1) k {:op :local :name f})])
                   r)))
@@ -1190,21 +1254,31 @@
       true
       :else (reduce-ir-children (fn [acc c] (or acc (relocation-blocked? c nm fv))) false node))))
 
+(defn- foldable-source?
+  "Is node a const-key map or defrecord ctor whose values are all pure? What may
+  throw among them is kept (hoist-field-vals)."
+  [node]
+  (if (= :map (get node :op))
+    (and (const-key-map? node) (all-vals-pure? node))
+    (boolean (and (rec-ctor-shape node) (ctor-all-args-pure? node)))))
+
 (defn- fold-kw-literal
   "(a) (:k <source>) -> the value at k. <source> is a const-key pure map
-  ((:k {:k a ..}) -> a) or a pure record ctor ((:k (->Rec a ..)) -> the arg for
-  field k). Siblings are duplicated/discarded, so all must be pure; a record
-  lookup folds only for a declared field."
+  ((:k {:k a ..}) -> a) or a pure record ctor ((:k (->Rec a ..)) -> what field k
+  holds). A source that is not total is bound first, for elim-let-structs to take
+  apart with what may throw kept. A record lookup folds only for a declared field."
   [node]
   (let [f (get node :fn) args (get node :args)]
     (if (and (kw-callee? f) (= 1 (count args)))
       (let [m (nth args 0) k (get f :val)]
-        (if (and (= :map (get m :op)) (const-key-map? m) (all-vals-total? m))
-          (do (mark!) (map-val m k))
-          (let [rs (ctor-shape m)]
-            (if (and rs (ctor-all-args-total? m) (field-index (get rs :fields) k))
-              (do (mark!) (ctor-val m rs k))
-              node))))
+        (cond
+          (not (foldable-source? m)) node
+          (not (or (= :map (get m :op)) (field-index (get (ctor-shape m) :fields) k))) node
+          (total? m) (do (mark!) (src-val m k))
+          :else (let [nm (fresh "src")]
+                  (mark!)
+                  {:op :let :bindings [[nm m]]
+                   :body (assoc node :args [{:op :local :name nm}])})))
       node)))
 
 (defn- relocatable?
@@ -1221,22 +1295,16 @@
   "Is binding b — followed by the bindings in tail, then body — a non-escaping
   foldable struct source that elim-let-structs can drop?"
   [b tail body]
-  (let [nm (nth b 0) init (nth b 1)
-        ;; a map's unread values are DISCARDED when the binding is dropped (must
-        ;; be total); a record requires every field be read (lookups-all-fields?
-        ;; below), so its args are all relocated, not discarded — pure is enough.
-        ismap (and (= :map (get init :op)) (const-key-map? init) (all-vals-total? init))
-        rs (when (not ismap) (ctor-shape init))
-        isrec (and rs (ctor-all-args-pure? init))]
-    (and (or ismap isrec)
+  (let [nm (nth b 0) init (nth b 1)]
+    (and (foldable-source? init)
          (not (any-binding-named? tail nm))
          (not (inits-escape? tail nm))
          (not (local-escapes? body nm))
          (relocatable? init nm tail body)
-         (or ismap
+         (or (= :map (get init :op))
              (lookups-all-fields?
                (conj (mapv (fn [bb] (nth bb 1)) tail) body)
-               nm (get rs :fields))))))
+               nm (get (ctor-shape init) :fields))))))
 
 (defn- elim-struct-binding
   "Drop binding i of node's let, substituting its field reads into the later
@@ -1245,7 +1313,7 @@
   (let [binds (get node :bindings) n (count binds) body (get node :body)
         b (nth binds i) nm (nth b 0) init (nth b 1)
         tail0 (subvec binds (inc i) n)
-        hz (hoist-allocating init nm (conj (mapv (fn [bb] (nth bb 1)) tail0) body))
+        hz (hoist-field-vals init nm (conj (mapv (fn [bb] (nth bb 1)) tail0) body))
         hoisted (nth hz 1)
         head (reduce conj (subvec binds 0 i) (nth hz 0))
         tail (mapv (fn [bb] [(nth bb 0) (subst-lookup (nth bb 1) nm init hoisted)])
@@ -1431,7 +1499,7 @@
         a (first (filter (fn [a] (and (nil? (get a :rest)) (= (count args) (count (get a :params)))))
                          (get (get hit :fn) :arities)))
         body (get a :body)]
-    (if (not (and pk a (<= (body-size* body spec-copy-op?) spec-budget) (recur-bound? body false)))
+    (if (not (and pk a (<= (size-up-to body spec-copy-op? spec-budget) spec-budget) (recur-bound? body false)))
       node
       (let [locals (mapv (fn [_] (fresh "sa")) args)
             fv (fresh "pf")

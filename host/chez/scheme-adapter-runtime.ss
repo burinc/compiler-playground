@@ -16,13 +16,11 @@
 ;; (derived from what the callers actually tolerate — see .dirge/specs/
 ;; psl-r3-system-tier.md for the per-site tolerance table).
 ;;
-;; Loaded FIRST in bld-runtime-manifest (before rt.ss) so the sa-* names are
-;; bound before rt.ss's own top level and the java/*.ss files it loads run —
-;; rt.ss:51 and process.ss:338 are MACROS that resolve sa-os-family at
-;; expansion time. PSL R5+R6 pinned this order; the R3 comment claiming
-;; "second, after rt.ss" is obsolete.
+;; Loaded FIRST by rt.ss, so the sa-* names are bound before rt.ss's own top
+;; level and the java/*.ss files it loads run: some of those are MACROS that
+;; resolve sa-os-family at expansion time.
 ;; NO (import (chezscheme)) here: this file is INLINED into the flat runtime
-;; (bld-runtime-manifest, and again via rt.ss's own load) — a mid-program
+;; (through rt.ss's load) — a mid-program
 ;; import re-exposes Chez's error/warning bindings over rt.ss's %chez-error
 ;; shadowing and turned compile warnings fatal in standalone `jolt build`
 ;; (the bare-directory smoke caught it). Runtime files never import; the
@@ -54,10 +52,75 @@
 ;; sa-gc-install-after-collect! replaces that one with its own.
 (define sa-collect-handler-installed? #f)
 (define sa-gc-collect-guard (lambda (collect!) (collect!)))
+;; The cleanup wakeups, newest first, in a box. Read with the world stopped, so
+;; the list is only ever replaced whole, never changed in place. Added by a CAS
+;; rather than under a lock: a lock taken here would be a bare one outside
+;; locks.ss (host/chez/lock-check.sh), and the adds come from daemons started
+;; under their own, different mutexes, so nothing else serializes them.
+(define sa-gc-cleanup-wakeups (box '()))
+;; (sa-gc-add-cleanup-wakeup! wakeup): WAKEUP, a thunk, is called after every
+;; collection jolt runs, with the world still stopped: java.lang.ref.Cleaner's
+;; daemon (cleaner.ss) drains its guardian when woken, and the reference
+;; handler (references.ss) wakes the ReferenceQueues a remove() is blocked on.
+;; The collector may still own the rendezvous mutex there, so WAKEUP must
+;; neither acquire a Scheme lock nor run a user callback.
+(define (sa-gc-collect-and-notify! collect!)
+  (sa-gc-collect-guard collect!)
+  (for-each (lambda (wake) (wake)) (unbox sa-gc-cleanup-wakeups)))
 (define (sa-gc-set-collect-guard! guard)
   (set! sa-gc-collect-guard guard)
   (unless sa-collect-handler-installed?
-    (collect-request-handler (lambda () (sa-gc-collect-guard collect)))))
+    (collect-request-handler (lambda () (sa-gc-collect-and-notify! collect)))))
+(define (sa-gc-add-cleanup-wakeup! wakeup)
+  (let retry ()
+    (let ((old (unbox sa-gc-cleanup-wakeups)))
+      (unless (sa-box-cas! sa-gc-cleanup-wakeups old (cons wakeup old))
+        (retry))))
+  (sa-gc-set-collect-guard! sa-gc-collect-guard))
+
+;; ---- collector debugging switches (Chez only) --------------------------------
+;; For hunting heap corruption (jolt-lang/jolt#2259, #2266): a fault that shows
+;; up as "invalid memory reference" long after whatever broke the heap. Both are
+;; read when the collector policy installs (sa-gc-install-after-collect!, at
+;; process start), never at image build.
+;;
+;; JOLT_CHECK_HEAP=1 turns on Chez's heap verifier: before and after every
+;; collection it walks the whole heap and checks that each pointer lands on a
+;; live object of the right space and generation, and that the write barrier's
+;; dirty cards cover every old-to-young pointer. At the first collection that
+;; finds anything, Chez prints what it found as "!!!" lines and "heap check
+;; failed" on stdout and aborts (SIGABRT: a core dump where ulimit -c allows,
+;; holding the heap as the check saw it). The corruption is then at most one
+;; collection old rather than however long it took a program to trip over it.
+;; C's stdout is made unbuffered here, or a piped stdout loses the report to the
+;; abort. Slow: two whole-heap walks per collection (about 9x on a small
+;; program), so leave JOLT_GC_TRIP_BYTES at its default or larger with it.
+;;
+;; JOLT_GC_POLICY=chez collects on Chez's own schedule (plain (collect)) instead
+;; of jolt's policy: no young schedule that takes generation 1 every time, no
+;; in-place marking, no heap ceiling (JOLT_MAX_HEAP is not enforced) and no
+;; JOLT_GC_LOG lines (the log is the policy's). For A/B-ing whether a fault
+;; needs jolt's policy to show up.
+(define sa-check-heap? #f)
+(define (sa-gc-debug-setup!)
+  (let ((v (getenv "JOLT_CHECK_HEAP")))
+    (when (and v (not (member v '("" "0" "false" "off"))) (not sa-check-heap?))
+      (set! sa-check-heap? #t)
+      (sa-c-stdout-unbuffered!)
+      (#%$enable-check-heap #t))))
+(define (sa-gc-stock-policy?)
+  (equal? (getenv "JOLT_GC_POLICY") "chez"))
+;; setvbuf(stdout, NULL, _IONBF, 0). glibc and musl export the FILE* as
+;; stdout, Darwin as __stdoutp; _IONBF is 2 on all of them.
+(define (sa-c-stdout-unbuffered!)
+  (guard (e (#t #f))
+    (sa-load-shared-object #f)
+    (let ((var (cond ((foreign-entry? "stdout") (foreign-entry "stdout"))
+                     ((foreign-entry? "__stdoutp") (foreign-entry "__stdoutp"))
+                     (else #f))))
+      (when (and var (foreign-entry? "setvbuf"))
+        ((foreign-procedure "setvbuf" (uptr uptr int size_t) int)
+         (foreign-ref 'uptr var 0) 0 2 0)))))
 
 ;; (sa-gc-collect) -> void
 ;; A full collection hint (every generation) — what the Runtime.gc /
@@ -78,6 +141,52 @@
 ;; handler, retry over a short window and degrade to a no-op, because
 ;; System.gc must hint, never throw. Any other collector error still raises.
 (define sa-full-collect-requested? #f)
+;; (sa-call-deferring-collections budget thunk) -> THUNK's values
+;; Run THUNK with no collection until BUDGET more bytes are allocated, or the
+;; cap the policy gave (sa-gc-defer-cap!), whichever comes first; past either,
+;; collections run as ever. For a burst of allocation made while the program is
+;; paused in the middle of its own work, a lazy unit's load (ns.ss): every
+;; collection inside it finds the program's current objects live and moves them
+;; a generation older, where they outlive the moment they die in. The cell a
+;; lazy seq walk was on then roots every cell realized after it until that
+;; generation is collected (the gcpolicy gate: a walk whose first tier-up loaded
+;; the compiler's back half held 65MB after each young collection, not 8MB).
+;; Deferred, the burst and the program's objects are still in generation 0 at
+;; the next collection, and whatever died by then is freed there. Nests.
+;; Degradation: run THUNK.
+(define sa-collect-defer-limit #f)
+(define sa-collect-defer-cap #f)
+(define (sa-gc-defer-cap! bytes) (set! sa-collect-defer-cap bytes))
+(define (sa-collect-deferred?)
+  (let ((lim sa-collect-defer-limit))
+    (and lim (< (bytes-allocated) lim))))
+(define (sa-call-deferring-collections budget thunk)
+  (let* ((saved sa-collect-defer-limit)
+         (cap sa-collect-defer-cap)
+         (lim (+ (bytes-allocated) budget))
+         (lim (if cap (min lim cap) lim))
+         (lim (if saved (max saved lim) lim)))
+    (dynamic-wind
+      (lambda () (set! sa-collect-defer-limit lim))
+      thunk
+      (lambda () (set! sa-collect-defer-limit saved)))))
+
+;; (sa-collect-full!) -> unspecified
+;; Every full collection: all generations, with each survivor moved only one
+;; generation older, so the oldest is collected and what died anywhere is freed.
+;; Chez's (collect max) moves every survivor into the oldest generation instead,
+;; and that includes whatever the program is in the middle of: the cell a lazy
+;; seq walk is on. Young collections never take the oldest generation, so that
+;; cell, dead a moment later, roots every cell realized after it through the
+;; write barrier until the next full collection -- which the heap growth it
+;; causes triggers, mid-walk again, so it never ends: a walk that met one
+;; System/gc held 58MB after each young collection instead of 1MB, until it
+;; finished (the gcpolicy gate, nepotism). Survivors one generation up are in
+;; generation 1 at most from the young generations, which every young collection
+;; takes (sa-collect-young!). Called with the world stopped or from one thread.
+(define (sa-collect-full!)
+  (let ((g (collect-maximum-generation))) (collect g 1 g)))
+
 (define (sa-gc-collect)
   (let loop ((tries (if sa-collect-handler-installed? 0 100)))
     (let ((r (guard (e (#t (if (and (message-condition? e)
@@ -85,7 +194,7 @@
                                               "cannot collect when multiple threads are active"))
                                'busy
                                (raise e))))
-               (sa-gc-collect-guard (lambda () (collect (collect-maximum-generation))))
+               (sa-gc-collect-and-notify! sa-collect-full!)
                'ok)))
       (case r
         ;; no collect-request-handler ran, so undo the pins of arrays this one
@@ -239,15 +348,6 @@
 ;; stamps must differ between runs.
 (define (sa-real-time-ms)
   (real-time))
-
-;; (sa-epoch-ms) -> exact integer
-;; Wall-clock milliseconds since the Unix epoch. Contract: differs between two
-;; processes started at different times, which sa-real-time-ms (measured from
-;; process start on Chez) does not -- used to salt ids that code compiled in one
-;; process must not share with code another emitted. Degradation: none.
-(define (sa-epoch-ms)
-  (let ((t (current-time 'time-utc)))
-    (+ (* (time-second t) 1000) (quotient (time-nanosecond t) 1000000))))
 
 ;; ---- records: open-coded predicates, accessors, mutators, constructors -------
 ;;
@@ -742,37 +842,62 @@
 ;; Byte order of the host. Contract: the byte order. Degradation: none — the
 ;; runtime always knows its own byte order, so a tag that does not name one is
 ;; answered by native-endianness rather than by #f.
-;; (sa-flonum->bits x) / (sa-bits->flonum b): binary64 pattern as an unsigned
-;; 64-bit integer and back, through an 8-byte buffer of the call's own (a
-;; shared one would race between threads).
-(define (sa-flonum->bits x)
-  (let ((bv (make-bytevector 8)))
-    (bytevector-ieee-double-set! bv 0 x (endianness little))
-    (bytevector-u64-ref bv 0 (endianness little))))
-(define (sa-bits->flonum b)
-  (let ((bv (make-bytevector 8)))
-    (bytevector-u64-set! bv 0 b (endianness little))
-    (bytevector-ieee-double-ref bv 0 (endianness little))))
-;; The high word is read straight out of the flonum, without a buffer, which is
-;; most of a bit cast's cost (fdlibm's cbrt makes four). The payload's offset
-;; from the tagged pointer is found once at load by probing 2.5 for its own
-;; bytes. Every probe has to stay inside the object: one below the payload reads
-;; the bytes in front of it, and one above reads past its end, either of which is
-;; unmapped memory when the flonum sits at the edge of a segment (a probe from
-;; below killed scheme.exe at load on Windows, #1337). On 64-bit Chez the 8-byte
-;; payload is the object's last 8 bytes, 6 past the tagged pointer, so the probe
-;; starts there and only counts down if that misses. The high word is the
-;; payload's upper half in the machine's byte order.
+;; The flonum payload's offset from the tagged pointer is found once at load by
+;; probing 2.5 for its own bytes. Every probe has to stay inside the object: one
+;; below the payload reads the bytes in front of it, and one above reads past
+;; its end, either of which is unmapped memory when the flonum sits at the edge
+;; of a segment (a probe from below killed scheme.exe at load on Windows,
+;; #1337). On 64-bit Chez the 8-byte payload is the object's last 8 bytes, 6
+;; past the tagged pointer, so the probe starts there and only counts down if
+;; that misses.
 (define (sa-flonum-payload-disp x)
   (let loop ((d (if (fx> (fixnum-width) 32) 6 8)))
     (cond ((fx< d 0) (error 'sa-flonum-disp "no flonum payload"))
           ((eqv? (#%$object-ref 'double x d) x) d)
           (else (loop (fx- d 1))))))
 (define sa-flonum-disp (sa-flonum-payload-disp 2.5))
+;; Per-thread 8-byte scratch buffer for bit-cast writes (sa-bits->flonum,
+;; sa-s64->flonum, sa-flonum->f32-bits, sa-f32-bits->flonum). Keyed by
+;; get-thread-id in a thread parameter so a forked child allocates its own
+;; buffer on first use rather than sharing its parent's across OS threads.
+(define sa-bitcast-scratch (make-thread-parameter #f))
+(define (sa-bitcast-scratch-bv)
+  (let ((c (sa-bitcast-scratch)) (tid (get-thread-id)))
+    (if (and c (fx=? (car c) tid))
+        (cdr c)
+        (let ((bv (make-bytevector 8)))
+          (sa-bitcast-scratch (cons tid bv))
+          bv))))
+;; (sa-flonum->bits x) / (sa-bits->flonum b): binary64 pattern as an unsigned
+;; 64-bit integer and back, with no per-call bytevector allocation. Reads pull
+;; the 64-bit payload straight out of the flonum; writes go through this
+;; thread's 8-byte scratch buffer. sa-flonum->s64 / sa-s64->flonum are the
+;; signed 64-bit [-2^63, 2^63) equivalents; sa-flonum->f32-bits /
+;; sa-f32-bits->flonum convert non-NaN flonums to/from unsigned 32-bit binary32.
+(define (sa-flonum->bits x) (#%$object-ref 'unsigned-64 x sa-flonum-disp))
+(define (sa-flonum->s64 x) (#%$object-ref 'integer-64 x sa-flonum-disp))
+(define (sa-bits->flonum b)
+  (let ((bv (sa-bitcast-scratch-bv)))
+    (#3%bytevector-u64-native-set! bv 0 b)
+    (#3%bytevector-ieee-double-native-ref bv 0)))
+(define (sa-s64->flonum s)
+  (let ((bv (sa-bitcast-scratch-bv)))
+    (#3%bytevector-s64-native-set! bv 0 s)
+    (#3%bytevector-ieee-double-native-ref bv 0)))
+(define (sa-flonum->f32-bits x)
+  (let ((bv (sa-bitcast-scratch-bv)))
+    (#3%bytevector-ieee-single-native-set! bv 0 x)
+    (#3%bytevector-u32-native-ref bv 0)))
+(define (sa-f32-bits->flonum b)
+  (let ((bv (sa-bitcast-scratch-bv)))
+    (#3%bytevector-u32-native-set! bv 0 b)
+    (#3%bytevector-ieee-single-native-ref bv 0)))
+;; The high word is the payload's upper half in the machine's byte order
+;; (fdlibm's cbrt reads it); the low word is its other half (number-print.ss
+;; reads both).
 (define sa-flonum-hi-disp
   (if (eq? (native-endianness) (endianness little)) (fx+ sa-flonum-disp 4) sa-flonum-disp))
 (define (sa-flonum-hi32 x) (#%$object-ref 'unsigned-32 x sa-flonum-hi-disp))
-;; and the low word, the payload's other half (number-print.ss reads both)
 (define sa-flonum-lo-disp
   (if (eq? (native-endianness) (endianness little)) sa-flonum-disp (fx+ sa-flonum-disp 4)))
 (define (sa-flonum-lo32 x) (#%$object-ref 'unsigned-32 x sa-flonum-lo-disp))
@@ -918,6 +1043,20 @@
               (loop (guard (e (#t #f)) (io 'link)) (fx+ n 1) (cons io acc))))
         '())))
 
+;; (sa-continuation-frame-names) -> list of strings
+;; The code names of the current continuation's frames, innermost first, at most
+;; 60; "?" for an unnamed one. A diagnostic for who called something in a
+;; release binary, which has no inspector information (compile-eval.ss
+;; JOLT_DEBUG_COMPILER_BACK=trace). Degradation: '() with no stack walk.
+(define (sa-continuation-frame-names)
+  (call/cc
+    (lambda (k)
+      (let ((acc '()))
+        (sa-stack-walk k 60
+          (lambda (code offset frame)
+            (set! acc (cons (or (guard (e (#t #f)) (#%$code-name code)) "?") acc))))
+        (reverse acc)))))
+
 ;; ---- stack sampling (capability: sample) -----------------------------------
 ;; (sa-stack-walk k cap proc) -> frames walked | #f
 ;; Calls (proc code offset frame) on each frame of continuation k, innermost
@@ -956,10 +1095,8 @@
              (_ #f))))))
 
 ;; (sa-frame-inspector frame) -> inspector object | #f
-;; A frame from sa-stack-walk as an inspector object, the kind
-;; sa-continuation-frames lists (messages 'length, 'ref …): the sampler reads a
-;; Tier-0 call-site frame's live site record from it. Contract: the inspector.
-;; Degradation: #f — such a frame then reads as the interpreter's own.
+;; A frame from sa-stack-walk as the same inspector object returned by
+;; sa-continuation-frames. Degradation: #f.
 (define (sa-frame-inspector frame)
   (guard (e (#t #f))
     (and (sa-introspect-enabled?) (inspect/object frame))))
@@ -988,11 +1125,6 @@
   (let ((t (current-time 'time-thread)))
     (+ (* 1000000000 (time-second t)) (time-nanosecond t))))
 
-;; The three procedure-introspection entry points below look at the procedure
-;; a fn value RUNS (rt.ss jolt-procedure-body): a top-level fn def compiled on
-;; its first call is a stand-in until then, and looking inside it compiles it,
-;; so what they answer is what the eagerly compiled def would have answered.
-;; Called, not expanded, so rt.ss loading after this file is no matter.
 ;; (sa-procedure-info x) -> (name . ((free-name . value) ...)) | #f
 ;; A procedure's inspector name and live free-variable captures, in
 ;; registration order — what the image graph needs to serialize closures
@@ -1006,7 +1138,7 @@
 ;; see image-fnsrc-layout, which learns it per site from a probe.
 (define (sa-procedure-free-values x)
   (guard (e (#t #f))
-    (let* ((io (inspect/object (jolt-procedure-body x)))
+    (let* ((io (inspect/object x))
            (n  (io 'length)))
       (and n
            (let loop ((i 0) (acc '()))
@@ -1022,13 +1154,13 @@
 ;; it an identity for a wrapper kind (continuations.ss jolt-escape-fn?). #f
 ;; for a procedure whose code carries no name.
 (define (sa-procedure-code-name p)
-  (let ((n (#%$code-name (#%$closure-code (jolt-procedure-body p)))))
+  (let ((n (#%$code-name (#%$closure-code p))))
     (and (string? n) n)))
 
 (define (sa-procedure-info x)
   (guard (e (#t #f))
     (if (sa-introspect-enabled?)
-        (let* ((io (inspect/object (jolt-procedure-body x)))
+        (let* ((io (inspect/object x))
                (code (io 'code))
                (nm0 (and code (code 'name)))
                (nm (cond ((string? nm0) nm0)
@@ -1465,6 +1597,11 @@
 ;; With none, no file is written: code compiled without counters has nothing to
 ;; say. Contract: PATH holds what sa-block-profile-load-unit! reads.
 ;; Degradation: 0.
+;; A unit's counts are written a row of sa-block-profile-row triples at a time:
+;; Chez's read recurses on each element of a vector, and the runtime's million
+;; blocks as one took more stack than the limit allows (rt.ss
+;; jolt-install-stack-limit!).
+(define sa-block-profile-row 4096)
 (define (sa-block-profile-dump! path tag)
   ;; by name and checksum, not by descriptor: one unit's code carries several
   ;; descriptor objects that are equal but not eq
@@ -1487,8 +1624,12 @@
         (let-values (((keys lists) (hashtable-entries by-sfd)))
           (vector-for-each
             (lambda (k l)
-              (put-datum op (list (car k) (cdr k) (list->vector (reverse l))))
-              (newline op))
+              (let* ((v (list->vector (reverse l))) (len (vector-length v)) (row (fx* 3 sa-block-profile-row)))
+                (do ((i 0 (fx+ i row))) ((fx>=? i len))
+                  (let* ((m (fxmin row (fx- len i))) (part (make-vector m)))
+                    (do ((j 0 (fx+ j 1))) ((fx=? j m)) (vector-set! part j (vector-ref v (fx+ i j))))
+                    (put-datum op (list (car k) (cdr k) part))
+                    (newline op)))))
             keys lists))
         (close-port op)))
     n))
@@ -1507,11 +1648,12 @@
         (let loop ()
           (let ((x (read ip)))
             (unless (eof-object? x)
-              (hashtable-update! h (cons (car x) (cadr x))
-                (lambda (v) (if v (vector-append v (caddr x)) (caddr x)))
-                #f)
+              (hashtable-update! h (cons (car x) (cadr x)) (lambda (rows) (cons (caddr x) rows)) '())
               (loop))))
         (close-port ip)
+        (vector-for-each
+          (lambda (k) (hashtable-update! h k (lambda (rows) (apply vector-append (reverse rows))) '()))
+          (hashtable-keys h))
         (let ((r (cons (caddr head) h)))
           (hashtable-set! sa-block-profile-cache path r)
           r))))
@@ -1661,10 +1803,33 @@
 ;; nursery, and reports maxMemory as unbounded rather than promising a bound it
 ;; lacks.
 (define (sa-gc-install-after-collect! maintain observe)
+  (sa-gc-debug-setup!)
+  (if (sa-gc-stock-policy?)
+      (sa-gc-install-stock-collect!)
+      (sa-gc-install-policy-collect! maintain observe)))
+;; JOLT_GC_POLICY=chez: Chez's own schedule, through the guard and with the
+;; Cleaner's wakeup after it, as every other handler here has: without the
+;; wakeup no Cleaner action ran until something called System/gc. Answers #f,
+;; as a target that cannot hook collection does, so rt.ss runs without a
+;; ceiling.
+(define (sa-gc-install-stock-collect!)
+  (collect-request-handler
+    (lambda ()
+      (sa-gc-collect-and-notify!
+        (lambda ()
+          (if sa-full-collect-requested?
+              (begin
+                (set! sa-full-collect-requested? #f)
+                (collect (collect-maximum-generation)))
+              (collect))
+          (sa-pin-drain-after-collect!)))))
+  (set! sa-collect-handler-installed? #t)
+  #f)
+(define (sa-gc-install-policy-collect! maintain observe)
   (let ((last-end (sa-monotonic-ns))
         (collect-full!
           (case-lambda
-            (() (collect (collect-maximum-generation)))
+            (() (sa-collect-full!))
             ;; ROOM: #f for an ordinary full collection, else the free bytes the tight
             ;; one has to work in
             ((room)
@@ -1674,10 +1839,11 @@
                      (lambda () (in-place-minimum-generation 1))
                      (lambda () (sa-collect-tight room))
                      (lambda () (in-place-minimum-generation saved))))
-                 (collect (collect-maximum-generation)))))))
+                 (sa-collect-full!))))))
     (collect-request-handler
       (lambda ()
-        (sa-gc-collect-guard
+        (unless (and (not sa-full-collect-requested?) (sa-collect-deferred?))
+        (sa-gc-collect-and-notify!
           (lambda ()
             (if sa-full-collect-requested?
                 ;; sa-gc-collect's full collection, run here because another thread
@@ -1685,7 +1851,7 @@
                 ;; young collection for the nursery's time share to count
                 (begin
                   (set! sa-full-collect-requested? #f)
-                  (collect (collect-maximum-generation))
+                  (sa-collect-full!)
                   (sa-pin-drain-after-collect!))
                 (let ((t0 (sa-monotonic-ns)))
                   (sa-collect-young!)
@@ -1693,7 +1859,7 @@
                   (sa-pin-drain-after-collect!)
                   (let ((t1 (sa-monotonic-ns)))
                     (observe (- t1 t0) (- t1 last-end))
-                    (set! last-end t1)))))))))
+                    (set! last-end t1))))))))))
   (set! sa-collect-handler-installed? #t)
   #t)
 ;; A tight full collection within ROOM free bytes: every generation from 1 up
@@ -1969,14 +2135,29 @@
            #t))))
 
 ;; (sa-current-stack-bytes) -> exact integer | #f
-;; How much stack the calling thread holds: the frames of every segment below
-;; the one it is running on. Chez starts a thread on a 64KB segment and, when a
+;; How much stack the calling thread holds: every segment below the one it is
+;; running on. Chez starts a thread on a 64KB segment and, when a
 ;; call would overflow it, moves the frames below into a continuation object on
 ;; the heap and carries on in a fresh segment (S_overflow, c/schsig.c), so a
-;; deep stack is a chain of those, linked from the thread's stack link, each
-;; with the length of the frames it holds. The segment being run on is left
-;; out: it is at most a few segments' worth, and reading its fill needs the
-;; frame pointer.
+;; deep stack is a chain of those, linked from the thread's stack link. The
+;; segment being run on is left out: it is at most a few segments' worth, and
+;; reading its fill needs the frame pointer.
+;;
+;; A segment counts as the memory it holds, not the frames in it. call/1cc
+;; leaves the segment it captures ~3KB of headroom to go on running in
+;; (one-shot-headroom, s/cmacros.ss), its length, against the clength of its
+;; frames; every try and every forcing delay captures one. Counting clength, a
+;; recursion through a try read about a hundredth of what it held, and met the
+;; heap ceiling long before the stack limit (#2408). A length can also be a
+;; flag below the clength (0 opportunistic, negative once shot), so the larger
+;; of the two is the size.
+;;
+;; And each segment counts sa-segment-overhead bytes besides: the continuation
+;; object, and the handler, winder and closures of the try that captured it. A
+;; call/cc anywhere at depth (any throw) takes the headroom away from every
+;; segment below, leaving a try's frames at ~30 bytes a level beside ~190 of
+;; those; counting only the frames, two million levels and 450MB of heap read as
+;; 64MB.
 ;;
 ;; The chain only changes at the top -- a segment is pushed, or popped when a
 ;; return underflows into it -- so the walk stops at the segment it reached
@@ -1989,13 +2170,22 @@
 ;; normally is parked in the thread's cached-frame and the next call/1cc reuses
 ;; the object with a new link and length (reify-cc-help, s/cpnanopass.ss), so a
 ;; letcc at depth then one near the bottom would add the old depth to the new.
-;; The memo also keeps the segment's link (weakly) and length, and a segment
-;; that no longer has both is walked past.
-;; Contract: the calling thread's stack depth in bytes, monotone in depth,
+;; The memo also keeps the segment's link (weakly), clength and size, and a
+;; segment that no longer has all three is walked past. The size is what notices
+;; a call/cc (every throw makes one) turning the one-shots below it into
+;; ordinary continuations without headroom: that runs down the chain to the
+;; first that already is one, so a memo segment that was not changed has nothing
+;; changed under it.
+;; Contract: the memory the calling thread's stack holds in bytes, monotone in depth,
 ;; within a few segments. Degradation: #f (cannot measure); the caller then
 ;; enforces nothing.
-(define sa-stack-memo (make-thread-parameter #f))   ; weak (segment . #(words link-box length))
+(define sa-stack-memo (make-thread-parameter #f))   ; weak (segment . #(words link-box clength size))
 (define sa-ptr-bytes (foreign-sizeof 'ptr))
+;; the memory segment K holds, in words
+(define sa-segment-overhead-words (quotient 192 sa-ptr-bytes))
+(define (sa-segment-words k)
+  (+ sa-segment-overhead-words
+     (max (#%$continuation-stack-length k) (#%$continuation-stack-clength k))))
 (define (sa-current-stack-bytes)
   (let ((top (#%$current-stack-link))
         (bottom #%$null-continuation)
@@ -2005,7 +2195,8 @@
         (and (#%$continuation? top) (not (eq? top bottom))
              (weak-cons top (vector words
                                     (weak-cons (#%$continuation-link top) #f)
-                                    (#%$continuation-stack-clength top))))))
+                                    (#%$continuation-stack-clength top)
+                                    (sa-segment-words top))))))
     (let loop ((k top) (words 0))
       (cond
         ((or (eq? k bottom) (not (#%$continuation? k)))
@@ -2015,13 +2206,14 @@
               (eq? k (car memo))
               (let ((v (cdr memo)))
                 (and (eq? (#%$continuation-link k) (car (vector-ref v 1)))
-                     (eqv? (#%$continuation-stack-clength k) (vector-ref v 2)))))
+                     (eqv? (#%$continuation-stack-clength k) (vector-ref v 2))
+                     (eqv? (sa-segment-words k) (vector-ref v 3)))))
          (let ((words (+ words (vector-ref (cdr memo) 0))))
            (remember! words)
            (* words sa-ptr-bytes)))
         (else
          (loop (#%$continuation-link k)
-               (+ words (#%$continuation-stack-clength k))))))))
+               (+ words (sa-segment-words k))))))))
 
 ;; (sa-fasl-write obj port [externals-pred]) -> void
 ;; fasl-serialize OBJ to PORT, optionally under the externals predicate
@@ -2181,6 +2373,61 @@
   (and sa-winder-rtd (record-constructor (make-record-constructor-descriptor sa-winder-rtd #f #f))))
 (define-syntax sa-make-winder
   (syntax-rules () ((_ in out) (sa-winder-make in out (#%$current-attachments)))))
+;; (sa-unwind-to! target): leave every winder above TARGET, innermost first, as
+;; an escape to a continuation whose winders are TARGET would. A try's handler
+;; calls it before it escapes to the try (rt.ss jolt-guard-enter!), so the escape
+;; finds the chain already at the continuation's and has nothing to wind.
+;; Chez's own unwinding ($do-wind) takes the length of both whole chains to
+;; find their common tail, so each escape cost as much as the number of trys
+;; and finallys open on the stack; an exception rethrown through N nested trys
+;; took N^2. This walks only the winders it leaves, and leaves each the way
+;; $do-wind does (s/4.ss):
+;;
+;;   - a plain winder comes off the chain and then its `out` runs;
+;;   - a critical one (parameterize, with-mutex, and the winder `raise` itself
+;;     pushes, so there is one on nearly every throw) runs its `out` with
+;;     interrupts disabled, under a winder that enables them again should the
+;;     `out` escape. critical-winder is a SUBTYPE of winder, so record? against
+;;     sa-winder-rtd answers #t for both and cannot tell them apart.
+;;
+;; It does nothing when TARGET is not on the chain, and leaves that escape to
+;; Chez.
+(define sa-winder-out-ref
+  (and sa-winder-rtd (record-accessor sa-winder-rtd 1)))
+(define sa-winder-attachments-ref
+  (and sa-winder-rtd (record-accessor sa-winder-rtd 2)))
+(define sa-critical-winder-rtd
+  (guard (e (#t #f))
+    (dynamic-wind #t
+                  (lambda () #f)
+                  (lambda () (record-rtd (car (#%$current-winders))))
+                  (lambda () #f))))
+(define sa-interrupts-off-winder
+  (and sa-winder-make (sa-winder-make disable-interrupts enable-interrupts '())))
+(define (sa-unwind-to! target)
+  (let ((cur (#%$current-winders)))
+    (when (and sa-winder-rtd
+               sa-critical-winder-rtd
+               (let scan ((w cur))
+                 (cond ((eq? w target) #t)
+                       ((null? w) #f)
+                       (else (scan (cdr w))))))
+      (let pop ((ws cur))
+        (unless (eq? ws target)
+          (let ((w (car ws)) (rest (cdr ws)))
+            (if (record? w sa-critical-winder-rtd)
+                (begin
+                  (disable-interrupts)
+                  (#%$current-winders (cons sa-interrupts-off-winder rest))
+                  (#%$current-attachments (sa-winder-attachments-ref w))
+                  ((sa-winder-out-ref w))
+                  (#%$current-winders rest)
+                  (enable-interrupts))
+                (begin
+                  (#%$current-winders rest)
+                  (#%$current-attachments (sa-winder-attachments-ref w))
+                  ((sa-winder-out-ref w))))
+            (pop rest)))))))
 
 ;; (sa-record-cas! r i old new): compare-and-swap field i (0-based) of record r,
 ;; answering whether it swapped. What lets a lazy cell be claimed for forcing
@@ -2432,6 +2679,16 @@
 (define-syntax sa-record-slot (syntax-rules () ((_ r i) (#3%$record-ref r i))))
 ;; (sa-record-slot-set! r i v): the store, under the same proof as the read.
 (define-syntax sa-record-slot-set! (syntax-rules () ((_ r i v) (#3%$record-set! r i v))))
+;; (sa-record rtd v ...) -> a fresh record of RTD with fields V..., inherited
+;; fields first, open-coded to one allocation at any width. A record type made at
+;; run time (make-record-type-descriptor) has only record-constructor otherwise,
+;; which takes its arguments through a rest list (~35 ns at nine fields against
+;; 5 ns here). Unchecked: the caller passes exactly RTD's field count.
+;; sa-record-proc is the same as a procedure, for apply. Chez-only, like the slot
+;; ops above: records.ss's wide family is the one user, and its Gambit expansion
+;; does not reach for them.
+(define-syntax sa-record (syntax-rules () ((_ rtd v ...) (#3%$record rtd v ...))))
+(define sa-record-proc #%$record)
 ;; (sa-define-inlinable! sym expr) -> the value. Defines SYM at top level to
 ;; EXPR's value, and on a kernel carrying chez-patches/0010 records EXPR's
 ;; inlining information as a library export's is recorded, so that code
@@ -2476,6 +2733,29 @@
   (let* ((b (#%$sgetprop sym '*clo* #f))
          (a (and (box? b) (assq (machine-type) (unbox b)))))
     (and a (vector? (cdr a)) (vector-ref (cdr a) 1) #t)))
+;; (sa-with-spin-lock b e) -> e's value, evaluated holding the lock word in box b
+;; (#f free, #t held). For a section that is one short table operation, where a
+;; mutex costs more than the work. Interrupts are off while it is held, so no
+;; fiber switch or collection lands inside and the holder finishes promptly; a
+;; waiter retries with them on, so it still reaches a collection's rendezvous.
+;; box-cas! may refuse spuriously on arm64, which only costs a retry here.
+;; e must not raise, park or block: nothing releases the word on a non-local
+;; exit, so the lock would stay held and this thread's interrupts off. Keep it
+;; to one table operation on arguments known to be valid.
+(define-syntax sa-with-spin-lock
+  (syntax-rules ()
+    ((_ b e)
+     (let retry ()
+       (disable-interrupts)
+       (if (box-cas! b #f #t)
+           (begin
+             (memory-order-acquire)
+             (let ((r e))
+               (memory-order-release)
+               (let rel () (unless (box-cas! b #t #f) (rel)))
+               (enable-interrupts)
+               r))
+           (begin (enable-interrupts) (retry)))))))
 (define-syntax sa-ufx+ (syntax-rules () ((_ a b) (#3%fx+ a b))))
 (define-syntax sa-ufx- (syntax-rules () ((_ a b) (#3%fx- a b))))
 (define-syntax sa-ufx<? (syntax-rules () ((_ a b) (#3%fx<? a b))))
@@ -2501,6 +2781,107 @@
   (syntax-rules () ((_ bv at) (#3%bytevector-ieee-double-native-ref bv at))))
 (define-syntax sa-ubytevector-ieee-double-native-set!
   (syntax-rules () ((_ bv at x) (#3%bytevector-ieee-double-native-set! bv at x))))
+;; Endian-aware unchecked bytevector accessors (java/byte-buffer.ss). Each
+;; branches on 'big/'little with a compile-time (endianness ...) constant so
+;; Chez open-codes the load/store + byte-swap instead of calling a generic helper.
+(define-syntax sa-ubytevector-u16-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-u16-ref b k (endianness big))
+           (#3%bytevector-u16-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-s16-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-s16-ref b k (endianness big))
+           (#3%bytevector-s16-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-u16-set!
+  (syntax-rules ()
+    ((_ bv at v ord)
+     (let ((b bv) (k at) (x v))
+       (if (eq? ord 'big)
+           (#3%bytevector-u16-set! b k x (endianness big))
+           (#3%bytevector-u16-set! b k x (endianness little)))))))
+(define-syntax sa-ubytevector-u32-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-u32-ref b k (endianness big))
+           (#3%bytevector-u32-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-s32-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-s32-ref b k (endianness big))
+           (#3%bytevector-s32-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-u32-set!
+  (syntax-rules ()
+    ((_ bv at v ord)
+     (let ((b bv) (k at) (x v))
+       (if (eq? ord 'big)
+           (#3%bytevector-u32-set! b k x (endianness big))
+           (#3%bytevector-u32-set! b k x (endianness little)))))))
+(define-syntax sa-ubytevector-u64-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-u64-ref b k (endianness big))
+           (#3%bytevector-u64-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-s64-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-s64-ref b k (endianness big))
+           (#3%bytevector-s64-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-u64-set!
+  (syntax-rules ()
+    ((_ bv at v ord)
+     (let ((b bv) (k at) (x v))
+       (if (eq? ord 'big)
+           (#3%bytevector-u64-set! b k x (endianness big))
+           (#3%bytevector-u64-set! b k x (endianness little)))))))
+(define-syntax sa-ubytevector-s64-set!
+  (syntax-rules ()
+    ((_ bv at v ord)
+     (let ((b bv) (k at) (x v))
+       (if (eq? ord 'big)
+           (#3%bytevector-s64-set! b k x (endianness big))
+           (#3%bytevector-s64-set! b k x (endianness little)))))))
+(define-syntax sa-ubytevector-ieee-single-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-ieee-single-ref b k (endianness big))
+           (#3%bytevector-ieee-single-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-ieee-single-set!
+  (syntax-rules ()
+    ((_ bv at x ord)
+     (let ((b bv) (k at) (v x))
+       (if (eq? ord 'big)
+           (#3%bytevector-ieee-single-set! b k v (endianness big))
+           (#3%bytevector-ieee-single-set! b k v (endianness little)))))))
+(define-syntax sa-ubytevector-ieee-double-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-ieee-double-ref b k (endianness big))
+           (#3%bytevector-ieee-double-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-ieee-double-set!
+  (syntax-rules ()
+    ((_ bv at x ord)
+     (let ((b bv) (k at) (v x))
+       (if (eq? ord 'big)
+           (#3%bytevector-ieee-double-set! b k v (endianness big))
+           (#3%bytevector-ieee-double-set! b k v (endianness little)))))))
 ;; (sa-vector-copy-range! to at from start end): the R7RS shape over Chez's
 ;; (vector-copy! from from-start to to-start count).
 (define (sa-vector-copy-range! to at from start end)

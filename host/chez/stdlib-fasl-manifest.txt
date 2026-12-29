@@ -27,10 +27,10 @@ clojure.core.async.flow
 clojure.core.async.flow.impl
 clojure.core.async.flow.impl.graph
 clojure.core.async.flow.spi
+clojure.core.async.impl.channels
 clojure.core.async.impl.dispatch
 clojure.core.async.impl.protocols
 clojure.core.async.lab
-clojure.core.protocols
 clojure.core.reducers
 clojure.core.rrb-vector
 clojure.core.strint
@@ -38,6 +38,8 @@ clojure.data
 clojure.data.json
 clojure.datafy
 clojure.instant
+clojure.java.basis
+clojure.java.basis.impl
 clojure.java.browse
 clojure.java.javadoc
 clojure.java.shell
@@ -45,6 +47,7 @@ clojure.sci.host-stubs
 clojure.sci.io-stubs
 clojure.sci.lang-stubs
 clojure.reflect
+clojure.repl.deps
 clojure.stacktrace
 clojure.test
 clojure.zip
@@ -66,6 +69,13 @@ jolt.continuations
 jolt.debug
 jolt.fibers
 jolt.fs
+jolt.gpu
+jolt.gpu.check
+jolt.gpu.lower
+jolt.gpu.metal
+jolt.gpu.msl
+jolt.gpu.spirv
+jolt.gpu.vulkan
 jolt.image
 jolt.infix
 jolt.infix.core
@@ -107,6 +117,7 @@ jolt.tasks
 jolt.time.amount
 jolt.time.base
 jolt.time.enums
+jolt.time.fields
 jolt.time.impl
 jolt.time.instant
 jolt.time.local

@@ -20,7 +20,7 @@
   :integer-box-model
   "jolt unifies every integer as one exact-integer type. A Chez fixnum is an immediate identical to the plain integer (no distinct identity to tag, no metadata on numbers), so (byte/short/int n) report Long, not Byte/Short/Integer. Value/arithmetic/equality are correct; a faithful narrow box would crash raw compiled (+ …) or de-optimize all arithmetic. jolt-k9sw",
   :string-model
-  "jolt strings are Chez strings: codepoint-indexed, no UTF-16 surrogate pairs. count/seq/subs/nth and String/StringBuilder/CharSequence index methods (.length .charAt .substring .indexOf, Matcher .start/.end) all count code points, so an astral character counts 1 where the JVM counts 2 surrogate units. A surrogate unit exists only as a value: (char 0xD83D), a char[] element, Character/toChars. The joiners (str, StringBuilder/StringBuffer append, Writers, (String. char[]), clojure.string/join) pair a high unit with the low unit after it into the code point; a lone unit in finished text is U+FFFD. Substrate-inherent.",
+  "jolt strings are Chez strings: codepoint-indexed, no UTF-16 surrogate pairs. count/seq/subs/nth and String/StringBuilder/CharSequence index methods (.length .charAt .substring .indexOf, Matcher .start/.end) all count code points, so an astral character counts 1 where the JVM counts 2 surrogate units. A surrogate unit exists only as a value: (char 0xD83D), a char[] element, Character/toChars. The joiners (str, StringBuilder/StringBuffer append, Writers, (String. char[]), (String. int[] offset count), clojure.string/join) pair a high unit with the low unit after it into the code point; a lone unit in finished text is U+FFFD. Substrate-inherent.",
   :concurrency-model
   "compare-and-set! uses Jolt identical?/Chez eq? identity. Reference values match the JVM, but Chez immediates such as fixnums and characters have no distinct boxes, so their CAS identity cannot reproduce JVM boxing allocation/cache boundaries",
   :upstream-quirk
@@ -72,6 +72,26 @@
            :jvm "\"user$evalN$fn__N$G__N__N\""
            :jolt "\"user$kd_pfc\""}
    :note "Every other fn's class follows the JVM's Compiler naming; only the counters differ there (the :prose entry on generated class names)."}
+  ;; jolt's subvec is a slice of the same trie, so a transient over one is the
+  ;; vector's own.
+  {:category :permissive
+   :behavior "(transient (subvec v i)), and what builds through one"
+   :jvm "throws: APersistentVector$SubVector is no IEditableCollection"
+   :jolt "a transient vector over the slice"
+   :check {:expr "(persistent! (conj! (transient (subvec [1 2 3] 1)) 4))"
+           :jvm "throws ClassCastException"
+           :jolt "[2 3 4]"}
+   :note "update-vals over a subvec still answers a map, as on the JVM."}
+  ;; map's step over an unchunked seq that threw. The JVM's LazySeq has dropped
+  ;; its fn by then, so realizing it again ends the seq there; jolt keeps the fn
+  ;; and runs it again, so the failure shows every time rather than once.
+  {:category :strictness
+   :behavior "realizing a map over a list again after its fn threw partway"
+   :jvm "the seq ends before the element that threw"
+   :jolt "the fn runs again, and throws again"
+   :check {:expr "(let [n (atom 0) s (map (fn [x] (swap! n inc) (if (= x 3) (throw (ex-info \"x\" {})) x)) (list 0 1 2 3 4)) go (fn [] (try (vec (doall s)) (catch Exception _ :threw)))] [(go) (go) @n])"
+           :jvm "[:threw [0 1 2] 4]"
+           :jolt "[:threw :threw 5]"}}
   ;; A namespace-qualified constructor head. Compiler.macroexpand1 desugars
   ;; (Name. …) from the symbol's NAME alone, so (other.ns/Name. 1) becomes
   ;; (new Name 1) and the namespace is dropped. jolt reads that head as the
@@ -260,20 +280,33 @@
 ;; A primitive numeric hint on a let or loop local whose init the JVM compiles
 ;; to a primitive (a literal, a primitive local, an inline with a primitive
 ;; result) is a compile error there: "Can't type hint a local with a primitive
-;; initializer". jolt does what the hint says instead: the init is cast once at
-;; the binding, as (long x) or (double x) casts it, and so is every recur value
-;; into such a loop local, so each use sees the same value. ^int, ^short and
-;; ^byte take the long cast (one integer type), ^float the double one. An Object
+;; initializer". jolt allows one that agrees with the init: an integer hint over
+;; an integer, ^double or ^float over a double or float. The init is cast once at
+;; the binding, and so is every recur value into such a loop local, so each use
+;; sees the same value. ^int, ^short and ^byte take the long cast (one integer
+;; type), ^float the double one. A hint of the other kind (^long over a double) or
+;; of any other type is wrong, and refused as on the JVM. An Object
 ;; init is not this case: it keeps its value and casts at arithmetic uses, as on
 ;; the JVM.
   {:category :type-hint-model
-   :behavior "(let [^long x 2.7] x)"
+   :behavior "(let [^long x 2] x)"
    :jvm "throws UnsupportedOperationException at compile time — Can't type hint a local with a primitive initializer"
-   :jolt "2 — the init cast at the binding"
-   :check {:expr "(let [^long x 2.7] [x (class x)])"
+   :jolt "2 — the hint agrees with the init"
+   :check {:expr "(let [^long x 2] [x (class x)])"
            :jvm "throws UnsupportedOperationException"
            :jolt "[2 java.lang.Long]"}
-   :note "(let [^double x 2] x) is 2.0, a Double. A cast that fails raises what the cast raises: (let [^long x 1e30] x) is IllegalArgumentException, at run time."}
+   :note "(let [^long x 2.7] x) and (let [^double x 2] x) are refused on both."}
+;; Assigning a final field. The JVM compiles it and the putfield fails to link
+;; when it runs; nothing the hint could mean makes it work, so jolt refuses it at
+;; compile time, as it refuses (set! a 5) of a method's own immutable field.
+  {:category :type-hint-model
+   :behavior "(set! (.a ^T t) 5) for a field a with no mutability hint"
+   :jvm "throws IllegalAccessError at run time"
+   :jolt "refused at compile time — Cannot assign to non-mutable: a"
+   :check {:expr "(do (deftype FinT [a]) (eval '(let [t (FinT. 1)] (set! (.a t) 5))))"
+           :jvm "throws IllegalAccessError"
+           :jolt "throws ExceptionInfo"}
+   :note "With no hint and no known class both raise IllegalAccessException at run time, Can not set final java.lang.Object field."}
 ;; The same cast at the binding, seen through a float parameter. The JVM
 ;; resolves (Float/isNaN x) against the hint, isNaN(float) by way of double, but
 ;; a local bound to an Object init is still emitted boxed, so RT.floatCast
@@ -354,7 +387,17 @@
    :jolt "\"Mar\" — the Locale.ROOT name"
    :check :prose
    :why "the JVM's answer is the machine's default locale, so there is no fixed value to record"
-   :note "Core has no default locale. Explicit locale ids resolve through the :date-names extension point (:fallback :default): an unregistered id falls back to ROOT rather than throwing."}
+   :note "Core has no default locale. The era is ROOT's too: G prints CE or BCE, and AD or BC once a library registers English. Explicit locale ids resolve through the :date-names extension point (:fallback :default): an unregistered id falls back to ROOT rather than throwing."}
+  ;; The full names of time zones are locale data too, so core prints zzzz as the
+  ;; abbreviation tzdata has until jolt-lang/time registers the names.
+  {:category :host-model
+   :behavior "(.format (java.text.SimpleDateFormat. \"zzzz\") some-date) with no library carrying zone names"
+   :jvm "the zone's full name, e.g. \"Eastern Daylight Time\""
+   :jolt "the abbreviation, \"EDT\""
+   :check {:expr "(.format (doto (java.text.SimpleDateFormat. \"zzzz\") (.setTimeZone (java.util.TimeZone/getTimeZone \"America/New_York\"))) (java.util.Date. 1784116800000))"
+           :jvm "\"Eastern Daylight Time\""
+           :jolt "\"EDT\""}
+   :note "jolt-lang/time registers English and Chinese names through the :zone-names extension point. Parsing reads the common abbreviations without it; a full name, or a name core does not know, is a ParseException."}
   ;; A def whose value throws at the REPL raises the same CompilerException on
   ;; both (:clojure.error/line and :column name the call that threw, #1937), but
   ;; the message line differs. clojure.main's ex-triage names the top stack frame
@@ -412,15 +455,27 @@
   ;; uses; java.util.Formatter reads them off a java.util.Calendar, which is
   ;; Julian before 1582 and whose YEAR is era-relative (1 BC is year 1, ERA 0).
   ;; Every date from 1583 on agrees exactly; before it the two calendars differ
-  ;; by up to ten days and the year 0 reads as 1. Inherited, not new: the same
-  ;; gap is already there for SimpleDateFormat and Calendar/get.
+  ;; by up to ten days and the year 0 reads as 1. Calendar and SimpleDateFormat
+  ;; count the year in its era as the JVM does, and are off by those days.
   {:category :host-model
    :behavior "(format \"%tY\" (java.util.Date. -62167219200000))"
    :jvm "\"0001\" — Calendar's era-relative year over the Julian calendar"
    :jolt "\"0000\" — the proleptic Gregorian astronomical year"
    :check :prose
    :why "the JVM's java.util.Calendar is Julian before 1582 with an era-relative year; jolt's date layer is proleptic Gregorian throughout"
-   :note "Pre-existing across the date layer: (.get cal Calendar/YEAR) and SimpleDateFormat \"yyyy\" diverge the same way on the same dates."}
+   :note "Pre-existing. (.get cal Calendar/YEAR) and SimpleDateFormat \"yyyy\" are era-relative, but proleptic Gregorian before 1582 too."}
+  ;; java.util.TimeZone and Calendar answer the raw offset for an instant before
+  ;; 1900 (sun.util.calendar.ZoneInfo keeps no earlier transition), so they differ
+  ;; from java.time on the JVM itself. jolt has one reading of the tz database and
+  ;; answers what java.time does.
+  {:category :host-model
+   :behavior "(.getOffset tz ms) for an instant before 1900"
+   :jvm "the zone's raw offset"
+   :jolt "the offset the tz database has for the instant, local mean time included, as ZoneRules.getOffset on the JVM"
+   :check {:expr "(.getOffset (java.util.TimeZone/getTimeZone \"America/New_York\") -3000000000000)"
+           :jvm "-18000000"
+           :jolt "-17762000"}
+   :note "The same for Calendar, Date's fields and SimpleDateFormat in such a zone. From 1900 on the two agree."}
   ;; One iterator representation where the JVM has an inner class per collection
   ;; (PersistentVector$2, PersistentHashMap$2, …). jolt's is a seq walked by
   ;; hasNext/next, which is what clojure.lang.SeqIterator is, so that is the
@@ -509,10 +564,6 @@
   ;; whatever it is handed and ex-data reads it back. A superset: portable code
   ;; passing a map behaves identically. (nil data DOES match — it reads back as
   ;; {} on both, as of the fix for #771.)
-  ;; reduce honours a `reduced` INIT: it unwraps and stops before the first step.
-  ;; The JVM's vector and seq reductions hand the Reduced box to f, so (reduce +
-  ;; (reduced 5) [1 2]) is a ClassCastException there (and (reduce + (reduced 5)
-  ;; []) answers the box itself). A superset: an ordinary init behaves the same.
   {:category :permissive
    :behavior "(Files/readAttributes path \"size\" opts), the String form"
    :jvm "a java.util.Collections$UnmodifiableMap, which assoc refuses"
@@ -521,14 +572,6 @@
            :jvm "throws ClassCastException"
            :jolt "{\"isDirectory\" true, \"x\" 1}"}
    :note "Found reviewing #1805. get, keys, seq and = read the same on both; only a write tells them apart."}
-  {:category :permissive
-   :behavior "(reduce + (reduced 5) [1 2])"
-   :jvm "throws ClassCastException (Reduced cannot be cast to Number)"
-   :jolt "5"
-   :check {:expr "(reduce + (reduced 5) [1 2])"
-           :jvm "throws ClassCastException"
-           :jolt "5"}
-   :note "Found while adding the (reduce + ...) vector fast path; that path keeps the entry check. Verified against Clojure 1.12.6."}
   ;; aget/aset compile to the indexed read and write every collection answers,
   ;; so they take a vector or a string where the JVM finds no aget for a
   ;; non-array. A superset: an array behaves the same.
@@ -581,7 +624,7 @@
    :check {:expr "(let [n (identity nil)] (mapv (fn [f] (try (f) (catch Throwable e (keyword (.getSimpleName (class e)))))) [#(aget n 0) #(aget n 0 0) #(alength n) #(aclone n)]))"
            :jvm "[:NullPointerException :NullPointerException :NullPointerException :NullPointerException]"
            :jolt "[nil nil 0 nil]"}
-   :note "RT/aget and RT/alength are the same reads; areduce and amap over nil follow from alength. A read through an array type hint (^longs, ^doubles, ^objects) does not pun: the hint is a contract (:type-hint-model) and nil there is the NPE. alength nil was an NPE until jolt-gcce6 (#1677 kept it)."}
+   :note "RT/aget and RT/alength are the same reads; areduce and amap over nil follow from alength. A read through any array type hint (^longs, ^doubles, ^objects, ^chars, ^shorts, ^booleans...) does not pun: the hint is a contract (:type-hint-model) and nil there is the NPE. alength nil was an NPE until jolt-gcce6 (#1677 kept it)."}
   {:category :permissive
    :behavior "clojure.string transforms and subs of a nil string"
    :jvm "throws NullPointerException"
@@ -644,16 +687,56 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[[1] (2)]"}
    :note "Found by make fuzz (jolt-xj4ka). A Float, Long, Double, String, Keyword, Symbol, Character or Boolean head is checked as the JVM checks it. Verified against Clojure 1.12.5."}
-  ;; transient on a record rides the copy-on-write transient that lists and seqs
-  ;; use (host/chez/transients.ss), the same superset as theirs.
+  ;; What jolt still takes where the JVM refuses an argument's type, found by
+  ;; calling core's functions with wrong-type arguments (jolt-9cm3d).
   {:category :permissive
-   :behavior "(transient (->R 1)) — a record"
-   :jvm "throws ClassCastException (a record is not IEditableCollection)"
-   :jolt "a copy-on-write transient over the record"
-   :check {:expr "(do (defrecord TrR [a]) (count (persistent! (conj! (transient (->TrR 1)) [:b 2]))))"
-           :jvm "throws ClassCastException"
-           :jolt "2"}
-   :note "Found by make fuzz (jolt-7tp73). Sorted colls are refused as on the JVM. Verified against Clojure 1.12.5."}
+   :behavior "(throw 1) — a value that is no Throwable"
+   :jvm "throws ClassCastException (Long cannot be cast to Throwable)"
+   :jolt "throws the value itself, which (catch :default e) and (catch Throwable e) bind"
+   :check {:expr "(try (throw (identity 1)) (catch Throwable e (if (number? e) e (keyword (.getSimpleName (class e))))))"
+           :jvm ":ClassCastException"
+           :jolt "1"}
+   :note "ClojureScript's rule, which the :default catch clause exists for. (throw nil) is the JVM's NullPointerException."}
+  {:category :permissive
+   :behavior "a struct map accessor over a map that is no struct map"
+   :jvm "throws ClassCastException (PersistentStructMap)"
+   :jolt "reads the key"
+   :check {:expr "(try ((accessor (create-struct :a) :a) {:a 1}) (catch ClassCastException _ :cce))"
+           :jvm ":cce"
+           :jolt "1"}
+   :note "A struct map is a plain map on jolt, so there is no class to tell the two apart by."}
+  {:category :permissive
+   :behavior "vec and to-array of a Seqable or CharSequence that is no Iterable"
+   :jvm "throws RuntimeException (Unable to convert: class X to Object[])"
+   :jolt "the vector of its seq"
+   :check {:expr "(try (vec (StringBuilder. \"ab\")) (catch RuntimeException _ :refused))"
+           :jvm ":refused"
+           :jolt "[\\a \\b]"}
+   :note "RT.toArray knows Iterable, Map, String and arrays, not Seqable, though seq takes the same value on both."}
+  {:category :host-model
+   :behavior "(aget 1 0) — aget of a value that is neither an array nor indexed"
+   :jvm "IllegalArgumentException (No matching method aget found taking 2 args)"
+   :jolt "UnsupportedOperationException (nth not supported on this type)"
+   :check {:expr "(try (aget (identity 1) 0) (catch RuntimeException e (keyword (.getSimpleName (class e)))))"
+           :jvm ":IllegalArgumentException"
+           :jolt ":UnsupportedOperationException"}
+   :note "aget reads a vector or a string on jolt (the entry above), so it compiles to nth and refuses in nth's words."}
+  {:category :strictness
+   :behavior "(symbol \"a\" nil)"
+   :jvm "a symbol whose name is null, printing as a/null"
+   :jolt "NullPointerException, as (keyword \"a\" nil) is on both"
+   :check {:expr "(try (str (symbol \"a\" (identity nil))) (catch NullPointerException _ :npe))"
+           :jvm "\"a/null\""
+           :jolt ":npe"}
+   :note "A symbol without a name breaks name, = and the printer; nothing can be done with one."}
+  {:category :host-model
+   :behavior "(with-meta (promise) m)"
+   :jvm "a copy of the promise's reify over the same latch"
+   :jolt "throws ClassCastException (IObj)"
+   :check {:expr "(try (meta (with-meta (promise) {:a 1})) (catch ClassCastException _ :cce))"
+           :jvm "{:a 1}"
+           :jolt ":cce"}
+   :note "A jolt promise is a record owning its lock and value, not a reify closing over them, so a copy would be a second promise."}
   ;; doseq with an unknown keyword among its bindings: the reference fails from
   ;; inside its own expansion (a NullPointerException, its "steppair" is null),
   ;; while for refuses the same keyword by name. jolt refuses both by name.
@@ -737,21 +820,6 @@
            :jvm "throws IllegalArgumentException"
            :jolt "41"}
    :note "A key the map does not have throws on both. jolt's own values (deftype/defrecord slots) follow the JVM exactly: an undeclared slot is an error, not nil."}
-  ;; The same map-as-object reading, from the other side: a bare deftype has no
-  ;; key lookup at all on the JVM — only defrecord and a DECLARED ILookup give it
-  ;; one — so (:field t) is nil there and the field's value here. The declared
-  ;; case is NOT part of this entry any more: a type that declares its own valAt
-  ;; answers through it for every key, field-named ones included, exactly as on
-  ;; the JVM (corpus suite "deftype / ILookup valAt"). What remains a superset is
-  ;; only the type that declares nothing.
-  {:category :permissive
-   :behavior "(:a t) / (get t :a) on a bare deftype with a field named a and NO declared ILookup"
-   :jvm "nil — a bare deftype has no key lookup"
-   :jolt "the field's value — the map-as-object read"
-   :check {:expr "(do (ns dtl3.ns) (clojure.core/deftype T3 [a]) [(:a (dtl3.ns/->T3 1)) (clojure.core/get (dtl3.ns/->T3 1) :a)])"
-           :jvm "[nil nil]"
-           :jolt "[1 1]"}
-   :note "A key that names no field does reach a declared valAt, and reading a slot that was never declared raises, as on the JVM."}
   ;; A char reaches the reference's INTEGER casts through RT.intCast/longCast's
   ;; char overload — (int \\a) and (long \\a) are 97 on both — but `double` and
   ;; `float` are declared ^Number, so a Character is a ClassCastException there.
@@ -841,7 +909,18 @@
    :check {:expr "(double \\a)"
            :jvm "throws ClassCastException"
            :jolt "97.0"}
-   :note "(int \\a) / (long \\a) / (short \\a) / (byte \\a) are 97 on BOTH runtimes; only the float widths differ."}
+   :note "(int \\a) / (long \\a) / (short \\a) / (byte \\a) are 97 on BOTH runtimes; only the float widths differ, unchecked-float and unchecked-double with them."}
+  ;; An untyped aget and nth are one read in jolt (jolt-nth), and they refuse an
+  ;; index with aget's words. nth goes through java.lang.reflect.Array on the JVM,
+  ;; which gives the same exception no message.
+  {:category :impl-detail
+   :behavior "(nth (int-array 2) 5)"
+   :jvm "ArrayIndexOutOfBoundsException with no message"
+   :jolt "ArrayIndexOutOfBoundsException \"Index 5 out of bounds for length 2\", as aget's"
+   :check {:expr "(try (nth (int-array 2) 5) (catch ArrayIndexOutOfBoundsException e (ex-message e)))"
+           :jvm "nil"
+           :jolt "\"Index 5 out of bounds for length 2\""}
+   :note "An index that is no number is refused as aget's too: cast to Character, where nth's is cast to Number."}
   ;; jolt's strings are indexed by Unicode CODE POINT where the JVM's are indexed
   ;; by UTF-16 code unit, and (char n) follows the string model rather than the
   ;; JVM's 16-bit char: it has to accept the whole scalar-value range or it could
@@ -1089,7 +1168,7 @@
    :check {:expr "(pr-str (resolve 'java.lang.module.ModuleFinder))"
            :jvm "\"java.lang.module.ModuleFinder\""
            :jolt "\"nil\""}
-   :note "resolve answers the narrower \"does this class exist here\" for feature detection (compliment gates its JDK9 scanner on it); a class the host models resolves to the class. The bare symbol still evaluates through the syntactic class model."}
+   :note "resolve answers the narrower \"does this class exist here\" for feature detection (compliment gates its JDK9 scanner on it); a class the host models resolves to the class. Evaluating the bare symbol throws ClassNotFoundException for a class the runtime and its providers do not supply, so optional-dependency probes see it as absent."}
   ;; :jolt is a reader feature, ahead of :clj when the clause is listed first.
   {:category :reader-model
    :behavior "#?(:jolt 1 :clj 2)"
@@ -1223,6 +1302,17 @@
    :check :prose
    :why "both runtimes agree here: the entry is guidance about which form to use, not a divergence"
    :note "Both agree here: Integer/toHexString is 32 bits wide on both, so a signed byte gives eight digits on both. Listed only to point at the portable forms — Byte/toUnsignedInt or (bit-and b 0xff) — since format's %x DOES infer its width and is the case that diverges (see the :entries row for numbers / unsigned string conversions)."}
+  ;; HexFormat.toHexDigits is overloaded by the argument's primitive type, and
+  ;; the JVM picks the overload at compile time from (byte x), (short x), (int x).
+  ;; jolt has one integer type, so every number takes toHexDigits(long).
+  {:category :integer-box-model
+   :behavior "(.toHexDigits (java.util.HexFormat/of) (byte 10)) — and (short x), (int x)"
+   :jvm "\"0a\" (2 digits for a byte, 4 for a short, 8 for an int)"
+   :jolt "\"000000000000000a\" — 16 digits, the long overload, for every integer"
+   :check {:expr "(.toHexDigits (java.util.HexFormat/of) (byte 10))"
+           :jvm "\"0a\""
+           :jolt "\"000000000000000a\""}
+   :note "An unhinted integer is a long on both runtimes and gives 16 digits on both, and a char takes toHexDigits(char) on both. For fewer digits use the (value, digits) overload, (.toHexDigits f x 2), which both runtimes answer alike."}
   ;; The same collapse on the int side: one fixnum type reported as Long, and
   ;; instance? answers to both Integer and Long so either check written against
   ;; the JVM keeps working.
@@ -1386,6 +1476,18 @@
            :jvm "123456789"
            :jolt "123000000"}
    :note "One instant representation, millisecond-based. read-instant-date and read-instant-calendar are exact."}
+  ;; LocalDateTime.plus(n, HALF_DAYS) is plusDays(n / 256).plusHours((n % 256) * 12)
+  ;; in the JDK: 256 half days count as one day, not 128. The other units divide
+  ;; by the right amount, and Duration arithmetic over the same span is correct.
+  {:category :host-model
+   :behavior "(.plus (LocalDateTime/of 2026 1 1 0 0) 1000 ChronoUnit/HALF_DAYS)"
+   :jvm "119 days later"
+   :jolt "500 days later"
+   :check {:expr "(str (.plus (java.time.LocalDateTime/of 2026 1 1 0 0) 1000 java.time.temporal.ChronoUnit/HALF_DAYS))"
+           :jvm "\"2026-04-30T00:00\""
+           :jolt "\"2027-05-16T00:00\""}
+   :why "a JDK bug for 256 half days or more; jolt adds what was asked"
+   :note "Under 256 half days both agree."}
   ;; No classloaders. This is not a shim gap that could be filled — a classloader
   ;; is a JVM linkage concept, and jolt compiles ahead of time to native code with
   ;; no class-loading step to intercept. Surfaced running kaocha, whose dynapath
@@ -1760,20 +1862,6 @@
            :jvm ":threw"
            :jolt ":ok"}
    :note "A bare unresolvable name (NoSuchThing) throws on both, pinned in the corpus (protocols / extend-type resolution). The dotted leniency is the __register-class! contract."}
-  ;; contains? on a bare deftype answers what the field index holds, where the JVM
-  ;; refuses the question outright — the same map-as-object superset the deftype
-  ;; entry above describes for (:a t), one seam further along. It stays true for a
-  ;; field-named key even on a type that declares its own ILookup, where the get
-  ;; path goes through that valAt instead: contains? asks whether the KEY is
-  ;; declared, which is a fact about the type either way. jolt-fpp3.7
-  {:category :host-model
-   :behavior "(contains? t :a) on a bare deftype with a field named a"
-   :jvm "throws IllegalArgumentException — contains? not supported on type"
-   :jolt "true — the field index answers"
-   :check {:expr "(do (deftype KDT [a] clojure.lang.ILookup (valAt [_ k] :v) (valAt [_ k d] :v)) (try (contains? (->KDT 1) :a) (catch IllegalArgumentException e :threw)))"
-           :jvm ":threw"
-           :jolt "true"}
-   :note "A defrecord is a map and answers contains? on both."}
   ;; A leading &form is what `sigs` keys on to elide a macro's two implicit params
   ;; from the :arglists defn derives, and the reference reads the second element
   ;; without checking there is one: (defn f [&form] 1) is (subvec [&form] 2 1)
@@ -2166,7 +2254,7 @@
    :jolt "the platform libm's digits, e.g. (Math/sinh 2.0) is 3.6268604078470186 with macOS's libm"
    :check :prose
    :why "the jolt side is the host libm's answer, which differs between macOS, glibc, musl and Windows; the JVM side differs between CPUs for the intrinsics"
-   :note "Chosen for speed: an fdlibm port in Scheme made Math calls 1.3x to 20x slower. sqrt, cbrt, log10, IEEEremainder, toRadians and toDegrees match JDK 21 bit for bit."}
+   :note "Chosen for speed: an fdlibm port in Scheme made Math calls 1.3x to 20x slower. sqrt, cbrt, log10, IEEEremainder, toRadians and toDegrees match JDK 21 bit for bit. java.util.Random.nextGaussian takes StrictMath.log, so a seeded Random's gaussians can differ in the last digit the same way; the draws it consumes, and so every later value, are the JVM's."}
   ;; double? is a native op (op_registry.clj), so a direct call compiles to the
   ;; flonum test rather than a load of the var: the numeric pass reads it as a
   ;; type test that narrows its operand to :double, which is what lets a
@@ -2300,6 +2388,19 @@
   {:suite "numbers / unsigned string conversions",
    :label "a negative long takes the narrowest width holding it",
    :category :integer-box-model}
+  ;; A Reduced init (or first element) is data to every fold, as reduce treats
+  ;; it on the JVM too: only what f returns stops one. Two JVM folds test the
+  ;; init instead. PersistentHashMap.kvreduce unwraps a Reduced init without
+  ;; calling f, so (reduce-kv f (reduced x) m) changes meaning as m grows past
+  ;; eight entries, and an empty sorted map unwraps it too. reductions ends at a
+  ;; Reduced init, or at a Reduced first element with no init, where reduce
+  ;; would hand either to f. jolt keeps the one rule for all of them.
+  {:suite "maps / insertion order",
+   :label "a reduced init reaches f from every map, vector and record, and an empty one hands it back",
+   :category :upstream-quirk}
+  {:suite "seq / overlay-migrated fns",
+   :label "a reduced init is data, the first element of reductions",
+   :category :upstream-quirk}
   ;; The one place jolt's java.util mutator model (jolt-8oa) deliberately parts
   ;; from the JVM: List's default sort / replaceAll silently succeed on a LAZY seq
   ;; because LazySeq.reify hands them a mutable copy, and refuse on every other
@@ -2451,7 +2552,6 @@
    {:suite "untested / protocols: extend + extends?", :label "extends? after extend", :category :host-model}
    {:suite "untested / protocols: extend + extends?", :label "extends? without", :category :host-model}
    {:suite "core / extenders", :label "extends? on inline defrecord impl", :category :host-model}
-   {:suite "clojure.core / leaf batch (complement fnil munge etc.)", :label "supers empty set", :category :host-model}
 
    ;; JVM-shape stubs: the typed coercion views are identity, and there are no
    ;; proxies and no Iterator/Enumeration, so the proxy fns answer for the nil
@@ -2528,9 +2628,4 @@
    ;; and libraries name unmodelled interfaces routinely, so a dotted head is
    ;; accepted and its methods answer by name. A bare or alias-qualified head that
    ;; names nothing is refused as on the JVM (jolt-cad).
-   {:suite "protocols / unresolvable impl heads", :label "a dotted class name jolt cannot find is still accepted", :category :host-model}
-
-   ;; interop.clj open-codes (.toString ^String s) to s directly, without a
-   ;; runtime checkcast, so a lying ^String hint returns the receiver where the
-   ;; JVM raises ClassCastException.
-   {:suite "host-interop / proven string target", :label "lying ^String hint on .toString returns receiver", :category :type-hint-model}]}
+   {:suite "protocols / unresolvable impl heads", :label "a dotted class name jolt cannot find is still accepted", :category :host-model}]}

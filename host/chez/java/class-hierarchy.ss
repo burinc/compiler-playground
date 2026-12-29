@@ -615,8 +615,8 @@
             "java.time.Clock" "java.time.ZoneId" "java.util.TimeZone"
             ))
 ;; the ENUM bit is set by java/enums.ss as each enum is declared
-;; the package-private classes the graph models (all nested; probed): the four
-;; transient classes and three of clojure.lang's seq classes
+;; the package-private classes the graph models (probed): the four transient
+;; classes, three of clojure.lang's seq classes, Clock's kinds and ZoneRegion
 (for-each jch-mark-package-private!
           '(
             "clojure.lang.PersistentHashMap$TransientHashMap"
@@ -625,6 +625,8 @@
             "clojure.lang.PersistentVector$TransientVector"
             "clojure.lang.PersistentArrayMap$Seq" "clojure.lang.PersistentHashMap$NodeSeq"
             "clojure.lang.PersistentList$EmptyList"
+            "java.time.Clock$SystemClock" "java.time.Clock$FixedClock" "java.time.Clock$OffsetClock"
+            "java.time.Clock$TickClock" "java.time.ZoneRegion"
             ))
 (for-each jch-mark-private!
           '("java.lang.String$CaseInsensitiveComparator"))
@@ -855,7 +857,7 @@
 (jch-register-supers! "clojure.lang.IAtom2" '("clojure.lang.IAtom"))
 (jch-register-supers! "clojure.lang.Atom" '("clojure.lang.ARef" "clojure.lang.IAtom2"))
 (jch-register-supers! "clojure.lang.Ref" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "java.lang.Comparable"))
-(jch-register-supers! "clojure.lang.Var" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "java.io.Serializable"))
+(jch-register-supers! "clojure.lang.Var" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "clojure.lang.Settable" "java.io.Serializable"))
 (jch-register-supers! "clojure.lang.Agent" '("clojure.lang.ARef"))
 ;; the boxes: Volatile and Reduced are plain derefs, a Delay is a pending one.
 ;; IBlockingDeref is the timed deref a promise or future answers (their reify
@@ -1052,7 +1054,7 @@
 (jch-register-supers! "java.lang.IllegalAccessException" '("java.lang.ReflectiveOperationException"))
 (jch-register-supers! "java.lang.CloneNotSupportedException" '("java.lang.Exception"))
 (jch-register-supers! "java.util.concurrent.CancellationException" '("java.lang.IllegalStateException"))
-(jch-register-supers! "java.sql.SQLException" '("java.lang.Exception"))
+(jch-register-supers! "java.sql.SQLException" '("java.lang.Exception" "java.lang.Iterable"))
 (jch-register-supers! "java.sql.BatchUpdateException" '("java.sql.SQLException"))
 ;; The rest of the java.sql.SQLException family JDBC drivers throw (next.jdbc
 ;; code catches these by name). Every one takes SQLException's
@@ -1406,6 +1408,7 @@
 (jch-register-supers! "java.lang.ref.SoftReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.WeakReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.ReferenceQueue" '())
+(jch-register-supers! "java.lang.ref.Cleaner" '("java.lang.Object"))
 ;; String.CASE_INSENSITIVE_ORDER's own class: String's private nested comparator
 (jch-register-supers! "java.lang.String$CaseInsensitiveComparator"
                       '("java.util.Comparator" "java.io.Serializable"))
@@ -1480,6 +1483,8 @@
 ;; and no graph row — so it was not a known class, and the statics process.ss
 ;; now registers had nothing to hang an (instance? ProcessHandle …) off
 (jch-register-supers! "java.lang.ProcessHandle" '("java.lang.Comparable"))
+;; ProcessHandle.info()'s snapshot (process.ss)
+(jch-register-supers! "java.lang.ProcessHandle$Info" '())
 ;; Runtime.version()'s class (zip-file.ss) and a file's time stamp (nio-file.ss):
 ;; both Comparable, so the default comparator takes them
 (jch-register-supers! "java.lang.Runtime$Version" '("java.lang.Comparable"))
@@ -1615,6 +1620,10 @@
 ;; (instance? java.util.concurrent.locks.Lock a-reentrant-lock) was false.
 (jch-register-supers! "java.util.concurrent.locks.Lock" '())
 (jch-mark-interface! "java.util.concurrent.locks.Lock")
+(jch-register-supers! "java.util.concurrent.locks.Condition" '())
+(jch-mark-interface! "java.util.concurrent.locks.Condition")
+(jch-register-supers! "java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject"
+                      '("java.util.concurrent.locks.Condition" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.locks.ReentrantLock"
                       '("java.util.concurrent.locks.Lock" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.CountDownLatch" '())
@@ -1645,6 +1654,10 @@
 (jch-mark-interface! "java.time.temporal.TemporalAdjuster")
 (jch-register-supers! "java.time.temporal.TemporalAmount" '())
 (jch-mark-interface! "java.time.temporal.TemporalAmount")
+(jch-register-supers! "java.time.temporal.TemporalField" '())
+(jch-mark-interface! "java.time.temporal.TemporalField")
+(jch-register-supers! "java.time.temporal.TemporalUnit" '())
+(jch-mark-interface! "java.time.temporal.TemporalUnit")
 ;; java.time.chrono super-interfaces the concrete date/time classes implement
 (jch-register-supers! "java.time.chrono.ChronoLocalDate" '("java.time.temporal.Temporal" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable"))
 (jch-mark-interface! "java.time.chrono.ChronoLocalDate")
@@ -1667,12 +1680,24 @@
 (jch-register-supers! "java.time.ZoneId" '())
 (jch-register-supers! "java.time.ZoneOffset" '("java.time.ZoneId" "java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable"))
 (jch-register-supers! "java.time.zone.ZoneRules" '())
-(jch-register-supers! "java.time.temporal.ChronoUnit" '())
-(jch-register-supers! "java.time.temporal.ChronoField" '())
+(jch-register-supers! "java.time.temporal.ChronoUnit" '("java.time.temporal.TemporalUnit"))
+(jch-register-supers! "java.time.temporal.ChronoField" '("java.time.temporal.TemporalField"))
+(jch-register-supers! "java.time.temporal.IsoFields" '())
+(jch-register-supers! "java.time.temporal.JulianFields" '())
+(jch-register-supers! "java.time.temporal.IsoFields$Field" '("java.time.temporal.TemporalField"))
+(jch-register-supers! "java.time.temporal.JulianFields$Field" '("java.time.temporal.TemporalField"))
+(jch-register-supers! "java.time.temporal.IsoFields$Unit" '("java.time.temporal.TemporalUnit"))
 (jch-register-supers! "java.time.Month" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
 (jch-register-supers! "java.time.DayOfWeek" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
 (jch-register-supers! "java.time.MonthDay" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable" "java.io.Serializable"))
-(jch-register-supers! "java.time.Clock" '())
+(jch-register-supers! "java.time.ZoneRegion" '("java.time.ZoneId" "java.io.Serializable"))
+(jch-register-supers! "java.time.InstantSource" '())
+(jch-mark-interface! "java.time.InstantSource")
+(jch-register-supers! "java.time.Clock" '("java.time.InstantSource"))
+(jch-register-supers! "java.time.Clock$SystemClock" '("java.time.Clock" "java.io.Serializable"))
+(jch-register-supers! "java.time.Clock$FixedClock" '("java.time.Clock" "java.io.Serializable"))
+(jch-register-supers! "java.time.Clock$OffsetClock" '("java.time.Clock" "java.io.Serializable"))
+(jch-register-supers! "java.time.Clock$TickClock" '("java.time.Clock" "java.io.Serializable"))
 (jch-register-supers! "java.time.format.DateTimeFormatter" '())
 ;; text / util classes with host shims
 (jch-register-supers! "java.text.SimpleDateFormat" '())
@@ -1685,6 +1710,7 @@
                       '("java.util.random.RandomGenerator" "java.io.Serializable"))
 (jch-register-supers! "java.security.SecureRandom" '("java.util.Random"))
 (jch-register-supers! "java.util.SplittableRandom" '("java.util.random.RandomGenerator"))
+(jch-register-supers! "java.util.concurrent.ThreadLocalRandom" '("java.util.Random"))
 (jch-register-supers! "java.util.Enumeration" '())
 (jch-mark-interface! "java.util.Enumeration")
 (jch-register-supers! "java.util.StringTokenizer" '("java.util.Enumeration"))
@@ -1955,6 +1981,7 @@
     ("process" . "java.lang.Process")
     ("process-redirect" . "java.lang.ProcessBuilder$Redirect")
     ("process-handle" . "java.lang.ProcessHandle")
+    ("process-handle-info" . "java.lang.ProcessHandle$Info")
     ;; java.lang.reflect member objects (java/natives-array.ss,
     ;; java/host-static-classes.ss). Two field tags share one FQN: a deftype's
     ;; declared field and a registered host static are both a java.lang.reflect.Field
@@ -1970,6 +1997,8 @@
     ("soft-ref" . "java.lang.ref.SoftReference")
     ("weak-ref" . "java.lang.ref.WeakReference")
     ("ref-queue" . "java.lang.ref.ReferenceQueue")
+    ("cleaner" . "java.lang.ref.Cleaner")
+    ("cleanable" . "java.lang.ref.Cleaner$Cleanable")
     ;; String.CASE_INSENSITIVE_ORDER (host-static-methods.ss)
     ("string-ci-comparator" . "java.lang.String$CaseInsensitiveComparator")
     ;; the two java.lang.ThreadLocal storage shims (host-static-classes.ss). Two
@@ -1986,12 +2015,14 @@
     ("atomic-boolean" . "java.util.concurrent.atomic.AtomicBoolean")
     ("atomic-reference" . "java.util.concurrent.atomic.AtomicReference")
     ("reentrant-lock" . "java.util.concurrent.locks.ReentrantLock")
+    ("condition" . "java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
     ("count-down-latch" . "java.util.concurrent.CountDownLatch")
     ("timer" . "java.util.Timer")
     ("signal" . "sun.misc.Signal")
     ("signal-native-handler" . "sun.misc.Signal$SunMiscHandler")
     ("random" . "java.util.Random")
     ("splittable-random" . "java.util.SplittableRandom")
+    ("thread-local-random" . "java.util.concurrent.ThreadLocalRandom")
     ("securerandom" . "java.security.SecureRandom")
     ("optional" . "java.util.Optional")
     ;; java.util.stream (streams.ss): the JDK's pipeline head classes
@@ -2011,6 +2042,7 @@
     ("seq-enumeration" . "java.util.Collections$3")
     ("b64-encoder" . "java.util.Base64$Encoder")
     ("b64-decoder" . "java.util.Base64$Decoder")
+    ("hex-format" . "java.util.HexFormat")
     ("jolt-runtime" . "java.lang.Runtime")
     ;; NumberFormat/getInstance hands back a DecimalFormat on the JVM, and the one
     ;; numberformat shim is only ever built by those statics (host-static-methods.ss),

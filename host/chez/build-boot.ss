@@ -42,7 +42,6 @@
       (display "buildboot: used target/dev/build-boot.so\n" (current-error-port)))
     (begin
       ;; build-boot loads begin
-      (load "host/chez/scheme-adapter-runtime.ss")  ; before rt.ss: macros + top-levels in rt.ss/java/*.ss call sa-*
       (load "host/chez/rt.ss")
       (set-chez-ns! "clojure.core")
       (load "host/chez/seed/prelude.ss")
@@ -51,7 +50,7 @@
       (set-chez-ns! "user")
       (load "host/chez/host-contract.ss")
       (load "host/chez/seed/image.ss")
-      (load "host/chez/interp.ss")
+      (load "host/chez/ondemand.ss")
       (load "host/chez/compile-eval.ss")
       ;; cli-core.ss is inlined into the emitted image, but build-jolt also needs
       ;; it loaded: it defines jolt.host/run-expr-string, and bld-emit-cli-aot

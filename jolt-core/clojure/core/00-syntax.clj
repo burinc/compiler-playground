@@ -1,6 +1,6 @@
 ;; clojure.core — syntax tier. The control macros the compiler and every later
 ;; tier depend on (when/cond/and/or/...), expressed as defmacro. Loaded FIRST
-;; (before 00-kernel), interpreted, so the macros exist before any code that uses
+;; (before 00-kernel), so the macros exist before any code that uses
 ;; them is compiled — including the kernel tier, the self-hosted analyzer, and the
 ;; seq/coll tiers.
 ;;
@@ -10,29 +10,15 @@
 ;; anything defined later — those don't exist yet when this tier loads. Raw
 ;; fn*/let* (no destructuring) and no when/cond/and/or above their defmacros.
 ;;
-;; This tier's defns load interpreted and are recompiled by the staged pass
-;; (backend/recompile-defns!) once the analyzer is alive — same lifecycle as
-;; the defmacro expanders.
+;; The seed mint compiles this tier with the image's own analyzer
+;; (host/chez/bootstrap.ss), so an edit here takes effect in the image the
+;; mint writes, not in the one that compiled it.
 
-;; zero?/pos?/every? live HERE (not 20-coll): empty? below calls zero?, and
-;; the self-hosted analyzer — compiled right after the kernel tier — uses all
-;; three. Raw def+fn* per the file constraint. zero? checks number? itself
-;; (= doesn't throw); pos? inherits throwing from >.
-(def zero?
-  (fn* zero? [x]
-    (if (number? x)
-      (= x 0)
-      (throw (ClassCastException. (str "zero? requires a number, got: " x))))))
-
-;; pos? checks number? explicitly: this tier is recompiled by the staged pass,
-;; where a bare (> x 0) emits the native op that happily orders strings
-;; (the documented native-ops relaxation) — the guard keeps Clojure's throw.
-(def pos?
-  (fn* pos? [x]
-    (if (number? x)
-      (> x 0)
-      (throw (ClassCastException. (str "pos? requires a number, got: " x))))))
-
+;; zero?, pos? and neg? are the host's procedures (float.ss binds the vars before
+;; any tier loads, on Chez and Gambit alike), so empty? below and the analyzer can
+;; call them here. A Clojure def over them compared with =, so (zero? 0.0) was
+;; false through the var, and every value use paid for the extra layer.
+;; every? lives HERE (not 20-coll) because the self-hosted analyzer uses it.
 ;; Canonical every?: short-circuits on the first falsey result, so infinite
 ;; seqs with an early counterexample terminate. Expressed over reduce+reduced so a
 ;; chunked source (range, vector) drives reduce's tight index loop instead of a
@@ -141,9 +127,9 @@
         (recur threaded (next forms)))
       x)))
 
-;; Forward declaration interns unbound vars (Clojure semantics). The interpreter
-;; resolves forward refs lazily either way, but the COMPILER classifies globals at
-;; compile time: without the var, a declared name that collides with a host root
+;; Forward declaration interns unbound vars (Clojure semantics). The analyzer
+;; classifies globals as it compiles each form:
+;; without the var, a declared name that collides with a host root
 ;; binding (parse, hash, …) would compile to the host fn instead of the var.
 (defmacro declare [& syms]
   `(do ~@(map (fn* [s] `(def ~(with-meta s (assoc (meta s) :declared true)))) syms)))
@@ -541,8 +527,8 @@
 
 ;; let desugars destructuring patterns to plain bindings (via destructure) so the
 ;; COMPILER sees only plain symbols — analyze-bindings rejects patterns as
-;; uncompilable, relying on this macro to have expanded them. (The interpreter
-;; could destructure let* directly, but the compiler can't.) let* is sequential, so
+;; uncompilable, relying on this macro to have expanded them.
+;; let* is sequential, so
 ;; a later init can reference an earlier destructured name. Splice via [~@..] so the
 ;; binding vector is a tuple form (destructure returns a pvec), not a pvec literal.
 (defmacro let [bindings & body]
@@ -652,14 +638,17 @@
             `(~pv ~@body)
             `(~pv (let ~lv ~@body))))))))
 
+;; The literal's metadata goes to the fn* form, which puts it on the fn
+;; (jolt.analyzer analyze-fn-form).
 (defmacro fn [& raw]
   (let [nm (if (symbol? (first raw)) (first raw) nil)
-        aftn (if nm (next raw) raw)]
-    (if (vector? (fn-unhint (first aftn)))
-      (let [a (fn-arity aftn)]
-        (if nm `(fn* ~nm ~@a) `(fn* ~@a)))
-      (let [as (vec (map fn-arity aftn))]
-        (if nm `(fn* ~nm ~@as) `(fn* ~@as))))))
+        aftn (if nm (next raw) raw)
+        form (if (vector? (fn-unhint (first aftn)))
+               (let [a (fn-arity aftn)]
+                 (if nm `(fn* ~nm ~@a) `(fn* ~@a)))
+               (let [as (vec (map fn-arity aftn))]
+                 (if nm `(fn* ~nm ~@as) `(fn* ~@as))))]
+    (if (meta &form) (with-meta form (meta &form)) form)))
 
 ;; defn's helpers. defn lives in the earliest tier, so they (like its macro body)
 ;; may only use primitives available before the seq/coll tiers — conj (which

@@ -60,7 +60,7 @@
 ;; ============================================================================
 ;; Native Recursive-Descent JSON Parser
 ;; ============================================================================
-;; (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl?)
+;; (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex? [value-fn])
 ;;   s          : Scheme string containing JSON text
 ;;   key-fn     : #f/nil -> string keys; #t or jolt-keyword -> keyword keys;
 ;;                else arbitrary Clojure IFn applied to each key string
@@ -77,11 +77,14 @@
 ;;                (\u+041 is A, \u-041 is out of range for a char), as
 ;;                data.json reads them; falsey -> only four hex digits, as
 ;;                Jackson (cheshire, jsonista) has it
+;;   value-fn   : optional data.json IFn applied to each transformed key and
+;;                parsed value; absent, #f or nil -> no callback
 ;; Malformed input throws what clojure.data.json's reader throws, class and
 ;; message, for all three libraries.
-(define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex?)
+(define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex? . hooks)
   (let* ((len (string-length s))
          (pos 0)
+         (value-fn (and (pair? hooks) (jolt-truthy? (car hooks)) (car hooks)))
          (reject-ctrl (jolt-truthy? reject-ctrl?))
          (signed-hex (jolt-truthy? signed-hex?))
          (key-mode (cond ((or (eq? key-fn #f) (jolt-nil? key-fn)) 'string)
@@ -265,7 +268,7 @@
     ;; Parse an object key; pos sits immediately after the opening quote.
     (define (parse-key)
       (if (eq? key-mode 'fn)
-          (jolt-invoke1 key-fn (parse-string))
+          (parse-string)
           (let ((start pos))
             (let loop ((i start) (h 0))
               (if (sa-ufx<? i len)
@@ -476,6 +479,81 @@
                      (else
                       (json-parse-error "JSON error (invalid array)")))))))))))
 
+    (define (consume-object-colon!)
+      (skip-ws!)
+      (when (or (sa-ufx>=? pos len)
+                (not (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 58)))
+        (json-parse-error "JSON error (missing `:` in object)"))
+      (set! pos (sa-ufx+ pos 1)))
+
+    ;; A key-fn or value-fn is user code, which can capture a continuation, and
+    ;; the parse cannot be resumed: POS has moved on past what the callback was
+    ;; handed, or the parse has returned. No callback moves POS, so one that
+    ;; comes back with POS elsewhere was resumed after the parse went on, and it
+    ;; is refused here rather than parsed on from the wrong place. A fiber or go
+    ;; block resumes its continuation once, in place, and never meets this.
+    (define (json-callback-resumed)
+      (throw-jvm (quote IllegalStateException)
+                 "JSON error (a key-fn or value-fn returned again after the read went on: a continuation captured in one cannot be resumed)"))
+    (define (call-key-fn raw)
+      (let* ((p pos) (r (jolt-invoke1 key-fn raw)))
+        (unless (fx=? p pos) (json-callback-resumed))
+        r))
+    (define (call-value-fn k v)
+      (let* ((p pos) (r (jolt-invoke2 value-fn k v)))
+        (unless (fx=? p pos) (json-callback-resumed))
+        r))
+
+    ;; Read an object key and the colon after it; pos sits just after the
+    ;; key's opening quote. A key-fn runs only once the colon is seen: data.json
+    ;; checks it inside read-key, and Jackson before it yields the field name,
+    ;; so on {"a" 1} the reader's error wins over whatever the callback throws.
+    (define (parse-key-colon)
+      (let ((raw (parse-key)))
+        (consume-object-colon!)
+        (if (eq? key-mode 'fn) (call-key-fn raw) raw)))
+
+    ;; Parse a data.json object with callbacks, in input order. A key callback
+    ;; runs after the colon, before descending into its value. A value callback
+    ;; sees any transformations made by the callbacks inside that value.
+    (define (parse-object-with-value-fn)
+      (let ((result (jolt-transient-new (if force-hash empty-pmap-hash empty-pmap))))
+        (let loop ()
+          (skip-ws!)
+          (when (sa-ufx>=? pos len)
+            (json-eof-error "JSON error (EOF in object)"))
+          (let ((c (char->integer (sa-ustring-ref s pos))))
+            (cond
+              ((sa-ufx=? c 34)
+               (set! pos (sa-ufx+ pos 1))
+               ;; Callbacks that receive string keys see a fresh string per entry.
+               (let ((k (if (eq? key-mode 'string)
+                            (let ((raw (parse-string))) (consume-object-colon!) raw)
+                            (parse-key-colon))))
+                 (let* ((v (parse-value))
+                        (out (call-value-fn k v)))
+                   (unless (jolt=2 value-fn out)
+                     (tmap-put! result k out))))
+               (skip-ws!)
+               (when (sa-ufx>=? pos len)
+                 (json-eof-error "JSON error (EOF in object)"))
+               (let ((sep (char->integer (sa-ustring-ref s pos))))
+                 (cond
+                   ((sa-ufx=? sep 44)
+                    (set! pos (sa-ufx+ pos 1))
+                    (loop))
+                   ((sa-ufx=? sep 125)
+                    (set! pos (sa-ufx+ pos 1))
+                    (jolt-persistent! result))
+                   (else (json-parse-error "JSON error (missing entry in object)")))))
+              ((sa-ufx=? c 125)
+               ;; data.json accepts a trailing comma if all entries were omitted.
+               (unless (sa-ufx=? (jolt-transient-n result) 0)
+                 (json-parse-error "JSON error empty entry in object is not allowed"))
+               (set! pos (sa-ufx+ pos 1))
+               (jolt-persistent! result))
+              (else (json-non-string-key (sa-ustring-ref s pos))))))))
+
     ;; Parse a key-value entry in hash-mode (already positioned at key quote).
     (define (parse-object-hash-loop root cnt)
       (let loop ((cnt cnt))
@@ -493,12 +571,7 @@
                (cond
                  ((sa-ufx=? kc 34)
                   (set! pos (sa-ufx+ pos 1))
-                  (let ((k (parse-key)))
-                    (skip-ws!)
-                    (when (or (sa-ufx>=? pos len)
-                              (not (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 58)))
-                      (json-parse-error "JSON error (missing `:` in object)"))
-                    (set! pos (sa-ufx+ pos 1))
+                  (let ((k (parse-key-colon)))
                     (let* ((v (parse-value))
                            (added (enode-assoc! root 0 (key-hash k) k v)))
                       (loop (if added (sa-ufx+ cnt 1) cnt)))))
@@ -543,12 +616,7 @@
            (json-non-string-key (sa-ustring-ref s pos)))
           (force-hash
            (set! pos (sa-ufx+ pos 1))
-           (let ((k (parse-key)))
-             (skip-ws!)
-             (when (or (sa-ufx>=? pos len)
-                       (not (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 58)))
-               (json-parse-error "JSON error (missing `:` in object)"))
-             (set! pos (sa-ufx+ pos 1))
+           (let ((k (parse-key-colon)))
              (let ((v (parse-value))
                    (root (enode-empty)))
                (enode-assoc! root 0 (key-hash k) k v)
@@ -565,12 +633,7 @@
              (set! obj-depth (sa-ufx+ d 1))
              (let loop ((used 0))
                (set! pos (sa-ufx+ pos 1)) ;; consume '"'
-               (let ((k (parse-key)))
-                 (skip-ws!)
-                 (when (or (sa-ufx>=? pos len)
-                           (not (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 58)))
-                   (json-parse-error "JSON error (missing `:` in object)"))
-                 (set! pos (sa-ufx+ pos 1))
+               (let ((k (parse-key-colon)))
                  (let* ((v (parse-value))
                         (idx (if (sa-ufx=? used 0) -1 (kv-find kv used k))))
                    (if (and (fx<? idx 0) (sa-ufx=? used 16))
@@ -623,7 +686,7 @@
         (cond
           ((sa-ufx=? c 123) ;; '{'
            (set! pos (sa-ufx+ pos 1))
-           (parse-object))
+           (if value-fn (parse-object-with-value-fn) (parse-object)))
           ((sa-ufx=? c 91)  ;; '['
            (set! pos (sa-ufx+ pos 1))
            (parse-array))
@@ -703,6 +766,8 @@
 ;; Returns the JSON string, or jolt-nil if obj (or proto-guard) requires
 ;; falling back to the Clojure encoder (custom types, protocol overrides,
 ;; non-finite floats in data.json, nil keys in jsonista/data.json, etc.).
+;; The callback arity returns nil only before invoking user code. It otherwise
+;; resumes any fallback at the current value using the supplied StringWriter.
 ;;
 ;; flags bitmask:
 ;;   1   : escape-slash?     ('/' -> '\/')
@@ -715,8 +780,16 @@
 ;;   128 : nil-key-as-empty? (nil map key -> ""; else bail)
 ;;   256 : js-sep-own?       (U+2028/U+2029 escaped by flag 4 alone, not by
 ;;                            flag 2, as data.json's :escape-js-separators has it)
-(define (jolt-json-generate-string obj flags proto-guard)
-  (let ((dw-array-impl (and (pvec? proto-guard) (json-dw-default-impls? proto-guard))))
+(define jolt-json-generate-string
+  (case-lambda
+    ((obj flags proto-guard)
+     (json-render-buffered obj flags proto-guard #f #f #f #f))
+    ((obj flags proto-guard key-fn value-fn writer write-fallback)
+     (json-render-buffered obj flags proto-guard key-fn value-fn writer write-fallback))))
+
+(define (json-render-buffered obj flags proto-guard key-fn value-fn writer write-fallback)
+  (let* ((dw-epoch jolt-proto-epoch)
+         (dw-array-impl (and (pvec? proto-guard) (json-dw-default-impls? proto-guard))))
    (if (and (pvec? proto-guard) (not dw-array-impl))
       jolt-nil
       (let* ((escape-slash?     (not (sa-ufx=? 0 (sa-ufxand flags 1))))
@@ -741,7 +814,8 @@
              (buf (make-string cap))
              (pos 0)
              (chunks '())
-             (chunks-total 0))
+             (chunks-total 0)
+             (writer-exposed? #f))
 
         (define (ensure! extra)
           (let ((need (fx+ pos extra)))
@@ -1269,12 +1343,17 @@
                         (begin (put-char! #\]) #t)
                         (begin
                           (unless first? (put-char! #\,))
-                          (if (emit-val! (seq-first cur))
-                              (loop (jolt-seq (seq-more cur)) #f)
-                              #f))))))))
+                          (if write-fallback
+                              ;; the encoder's order: write-array takes the next
+                              ;; cell before it writes this element, and here the
+                              ;; element's callbacks can see which came first
+                              (let* ((x (seq-first cur)) (nxt (seq-step cur)))
+                                (and (emit-val! x) (loop nxt #f)))
+                              (and (emit-val! (seq-first cur))
+                                   (loop (seq-step cur) #f))))))))))
 
-        ;; Emit any supported Clojure value; returns #t on success, #f to bail out.
-        (define (emit-val! x)
+        ;; Emit a supported value; returns #t on success or #f on bailout.
+        (define (emit-default-val! x)
           (cond
             ((fixnum? x)
              (put-fixnum! x)
@@ -1352,22 +1431,71 @@
                      #f)))
             (else #f)))
 
+        (define (buffer-string)
+          (if (null? chunks)
+              (substring buf 0 pos)
+              (let* ((total (fx+ chunks-total pos))
+                     (out (make-string total)))
+                (when (fx>? pos 0)
+                  (sa-string-copy-range! out chunks-total buf 0 pos))
+                (let fill ((cs chunks) (end chunks-total))
+                  (unless (null? cs)
+                    (let* ((pair (car cs))
+                           (cbuf (car pair))
+                           (clen (cdr pair))
+                           (at (fx- end clen)))
+                      (sa-string-copy-range! out at cbuf 0 clen)
+                      (fill (cdr cs) at))))
+                out)))
+
+        (define (flush-buffer!)
+          (unless (and (fx=? pos 0) (null? chunks))
+            (sb-append*! writer (buffer-string))
+            (set! pos 0)
+            (set! chunks '())
+            (set! chunks-total 0)))
+
+        ;; A callback may have retained the writer from an earlier fallback.
+        ;; Expose the same prefix write-object would have written before calling it.
+        (define (emit-hooked-entry! printed? k v)
+          (when writer-exposed? (flush-buffer!))
+          (let* ((out-key (jolt-invoke1 key-fn k))
+                 (out-val (jolt-invoke2 value-fn k v)))
+            (unless (string? out-key)
+              (throw-jvm 'Exception "JSON object keys must be strings"))
+            (if (jolt=2 value-fn out-val)
+                printed?
+                (begin
+                  (when printed? (put-char! #\,))
+                  (put-json-string! out-key)
+                  (put-char! #\:)
+                  (emit-hooked-val! out-val)))))
+
+        ;; Once callbacks run, falling back must continue at the current value.
+        ;; Protocol extensions can change inside a callback.
+        (define (emit-hooked-val! x)
+          (cond
+            ((and (or (fx=? dw-epoch jolt-proto-epoch)
+                      (json-dw-default-impls? proto-guard))
+                  (cond ((pmap? x)
+                         (put-char! #\{)
+                         (walk-pmap-kv x emit-hooked-entry! #f)
+                         (put-char! #\})
+                         #t)
+                        (else (emit-default-val! x))))
+             #t)
+            (else
+             (flush-buffer!)
+             (set! writer-exposed? #t)
+             (jolt-invoke2 write-fallback x writer)
+             #t)))
+
+        (define emit-val! (if write-fallback emit-hooked-val! emit-default-val!))
+
         (if (emit-val! obj)
-            (if (null? chunks)
-                (substring buf 0 pos)
-                (let* ((total (fx+ chunks-total pos))
-                       (out (make-string total)))
-                  (when (fx>? pos 0)
-                    (sa-string-copy-range! out chunks-total buf 0 pos))
-                  (let fill ((cs chunks) (end chunks-total))
-                    (unless (null? cs)
-                      (let* ((pair (car cs))
-                             (cbuf (car pair))
-                             (clen (cdr pair))
-                             (at (fx- end clen)))
-                        (sa-string-copy-range! out at cbuf 0 clen)
-                        (fill (cdr cs) at))))
-                  out))
+            (if writer-exposed?
+                (begin (flush-buffer!) (sb-str* writer))
+                (buffer-string))
             jolt-nil)))))
 
 (def-var! "jolt.host" "json-parse-string" jolt-json-parse-string)

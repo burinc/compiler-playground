@@ -5,15 +5,15 @@
   ^:once, trace-site, variadic and source-registration machinery around it.
   Arity bodies are lowered through the `emit` the back end passes in."
   (:require [clojure.string :as str]
-            [jolt.backend-scheme.names :refer [munge-chars munge-name]]
-            [jolt.ir :refer [reduce-ir-children]]
+            [jolt.backend-scheme.names :refer [chez-str-lit munge-chars munge-name]]
+            [jolt.ir :as ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
-             :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders*
-                     *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *site-call* *tail?*
-                     *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* dbg-record
-                     debug-locals? defer-fns? *top-level-node* *in-fn?* fresh-label seed-mint? target trace-frames?]]
-            [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* emit-with-cells-wrapping hoist-const hoist-const-per-site]]
-            [jolt.backend-scheme.once :refer [*once-clears* once-last-uses]]
+             :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
+                     *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
+                     *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
+                     debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames?]]
+            [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* hoist-const hoist-const-per-site]]
+            [jolt.backend-scheme.once :refer [*once-clears* once-last-uses captures-read]]
             [jolt.backend-scheme.fnsrc
              :refer [*fnsrc-def-init?* *fnsrc-ns* *fnsrc-regs* fnsrc-maker-site
                      fnsrc-pos-table fnsrc-pos-file
@@ -136,10 +136,14 @@
         ;; named let, so a fn-level recur that passes a DIFFERENT array rebinds
         ;; it — and every proven aget/aset on that param indexes it directly
         ;; (*array-vecs*). The params themselves shadow any outer hoist.
+        ;; Each hoist names the kind its hint casts to, so a float[] under
+        ;; ^doubles (or the reverse) is refused where the body reads it.
         ah (into {} (:ahints a))
-        avecs (into {} (keep (fn [o] (when (contains? #{:doubles :floats} (get ah o))
-                                       [(munge-name o) (fresh-label "_av$")]))
-                             orig))
+        ahoists (keep (fn [o] (let [k (get ah o)]
+                                (when (contains? #{:doubles :floats} k)
+                                  [(munge-name o) (fresh-label "_av$") k])))
+                      orig)
+        avecs (into {} (map (fn [[p v _]] [p v])) ahoists)
         av (merge (apply dissoc *array-vecs* (concat params (when restp [restp]))) avecs)
         ;; the body is the fn's tail position — UNLESS a ^double/^long return hint
         ;; wraps it in a coercion below, which puts the body back in non-tail.
@@ -151,7 +155,7 @@
         self (self-receiver a)
         sr (if self (assoc *self-recs* (nth self 0) (nth self 1))
                (apply dissoc *self-recs* (concat params (when restp [restp]))))
-        body (binding [*recur-target* label *tail?* (or (some? dv) body-tail?) *array-vecs* av
+        body (binding [*recur-target* label *sentinel-catches* {} *tail?* (or (some? dv) body-tail?) *array-vecs* av
                        *dbg-scope* dv *self-recs* sr]
                (emit (:body a)))
         ;; the receiver test, inside the named let so a fn-level recur with
@@ -163,7 +167,7 @@
                     body ")")
                body)
         body (if (seq avecs)
-               (str "(let (" (str/join " " (map (fn [[p v]] (str "(" v " (jolt-array-vec-of " p "))")) avecs))
+               (str "(let (" (str/join " " (map (fn [[p v k]] (str "(" v " (jolt-array-vec-of " p " " (akind-lit k) "))")) ahoists))
                     ") " body ")")
                body)
         paramlist (cond
@@ -219,50 +223,38 @@
       (fnsrc-name))))
 
 ;; A ^:once fn's capture box: {:env :ps :marked :clears}, or nil when the fn is
-;; not ^:once, captures nothing, or is a spliced copy (:live-names).
+;; not ^:once or captures nothing. A spliced copy boxes the captures its body still
+;; reads, under the names the splice gave them; those are recorded nowhere an image
+;; could match to a slot, so its box's tag lists them (state-image.ss image-once-box?).
 ;; A single-arity body releases each capture at its last use
-;; (once-last-uses), as the reference's compiler nulls a once fn's field.
+;; (once-last-uses), as the reference's compiler nulls a once fn's field, except
+;; a primitive one (:prim-captures), which it keeps.
 ;; On Chez the emptied slot holds the literal #!bwp, an immediate, so the
 ;; store needs no write barrier (1.4 ns against 2.6 for jolt-nil); the box
 ;; is read back through jolt-once-ref, which answers nil for it -- what a
 ;; rerun after a failure sees, as the reference's cleared fields are null.
 (defn- fn-once-box [node arities]
-  (when (and (:once node) (seq (:free-names node)) (nil? (:live-names node)))
+  (when-let [caps (when (:once node)
+                    (let [cs (ir/once-captures node)]
+                      (seq (if (:live-names node) (captures-read node cs) cs))))]
     (let [env (fresh-label "_once$")
           marked (when (= 1 (count arities))
                    (let [a (first arities)
-                         hidden (cond-> (set (:params a)) (:rest a) (conj (:rest a)))]
-                     [(assoc a :body (once-last-uses (:body a) (remove hidden (:free-names node))))]))
+                         hidden (cond-> (into (set (:params a)) (:prim-captures node))
+                                  (:rest a) (conj (:rest a)))]
+                     [(assoc a :body (once-last-uses (:body a) (remove hidden caps)))]))
           cleared (if (= :chez (target)) "#!bwp" "jolt-nil")]
       {:env env
-       :ps (map munge-name (:free-names node))
+       :tag (if (:live-names node)
+              (str "'(jolt-once " (str/join " " (map (fn [c] (chez-str-lit (munge-name c))) caps)) ")")
+              "jolt-once-tag")
+       :ps (map munge-name caps)
        :marked marked
        :clears (when marked
                  (into {} (map-indexed
                             (fn [i nm] [nm (str "(vector-set! " env " " (inc i) " " cleared ")")])
-                            (:free-names node))))})))
+                            caps)))})))
 
-;; The site slot (vreg 2, rt.ss jolt-vreg-site) holds a tail site's BOXED pair,
-;; #&(fn . line), while the call that site made is the innermost erased frame,
-;; and the bare pair once that pair is only the nearest erased caller further
-;; out (rt.ss jolt-site-snapshot). A fn clause with sites reads the slot ONCE,
-;; at entry, and unboxes it there: from then on nothing the clause runs is the
-;; tail call the pair describes. Each non-tail site then costs one store after
-;; it returns, of that entry value, and a nested call in another call's
-;; arguments restores to the same value, so the order the operands run in does
-;; not matter.
-;;
-;; This replaced a save and restore of two slots at every site (#1645): with
-;; 20k sites in honeysql's suite Chez spent 40% longer compiling traced code
-;; than untraced, most of it there. Spelled in Chez primitives so a cached fasl
-;; compiles from text that needs nothing of the runtime (the AOT cache gate
-;; recompiles one with a bare Chez); small, since with inspector information
-;; on (jolt build's release mode) Chez keeps every lambda's expanded body as
-;; data, and a large inline restore made a 4,000-fn app's binary 32% bigger
-;; (#1423).
-(def ^:private site-entry
-  (str "(let ((_s$ (virtual-register 2)))"
-       " (if (box? _s$) (let ((_p$ (unbox _s$))) (set-virtual-register! 2 _p$) _p$) _s$))"))
 ;; One arity clause [params body]. Each clause that has a site reads the site
 ;; slot once at entry into _sw$, the value its sites restore (site-restore,
 ;; site-entry above); a nested fn's clauses read their own. A clause whose
@@ -385,10 +377,8 @@
 ;; Without it a thunk that walks a source -- for's :when loop, which keeps
 ;; the closure alive for its step fn -- pinned the head of the source for
 ;; the whole walk (3M skipped elements out of a 256MB heap the JVM does
-;; in 96MB). A literal the inline pass copied (:live-names) keeps the
-;; plain closure: its captures are renamed and the box would name them
-;; wrong. The tag lets the image read a boxed closure's captures in
-;; order (state-image.ss image-flat-free-values).
+;; in 96MB). The tag lets the image read a boxed closure's captures
+;; (state-image.ss image-flat-free-values, image-once-box-names).
 (defn- with-once-locals [clauses once]
   (if once
     (let [once-env (:env once)
@@ -444,7 +434,7 @@
                  (str "(let ((" id-nm " jolt-fn-identity-seed)) " lambda ")")
                  lambda)]
     (if once
-      (str "(let ((" (:env once) " (vector jolt-once-tag " (str/join " " (:ps once)) "))) " lambda ")")
+      (str "(let ((" (:env once) " (vector " (:tag once) " " (str/join " " (:ps once)) "))) " lambda ")")
       lambda)))
 
 ;; Record a registered literal's source row, and give it a MAKER when it can
@@ -514,18 +504,23 @@
 ;; initialised right after the lambda exists and long before any call.
 ;; the letrec BODY is where a variadic fn registers (REG, its fixed count), so
 ;; the binding still holds the bare lambda and Chez keeps the frame name.
-(defn- bind-named-fn [node lambda qname fnsrc-nm src-ns reg]
+;; ME, a defn's self-call guard variable (session *defn-self*), is bound last,
+;; in the same letrec*, so each fn the form makes has its own.
+(defn- bind-named-fn [node lambda qname fnsrc-nm src-ns reg me]
   (let [m (munge-name (:name node))
-        ret (if reg (str "(jolt-register-variadic! " reg " " m ")") m)]
+        ret (if reg (str "(jolt-register-variadic! " reg " " m ")") m)
+        mb (if me (str " (" me " #f)") "")]
     (cond
       qname
-      (str "(letrec* ((" qname " " lambda ") (" m " " qname ")) " ret ")")
+      (str "(letrec* ((" qname " " lambda ") (" m " " qname ")" mb ") " ret ")")
       ;; a registered inner literal: the lambda sits in the UNIQUE binding
       ;; (that is what names the procedure), the short name aliases it
       fnsrc-nm
       (register-fn-literal node fnsrc-nm src-ns
-                           (str "(letrec* ((" fnsrc-nm " " lambda ") (" m " " fnsrc-nm ")) "
+                           (str "(letrec* ((" fnsrc-nm " " lambda ") (" m " " fnsrc-nm ")" mb ") "
                                 ret ")"))
+      me
+      (str "(letrec* ((" m " " lambda ")" mb ") " ret ")")
       :else
       (str "(letrec ((" m " " lambda ")) " ret ")"))))
 
@@ -589,78 +584,6 @@
 (defn- fn-variadic-fixed [arities]
   (some (fn [a] (when (:rest a) (count (:params a)))) arities))
 
-;; The Chez arity mask of the procedure a fn literal lowers to: bit n for each
-;; fixed arity of n params, and every bit from n up for a variadic one of n.
-(defn- fn-arity-mask [arities]
-  (reduce (fn [m a]
-            (let [n (count (:params a))]
-              (bit-or m (if (:rest a) (- (bit-shift-left 1 n)) (bit-shift-left 1 n)))))
-          0 arities))
-
-;; "MASK VFIXED": what a caller can ask of the procedure a fn literal lowers to
-;; before it exists — its arity mask, and the fixed count it registers as
-;; variadic (jolt-register-variadic!), or #f.
-(defn- emit-arity-shape [arities]
-  (str (fn-arity-mask arities) " " (or (fn-variadic-fixed arities) "#f")))
-
-(defn- self-ref-in? [self nested? found n]
-  (cond
-    found true
-    (and (= :local (:op n)) (= self (:name n))) true
-    (and (not nested?) (= :invoke (:op n)) (= :local (:op (:fn n))) (= self (:name (:fn n))))
-    (reduce (fn [f a] (self-ref-in? self nested? f a)) false (:args n))
-    :else (reduce-ir-children
-           (fn [f c] (self-ref-in? self (or nested? (= :fn (:op c))) f c))
-           false n)))
-
-;; Does a named fn's body use its own name as a VALUE? The name is bound to the
-;; compiled procedure itself (a letrec), so any occurrence that is not the
-;; callee of a self-call in the fn's OWN body hands that procedure out — and in a
-;; nested fn, a self-call too: the nested closure captures it (a lazy-seq
-;; generator's thunk does). A self-call in the fn's own body is a direct
-;; application (emit-local-invoke) that captures nothing. Conservative under
-;; shadowing: a nested binding of the same name counts too.
-(defn- fn-self-ref-escapes? [node]
-  (if-let [self (:name node)]
-    (self-ref-in? self false false node)
-    false))
-
-;; A def's init, emitted by EMIT-INIT, with the cache cells its sites resolve
-;; into (emit-with-cells).
-;;
-;; With defer-fns? on, a fn init the runtime may compile on its first call rather
-;; than as the def loads is marked INSIDE that scope:
-;;   (let (CONSTANTS…) (jolt-deferrable-fn MASK VFIXED (NAME…) BODY))
-;; NAMEs are what the scope binds, MASK is the procedure's arity mask and VFIXED
-;; its variadic fixed count (or #f), the two things a caller can ask of it before
-;; it runs. The constants are still evaluated as the def loads (a protocol site's
-;; snapshot of its protocol is one of them); what waits for the first call is
-;; compiling (lambda (NAME…) BODY) and applying it to their values (rt.ss
-;; jolt-make-deferred-fn). That is unobservable only where BODY's other free
-;; names are globals, so it is offered only where:
-;;   - the def is the root of its top-level form: nothing lexical encloses it;
-;;   - nothing it emitted went into the form's load-time scope, which is bound
-;;     OUTSIDE the def (hoist-load-time);
-;;   - the fn never hands out its own name. The var holds the stand-in and the
-;;     body's self-name is the compiled procedure, so (identical? (f) f) would
-;;     tell them apart (fn-self-ref-escapes? above).
-(defn emit-def-fn-init [node emit-init]
-  (let [init (:init node)
-        pool jolt.backend-scheme.hoist/*load-time-pool*
-        pooled (if pool (count @pool) 0)
-        deferrable? (and (defer-fns?)
-                         (= :chez (target))
-                         (identical? node *top-level-node*)
-                         (= :fn (:op init))
-                         (not (fn-self-ref-escapes? init)))]
-    (emit-with-cells-wrapping
-     (fn [names body]
-       (if (and deferrable? (= pooled (if pool (count @pool) 0)))
-         (str "(jolt-deferrable-fn " (emit-arity-shape (:arities init))
-              " (" (str/join " " names) ") " body ")")
-         body))
-     emit-init)))
-
 (defn- fn-frame-info [node def-init? self]
   (let [qname (when (and self *qualifying-ns* def-init?)
                 (str (munge-name *qualifying-ns*) "/" self))
@@ -691,11 +614,11 @@
 ;; enclosing (define jv$ns/name …) names it — so its def registers the sibling
 ;; call instead (emit-def-cached), and *variadic-reg-suppressed?* tells this fn
 ;; to leave it alone.
-(defn- bind-fn-lambda [node lambda qname fnsrc-nm src-ns arities]
+(defn- bind-fn-lambda [node lambda qname fnsrc-nm src-ns arities me]
   (let [variadic-fixed (fn-variadic-fixed arities)
         reg-here? (and variadic-fixed (not *variadic-reg-suppressed?*))]
     (if (:name node)
-      (bind-named-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed))
+      (bind-named-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed) me)
       ;; a bare anonymous variadic fn still needs a binding to register through;
       ;; nothing maps its frame, so a fresh label costs no backtrace fidelity.
       (bind-anon-fn node lambda fnsrc-nm src-ns variadic-fixed
@@ -760,10 +683,18 @@
         variant (claim-step-variant)
         once (fn-once-box node arities)
         owner (psite-owner-for node def-init? fnsrc-nm)
-        clauses (binding [*psite-owner* owner]
+        dv (and self (:defn-var node))
+        ;; a ^:dynamic defn's self-call reads the var like any call (nil)
+        ds (cond (nil? dv) *defn-self*
+                 (nth dv 2) nil
+                 :else {:ns (nth dv 0) :name (nth dv 1) :proc self :arities arities
+                        :me (fresh-label "_me$") :used (atom false)})
+        clauses (binding [*psite-owner* owner *defn-self* ds]
                   (emit-fn-clauses emit (or (:marked once) arities) self site frame (:clears once) self-wrap))
         clauses (fill-self-wrap clauses self-wrap)
-        _ (binding [*psite-owner* owner]
+        ;; a step variant is bound away from the fn's letrec, where :me is not
+        _ (binding [*psite-owner* owner *defn-self* nil]
             (maybe-emit-step-variant variant once emit arities self info))
-        lambda (fn-lambda clauses arities id-nm once)]
-    (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities)))
+        lambda (fn-lambda clauses arities id-nm once)
+        me (when (and dv ds @(:used ds)) (:me ds))]
+    (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities me)))

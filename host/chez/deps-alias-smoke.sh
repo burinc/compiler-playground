@@ -4,7 +4,7 @@
 # Fixture projects live in test/chez/deps-alias/: `app` selects aliases over two
 # local libs that define the same namespace at different "versions" (liba/libb),
 # a third lib (libc), a stand-in jolt.time lib for the roots-autoload gate, and
-# provclaim/provsquat/provgone for RFC 0014 provider resolution.
+# provclaim/provsquat/provgone/provmember/provmemberfail for RFC 0014 provider resolution.
 # Asserts the tools.deps alias args-map keys jolt supports — :extra-deps /
 # :extra-paths / :override-deps / :default-deps / :replace-deps / :replace-paths
 # / :main-opts — plus multi-alias combination rules, alias visibility in `path`,
@@ -57,6 +57,9 @@ rundebug() { JOLT_PWD="$APP" JOLT_QUIET=1 JOLT_DEBUG=1 "$JOLT" "$@" 2>&1; }
 # stdout+stderr with the runtime's warnings on: they are opt-in (#1292), and
 # runfull above runs without them.
 runwarn() { JOLT_PWD="$APP" JOLT_QUIET=1 JOLT_WARNINGS=1 "$JOLT" "$@" 2>&1; }
+# The separator a printed classpath (path, -Spath) is joined with and -Scp is
+# split on: the platform's, as java.class.path uses — `;` on Windows.
+SEP="$(JOLT_QUIET=1 "$JOLT" -e '(print java.io.File/pathSeparator)' 2>/dev/null | tail -1)"
 
 # baseline: project deps only
 check "project dep resolves (liba)" "liba A" "$(run run -m appver)"
@@ -102,14 +105,14 @@ esac
 
 # multi-alias :extra-paths append distinct (dev listed once)
 out="$(run -A:dev:dev2 path)"
-n="$(printf '%s' "$out" | tr ':' '\n' | grep -c "^$APP/dev$")"
+n="$(printf '%s' "$out" | tr "$SEP" '\n' | grep -c "^$APP/dev$")"
 check "multi-alias extra-paths distinct" "1" "$n"
 
 # Path order matches `clojure -Spath`: the aliases' :extra-paths (in selection
 # order), then the project's :paths — or an alias's :replace-paths, which
 # :extra-paths still precedes — then the dep roots. own_paths keeps only the
 # project's own directories; a :local/root dep root is under "$APP/../".
-own_paths() { run "$@" path | tr ':' '\n' | grep -E "^$APP/[a-z0-9]+\$" | tr '\n' ' ' | sed 's/ $//'; }
+own_paths() { run "$@" path | tr "$SEP" '\n' | grep -E "^$APP/[a-z0-9]+\$" | tr '\n' ' ' | sed 's/ $//'; }
 check "extra-paths precede the project paths" "$APP/dev $APP/extra $APP/src" \
       "$(own_paths -A:dev2)"
 check "extra-paths follow alias selection order" "$APP/shadow $APP/dev $APP/src" \
@@ -292,9 +295,17 @@ check "-Sdescribe resolves no dependencies" "0" "$?"
 
 # -Scp — these roots, no expansion. The unfetchable dep above proves the
 # expansion is skipped rather than merely overridden.
-check "-Scp replaces the roots" "/a:/b" "$(runout -Scp /a:/b -Spath)"
+check "-Scp replaces the roots" "/a$SEP/b" "$(runout -Scp "/a$SEP/b" -Spath)"
 check "-Scp round-trips a recorded classpath" "$(runout -A:dev path)" \
       "$(runout -Scp "$(runout -A:dev path)" -Spath)"
+# A printed classpath is joined as java.class.path is, which lists the same
+# roots and then jolt's own: on Windows `:` would cut every C:\ root in two.
+out="$(runout -A:dev path)"
+case "$(runout -A:dev -e '(print (System/getProperty "java.class.path"))')" in
+  "$out$SEP"*) check "path is joined as java.class.path is" ok ok ;;
+  *) check "path is joined as java.class.path is" "java.class.path starting $out$SEP" \
+           "$(runout -A:dev -e '(print (System/getProperty "java.class.path"))')" ;;
+esac
 check "-Scp expands no dependencies" "/a" \
       "$(JOLT_PWD="$tmp/baddep" JOLT_QUIET=1 "$JOLT" -Scp /a -Spath 2>/dev/null)"
 # …and the deps.edn is still read, so an alias's :main-opts still run — against
@@ -371,6 +382,33 @@ esac
 # program's stderr, and the program still runs the same.
 out="$(runfull -A:prov3 run -m appprovstale)"
 check "a stale claim says nothing without JOLT_WARNINGS" "crc:891568578 stale-skf:x" "$out"
+
+# A library can't claim a class the runtime provides, but it can claim members
+# it adds to one, as Class#member (jolt#2421: jolt-lang/time adds
+# TimeZone.getDisplayName to core's TimeZone). A miss on a claimed method, with
+# or without a hint, or on a claimed static loads the library and looks again.
+# A claimed member it never registers is still an ordinary miss, the second
+# time as well, and member claims raise no stale-claim warning.
+out="$(runwarn -A:prov4 run -m appprovmember)"
+check "a claimed member of a runtime class loads its library" \
+      "provmember-loaded pm:UTC pm:UTC! 7 No matching field found: getNeverName for class java.util.TimeZone No matching field found: getNeverName for class java.util.TimeZone" \
+      "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+check "a claimed static of a runtime class loads its library" \
+      "provmember-loaded 7 pm:UTC" \
+      "$(runall -A:prov4 run -m appprovstatic | tr '\n' ' ' | sed 's/ $//')"
+check "a claimed static of a runtime class with no statics loads its library" \
+      "provmember-loaded 8" \
+      "$(runall -A:prov4 run -m appprovbare | tr '\n' ' ' | sed 's/ $//')"
+check "a claimed static of a class another library provides loads its library" \
+      "9" "$(runall -A:prov6 run -m appprovshared | tail -1)"
+# A provider that throws while loading: the first call gets its error, and every
+# later miss of its members names the library as failed, as a failed class
+# provider is. Those used to read as members the class doesn't have.
+check "a claimed member's failed provider is reported every time" \
+      "install-error failed-to-load failed-to-load failed-to-load" \
+      "$(runall -A:prov5 run -m appprovmemberfail | tr '\n' ' ' | sed 's/ $//')"
+check "threads that waited on a claimed member's failed provider are told" \
+      "0 ordinary misses" "$(runall -A:prov5 run -m appprovmemberwait | tail -1)"
 
 # Off the roots the reference reports that nothing provides the class — and
 # deliberately does NOT name a library (RFC 0014). Which library supplies
@@ -472,6 +510,42 @@ out="$(JOLT_PWD="$tmp/slowprov" JOLT_QUIET=1 "$JOLT" "$tmp/slowprov/probe.clj" 2
 check "concurrent first use of a provided class waits for its provider" \
       '{"slow-clock" 8} ("Unknown class provslow.Missing")' \
       "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+# ...and they wait for the registrations held against the provider's claim too,
+# when the class only arrives through those. provheld.extend registers
+# provheld.Clock before its provider loads, so the registrations are held and
+# replayed when the claim settles. The waiters used to wake when the install
+# namespace finished, find the held list already taken by the claimer, and look
+# again while it was still replaying: seven of eight missed. jolt-lang/time
+# reaches java.time.Instant this way.
+mkdir -p "$tmp/heldprov"
+cat > "$tmp/heldprov/probe.clj" <<EOF
+((requiring-resolve 'jolt.deps/add-deps) '{:deps {local/provheld {:local/root "$root/test/chez/deps-alias/provheld"}}})
+(require 'provheld.extend)
+(def started (java.util.concurrent.CountDownLatch. 8))
+(let [fs (doall (for [_ (range 8)] (future (.countDown started) (try (provheld.Clock/now) (catch Throwable e :miss)))))]
+  (prn (frequencies (map deref fs))))
+(shutdown-agents)
+EOF
+check "concurrent first use of a class only held registrations supply waits for their replay" \
+      '{"held-clock" 8}' \
+      "$(JOLT_PWD="$tmp/heldprov" JOLT_QUIET=1 "$JOLT" "$tmp/heldprov/probe.clj" 2>&1 | tail -1)"
+# ...and when a plain require loaded the install namespace before the first use,
+# so there is no load to wait on. The claimer replays, and the others used to
+# find the held list taken and look again at once: they missed the class, or
+# found it holding the fillers but not now yet ("No matching field or method").
+mkdir -p "$tmp/heldprov2"
+cat > "$tmp/heldprov2/probe.clj" <<EOF
+((requiring-resolve 'jolt.deps/add-deps) '{:deps {local/provheld {:local/root "$root/test/chez/deps-alias/provheld"}}})
+(require 'provheld.extend)
+(require 'provheld.install)
+(def started (java.util.concurrent.CountDownLatch. 8))
+(let [fs (doall (for [_ (range 8)] (future (.countDown started) (.await started) (try (provheld.Clock/now) (catch Throwable e :miss)))))]
+  (prn (frequencies (map deref fs))))
+(shutdown-agents)
+EOF
+check "concurrent first use after a plain require of the install namespace waits for the replay" \
+      '{"held-clock" 8}' \
+      "$(JOLT_PWD="$tmp/heldprov2" JOLT_QUIET=1 "$JOLT" "$tmp/heldprov2/probe.clj" 2>&1 | tail -1)"
 # An install namespace that fails while several threads wait on its load runs
 # once: the threads that waited get the provider's failure, not a run of the
 # namespace each (the loader's rollback left it free to load again, and every

@@ -78,10 +78,10 @@ emit tier pr
 emit gate true
 
 # The ratio gates a pull request skips (Makefile PR-SKIP-GATES), kept when it
-# touches what they measure: the eval tiers, the back end and its passes,
-# protocol dispatch and the specializer. Tier-0 (#2158) made three of them fail
-# on main with every PR green, because no PR ran them.
-if touches 'host/chez/interp.ss' 'host/chez/compile-eval.ss' 'host/chez/specialize.ss' \
+# touches what they measure: eval, the back end and its passes, protocol
+# dispatch and the specializer. #2158 made three of them fail on main with every
+# PR green, because no PR ran them.
+if touches 'host/chez/ondemand.ss' 'host/chez/compile-eval.ss' 'host/chez/specialize.ss' \
            'host/chez/protocols.ss' 'host/chez/records*.ss' 'host/chez/rt.ss' \
            'jolt-core/jolt/backend_scheme*' 'jolt-core/jolt/passes*' 'jolt-core/jolt/analyzer*' \
            'test/fastpath_ratio_test.clj' 'test/specialize_ratio_test.clj'; then
@@ -95,12 +95,16 @@ fi
 #
 # bionic: libc, the kernel build, process/terminal/charset/ffi seams, and the
 # Termux harness. thread-probe.ss calls sysconf, whose names bionic numbers
-# differently.
+# differently. java/math.ss wraps the host libm, whose last-ulp answers bionic's
+# differs on (#2199 went red there and nothing ran it).
 if touches '*.c' '*.h' 'build/*' 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' \
+           'host/chez/mir-*' 'vendor/mir' \
            'host/chez/build*.ss' 'host/chez/cap.sh' 'host/chez/spawn.ss' 'host/chez/thread-probe.ss' \
            'host/chez/terminal.ss' 'host/chez/java/ffi.ss' 'host/chez/java/process.ss' \
            'host/chez/java/charset*' 'host/chez/java/zlib.ss' 'host/chez/java/io*.ss' \
            'host/chez/java/nio-file.ss' 'host/chez/java/tz-*' 'host/chez/java/inst-time.ss' \
+           'host/chez/java/simple-date-format.ss' \
+           'host/chez/java/math.ss' \
            'ci/termux-build.sh' 'ci/pull-image.sh' 'tools/termux/*' 'Makefile'; then
   emit android true
 else
@@ -114,6 +118,7 @@ if touches '*win*' '*Win*' 'host/chez/spawn.ss' 'host/chez/loader.ss' 'host/chez
            'host/chez/java/nio-file.ss' 'host/chez/java/streams.ss' 'host/chez/java/ffi.ss' \
            'host/chez/java/zlib.ss' 'host/chez/java/zip-*' 'host/chez/java/concurrency*.ss' \
            'host/chez/https-fetch-smoke.sh' 'host/chez/chez-patches/*' \
+           'host/chez/mir-*' 'vendor/mir' \
            'jolt-core/jolt/deps*' 'jolt-core/clojurestar/deps*' 'stdlib/jolt/mvn_http.clj' \
            'stdlib/jolt/winsock.clj' 'stdlib/jolt/socket*' 'stdlib/babashka/*' \
            'host/chez/deps-*' 'vendor/process' 'vendor/fs' 'build/*' 'Makefile'; then
@@ -124,7 +129,7 @@ fi
 
 # macOS with a provisioned Chez: the provisioning path and the build it feeds.
 if touches 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' 'ci/apply-chez-patches.sh' \
-           'host/chez/build*.ss' 'Makefile' '*.c' '*.h'; then
+           'host/chez/mir-*' 'vendor/mir' 'host/chez/build*.ss' 'Makefile' '*.c' '*.h'; then
   emit macos true
 else
   emit macos false

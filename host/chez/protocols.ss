@@ -7,8 +7,8 @@
 ;; contagion clone registry.
 ;;
 ;; Loaded after records-coll.ss; uses the jrec layout + rec-tbl-mu from
-;; records.ss. reify-method-ref / record-method-dispatch are free references into
-;; records-dispatch.ss, resolved at call time.
+;; records.ss. reify-method-ref is a free reference into records-dispatch.ss,
+;; resolved at call time.
 
 ;; ---- protocol identity ------------------------------------------------------
 ;; A protocol's dispatch key is "<defining-ns>/<Name>". Two protocols named alike
@@ -133,19 +133,29 @@
   ;; source analyzed before now names the old class (rt.ss jolt-resolve-epoch)
   (jolt-resolve-epoch-bump!)
   (jolt-with-mutex rec-tbl-mu
-    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))
           (mi (hashtable-ref type-method-index tag #f)))
       (when ti (hashtable-set! type-registry rtag ti))
-      (when mi (hashtable-set! type-method-index rtag mi)))
+      (when mi (hashtable-set! type-method-index rtag mi))
+      ;; record-ness goes with the old class too (records.ss
+      ;; jrec-record?-uncached): a deftype redefining a defrecord's name is no
+      ;; record, and a defrecord redefinition sets the flag again when its
+      ;; register-record-type! runs.
+      (when (hashtable-ref chez-record-type-tbl tag #f)
+        (hashtable-set! chez-record-type-tbl rtag #t)
+        (hashtable-delete! chez-record-type-tbl tag)))
     (hashtable-delete! type-registry tag)
     (hashtable-delete! type-method-index tag)
     (hashtable-delete! type-class-memo tag)
-    (hashtable-delete! clone-registry tag))
-  ;; find-method-any-protocol reads type-method-index, and
-  ;; chez-type-owns-lookup? (records.ss) consults it while the inference
-  ;; shapes map is built: dropping a type's valAt changes that map.
+    (hashtable-delete! clone-registry tag)
+    ;; bumped AFTER the tables change: a derived vector (records-coll.ss
+    ;; jrdesc-derive-ifc) reads the epoch before it reads them, so one derived
+    ;; mid-retirement carries the old epoch and is re-derived, where bumping
+    ;; first let it stamp a half-moved answer with the new one
+    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
+  ;; the inference maps (records.ss chez-record-shapes-map, the protocol-methods
+  ;; map) are built from these registries: dropping a type changes them.
   (chez-infer-registry-bump!))
 
 (define (prune-type-registry! keep?)
@@ -153,9 +163,7 @@
   ;; PICs, satisfies?'s memo): a tag a later definition reuses must not find a
   ;; pruned type's answer
   (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
-  ;; ...and to the inference shapes map, through the same
-  ;; find-method-any-protocol / chez-type-owns-lookup? path as
-  ;; retire-type-desc!.
+  ;; ...and to the inference maps, as retire-type-desc! is.
   (chez-infer-registry-bump!)
   (vector-for-each
     (lambda (k)
@@ -263,6 +271,7 @@
 (define protocol-impl-hook (lambda (proto method fn) #f))
 (define (register-protocol-method type-tag proto method fn)
   (protocol-impl-hook proto method fn)
+  (note-reduce-impl! type-tag proto fn)
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -290,21 +299,13 @@
             (vector-for-each (let ((i 0)) (lambda (x) (vector-set! new i x) (set! i (fx+ i 1)))) old)
             (vector-set! new k fn)
             (when jolt-mt? (memory-order-release))
-            (jrdesc-ptable-set! desc new))))
-      ;; A type declaring its own clojure.lang.ILookup masks its fields from the
-      ;; get path (records.ss jrdesc-mask-fields!) — that valAt is the only key
-      ;; lookup the JVM gives a bare deftype, so it answers for a field-named key
-      ;; too. A defrecord keeps its generated field-first lookup, and its
-      ;; register-record-type! has already run by the time its methods register.
-      (when (and (string=? method "valAt") (chez-type-owns-lookup? type-tag))
-        (jrdesc-mask-fields! desc))))
+            (jrdesc-ptable-set! desc new))))))
   ;; a (re)registration of this impl invalidates any contagion clone built for it —
   ;; the clone captured the prior body. Keyed exactly (type/proto/method) so a
   ;; sibling type's clone survives; devirt-resolve-fl then falls back to devirt-resolve.
   (remove-clone! type-tag proto method)
-  ;; an impl can flip a type's owns-lookup reading (records.ss
-  ;; chez-type-owns-lookup?), which decides whether the shapes map carries the
-  ;; type at all — so the inference-registry cache has to rebuild.
+  ;; the protocol-methods map the passes read is built from this registry, so
+  ;; the inference-registry cache has to rebuild.
   (chez-infer-registry-bump!)
   (if #f #f))
 (define (find-protocol-method type-tag proto method)
@@ -331,6 +332,16 @@
        (hashtable-ref pi extend-mark #f)
        (not (hashtable-ref pi inline-mark #f))
        #t))
+;; ...and the impl of no-arg METHOD the type's class has, leaving out one only an
+;; extended protocol gives it: on the JVM that adds no method to the class.
+(define (find-class-nullary-method type-tag method)
+  (let ((ti (hashtable-ref type-registry type-tag #f)))
+    (let loop ((es (tmi-entries type-tag method)))
+      (cond ((null? es) #f)
+            ((and (proc-accepts? (cdar es) 1)
+                  (not (and ti (extend-impl-table? (hashtable-ref ti (caar es) #f)))))
+             (cdar es))
+            (else (loop (cdr es)))))))
 ;; The impl for METHOD under any protocol this type implements — one ref into
 ;; the by-method index, first registration wins. This is the hot one (every
 ;; record collection op asks it), so it neither locks nor allocates.
@@ -418,19 +429,6 @@
     (cond ((jrec? v) (if (find-method-any-protocol (jrec-rtag v) name) #t #f))
           ((jreify? v) (if (reify-method-ref v name) #t #f))
           (else #f))))
-
-;; (str x) is x.toString() on the JVM, so a deftype/record that DECLARES toString
-;; renders through it. A defrecord's automatic map rendering is not a declared
-;; method, so only an explicit impl takes over; pr-str is untouched, which is also
-;; the JVM split (pr of a record shows its map whatever toString says).
-;; instaparse's Segment -- a CharSequence view over a string -- is one such type.
-;; Hooked here rather than through register-str-render!: a record is matched by an
-;; earlier collection arm and never reaches that registry.
-(set-str-tostring-hook!
-  (lambda (v)
-    (and (jrec? v)
-         (find-method-any-protocol (jrec-rtag v) "toString")
-         (record-method-dispatch v "toString" jolt-nil))))
 
 ;; the interfaces every defrecord carries, spelled both ways (the record arm of
 ;; value-host-tags below).
@@ -536,6 +534,32 @@
             (hashtable-set! fn-class-tags-tbl cls (cons ge tags)))
           tags))))
 
+;; Cached host tag lists for the fixed builtin types, published as a single
+;; (epoch . vector) pair so unlocked readers never observe a torn epoch/vector
+;; on weakly-ordered CPUs. Slots 0..19 fill lazily on first use (so class-graph
+;; updates during library loading never recompute unused entries); slot 20 holds
+;; a per-cseq-kind vector filled lazily from the same epoch.
+(define vht-cache (cons -1 #f))
+(define (vht-refresh!)
+  (let ((epoch jch-graph-epoch)
+        (v (make-vector 21 #f)))
+    (vector-set! v 20 (make-vector sk-count #f))
+    (jolt-with-mutex jch-cache-mutex
+      (if (fx= epoch jch-graph-epoch)
+          (if (fx= (car vht-cache) epoch)
+              (cdr vht-cache)
+              (begin
+                (set! vht-cache (cons epoch v))
+                v))
+          v))))
+(define-syntax vht-slot
+  (syntax-rules ()
+    ((_ bv idx expr)
+     (or (vector-ref bv idx)
+         (let ((t expr))
+           (vector-set! bv idx t)
+           t)))))
+
 ;; host type-tag candidates for a non-record value (extend-protocol on builtins).
 (define (value-host-tags obj)
   ;; numbers dispatch by actual type (a Double is NOT a Long): flonum -> Double,
@@ -547,55 +571,66 @@
   ;; lists that stopped at Number / CharSequence, so (instance? Comparable 1) was
   ;; false while (isa? Long Comparable) was true — and a protocol extended to an
   ;; interface a number implements never reached one.
-  (cond ((flonum? obj) (jch-tags "java.lang.Double"))
-        ((jfloat? obj) (jch-tags "java.lang.Float"))
-        ((and (number? obj) (exact? obj) (not (integer? obj))) (jch-tags "clojure.lang.Ratio"))
-        ;; exact integers split at the LONG RANGE (issue #627), the same
-        ;; boundary the printer's N suffix uses — NOT the fixnum range: Chez
-        ;; fixnums are 61-bit, so Long/MAX_VALUE is a Chez bignum that must
-        ;; still be a Long (tools.reader asserts it). In range: Long, plus the
-        ;; JVM-int breadth ported code checks for (Integer). Beyond: what the
-        ;; JVM boxes as clojure.lang.BigInt, with the BigInteger tag kept —
-        ;; jolt's one big representation serves both classes, a documented
-        ;; superset. (instance? BigInt 21) is false on the JVM and now here.
-        ((and (number? obj) (exact? obj) (integer? obj))
-         (if (jolt-bigint-print? obj)
-             (jch-tags-plus "clojure.lang.BigInt" '("java.math.BigInteger" "BigInteger"))
-             (jch-tags-plus "java.lang.Long" '("java.lang.Integer" "Integer"))))
-        ((number? obj) (jch-tags "java.lang.Number"))
-        ((string? obj) (jch-tags "java.lang.String"))
-        ((boolean? obj) (jch-tags "java.lang.Boolean"))
-        ((or (char? obj) (jsurr? obj)) (jch-tags "java.lang.Character"))
-        ((keyword? obj) (jch-tags "clojure.lang.Keyword"))
-        ((jolt-symbol? obj) (jch-tags "clojure.lang.Symbol"))
-        ;; a map entry is a flagged pvec — check before plain vectors so its
-        ;; class tags are clojure.lang.MapEntry's (which include APersistentVector,
-        ;; so vector checks still hold) plus java.util.Map$Entry.
-        ((jolt-map-entry? obj) (jch-tags "clojure.lang.MapEntry"))
-        ;; a subvec view dispatches as the JVM's SubVector: through
-        ;; APersistentVector every vector check holds, but an extend-protocol
-        ;; on the concrete PersistentVector does NOT catch it (issue #629)
-        ((jolt-subvec-view? obj) (jch-tags "clojure.lang.APersistentVector$SubVector"))
-        ((pvec? obj) (jch-tags "clojure.lang.PersistentVector"))
-        ((pmap? obj) (if (pmap-array? obj)
-                        (jch-tags "clojure.lang.PersistentArrayMap")
-                        (jch-tags "clojure.lang.PersistentHashMap")))
-        ((pset? obj) (jch-tags "clojure.lang.PersistentHashSet"))
-        ;; A seq dispatches as the concrete class its flavor says it is — the same
-        ;; answer (class …) gives, read from the same table (host-class.ss
-        ;; cseq-class-name, a forward reference resolved at dispatch time). So
-        ;; extend-protocol clojure.lang.IPersistentList (algo.monads' writer monad)
-        ;; catches a real list, and an extend-protocol on the concrete
-        ;; PersistentList no longer also swallows every vector seq and map seq.
-        ((cseq? obj) (jch-tags (cseq-class-name obj)))
-        ((empty-list-t? obj) (jch-tags "clojure.lang.PersistentList$EmptyList"))
-        ;; a lazy seq (map/filter/… result) is clojure.lang.LazySeq: a Sequential
-        ;; ISeq, but not a PersistentList — matching the JVM so extend-protocol /
-        ;; instance? on a deferred seq dispatch like an eager one where they should.
-        ((jolt-lazyseq? obj) (jch-tags "clojure.lang.LazySeq"))
-        ;; a var is clojure.lang.Var (also IDeref / IFn) — reitit's Expand protocol
-        ;; extends to Var so a #'handler route dispatches.
-        ((var-cell? obj) (jch-tags "clojure.lang.Var"))
+  (let* ((c vht-cache)
+         (bv (if (fx= (car c) jch-graph-epoch) (cdr c) (vht-refresh!))))
+    (cond
+      ((flonum? obj) (vht-slot bv 0 (jch-tags "java.lang.Double")))
+      ((jfloat? obj) (vht-slot bv 1 (jch-tags "java.lang.Float")))
+      ((and (number? obj) (exact? obj) (not (integer? obj)))
+       (vht-slot bv 2 (jch-tags "clojure.lang.Ratio")))
+      ;; exact integers split at the LONG RANGE (issue #627), the same
+      ;; boundary the printer's N suffix uses — NOT the fixnum range: Chez
+      ;; fixnums are 61-bit, so Long/MAX_VALUE is a Chez bignum that must
+      ;; still be a Long (tools.reader asserts it). In range: Long, plus the
+      ;; JVM-int breadth ported code checks for (Integer). Beyond: what the
+      ;; JVM boxes as clojure.lang.BigInt, with the BigInteger tag kept —
+      ;; jolt's one big representation serves both classes, a documented
+      ;; superset. (instance? BigInt 21) is false on the JVM and now here.
+      ((and (number? obj) (exact? obj) (integer? obj))
+       (if (jolt-bigint-print? obj)
+           (vht-slot bv 3 (jch-tags-plus "clojure.lang.BigInt" '("java.math.BigInteger" "BigInteger")))
+           (vht-slot bv 4 (jch-tags-plus "java.lang.Long" '("java.lang.Integer" "Integer")))))
+      ((number? obj) (vht-slot bv 5 (jch-tags "java.lang.Number")))
+      ((string? obj) (vht-slot bv 6 (jch-tags "java.lang.String")))
+      ((boolean? obj) (vht-slot bv 7 (jch-tags "java.lang.Boolean")))
+      ((or (char? obj) (jsurr? obj)) (vht-slot bv 8 (jch-tags "java.lang.Character")))
+      ((keyword? obj) (vht-slot bv 9 (jch-tags "clojure.lang.Keyword")))
+      ((jolt-symbol? obj) (vht-slot bv 10 (jch-tags "clojure.lang.Symbol")))
+      ;; a map entry is a flagged pvec — check before plain vectors so its
+      ;; class tags are clojure.lang.MapEntry's (which include APersistentVector,
+      ;; so vector checks still hold) plus java.util.Map$Entry.
+      ((jolt-map-entry? obj) (vht-slot bv 11 (jch-tags "clojure.lang.MapEntry")))
+      ;; a subvec view dispatches as the JVM's SubVector: through
+      ;; APersistentVector every vector check holds, but an extend-protocol
+      ;; on the concrete PersistentVector does NOT catch it (issue #629)
+      ((jolt-subvec-view? obj) (vht-slot bv 12 (jch-tags "clojure.lang.APersistentVector$SubVector")))
+      ((pvec? obj) (vht-slot bv 13 (jch-tags "clojure.lang.PersistentVector")))
+      ((pmap? obj) (if (pmap-array? obj)
+                       (vht-slot bv 14 (jch-tags "clojure.lang.PersistentArrayMap"))
+                       (vht-slot bv 15 (jch-tags "clojure.lang.PersistentHashMap"))))
+      ((pset? obj) (vht-slot bv 16 (jch-tags "clojure.lang.PersistentHashSet")))
+      ;; A seq dispatches as the concrete class its flavor says it is — the same
+      ;; answer (class …) gives, read from the same table (host-class.ss
+      ;; cseq-class-name, a forward reference resolved at dispatch time). So
+      ;; extend-protocol clojure.lang.IPersistentList (algo.monads' writer monad)
+      ;; catches a real list, and an extend-protocol on the concrete
+      ;; PersistentList no longer also swallows every vector seq and map seq.
+      ((cseq? obj)
+       (let* ((k (cseq-kind obj))
+              (cv (vector-ref bv 20))
+              (ts (vector-ref cv k)))
+         (or ts
+             (let ((t (jch-tags (cseq-class-name obj))))
+               (vector-set! cv k t)
+               t))))
+      ((empty-list-t? obj) (vht-slot bv 17 (jch-tags "clojure.lang.PersistentList$EmptyList")))
+      ;; a lazy seq (map/filter/… result) is clojure.lang.LazySeq: a Sequential
+      ;; ISeq, but not a PersistentList — matching the JVM so extend-protocol /
+      ;; instance? on a deferred seq dispatch like an eager one where they should.
+      ((jolt-lazyseq? obj) (vht-slot bv 18 (jch-tags "clojure.lang.LazySeq")))
+      ;; a var is clojure.lang.Var (also IDeref / IFn) — reitit's Expand protocol
+      ;; extends to Var so a #'handler route dispatches.
+      ((var-cell? obj) (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
         ;; a Class VALUE — a modeled host Class (jhost "class") or a deftype/record
         ;; type token (its make-deftype-ctor closure). Both are java.lang.Class on the
         ;; JVM, so a protocol extended to Class dispatches on them (schema extends its
@@ -710,7 +745,7 @@
         ;; runtime shares this file and shims it to answer no class (rt-core.ss).
         ((let ((n (jolt-class-name obj))) (and (string? n) (jch-known-exact? n) n))
          => jch-tags)
-        (else '("Object"))))
+        (else '("Object")))))
 
 
 ;; assoc every entry of a map onto a record — the __extmap of the record
@@ -719,34 +754,39 @@
   (let loop ((s (jolt-seq ext)) (r r))
     (if (jolt-nil? s) r
         (let ((e (seq-first s)))
-          (loop (jolt-seq (seq-more s)) (jolt-assoc r (jolt-nth e 0) (jolt-nth e 1)))))))
+          (loop (seq-step s) (jolt-assoc r (jolt-nth e 0) (jolt-nth e 1)))))))
 
 ;; ---- the native that handles the analyzer/overlay call ----------------------
-;; make-deftype-ctor: (name-sym field-kws field-tags field-muts) -> ctor closure.
+;; make-deftype-ctor: (name-sym field-kws field-tags field-muts field-metas
+;; field-methods) -> ctor closure. field-methods, given only when there are any,
+;; names the primitive fields the type also declares a no-arg method for.
 ;; The tag is baked at definition time in the type's ns (chez-current-ns).
 ;; A record's constructor, at its positional arity: one native allocation
 ;; (make-jrecN — desc, no extension map, the hasheq slot unset, then the fields
-;; inline), with a ^double field widened as the field vector path does it. Every
+;; inline), with a ^double or ^long field cast as the field vector path does it. Every
 ;; other arity — the JVM's second (fields, __meta, __extmap) constructor, or a
 ;; wrong count — goes to SLOW. The variadic ctor this replaces consed a rest
 ;; list, measured its length, filled a field vector and applied a per-arity ctor
 ;; to it, so (R. …) and the ->R factory outside an optimized build cost 4x the
-;; allocation they exist to perform. CO is a per-field ^double flag vector, or #f
+;; allocation they exist to perform. CO is a per-field cast vector (chez-field-prim-kind), or #f
 ;; when the type declares none, so an untagged record tests nothing per field.
 (define-syntax jrec-fixed-ctor
   (syntax-rules ()
     ((_ mk desc co slow (a ...) (i ...))
      (case-lambda
-       ((a ...) (mk desc jolt-nil 0 jolt-nil (if (and co (vector-ref co i)) (jolt-rec-dbl a) a) ...))
+       ((a ...)
+        (if (or (not co) (and (jrec-prim-fits? (vector-ref co i) a) ...))
+            (mk desc jolt-nil 0 jolt-nil a ...)
+            (mk desc jolt-nil 0 jolt-nil (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
 (define (make-deftype-ctor name-sym field-kws . rest-args)
   (let* ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym)))
          (kws (seq->list field-kws))
          (field-tags (if (pair? rest-args) (seq->list (car rest-args)) '()))
-         ;; which fields are ^double — coerced to a flonum on construction (JVM
-         ;; primitive-field parity), so reading them back is a genuine flonum.
-         (dbl-flags (list->vector (map chez-double-tag? field-tags)))
-         (ndbl (vector-length dbl-flags))
+         ;; the cast each ^double or ^long field gives a value on construction
+         ;; (JVM primitive-field parity), so reading it back is that primitive.
+         (prim-flags (list->vector (map chez-field-prim-kind field-tags)))
+         (nprim (vector-length prim-flags))
           (desc (make-jrdesc tag kws))
           ;; index the descriptor so register-protocol-method can mirror impls
           ;; onto its ptable (protocol-resolve's record fast path). A re-def of
@@ -759,11 +799,6 @@
                (when old-desc (retire-type-desc! tag old-desc))))
           (_ (jolt-with-mutex rec-tbl-mu
                (hashtable-set! chez-tag-desc tag desc)))
-          ;; A redefinition, or an extend-type that named this tag before the
-          ;; type existed, may already have registered a valAt for it: the fresh
-          ;; descriptor has to arrive masked, since register-protocol-method's
-          ;; mask ran against the descriptor that is now gone.
-          (_ (when (chez-type-owns-lookup? tag) (jrdesc-mask-fields! desc)))
          (nf (length kws))
          ;; the ctor var's name, baked at definition (the JVM ArityException
          ;; names the positional ctor: "… passed to: ns/->Name").
@@ -773,9 +808,7 @@
                       (let loop ((as args) (i 0))
                         (if (or (null? as) (fx=? i nf)) (make-jrec desc v jolt-nil)
                             (let ((a (car as)))
-                             (vector-set! v i
-                                          (if (and (fx< i ndbl) (vector-ref dbl-flags i))
-                                              (jolt-rec-dbl a) a))
+                             (vector-set! v i (jrec-flag-coerce prim-flags i a))
                              (loop (cdr as) (+ i 1))))))))
            (slow (lambda (args)
                    (let ((n (length args)))
@@ -798,10 +831,10 @@
                                          ") passed to: " ctor-name)))))))
            ;; the positional arity, straight to the native per-field-count ctor —
            ;; see jrec-fixed-ctor
-           (co (and (exists (lambda (x) x) (vector->list dbl-flags))
+           (co (and (exists (lambda (x) x) (vector->list prim-flags))
                     (let ((v (make-vector nf #f)))
-                      (do ((i 0 (fx+ i 1))) ((fx=? i (fxmin nf ndbl)) v)
-                        (vector-set! v i (vector-ref dbl-flags i))))))
+                      (do ((i 0 (fx+ i 1))) ((fx=? i (fxmin nf nprim)) v)
+                        (vector-set! v i (vector-ref prim-flags i))))))
            (ctor (case nf
                    ;; not a case-lambda: a 0-arity clause beside a bare rest clause is the
                    ;; pair Gambit's expander drops the rest parameter of
@@ -815,7 +848,10 @@
                    ((6) (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
                    ((7) (jrec-fixed-ctor make-jrec7 desc co slow (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
                    ((8) (jrec-fixed-ctor make-jrec8 desc co slow (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
-                   (else (lambda args (slow args))))))
+                   ;; wider: the generated per-width positional ctor (records.ss
+                   ;; jrec-wide-ctor), the variadic path past its bound
+                   (else (or (jrec-wide-ctor nf desc co slow)
+                             (lambda args (slow args)))))))
     ;; Register the ctor under its fully-qualified tag ("ns.Name") — a bare
     ;; (Name. …) in the DEFINING ns is qualified to this by the analyzer, so a
     ;; deftype whose simple name collides with a built-in host class (tools.reader's
@@ -863,6 +899,13 @@
     ;; ctor var "ns/->Name" the analyzer resolves a (->Name …) call to.
     (register-record-shape! (string-append (chez-current-ns) "/->" (symbol-t-name name-sym))
                             kws field-tags tag)
+    (let ((arg (lambda (i) (if (fx>? (length rest-args) i) (seq->list (list-ref rest-args i)) '())))
+          ;; a caller that says nothing of a field says nothing is wrong with it
+          (pad (lambda (xs d) (let loop ((ks kws) (xs xs))
+                                (cond ((null? ks) '())
+                                      ((null? xs) (cons d (loop (cdr ks) '())))
+                                      (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
+      (declare-type-fields! tag kws (pad field-tags jolt-nil) (pad (arg 1) #t) (arg 3)))
     ctor))
 
 ;; make-protocol: a protocol value the overlay reads via (get p :name)/(get p :methods),
@@ -1237,18 +1280,31 @@
     (and cell
          (let ((v (var-cell-root cell)))
            (and (jclass? v) (jclass-name v))))))
+;; The deftype or defrecord a bare name means in the extending namespace: one it
+;; defined, or one it imported. The JVM reads the ns mapping before any other
+;; class (Compiler.maybeClass), so (defrecord Pattern ...) or an import of
+;; another namespace's Pattern makes the name that record, not
+;; java.util.regex.Pattern. An import of a host class maps to no deftype tag and
+;; falls through to canonical-host-tag.
+(define (ns-deftype-tag type-name local)
+  (and (not (dotted-name? type-name))
+       (or (and (hashtable-ref chez-deftype-tag-set local #f) local)
+           (let ((mapped (ns-mapped-class-tag type-name)))
+             (and mapped (hashtable-ref chez-deftype-tag-set mapped #f) mapped)))))
 (define (register-method type-name proto-name method-name fn)
   (let* ((type-name (or (deftype-tag-for-jvm-name type-name) type-name))
-         (host (canonical-host-tag type-name))
          (local (string-append (chez-current-ns) "." type-name))
-         ;; a host class -> its canonical tag; a deftype defined in THIS ns -> the
-         ;; local tag; a deftype the ns imported -> the class it maps; a deftype
-         ;; from another ns by simple name -> its tag via the simple-name index.
+         (mine (ns-deftype-tag type-name local))
+         (host (and (not mine) (canonical-host-tag type-name)))
+         ;; a deftype this ns defined or imported -> its tag; a host class -> its
+         ;; canonical tag; a fully-qualified deftype name -> itself; another class
+         ;; the ns maps -> that class; a deftype from another ns by simple name ->
+         ;; its tag via the simple-name index.
          ;; Anything else is "Unable to resolve classname", as the JVM raises at
          ;; load time — never a registration under a tag no value carries, which
          ;; surfaced as a dispatch miss at the first call instead.
-         (tag (cond (host host)
-                    ((hashtable-ref chez-deftype-tag-set local #f) local)
+         (tag (cond (mine mine)
+                    (host host)
                     ;; a deftype named by its FULLY-QUALIFIED name — the tag
                     ;; format itself, so it needs no ns prefix. schema does this:
                     ;; (extend-protocol Completer schema.spec.variant.VariantSpec
@@ -1320,7 +1376,7 @@
                             " found for class: "
                             (if (jolt-nil? obj)
                                 "nil"
-                                (let ((n (guard (e (#t #f)) (jolt-class-name obj))))
+                                (let ((n (guard (e (#t #f)) (jolt-class-label obj))))
                                   (if (string? n) n "?"))))))
 
 ;; protocol-resolve's walk over a plain value's host tags, memoized per
@@ -1337,6 +1393,79 @@
 ;; call on a vector and ~3.5 us on a map, which is what core.logic's unifier
 ;; pays on every term it walks. Read unlocked, written under jch-cache-mutex
 ;; with both epochs re-checked, as satisfies-memo is.
+;; Compact host-kind classifier for hot builtin types, matching value-host-tags
+;; exactly. Ordered with the hottest receiver types first; anything outside this
+;; set (bignums, ratios, jfloat, jsurr, arrays, regexes, jhost, records, reify,
+;; closures, etc.) returns #f and takes the resolve-memo / value-host-tags path.
+(define proto-host-kind-count (fx+ 16 sk-count))
+(define-syntax proto-host-kind
+  (syntax-rules ()
+    ((_ x)
+     (let ((v x))
+       (cond ((string? v) 0)
+             ((pvec? v) (cond ((jolt-map-entry? v) 2) ((jolt-subvec-view? v) 3) (else 4)))
+             ((cseq? v) (fx+ 16 (cseq-kind v)))
+             ((keyword? v) 1)
+             ((jolt-nil? v) 10)
+             ((pmap? v) (if (pmap-array? v) 5 6))
+             ((jolt-lazyseq? v) 8)
+             ((fixnum? v) 13)
+             ((jolt-symbol? v) 11)
+             ((boolean? v) 12)
+             ((empty-list-t? v) 9)
+             ((pset? v) 7)
+             ((flonum? v) 14)
+             ((char? v) 15)
+             (else #f))))))
+
+;; Flat dispatch table for hot builtin receiver kinds, indexed by interned
+;; protocol-method key (pm-key) and then by proto-host-kind. Each populated
+;; outer slot holds #(pe ge vec) where pe = jolt-proto-epoch and ge =
+;; jch-graph-epoch are compared separately (avoiding any theoretical ARM64
+;; sum collision from reordered loads) and vec has proto-host-kind-count
+;; entries (impl procedure or #f). Read lock-free from protocol-resolve and
+;; emitted protocol call sites; written under jch-cache-mutex.
+(define proto-host-vtables (make-vector 64 #f))
+
+(define (proto-host-vtable-ref pm-key obj)
+  (let ((hk (proto-host-kind obj)))
+    (and hk
+         (let ((tbl proto-host-vtables))
+           (and (fx< pm-key (vector-length tbl))
+                (let ((e (vector-ref tbl pm-key)))
+                  (and e
+                       (fx= (vector-ref e 0) jolt-proto-epoch)
+                       (fx= (vector-ref e 1) jch-graph-epoch)
+                       (vector-ref (vector-ref e 2) hk))))))))
+
+(define (proto-host-vtable-set! pm-key hk pe ge f)
+  (when (procedure? f)
+    (jolt-with-mutex jch-cache-mutex
+      (when (and (fx= pe jolt-proto-epoch) (fx= ge jch-graph-epoch))
+        (let* ((tbl proto-host-vtables)
+               (len (vector-length tbl))
+               (tbl (if (fx< pm-key len)
+                        tbl
+                        (let* ((nlen (fxmax (fx+ pm-key 16) (fx+ len len)))
+                               (nv (make-vector nlen #f)))
+                          (let loop ((i 0))
+                            (when (fx< i len)
+                              (vector-set! nv i (vector-ref tbl i))
+                              (loop (fx+ i 1))))
+                          (when jolt-mt? (memory-order-release))
+                          (set! proto-host-vtables nv)
+                          nv)))
+               (e (vector-ref tbl pm-key)))
+          (if (and e (fx= (vector-ref e 0) pe) (fx= (vector-ref e 1) ge))
+              (begin
+                (when jolt-mt? (memory-order-release))
+                (vector-set! (vector-ref e 2) hk f))
+              (let ((v (make-vector proto-host-kind-count #f)))
+                (vector-set! v hk f)
+                (let ((ne (vector pe ge v)))
+                  (when jolt-mt? (memory-order-release))
+                  (vector-set! tbl pm-key ne)))))))))
+
 (define resolve-memo (make-eq-hashtable))
 (define (resolve-by-host-tags proto-name method-name obj tags)
   (let* ((k (intern-pm-key proto-name method-name))
@@ -1345,7 +1474,11 @@
     (if (and e
              (fx= (vector-ref e 0) jolt-proto-epoch)
              (fx= (vector-ref e 1) jch-graph-epoch))
-        (vector-ref e 2)
+        (let ((f (vector-ref e 2))
+              (hk (proto-host-kind obj)))
+          (when hk
+            (proto-host-vtable-set! k hk (vector-ref e 0) (vector-ref e 1) f))
+          f)
         (let* ((pe jolt-proto-epoch)
                (ge jch-graph-epoch)
                (f (let loop ((ts tags))
@@ -1353,6 +1486,9 @@
                           ((find-protocol-method (car ts) proto-name method-name))
                           (else (loop (cdr ts)))))))
           (unless f (protocol-miss-throw proto-name method-name obj))
+          (let ((hk (proto-host-kind obj)))
+            (when hk
+              (proto-host-vtable-set! k hk pe ge f)))
           (when (graph-owned-tags? tags)
             (jolt-with-mutex jch-cache-mutex
               (when (and (fx= pe jolt-proto-epoch) (fx= ge jch-graph-epoch))
@@ -1387,7 +1523,132 @@
                 (cond ((null? tags) (protocol-miss-throw proto-name method-name obj))
                       ((find-protocol-method (car tags) proto-name method-name))
                       (else (loop (cdr tags))))))))
-    (else (resolve-by-host-tags proto-name method-name obj (value-host-tags obj)))))
+    (else
+     (let ((k (intern-pm-key proto-name method-name)))
+       (or (proto-host-vtable-ref k obj)
+           (resolve-by-host-tags proto-name method-name obj (value-host-tags obj)))))))
+;; --- reduce over a type with its own CollReduce / InternalReduce / IKVReduce --
+;; clojure.core.protocols extends the three to everything core reduces itself,
+;; with fns that run core's own reduction. Until something else registers an impl
+;; there is none for reduce to find, so seq.ss's hooks stay #f; the first one sets
+;; the hook it concerns. An impl registered while that namespace loads is core's
+;; and is kept here, so a resolved impl can be told from a program's: the
+;; CollReduce ones that reduce a seq, and so ask InternalReduce, and the rest.
+(define reduce-internal-ext? #f)
+;; has a program extended one of them to a class of the host's, rather than to
+;; types of its own? Only then can a value of core's have such an impl.
+(define reduce-host-ext? #f)
+(define reduce-core-loading? #t)
+(define reduce-seq-impls '())
+(define reduce-core-impls '())
+(define reduce-protocols
+  '("clojure.core.protocols/CollReduce" "clojure.core.protocols/InternalReduce" "clojure.core.protocols/IKVReduce"))
+;; TYPE-TAG is #f for a reify's method
+(define (note-reduce-impl! type-tag proto fn)
+  (when (member proto reduce-protocols)
+    (cond
+      (reduce-core-loading?
+       (if (and (string=? proto "clojure.core.protocols/CollReduce")
+                (member type-tag '("Object" "ASeq" "LazySeq" "PersistentVector")))
+           (set! reduce-seq-impls (cons fn reduce-seq-impls))
+           (set! reduce-core-impls (cons fn reduce-core-impls))))
+      (else
+       (when (and type-tag (not (hashtable-ref chez-deftype-tag-set type-tag #f)))
+         (set! reduce-host-ext? #t))
+       (cond
+         ((string=? proto "clojure.core.protocols/IKVReduce") (set! jolt-reduce-kv-ext kv-reduce-ext))
+         (else
+          (when (string=? proto "clojure.core.protocols/InternalReduce") (set! reduce-internal-ext? #t))
+          (set! jolt-reduce-ext coll-reduce-ext)))
+       ;; after the flags above, which a verdict is made from
+       (set! coll-reduce-verdicts (make-vector reduce-kinds #f))
+       (set! kv-reduce-verdicts (make-vector reduce-kinds #f))))))
+(def-var! "clojure.core" "__core-reduce-impls-done!"
+  (lambda () (set! reduce-core-loading? #f) jolt-nil))
+;; The impl of PROTO's METHOD to weigh for V: the one V's own type or reify gives,
+;; else, when ANY? says one may matter, whatever the protocol resolves to. A
+;; record with no method of that name at all is settled by jrec-method's cache.
+(define (reduce-impl-for proto method v any?)
+  (or (cond ((jrec? v)
+             (and (jrec-method v method)
+                  (let ((desc (jrec-desc v)))
+                    (or (find-protocol-method-desc desc proto method)
+                        (find-protocol-method (jrdesc-rtag desc) proto method)))))
+            ((jreify? v)
+             (and (member proto (jreify-protos v))
+                  (not (reify-proto-retired? v proto))
+                  (reify-method-ref v method)))
+            (else #f))
+      (and any? (protocol-resolve proto method v))))
+;; Once a program extends one to a class of the host's, every reduce asks. For
+;; core's own collections the answer is a function of the class alone, so it is
+;; kept per kind, as (epochs . impl or #f), stamped with the two epochs that can
+;; change it, both of which only rise (resolve-memo above). Read and written
+;; unlocked: a racing write stores the same answer, or one under a stale stamp.
+(define reduce-kinds (fx+ 7 sk-count))
+(define coll-reduce-verdicts (make-vector reduce-kinds #f))
+(define kv-reduce-verdicts (make-vector reduce-kinds #f))
+(define-syntax reduce-kind
+  (syntax-rules ()
+    ((_ x) (cond ((cseq? x) (fx+ 7 (cseq-kind x)))
+                 ((pmap? x) (if (pmap-array? x) 0 1))
+                 ((pset? x) 2)
+                 ((jolt-lazyseq? x) 3)
+                 ((string? x) 4)
+                 ((empty-list-t? x) 5)
+                 ((jolt-nil? x) 6)
+                 (else #f)))))
+(define-syntax reduce-verdict
+  (syntax-rules ()
+    ((_ verdicts resolve coll)
+     ;; the table is read once: an impl registered while one resolves replaces it
+     (let ((k (reduce-kind coll)) (vs verdicts) (epochs (fx+ jolt-proto-epoch jch-graph-epoch)))
+       (if (not k)
+           (resolve coll)
+           (let ((e (vector-ref vs k)))
+             (if (and e (fx=? (car e) epochs))
+                 (cdr e)
+                 (reduce-verdict-add! vs k epochs (resolve coll)))))))))
+(define (reduce-verdict-add! vs k epochs m)
+  (let ((e (cons epochs m)))
+    ;; the pair's contents must be visible before the pointer to it is
+    (when jolt-mt? (memory-order-release))
+    (vector-set! vs k e)
+    m))
+(define (coll-reduce-ext coll) (reduce-verdict coll-reduce-verdicts coll-reduce-resolve coll))
+(define (kv-reduce-ext coll) (reduce-verdict kv-reduce-verdicts kv-reduce-resolve coll))
+(define (coll-reduce-resolve coll)
+  (and (not (pvec? coll))
+       (let ((m (reduce-impl-for "clojure.core.protocols/CollReduce" "coll-reduce" coll
+                                 (or reduce-host-ext? (and reduce-internal-ext? (or (jrec? coll) (jreify? coll)))))))
+         (cond ((memq m reduce-seq-impls) (and reduce-internal-ext? seq-reduce-internal))
+               ((memq m reduce-core-impls) #f)
+               (else m)))))
+;; coll-reduce over a seq: InternalReduce is asked once, of the seq the reduction
+;; starts from.
+(define seq-reduce-internal
+  (let ((run (lambda (s f init)
+               (jolt-invoke (protocol-resolve "clojure.core.protocols/InternalReduce" "internal-reduce" s) s f init))))
+    (case-lambda
+      ((coll f)
+       (let ((s (jolt-seq coll)))
+         (if (jolt-nil? s) (jolt-invoke f) (run (jolt-seq (seq-more s)) f (seq-first s)))))
+      ((coll f init) (run (jolt-seq coll) f init)))))
+(define (kv-reduce-resolve coll)
+  (and (not (pmap? coll)) (not (pvec? coll))
+       (let ((m (reduce-impl-for "clojure.core.protocols/IKVReduce" "kv-reduce" coll reduce-host-ext?)))
+         (and (not (memq m reduce-core-impls)) m))))
+;; InternalReduce's impl for core's seqs: the walk, asking no protocol
+(def-var! "clojure.core" "__reduce-seq" (lambda (f init s) (reduce-seq f init (jolt-seq s))))
+(def-var! "clojure.core" "__reduce1" jolt-reduce1)
+(def-var! "clojure.core" "__reduce-kv1" jolt-reduce-kv1)
+(def-var! "clojure.core" "__seq-reduce"
+  (case-lambda
+    ((coll f) (if reduce-internal-ext? (seq-reduce-internal coll f) (jolt-reduce1 f coll)))
+    ((coll f init) (if reduce-internal-ext? (seq-reduce-internal coll f init) (jolt-reduce1 f init coll)))))
+;; Does reduce hand COLL to an impl of its own type, rather than walk it?
+(def-var! "clojure.core" "__reduces-itself?"
+  (lambda (coll) (and (or (iface-method coll "reduce" 3) (user-coll-reduce coll)) #t)))
 ;; Fixed-arity entry points the protocol-method shims call: no rest-list, no seq
 ;; round-trip — apply the resolved impl directly. defprotocol emits one clause per
 ;; declared arity that calls the matching dispatchN.

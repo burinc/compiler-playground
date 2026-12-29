@@ -277,10 +277,10 @@
                  (not (jch-isa? tag "java.lang.CharSequence"))
                  (not (exists (lambda (nm) (find-method-any-protocol rtag nm))
                               jrec-map-method-names)))
-            ;; slot 15: the type's ^double field flags (chez-record-dbl-tbl), or
-            ;; #f — what assoc widens a replaced field by, read here rather than
+            ;; slot 15: the type's field casts (chez-record-prim-tbl), or
+            ;; #f — what assoc casts a replaced field by, read here rather than
             ;; through a string-keyed lookup on every assoc
-            (hashtable-ref chez-record-dbl-tbl tag #f)
+            (hashtable-ref chez-record-prim-tbl tag #f)
             ;; slot 16: the type's own IObj, as (meta-impl . withMeta-impl), or
             ;; #f when it declares neither -- what meta and with-meta ask on
             ;; every call (natives-meta.ss, through jrec-iobj/i), so a record that keeps its
@@ -290,7 +290,14 @@
             ;; declare a protocol method named length, which is CharSequence's).
             (let ((m (find-method-any-protocol rtag "meta"))
                   (w (find-method-any-protocol rtag "withMeta")))
-              (and (or m w) (cons m w))))))
+              (and (or m w) (cons m w)))
+            ;; slot 17: the fields are keys -- a defrecord, or a type this
+            ;; process never defined (an instance that came in through an
+            ;; image, its code not loaded), which cannot say which it was and
+            ;; keeps the field form, as jrec-pr prints it. A deftype has no key
+            ;; lookup of its own (records.ss jrec-ref). The deftype ctor indexes
+            ;; the tag just before jch-set-supers!, whose epoch bump re-derives.
+            (or record? (not (hashtable-ref chez-deftype-tag-set tag #f))))))
 ;; The derived vector of the descriptor asked last, as (desc . vector). Every
 ;; record op opens with jrdesc-ifc-of, and a weak-table probe is most of what a
 ;; plain record's count or contains? costs; a loop over one record type asks the
@@ -324,6 +331,10 @@
 ;; several per op). Anything that is not plain — a deftype, a record overriding
 ;; one of these — keeps the arm walk unchanged.
 ;;
+;; coll-reduce and kv-reduce are clojure.core.protocols' CollReduce and
+;; IKVReduce: a record with its own impl reduces through it (seq.ss
+;; user-coll-reduce), so none of the plain record shortcuts may answer for it.
+;;
 ;; Sound because no arm but this file's own claims a plain record (the
 ;; records-coll arms below exclude one explicitly, and recfast-test.ss asserts
 ;; every registry is clear of it), so answering ahead of the walk cannot preempt
@@ -333,22 +344,15 @@
 (define jrec-map-method-names
   '("count" "containsKey" "contains" "assoc" "assocEx" "without" "seq" "cons"
     "empty" "valAt" "get" "entryAt" "equiv" "equals" "hasheq" "hashCode"
-    "kvreduce" "reduce" "iterator" "nth" "peek" "pop" "first" "next" "more"
+    "kvreduce" "reduce" "coll-reduce" "kv-reduce" "iterator" "nth" "peek" "pop" "first" "next" "more"
     "length" "charAt" "size" "isEmpty" "containsValue" "keySet" "values" "entrySet"))
 (define (jrec-plain? x) (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 14)))
 ;; A record's own IObj impls (slot 16): (meta . withMeta), either #f, or #f,
-;; with the last-descriptor hit open-coded (#1713): meta and with-meta ask it
-;; for every record, and through jrdesc-ifc-of -> jrdesc-ifc-epoch a hit was
-;; procedure calls (~7 ns). A miss is jrdesc-ifc-of's whole path.
+;; through records.ss jrdesc-ifc/i, the derived vector's open-coded
+;; last-descriptor hit (#1713): meta and with-meta ask it for every record.
 (define-syntax jrec-iobj/i
   (syntax-rules ()
-    ((_ x0)
-     (let* ((x x0) (l jrdesc-ifc-last))
-       (vector-ref (if (and (eq? (car l) (jrec-desc x))
-                            (fx=? (vector-ref (cdr l) 0) (fx+ jch-graph-epoch jolt-proto-epoch)))
-                       (cdr l)
-                       (jrdesc-ifc-of x))
-                   16)))))
+    ((_ x0) (vector-ref (jrdesc-ifc/i x0) 16))))
 ;; The impl a record type declares for METHOD (any protocol), or #f. Every
 ;; collection op on a record asks this first — equality asks it for equiv and
 ;; equals on both operands, hashing for hasheq and hashCode, meta/assoc/nth/count
@@ -409,7 +413,10 @@
          (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
-        (let ((m (find-method-any-protocol-arity (jrec-rtag x) method nargs)))
+        ;; (.f x) reads field f unless the class has a method f
+        (let ((m (if (and (fx=? nargs 1) (jrec-member-field x (keyword #f method)))
+                     (find-class-nullary-method (jrec-rtag x) method)
+                     (find-method-any-protocol-arity (jrec-rtag x) method nargs))))
           (jolt-with-mutex jrdesc-ifc-mutex
             (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))
           m))))
@@ -527,20 +534,31 @@
       (else
        (let ((ifc (jrdesc-ifc-of coll)))
          (cond
-           ((vector-ref ifc 3) (jrec-field-count coll))
-           ;; RT.countFrom: an IPersistentCollection that is not Counted is
-           ;; counted by walking its seq; only a declared Counted reaches the
-           ;; missing method
-           ((vector-ref ifc 4)
-            (if (and (jrec-type-isa? coll "clojure.lang.IPersistentCollection")
-                     (not (jrec-type-isa? coll "clojure.lang.Counted")))
-                (jolt-count (jolt-seq coll))
-                (jrec-abstract-method-error coll "count")))
+           ;; slot 17: a defrecord, or a type this process never defined
+           ((vector-ref ifc 17) (jrec-field-count coll))
+           ;; A declared Counted without its count is the missing method; then
+           ;; RT.countFrom: an IPersistentCollection is counted by walking its
+           ;; seq. Any other declared interface (ILookup, Seqable) counts as
+           ;; nothing below does.
+           ((and (vector-ref ifc 4) (jrec-type-isa? coll "clojure.lang.Counted"))
+            (jrec-abstract-method-error coll "count"))
+           ((and (vector-ref ifc 4) (jrec-type-isa? coll "clojure.lang.IPersistentCollection"))
+            (jolt-count (if (self-iseq? coll) (jrec-iseq->cseq coll) (jolt-seq coll))))
            ;; RT.count reaches CharSequence.length once Counted and
            ;; IPersistentCollection have both missed — a declared `count` above
            ;; therefore outranks `length`, as it does on the JVM.
            ((vector-ref ifc 2) (jolt-invoke (jrec-charseq-length-method coll) coll))
-           (else (jrec-field-count coll))))))))
+           ;; then RT.countFrom's java.util.Collection and Map, by their size
+           ;; (declared without one, the missing method), and a Map$Entry is 2
+           ((or (jrec-type-isa? coll "java.util.Collection")
+                (jrec-type-isa? coll "java.util.Map"))
+            (let ((m (jrec-cl coll "size")))
+              (if m (jolt-invoke m coll) (jrec-abstract-method-error coll "size"))))
+           ((jrec-type-isa? coll "java.util.Map$Entry") 2)
+           ;; a deftype that is none of those has no count
+           (else (throw-jvm 'UnsupportedOperationException
+                            (string-append "count not supported on this type: "
+                                           (chez-shape-simple-name (jrec-rtag coll)))))))))))
 ;; contains?: a deftype implementing Associative/containsKey (e.g. core.cache's
 ;; caches) answers through that; a plain defrecord checks its fields.
 (register-contains-arm! (lambda (coll) (jrec-cl coll "containsKey"))
@@ -549,12 +567,15 @@
 ;; has membership, not keys) — (contains? an-ordered-set k) routes to it.
 (register-contains-arm! (lambda (coll) (and (jrec? coll) (jrec-cl coll "contains")))
   (lambda (coll k) (if (jolt-truthy? (jolt-invoke (jrec-cl coll "contains") coll k)) #t #f)))
-;; a plain defrecord (no containsKey/contains of its own) checks its fields;
-;; guarded so the containsKey- and contains-method arms above (registered first,
-;; checked after this one in the newest-first walk) win for a deftype that declares
+;; a defrecord (no containsKey/contains of its own) checks its fields; guarded so
+;; the containsKey- and contains-method arms above (registered first, checked
+;; after this one in the newest-first walk) win for a deftype that declares
 ;; either — else contains?/find on a map-like (OrderedMap: containsKey) or set-like
 ;; (OrderedSet: contains) deftype reads field presence, not the type's membership.
+;; A deftype that declares neither is no Associative and no Set: contains? throws
+;; IllegalArgumentException, as RT.contains does.
 (register-contains-arm! (lambda (coll) (and (jrec? coll)
+                                            (vector-ref (jrdesc-ifc-of coll) 17)
                                             (not (jrec-plain? coll))
                                             (not (jrec-cl coll "containsKey"))
                                             (not (jrec-cl coll "contains"))))
@@ -577,43 +598,65 @@
                   (if (tvec-in-bounds? coll idx)
                       (tvec-ref coll idx)
                       (begin (index-int-check! idx) (throw-jvm 'IndexOutOfBoundsException jolt-nil))))
-                (%r-jolt-nth (jolt-transient-buf coll) i)))
+                (%r-jolt-nth (if (eq? (jolt-transient-kind coll) 'fun) (fun-coll! coll) (jolt-transient-buf coll)) i)))
           (%r-jolt-nth coll i)))
     ((coll i d)
      (if (jolt-transient? coll)
          (if (eq? (jolt-transient-kind coll) 'vec)
              (let ((idx (->idx i)))
                (if (tvec-in-bounds? coll idx) (tvec-ref coll idx) (begin (index-int-check! idx) d)))
-             (%r-jolt-nth (jolt-transient-buf coll) i d))
+             (%r-jolt-nth (if (eq? (jolt-transient-kind coll) 'fun) (fun-coll! coll) (jolt-transient-buf coll)) i d))
          (%r-jolt-nth coll i d)))))
-;; assoc: replacing a declared field copies the value vector; any other key grows
-;; the extension map (the value vector is shared — fields are immutable).
+;; assoc: replacing a declared field copies the record with that one slot
+;; changed; any other key grows the extension map (the fields are shared).
+;; jrec-assoc1 is a record's whole assoc, meta kept by the copy itself, so
+;; collections.ss jolt-assoc3 calls it straight for a record (resolved at call
+;; time: this file loads after it), past the wrappers and meta-carry.
 (define %r-jolt-assoc1 jolt-assoc1)
-(set! jolt-assoc1 (lambda (coll k v)
-  (if (jrec? coll)
+(define (jrec-assoc1 coll k v)
       (let ((ifc (jrdesc-ifc-of coll)))
         (cond ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc"))
                => (lambda (m) (jolt-invoke m coll k v)))
+              ;; Lookup on a deftype does not make it an Associative.
+              ((not (jrec-record? coll)) (%r-jolt-assoc1 coll k v))
               (else
                (let ((i (and (keyword? k) (jrec-field-index coll k))))
                  (if i
-                     (let ((v2 (let ((flags (vector-ref ifc 15)))
-                                 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i)
-                                          (number? v) (not (flonum? v)))
-                                     (exact->inexact v) v))))
+                     (let ((v2 (jrec-flag-coerce (vector-ref ifc 15) i v)))
                        (make-jrec-from-existing coll i v2 (jrec-ext coll)))
                      (let ((ext (jrec-ext coll)))
                        (make-jrec-from-existing coll #f #f
-                                  (%r-jolt-assoc1 (if (jolt-nil? ext) empty-pmap ext) k v))))))))
-      (%r-jolt-assoc1 coll k v))))
+                                  (%r-jolt-assoc1 (if (jolt-nil? ext) empty-pmap ext) k v)))))))))
+(set! jolt-assoc1 (lambda (coll k v)
+  (if (jrec? coll) (jrec-assoc1 coll k v) (%r-jolt-assoc1 coll k v))))
 ;; dissoc: a deftype implementing IPersistentMap/without answers through it.
 ;; Removing a declared field downgrades a plain record to a map (JVM parity); an
 ;; extension key drops from the ext map (normalized back to jolt-nil when empty).
 ;; Any other key still answers a NEW record, as defrecord's without does
 ;; (new R(fields, __meta, not-empty(dissoc __extmap k))): (identical? r (dissoc
 ;; r :absent)) is false on the JVM.
+;; defrecord's without builds (into {} this) and then dissocs: into goes through a
+;; transient, so a record of more than 8 entries (fields plus ext keys) becomes a
+;; hash map, whatever its keys, on 1.12 and 1.13 alike. Fewer stay an array map.
 (define (jrec->map-without r drop-k)
-  (let* ((fkeys (jrdesc-fkeys (jrec-desc r))) (n (vector-length fkeys)))
+  (let* ((fkeys (jrdesc-fkeys (jrec-desc r))) (n (vector-length fkeys))
+         (ext (jrec-ext r))
+         (total (if (jolt-nil? ext) n (+ n (jolt-count ext)))))
+    (if (> total 8)
+        (jolt-hash-map-build
+          (let loop ((i (- n 1))
+                     (acc (if (jolt-nil? ext)
+                              '()
+                              (fold-right (lambda (p acc) (cons (car p) (cons (cdr p) acc)))
+                                          '() (jrec-ext-pairs ext)))))
+            (if (< i 0)
+                acc
+                (let ((fk (vector-ref fkeys i)))
+                  (loop (- i 1)
+                        (if (eq? fk drop-k) acc (cons fk (cons (jrec-field-ref r i) acc))))))))
+        (jrec->amap-without r drop-k fkeys n))))
+(define (jrec->amap-without r drop-k fkeys n)
+  (let ()
     (let loop ((i 0) (m empty-pmap))
       (if (= i n)
           (let ((ext (jrec-ext r)))
@@ -678,7 +721,7 @@
 (define (jrec-seq-col m which)
   (let loop ((s (jolt-seq m)) (acc '()))
     (if (jolt-nil? s) (list->cseq (reverse acc))
-        (loop (jolt-seq (seq-more s)) (cons (jolt-nth (seq-first s) which) acc)))))
+        (loop (seq-step s) (cons (jolt-nth (seq-first s) which) acc)))))
 (define %r-jolt-keys jolt-keys)
 (set! jolt-keys (lambda (m) (cond ((jrec-plain? m) (list->cseq (jrec-plain-fold m (lambda (k v acc) (cons k acc)))))
                                    ((jrec? m) (jrec-seq-col m 0))
@@ -704,21 +747,24 @@
 (define (jrec-plain-entries r)
   (jrec-plain-fold r (lambda (k v acc) (cons (make-map-entry k v) acc))))
 ;; reduce-kv over a plain record: the fields in declared order, then the
-;; extension map, stopping at a reduced accumulator (jolt-reduce-kv unwraps it).
+;; extension map, stopping at a reduced step. A partial fold (seq.ss's reduce
+;; contract): the Reduced comes back wrapped and jolt-reduce-kv unwraps it.
 (define (jrec-plain-kv-reduce r f init)
   (let* ((step (kv-step f))
          (fkeys (jrdesc-fkeys (jrec-desc r)))
          (n (vector-length fkeys)))
     (let loop ((i 0) (acc init))
-      (cond ((jolt-reduced? acc) acc)
-            ((fx=? i n)
-             (let ((ext (jrec-ext r)))
-               (cond ((jolt-nil? ext) acc)
-                     ((pmap? ext) (pmap-kv-reduce ext step acc))
-                     (else (let eloop ((ps (jrec-ext-pairs ext)) (acc acc))
-                             (if (or (null? ps) (jolt-reduced? acc)) acc
-                                 (eloop (cdr ps) (step acc (caar ps) (cdar ps)))))))))
-            (else (loop (fx+ i 1) (step acc (vector-ref fkeys i) (jrec-field-ref r i))))))))
+      (if (fx=? i n)
+          (let ((ext (jrec-ext r)))
+            (cond ((jolt-nil? ext) acc)
+                  ((pmap? ext) (pmap-kv-reduce ext step acc))
+                  (else (let eloop ((ps (jrec-ext-pairs ext)) (acc acc))
+                          (if (null? ps)
+                              acc
+                              (let ((x (step acc (caar ps) (cdar ps))))
+                                (if (jolt-reduced? x) x (eloop (cdr ps) x))))))))
+          (let ((x (step acc (vector-ref fkeys i) (jrec-field-ref r i))))
+            (if (jolt-reduced? x) x (loop (fx+ i 1) x)))))))
 ;; conj onto a record, as defrecord's cons (imap-cons) does it: a map entry or
 ;; a vector assocs its first two elements, nil leaves the record as it is, and
 ;; anything else seqs into entries assoc'd in turn — any map (a sorted one, a
@@ -730,7 +776,7 @@
         (else (jolt-throw
                (jolt-host-throwable
                 "java.lang.ClassCastException"
-                (string-append "class " (guard (x (#t "?")) (jolt-class-name e))
+                (string-append "class " (guard (x (#t "?")) (jolt-class-label e))
                                " cannot be cast to class java.util.Map$Entry"))))))
 (define (jrec-plain-conj coll x)
   (cond ((pmap? x) (pmap-fold-fwd x (lambda (k v c) (jolt-assoc1 c k v)) coll))
@@ -739,7 +785,7 @@
         (else (let loop ((s (jolt-seq x)) (c coll))
                 (if (jolt-nil? s)
                     c
-                    (loop (jolt-seq (seq-more s)) (jrec-conj-entry c (seq-first s))))))))
+                    (loop (seq-step s) (jrec-conj-entry c (seq-first s))))))))
 (define (jrec-plain-empty? r)
   (and (fx=? 0 (jrdesc-nfields (jrec-desc r)))
        (let ((ext (jrec-ext r))) (or (jolt-nil? ext) (fx=? 0 (jolt-count ext))))))
@@ -773,20 +819,88 @@
   (lambda (x) (jrec-charseq->seq x (jrec-charseq-length-method x) (jrec-cl x "charAt"))))
 (register-seq-arm! (lambda (x) (and (jrec-record? x) (not (jrec-plain? x))))
   (lambda (x) (list->cseq (jrec-entry-list x))))
-;; A deftype that IS a seq (clojure.lang.ISeq: its seq method answers itself)
-;; walks through its own first and next into a lazy cseq — nil from next ends
-;; it, and a `more` without a `next` ends on an empty rest. Re-asking the
-;; answer for its seq, as the general arm below does, would ask forever; and
-;; only the cseq shape gives count/nth/reduce and the printer their walk.
-;; A reify that is a seq walks the same way (its methods are read through
-;; reify-method-ref, records-dispatch.ss, resolved at call time; its seq arm is
-;; registered there, once jreify? exists).
-(define (self-seq-method x name)
+;; A deftype or reify that IS a seq (clojure.lang.ISeq) stays itself when seqed
+;; or walked, as on the JVM: RT.seq calls Seqable.seq() once and returns the
+;; ISeq answer as it is, and first/rest/next dispatch to the type's own first/
+;; more/next methods. A type whose seq method answers a fresh equivalent seq
+;; object (a view of itself) therefore terminates after one seq call, and
+;; (identical? s (seq s)) / (class (rest s)) hold for the type. The helpers
+;; below are shared with seq.ss (seq-first/seq-more/seq-step, jolt-first/rest/
+;; next); a reify's methods are read through reify-method-ref
+;; (records-dispatch.ss, resolved at call time).
+(define (self-iseq-method x name)
   (cond ((jrec? x) (jrec-cl x name))
         ((jreify? x) (reify-method-ref x name))
         (else #f)))
-;; A reify's methods are closures of the instance, so each cell of a reify seq
-;; reads its own; a deftype's are its type's, read once.
+(define (self-iseq? x)
+  (cond ((jrec? x)
+         (and (not (jrec-record? x))
+              (jrec-type-isa? x "clojure.lang.ISeq")
+              #t))
+        ((jreify? x)
+         (reify-isa? x "clojure.lang.ISeq"))
+        (else #f)))
+;; A deftype, record or reify that is clojure.lang.Sequential: what nth and a
+;; destructure walk by its seq, and sequential?'s answer for one.
+(define (self-sequential? x)
+  (cond ((jrec? x) (and (jrec-type-isa? x "clojure.lang.Sequential") #t))
+        ((jreify? x)
+         (and (reify-isa? x "clojure.lang.Sequential")
+              #t))
+        (else #f)))
+;; The method NAME of a reify or proxy that is an IFACE (a persistent collection
+;; interface), for the core fn that calls it on one: conj asks cons, assoc assoc,
+;; and so on. #f for anything that is no IFACE, which the caller refuses. One
+;; that is an IFACE and does not write NAME answers what an abstract class it
+;; extends supplies, else a fn raising the JVM's error for the missing method.
+;; Asked last, after every native kind and registered arm.
+(define (reify-coll-method x iface name)
+  (and (jreify? x)
+       (reify-isa? x iface)
+       (or (reify-method-ref x name)
+           (and abstract-class-method-hook (abstract-class-method-hook x name))
+           (lambda (self . _)
+             (if (jreify-proxy? self)
+                 (throw-jvm 'UnsupportedOperationException name)
+                 (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
+                               (string-append "Method " (jolt-class-label self) "/" name "() is abstract"))))))))
+;; RT.contains: an Associative, then a set, then a java.util.Map.
+(define (reify-contains-method x)
+  (and (jreify? x)
+       (or (reify-coll-method x "clojure.lang.Associative" "containsKey")
+           (reify-coll-method x "clojure.lang.IPersistentSet" "contains")
+           (reify-coll-method x "java.util.Set" "contains")
+           (reify-coll-method x "java.util.Map" "containsKey"))))
+(define (self-iseq-abstract-first x)
+  (if (jrec? x)
+      (jrec-abstract-method-error x "first")
+      (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
+                    (string-append "Method " (jolt-class-label x) "/first() is abstract")))))
+(define (self-iseq-first x)
+  (let ((m (self-iseq-method x "first")))
+    (if m (jolt-invoke m x) (self-iseq-abstract-first x))))
+;; more()/next(): prefer the type's own method, synthesize an empty rest / nil
+;; from the other when only one is declared. An answer that is itself an ISeq
+;; stays as it is (its class is observable); nil/() normalize for next.
+(define (self-iseq-rest x)
+  (cond ((self-iseq-method x "more") => (lambda (m) (jolt-invoke m x)))
+        ((self-iseq-method x "next")
+         => (lambda (m) (let ((n (jolt-invoke m x))) (if (jolt-nil? n) jolt-empty-list n))))
+        (else jolt-empty-list)))
+(define (self-iseq-next x)
+  (cond ((self-iseq-method x "next")
+         => (lambda (m)
+              (let ((n (jolt-invoke m x)))
+                (cond ((or (jolt-nil? n) (empty-list-t? n)) jolt-nil)
+                      ((or (self-iseq? n) (cseq? n)) n)
+                      (else (jolt-seq n))))))
+        ;; next() synthesized from more() is (seq (more)): an empty ISeq answer
+        ;; must still end the walk, so it is asked for its seq, once.
+        ((self-iseq-method x "more") => (lambda (m) (jolt-seq (jolt-invoke m x))))
+        (else jolt-nil)))
+;; Convert to a cseq walk for operations that need a canonical cell (count,
+;; reduce over a type without its own reduce, etc). A reify's methods are
+;; closures of the instance, so each cell of a reify seq reads its own.
 (define (jrec-iseq->cseq x)
   (define (step s first-m next-m more-m)
     (jolt-make-lazy-seq
@@ -801,26 +915,32 @@
                             (step tail first-m next-m more-m))
                            ;; walked here, not through jolt-seq: that would force
                            ;; the tail's first cell, and its tail's, eagerly
-                           ((and (jreify? tail) (self-seq-method tail "first") (jolt-seq? tail))
-                            (step tail (self-seq-method tail "first")
-                                  (self-seq-method tail "next") (self-seq-method tail "more")))
+                           ((and (jreify? tail) (self-iseq-method tail "first") (jolt-seq? tail))
+                            (step tail (self-iseq-method tail "first")
+                                  (self-iseq-method tail "next") (self-iseq-method tail "more")))
                            (else (jolt-seq tail))))))))
-  (let ((first-m (self-seq-method x "first")))
+  (let ((first-m (self-iseq-method x "first")))
     (if first-m
-        (jolt-seq (step x first-m (self-seq-method x "next") (self-seq-method x "more")))
-        (jrec-abstract-method-error x "first"))))
+        (jolt-seq (step x first-m (self-iseq-method x "next") (self-iseq-method x "more")))
+        (self-iseq-abstract-first x))))
+;; RT.seqFrom: one seq() call, then its answer as-is when it is already an
+;; ISeq (a fresh view included); nil stays nil; any other seqable is coerced as
+;; before. Asking jolt-seq on the answer here was the re-entry that hung #2385.
 (define (self-seq-arm x)
-  (let ((r (jolt-invoke (self-seq-method x "seq") x)))
-    (if (eq? r x) (jrec-iseq->cseq x) (jolt-seq r))))
+  (let ((r (jolt-invoke (self-iseq-method x "seq") x)))
+    (cond ((jolt-nil? r) jolt-nil)
+          ((self-iseq? r) r)
+          (else (jolt-seq r)))))
 (register-seq-arm! (lambda (x) (jrec-cl x "seq")) self-seq-arm)
 
 (register-conj-arm! (lambda (coll) (jrec-cl coll "cons"))
   (lambda (coll x) (jolt-invoke (jrec-cl coll "cons") coll x)))
-;; A plain defrecord (no IPersistentCollection.cons of its own) conjs a [k v] pair
-;; or map. Guarded to skip a deftype that declares its own cons — that method wins
+;; A defrecord (no IPersistentCollection.cons of its own) conjs a [k v] pair or
+;; map. Guarded to skip a deftype that declares its own cons — that method wins
 ;; (registered above but checked after this newer arm), so the guard preserves the
 ;; deftype's collection semantics (flatland.ordered's OrderedSet conjs a scalar).
-(register-conj-arm! (lambda (coll) (and (jrec? coll) (not (jrec-plain? coll)) (not (jrec-cl coll "cons"))))
+;; A deftype with neither is no collection: conj throws, as on the JVM.
+(register-conj-arm! (lambda (coll) (and (jrec-record? coll) (not (jrec-plain? coll)) (not (jrec-cl coll "cons"))))
   jrec-plain-conj)
 ;; peek/pop on a deftype implementing IPersistentStack (data.priority-map, which
 ;; core.cache's LRU/LU caches lean on) dispatch to its methods.
@@ -846,10 +966,6 @@
   (register-pr-str-arm! pred (lambda (x) (jrec-pr x #f)))
   (register-pr-readable-arm! pred (lambda (x) (jrec-pr x #t))))
 
-;; records are map? and coll? (Clojure: a record IS an associative map). The
-;; predicates.ss vars hold a snapshot, so re-def-var! after extending. record? is
-;; the overlay's (some? (get x :jolt/deftype)) — works for free since the get
-;; override returns the tag for that key.
 ;; only a defrecord is a map (Clojure: a record IS an associative map); a bare
 ;; deftype is not. coll? additionally covers a deftype implementing a collection
 ;; interface. predicates.ss vars hold a snapshot, so re-def-var! after extending.

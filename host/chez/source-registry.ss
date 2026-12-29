@@ -51,18 +51,6 @@
          (hashtable-set! source-registry procname 'ambiguous)))))
   jolt-nil)
 (def-var! "jolt.host" "register-source!" jolt-register-source!)
-;; REC, a record registered already (its line absolute), under one more
-;; procedure name: a Tier-0 loop compiled under its fn's frame name (interp.ss
-;; t0-osr-compile!). The same clash rule as above.
-(define (srcreg-note-record! procname rec)
-  (jolt-with-mutex source-registry-mu
-    (let ((existing (hashtable-ref source-registry procname #f)))
-      (cond
-        ((not existing) (hashtable-set! source-registry procname rec))
-        ((and (vector? existing)
-              (or (not (equal? (vector-ref existing 0) (vector-ref rec 0)))
-                  (not (equal? (vector-ref existing 1) (vector-ref rec 1)))))
-         (hashtable-set! source-registry procname 'ambiguous))))))
 
 ;; The continuation to walk for an uncaught value: the one jolt-throw captured for
 ;; THIS value (identity-tagged via jolt-throw-cont, so a stale entry from an
@@ -76,11 +64,11 @@
          (tc (jolt-throw-cont)))
     (cond
       ((and (pair? tc) (eq? (car tc) v)) (cdr tc))
-      ((and (condition? v) (continuation-condition? v)) (condition-continuation v))
+      ((and (condition? v) (continuation-condition? v)) (jolt-condition-frames v))
       ;; a host fault the catch boundary turned into a throwable: the raise-time
       ;; continuation is on the condition it came from (java/host-faults.ss)
       ((jolt-fault-condition-of v)
-       => (lambda (c) (and (continuation-condition? c) (condition-continuation c))))
+       => (lambda (c) (and (continuation-condition? c) (jolt-condition-frames c))))
       (else #f))))
 
 ;; An anonymous fn inside a def is emitted as jfn$<ns>/<def>$<n>: (ns def n) when
@@ -139,7 +127,11 @@
                 ;; run-script! is the one that loads a FILE (a script, a `run
                 ;; FILE`, an alias's :main-opts), so it sits directly under the
                 ;; program's own frames on every script trace.
-                "cmd-run" "run-script!" "load-jolt-file*" "jolt-cli-run"))
+                "cmd-run" "run-script!" "load-jolt-file*" "jolt-cli-run"
+                ;; the namespace cache's, between a namespace and its requirer
+                "aot-compile-namespace" "aot-safe-load-or-recompile"
+                "aot-load-compiled" "aot-replay-forms" "ldr-load-body"
+                "ns-require+use" "do-load-binary"))
     h))
 ;; The `jolt-` prefix rule is also what BOUNDS A FIBER BACKTRACE, which is not
 ;; obvious from here. A throw inside a go body has the whole scheduler below it
@@ -165,8 +157,7 @@
   (or (hashtable-ref srcreg-plumbing-names nm #f)
       (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\$))
       (and (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "jolt-"))
-      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))
-      (and (fx>=? (string-length nm) 3) (string=? (substring nm 0 3) "t0-"))))
+      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))))
 
 ;; An inspector message that may return ZERO values (e.g. 'source-path when a
 ;; frame carries no source) — read it as one value or #f. `guard` alone cannot
@@ -282,27 +273,11 @@
 
 ;; NM's logical frames. CODE, when the walk has it, names a runtime procedure
 ;; that is a clojure.core fn (srcreg-core-name) when nothing registered NM.
-;; Code names that stand for another fn's: a fn literal Tier-0 compiled when it
-;; got hot (interp.ss t0-tierup!) is named by the compile, uniquely, while the
-;; literal's own name, jfn$ns/def$n, is what resolves to ns/def/fn--n at its
-;; def's file and line. One entry per tier-up, so the table is bounded by them.
-(define srcreg-code-aliases (make-hashtable string-hash string=?))
-(define srcreg-code-aliases-mu (make-mutex))
-(define (srcreg-alias-code-name! raw nm)
-  (jolt-with-mutex srcreg-code-aliases-mu
-    (hashtable-set! srcreg-code-aliases raw nm)))
-(define (srcreg-dealias nm)
-  (if (and (string? nm) (fx>? (hashtable-size srcreg-code-aliases) 0))
-      (or (jolt-with-mutex srcreg-code-aliases-mu
-            (hashtable-ref srcreg-code-aliases nm #f))
-          nm)
-      nm))
 (define srcreg-logical-frames
   (case-lambda
     ((nm source-pair) (srcreg-logical-frames nm source-pair #f))
-    ((nm0 source-pair code)
-     (let* ((nm (srcreg-dealias nm0))
-            (src (and nm (hashtable-ref source-registry nm #f))))
+    ((nm source-pair code)
+     (let ((src (and nm (hashtable-ref source-registry nm #f))))
        (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
            '()
            (let* ((parts (and (not src) (srcreg-jfn-parts nm)))
@@ -488,16 +463,6 @@
           (d (jolt-dbg-locals d))
           (else (jolt-frame-io-live io)))))
 
-;; Tier-0 call-site frames carry a t0-frame-site record in one of their live
-;; continuation slots (host/chez/interp.ss). Consulted only for frames whose
-;; procedure name starts with "t0-sf" (dedicated call-site helpers).
-(define srcreg-t0-frame-hook (lambda (io) #f))
-;; The same in two steps, for a reader that caches by site (sampler.ss): the
-;; t0-frame-site record a frame's inspector object IO holds, or #f; and the
-;; logical frames that record stands for.
-(define srcreg-t0-site-of (lambda (io) #f))
-(define srcreg-t0-site-frames (lambda (site) '()))
-
 (define (jolt-frame-records k)
   ;; read the env at call time, not load time: a built binary runs top-level forms
   ;; at heap-build time, where this would always be unset.
@@ -508,13 +473,8 @@
           (reverse acc)
           (let* ((io (car ios))
                  (nm (srcreg-frame-name io))
-                 (fs (let ((f0 (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io))
-                                                      (srcreg-frame-code io))))
-                       (if (and (null? f0) (string? nm)
-                                (fx>=? (string-length nm) 5)
-                                (string=? (substring nm 0 5) "t0-sf"))
-                           (or (srcreg-t0-frame-hook io) '())
-                           f0))))
+                 (fs (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io))
+                                            (srcreg-frame-code io))))
             (when (and debug? nm)
               (display (string-append "  [frame] " nm
                                       (cond ((hashtable-ref source-registry nm #f) " *MAPPED*")
@@ -834,13 +794,8 @@
          (vector file ns (car (jolt-profile-form-labels written ns))))))
 (define (jolt-eval-content-name scm)
   (string-append "jolt-eval-src-" (number->string (jolt-text-hash60 scm))))
-;; A table's name is derived from the text, so the same text registers under the
-;; same name in any process: compiled code keeps the name in its source objects,
-;; and a per-form compile cache (loader.ss) hands back code compiled in another
-;; process. The table depends on the text alone, so a second registration of the
-;; same text leaves the first in place. While jolt.profile or jolt.debug
-;; instrument, each compile keeps a name of its own, since the entries they keep
-;; beside the table belong to that compile.
+;; Cached code carries the same name across processes. Profile and debug
+;; entries belong to a single compile and use fresh names instead.
 ;; The base each content-named table was built against: a unit's relative
 ;; markers (#|l<k>|#) count from the line it starts on, which INFO's position
 ;; gives. The same text registered again at another line (an edit above moved
@@ -859,34 +814,35 @@
                    (apply jolt-debug-source-entry info)))
   (define per-compile? (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?)))
   (define content-name (and (not per-compile?) (jolt-eval-content-name scm)))
-  (jolt-lock! jolt-eval-source-mutex)
-  (cond
-    ((and content-name (hashtable-contains? jolt-eval-marker-registry content-name)
-          (eqv? base (hashtable-ref jolt-eval-marker-bases content-name #f)))
-     (jolt-unlock! jolt-eval-source-mutex) content-name)
-    ((and content-name (hashtable-contains? jolt-eval-marker-registry content-name))
-     (hashtable-set! jolt-eval-marker-registry content-name (jolt-marker-table scm base))
-     (hashtable-set! jolt-eval-marker-bases content-name base)
-     (jolt-unlock! jolt-eval-source-mutex) content-name)
-    (else
-  (let ((name (or content-name
-                  (string-append "jolt-eval-src-"
-                                 (number->string jolt-eval-source-counter))))
-        (table (jolt-marker-table scm base)))
-    (set! jolt-eval-source-counter (+ jolt-eval-source-counter 1))
+  (jolt-with-mutex jolt-eval-source-mutex
+    (let ((name (or content-name
+                    (let ((id jolt-eval-source-counter))
+                      (set! jolt-eval-source-counter (+ id 1))
+                      (string-append "jolt-eval-src-" (number->string id))))))
+      (unless (and (hashtable-contains? jolt-eval-marker-registry name)
+                   (eqv? base (hashtable-ref jolt-eval-marker-bases name #f)))
+        (jolt-install-eval-markers! name base (jolt-marker-table scm base)))
+      (when prof (jolt-profile-note-source! name prof))
+      (when dbg (hashtable-set! jolt-debug-sources name dbg))
+      name)))
+
+;; Under jolt-eval-source-mutex. A cached form and a fresh eval have the
+;; same lifetime and share one queue entry even across repeated loads.
+(define (jolt-install-eval-markers! name base table)
+  (unless (hashtable-contains? jolt-eval-marker-registry name)
     (when (fx>=? (hashtable-size jolt-eval-marker-registry) jolt-eval-source-max)
       (let ((old (jolt-eval-queue-pop!)))
-        (when old
-          (hashtable-delete! jolt-eval-marker-registry old)
-          (hashtable-delete! jolt-eval-marker-bases old)
-          (hashtable-delete! jolt-debug-sources old))))
-    (hashtable-set! jolt-eval-marker-registry name table)
-    (hashtable-set! jolt-eval-marker-bases name base)
-    (jolt-eval-queue-push! name)
-    (when prof (jolt-profile-note-source! name prof))
-    (when dbg (hashtable-set! jolt-debug-sources name dbg))
-    (jolt-unlock! jolt-eval-source-mutex)
-    name))))
+        (hashtable-delete! jolt-eval-marker-registry old)
+        (hashtable-delete! jolt-eval-marker-bases old)
+        (hashtable-delete! jolt-debug-sources old)))
+    (jolt-eval-queue-push! name))
+  (hashtable-set! jolt-eval-marker-registry name table)
+  (hashtable-set! jolt-eval-marker-bases name base))
+
+(define (jolt-restore-eval-markers! name base table)
+  (jolt-with-mutex jolt-eval-source-mutex
+    (jolt-install-eval-markers! name base table)))
+
 ;; Resolve an eval-path frame's (name . offset) to a clj line, or #f when the
 ;; name was evicted / never registered or no marker precedes the offset.
 (define (jolt-eval-source-entry name offset)
@@ -1085,23 +1041,20 @@
   (let* ((debug? (jolt-profile-debug-mode? mode))
          (frames? (jolt-profile-mode? mode "frames"))
          (on? (and (not debug?) (not frames?) (jolt-truthy? mode)))
-         (any? (or on? debug? frames?))
-         (stf (var-deref "jolt.backend-scheme" "set-trace-frames!"))
-         (sdl (var-deref "jolt.backend-scheme" "set-debug-locals!"))
-         (skf (var-deref "jolt.backend-scheme" "set-keep-frames!")))
+         (any? (or on? debug? frames?)))
     (and (sa-profile-instrument! on?)
          (begin
            (jolt-debug-locals-set! debug?)
-           (when (procedure? sdl) (sdl debug?))
+           (jolt-ce-configure! "jolt.backend-scheme" "set-debug-locals!" debug?)
            (jolt-keep-frames-set! frames?)
-           (when (procedure? skf) (skf frames?))
+           (jolt-ce-configure! "jolt.backend-scheme" "set-keep-frames!" frames?)
            (cond
              ((and any? (not jolt-profile-trace-before))
               (set! jolt-profile-trace-before (cons (jolt-ce-trace-frames?) jolt-trace-on?))
-              (when (procedure? stf) (stf #t))
+              (jolt-ce-set-trace-frames! #t)
               (jolt-trace-enable!))
              ((and (not any?) jolt-profile-trace-before)
-              (when (procedure? stf) (stf (car jolt-profile-trace-before)))
+              (jolt-ce-set-trace-frames! (car jolt-profile-trace-before))
               (set! jolt-trace-on? (cdr jolt-profile-trace-before))
               (set! jolt-profile-trace-before #f)))
            #t))))
@@ -1668,15 +1621,7 @@
                   (else body))))
             body)))))
 
-;; The frame name a procedure's own frames carry, when that is not its code's
-;; name: a Tier-0 closure shares the interpreter's code, and its frames are named
-;; by the t0-frame-site it keeps live (interp.ss sets this). #f otherwise.
-(define jolt-proc-frame-name-hook (lambda (p) #f))
-;; The name a procedure answers to in the fn registry (fn-form-registry.ss) and in
-;; its frames: its code's name, or a Tier-0 closure's, whose code is the
-;; interpreter's ("arity-wrapper-apply") and whose name its spec carries.
-(define (jolt-proc-registry-name p)
-  (or (jolt-proc-frame-name-hook p) (sa-procedure-code-name p)))
+(define (jolt-proc-registry-name p) (sa-procedure-code-name p))
 ;; A protocol method's impls by procedure name: "jfn$ns/$n" -> the method vars
 ;; ("ns/m") it implements. A call site registers the protocol fn as its callee,
 ;; but the frame that runs is the impl's (a deftype's, a defrecord's, a reify's or

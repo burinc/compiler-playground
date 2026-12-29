@@ -22,6 +22,40 @@
 
 (define jolt-assoc-in-original
   (capture-optional-guard-procedure "clojure.core" "assoc-in"))
+
+;; Native subvec over the kernel's Clojure definition (00-kernel.clj), which
+;; stays the slow path: it owns every error (nil, a non-vector, a non-number
+;; index, int overflow, out of bounds), index coercion (NaN, floats, ratios)
+;; and the non-native IPersistentVector copy. A native vector with in-range
+;; fixnum indices is answered here: the Clojure path paid a coerce closure, two
+;; host var calls and a second record for the SubVector stamp, 68 ns and 192 B
+;; for (subvec ["a" "b"] 1); this is one record and the copied tail. Installed
+;; as a var root, not an op: with-redefs on subvec must still reach compiled
+;; callers.
+(define jolt-subvec-clojure
+  (capture-optional-guard-procedure "clojure.core" "subvec"))
+(define (jolt-subvec-native v s e)
+  (cond
+    ((fx=? s e) empty-pvec)                   ; RT.subvec's PersistentVector.EMPTY
+    ((and (fx=? s 0) (fx=? e (pvec-cnt v)))
+     ;; the full range is v as a fresh nil-meta SubVector
+     (if (and (eq? (pvec-ent v) 'subvec) (eq? (pvec-meta v) jolt-nil))
+         v
+         (%mk-pvec (pvec-cnt v) (pvec-shift v) (pvec-root v) (pvec-tail v)
+                   'subvec (pvec-hasheq v) jolt-nil)))
+    (else (pvec-slice/ent v s e 'subvec))))
+(define jolt-subvec
+  (case-lambda
+    ((v s)
+     (if (and (pvec? v) (fixnum? s) (fx<=? 0 s) (fx<=? s (pvec-cnt v)))
+         (jolt-subvec-native v s (pvec-cnt v))
+         (jolt-subvec-clojure v s)))
+    ((v s e)
+     (if (and (pvec? v) (fixnum? s) (fixnum? e)
+              (fx<=? 0 s) (fx<=? s e) (fx<=? e (pvec-cnt v)))
+         (jolt-subvec-native v s e)
+         (jolt-subvec-clojure v s e)))))
+(def-var! "clojure.core" "subvec" jolt-subvec)
 (define (jolt-assoc-in-root? f) (eq? f jolt-assoc-in-original))
 
 ;; Guard the linked root read at each scalar update site. The update guard
@@ -125,7 +159,7 @@
         ((or (cseq? x) (empty-list-t? x) (jolt-java-future? x))
          (jolt-throw (jolt-host-throwable
                       "java.lang.ClassCastException"
-                      (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
+                      (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
                                      " cannot be cast to class clojure.lang.IPending"))))
         (else (jolt-invoke overlay-realized? x))))))
 ;; clojure.edn/read over a reader: one form off a jhost reader (io.ss
@@ -175,23 +209,19 @@
 (def-var! "clojure.core" "__sync-call" jolt-sync)
 (def-var! "clojure.core" "__txn-running?" jolt-txn-running?)
 (def-var! "clojure.core" "loaded-libs" (lambda () (jolt-deref (var-deref "clojure.core" "*loaded-libs*"))))
-;; re-assert refs instance? arms after records-interop.ss registers instance-check.
+;; A ref is an instance of what clojure.lang.Ref is in the class graph. A bare
+;; name is one the ns did not resolve: the simple names of the Clojure types.
 (register-instance-check-arm!
   (lambda (type-sym val)
     (if (and (symbol-t? type-sym) (jolt-ref? val))
-        (let* ((tname (symbol-t-name type-sym))
-               (tl (string-length tname))
-               (dot (let loop ((i (- tl 1)))
-                      (if (< i 0) -1
-                          (if (char=? (string-ref tname i) #\.) i
-                              (loop (- i 1))))))
-               (short (if (< dot 0) tname (substring tname (+ dot 1) tl))))
-          (or (string=? short "Ref")
-              (string=? short "IRef")
-              (string=? short "IDeref")
-              ;; clojure.lang.Ref implements IFn (invoke derefs)
-              (string=? short "IFn")))
+        (let ((tname (symbol-t-name type-sym)))
+          (or (jch-isa? "clojure.lang.Ref" tname)
+              (and (member tname '("Ref" "ARef" "IRef" "IDeref" "IFn")) #t)))
         'pass)))
+;; compare orders refs by creation, and a ref is called as the fn it holds, read
+;; as deref reads it (Ref.fn)
+(register-compare-arm! (lambda (a b) (and (jolt-ref? a) (jolt-ref? b))) jolt-ref-compare)
+(register-invoke-arm! jolt-ref? (lambda (f args) (apply jolt-invoke (jolt-deref f) args)))
 ;; record? is a host type check — true only for a defrecord, not a bare deftype
 ;; (jrec-record?), matching the JVM (instance? IRecord). The overlay's
 ;; (some? (get x :jolt/deftype)) get-trick would invoke a sorted-map comparator.
@@ -286,11 +316,18 @@
   (lambda (x) (jolt-ex-info-record? x)))
 (def-var! "clojure.core" "ex-unwrap"
   (lambda (e) e))
-(def-var! "clojure.core" "ex-data"
-  (lambda (e) (if (jolt-ex-info-record? e) (jolt-ex-info-record-data e) jolt-nil)))
 ;; a proxy over a Throwable class is one too: its getMessage / getCause answer,
 ;; the proxy's own when it writes them (ex-message is Throwable.getMessage)
 (define (throwable-proxy? e) (and (jreify? e) (jreify-delegate e) (jolt-ex-info-record? (jreify-delegate e))))
+(define (exception-info-proxy? e)
+  (and (throwable-proxy? e)
+       (let ((d (jreify-delegate e)))
+         (exception-isa? (jolt-ex-info-record-class-name d) "clojure.lang.IExceptionInfo"))))
+(def-var! "clojure.core" "ex-data"
+  (lambda (e)
+    (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-data e))
+          ((exception-info-proxy? e) (record-method-dispatch e "getData" jolt-nil))
+          (else jolt-nil))))
 (def-var! "clojure.core" "ex-message"
   (lambda (e) (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-message e))
                     ((throwable-proxy? e) (record-method-dispatch e "getMessage" jolt-nil))
@@ -306,10 +343,16 @@
 ;; shim set lives in java/host-static-classes.ss (jhost-seqable-shim?) and the
 ;; declared-interface half in records-dispatch.ss (iface-seqable?, which reads
 ;; the same probes the seq arms read) — do not duplicate either list here.
+;; Any other host object is asked by its class: Iterable or CharSequence.
+(define (jhost-seqable-class? x)
+  (and (jhost? x)
+       (let ((c (jolt-class-name x)))
+         (and (string? c)
+              (or (jch-isa? c "java.lang.Iterable") (jch-isa? c "java.lang.CharSequence"))))))
 (let ((prev (var-deref "clojure.core" "seqable?")))
   (def-var! "clojure.core" "seqable?"
     (lambda (x)
-      (if (or (jhost-seqable-shim? x) (iface-seqable? x))
+      (if (or (jhost-seqable-shim? x) (iface-seqable? x) (jhost-seqable-class? x))
           #t
           (jolt-invoke1 prev x)))))
 ;; transients are IFn on the JVM (invoke = lookup); the queue is a full
@@ -317,7 +360,13 @@
 ;; map — pmap?/coll?/seqable?/ifn?/associative? are naturally false.
 (let ((prev (var-deref "clojure.core" "ifn?")))
   (def-var! "clojure.core" "ifn?"
-    (lambda (x) (if (or (jolt-transient? x) (jolt-ref? x)) #t (jolt-invoke1 prev x)))))
+    (lambda (x)
+      (cond ((or (jolt-transient? x) (jolt-ref? x)) #t)
+            ;; IFn is asked of the type itself: no collection interface extends
+            ;; it, so a record or a reified map is a map and not a function
+            ((jrec? x) (or (jrec-type-isa? x "clojure.lang.IFn") (jolt-truthy? (jolt-invoke (var-deref "jolt.host" "jrec-method?") x "invoke"))))
+            ((jreify? x) (or (reify-iface-pred? x "clojure.lang.IFn") (and (reify-method-ref x "invoke") #t)))
+            (else (jolt-invoke1 prev x))))))
 (for-each
   (lambda (nm)
     (let ((prev (var-deref "clojure.core" nm)))
@@ -329,34 +378,50 @@
 (def-var! "clojure.core" "reader-conditional?"
   (lambda (x) (jolt-reader-conditional-record? x)))
 
-;; a deftype implementing a persistent-collection interface answers the
+;; a deftype or reify implementing a persistent-collection interface answers the
 ;; corresponding predicate, like the JVM's instance?-backed map?/vector?/set?
-;; (a bare deftype stays out of all of them; records already answer via
+;; (a bare one stays out of all of them; records already answer via
 ;; jrec-record?).
 (define (jrec-iface-pred? x iface)
   (and (jrec? x) (not (jrec-record? x)) (jrec-type-isa? x iface) #t))
 ;; the same question of a reify: what it declares, or what that extends
 (define (reify-iface-pred? x iface)
   (and (jreify? x)
-       (or (reify-declares-class? (jreify-protos x) iface) (reify-class-isa? x iface))
+       (reify-isa? x iface)
        #t))
 (for-each
   (lambda (p)
     (let ((nm (car p)) (iface (cdr p)))
       (let ((prev (var-deref "clojure.core" nm)))
         (def-var! "clojure.core" nm
-          (lambda (x) (if (jrec-iface-pred? x iface) #t (jolt-invoke1 prev x)))))))
+          (lambda (x)
+            (if (or (jrec-iface-pred? x iface) (reify-iface-pred? x iface)) #t (jolt-invoke1 prev x)))))))
   '(("map?" . "clojure.lang.IPersistentMap")
     ("vector?" . "clojure.lang.IPersistentVector")
     ("set?" . "clojure.lang.IPersistentSet")
     ("associative?" . "clojure.lang.Associative")))
+;; These too, but from the interface alone: the overlay's reversible? goes through
+;; sorted?, and Sorted is not Reversible. (jolt's own types answer first-hand, for
+;; the reason counted? below does.) A record is none but counted.
+(for-each
+  (lambda (p)
+    (let ((iface (cadr p)) (native? (caddr p)))
+      (def-var! "clojure.core" (car p)
+        (lambda (x)
+          (cond ((jrec? x) (jrec-iface-pred? x iface))
+                ((jreify? x) (reify-iface-pred? x iface))
+                (else (native? x)))))))
+  (list (list "list?" "clojure.lang.IPersistentList" (lambda (x) (and (jh-list? x) #t)))
+        (list "sorted?" "clojure.lang.Sorted" (lambda (x) (and (htable-sorted? x) #t)))
+        (list "reversible?" "clojure.lang.Reversible" (lambda (x) (or (pvec? x) (and (htable-sorted? x) #t))))
+        (list "indexed?" "clojure.lang.Indexed" pvec?)))
 ;; count of a reify collection with no count of its own walks its seq, as
 ;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
 ;; the arm walk, so no host collection's count passes through it first.
 (register-count-arm-last!
   (lambda (c) (and (jreify? c) (not (reify-method-ref c "count"))
                    (reify-iface-pred? c "clojure.lang.IPersistentCollection")))
-  (lambda (c) (jolt-count (jolt-seq c))))
+  (lambda (c) (jolt-count (if (self-iseq? c) (jrec-iseq->cseq c) (jolt-seq c)))))
 ;; coll? of a reify too: a reify seq is a collection (ISeq extends
 ;; IPersistentCollection), as seq? below says it is a seq
 (let ((prev (var-deref "clojure.core" "coll?")))
@@ -410,8 +475,10 @@
             ((or (string? x) (jolt-lazyseq? x) (jolt-nil? x) (number? x)
                  (keyword-t? x) (symbol-t? x) (boolean? x) (char? x) (procedure? x))
              #f)
-            ;; sorted colls, records and deftypes declaring Counted stay with the
-            ;; overlay, which answers them through map?/set?/instance?.
+            ((or (jreify? x) (and (jrec? x) (not (jrec-record? x))))
+             (or (jrec-iface-pred? x "clojure.lang.Counted") (reify-iface-pred? x "clojure.lang.Counted")))
+            ;; sorted colls and records stay with the overlay, which answers them
+            ;; through map?/set?.
             (else (jolt-invoke1 prev x)))))
   (def-var! "clojure.core" "counted?" jolt-counted?))
 
@@ -435,8 +502,7 @@
             ((jolt-queue? x) #t)
             ;; a deftype or reify is sequential? only as it is Sequential, which
             ;; ISeq is not: the overlay's (seq? x) arm would say a seq type is
-            ((jrec? x) (and (not (jrec-record? x)) (jrec-type-isa? x "clojure.lang.Sequential") #t))
-            ((jreify? x) (reify-iface-pred? x "clojure.lang.Sequential"))
+            ((or (jrec? x) (jreify? x)) (self-sequential? x))
             ((or (pmap? x) (pset? x) (string? x) (symbol-t? x) (keyword-t? x)
                  (number? x) (char? x) (boolean? x) (jolt-nil? x) (procedure? x))
              #f)
@@ -460,6 +526,11 @@
 ;; forgets is caught rather than discovered by an image that will not write.
 (for-each (lambda (p) (register-proc-name! (cdr p) "clojure.core" (car p)))
           (list (cons "seq" jolt-seq)
+                  ;; def-var!'d as jolt.host's (natives-seq.ss), which names
+                  ;; them first; the clojure.core vars hold the same procedures,
+                  ;; and an arity error or (str mapv) names those
+                  (cons "mapv" core-mapv)
+                  (cons "group-by" core-group-by)
                   ;; the op registry's alength (natives-array.ss): value-position
                   ;; alength compiles to it, so an image needs its name
                   (cons "alength" jolt-alength)

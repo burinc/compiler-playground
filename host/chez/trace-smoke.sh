@@ -420,7 +420,7 @@ expect_no_match "--no-trace: no history frames" "$out_nt" 'app\.tail/boom'
 echo "trace smoke: the AOT cache does not share artifacts across trace modes"
 cache="$work/tracecache"
 rm -rf "$cache"
-# cold, tracing OFF: compiles and caches untraced fasls
+# Cold, tracing off. The next run must reject these untraced artifacts.
 run_app app.tail "JOLT_CACHE_DIR=$cache JOLT_TRACE=0" > /dev/null
 # warm, tracing ON, same cache: must NOT serve the untraced artifacts
 out_flip="$(run_app app.tail "JOLT_CACHE_DIR=$cache")"

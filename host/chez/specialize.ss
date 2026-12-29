@@ -298,7 +298,7 @@
 (define spec-kw-desc (keyword #f "desc"))
 (define spec-kw-k (keyword #f "k"))
 (define spec-kw-fields (keyword #f "fields"))
-(define spec-kw-dbl (keyword #f "dbl"))
+(define spec-kw-casts (keyword #f "casts"))
 (define spec-kw-fqn (keyword #f "fqn"))
 
 ;; The name a backtrace gives a method the specializer recompiled or inlined:
@@ -308,7 +308,7 @@
 ;; (jolt.passes.inline spec-splice). The fqn, or #f for a literal no dispatch
 ;; vector holds under one name.
 (define (spec-frame-name! owner procname)
-  (let ((reg (hashtable-ref fn-form-tbl owner #f))
+  (let ((reg (fn-form-ref owner))
         (targets (spec-install-targets owner)))
     (and reg (pair? targets)
          (let* ((t (car targets))
@@ -334,19 +334,19 @@
              (jolt-register-source! procname ns nm (or file jolt-nil) line))
            (string-append ns "/" nm)))))
 
-;; The sampled type's field keys in slot order, and which are ^double -- the
+;; The sampled type's field keys in slot order, and which a hint casts -- the
 ;; layout an inlined body's field reads and writes are checked against, once,
 ;; here: past the guard the receiver is of exactly this type, so a read or write
 ;; the layout puts where the body puts it needs no test (backend_scheme
-;; emit-specialized-then). The ^double flags only for the type's current
+;; emit-specialized-then). The flags only for the type's current
 ;; descriptor, whose registration they are; nil leaves every write checked.
 (define (spec-desc-fields d) (apply jolt-vector (vector->list (jrdesc-fkeys d))))
-(define (spec-desc-dbl d)
+(define (spec-desc-casts d)
   (let* ((tag (jrdesc-tag d))
          (flags (and (eq? (hashtable-ref chez-tag-desc tag #f) d)
-                     (hashtable-ref chez-record-dbl-tbl tag #f))))
+                     (hashtable-ref chez-record-prim-tbl tag #f))))
     (if (and (vector? flags) (fx= (vector-length flags) (vector-length (jrdesc-fkeys d))))
-        (apply jolt-vector (vector->list flags))
+        (apply jolt-vector (map (lambda (k) (and k #t)) (vector->list flags)))
         jolt-nil)))
 
 ;; FORM rebuilt with each list form's reader position from POS ((file . table),
@@ -457,7 +457,7 @@
                              spec-kw-desc (spec-const-id! (cdr s))
                              spec-kw-k (spec-const-id! (car s))
                              spec-kw-fields (spec-desc-fields (cdr s))
-                             spec-kw-dbl (spec-desc-dbl (cdr s)))))))))
+                             spec-kw-casts (spec-desc-casts (cdr s)))))))))
 
 ;; Each recompile's literals are named under a def of their own
 ;; (jfn$<ns>/jolt$spec<N>$<i>), never off the namespace's counter: a namespace
@@ -465,7 +465,11 @@
 ;; literal named off it took the registry name of one already loaded, and the
 ;; next lookup of that name found this source instead of its own.
 (define spec-compile-count 0)
+;; a recompile can start under another form's compile (a sampled protocol call in
+;; a macro helper), so it gets compile state of its own (compile-eval.ss, #2193)
 (define (spec-compile-owner owner o)
+  (ce-with-fresh-emit-state (lambda () (spec-compile-owner/fresh owner o))))
+(define (spec-compile-owner/fresh owner o)
   (let ((reg (spec-owner-reg owner)))
     (if (not reg)
         (begin (spec-log "~a: no closed registered source" owner) #f)
@@ -480,7 +484,10 @@
                                                                        (number->string spec-compile-count))))))
                            (when (equal? (getenv "JOLT_SPEC_DEBUG") "2")
                              (fprintf (current-error-port) "spec: ~a =>\n~a\n" owner scm))
-                           (eval (read (open-input-string scm)) (interaction-environment))))))))
+                           ;; compiled in memory, so its literals last as long as
+                           ;; its code, like an eval's (fn-form-registry.ss)
+                           (jolt-with-fn-forms-transient #t
+                             (lambda () (jolt-ce-run-datum scm #f #f)))))))))
                 (and (procedure? p)
                      (let ((cn (sa-procedure-code-name p)))
                        (when cn (spec-frame-name! owner cn))

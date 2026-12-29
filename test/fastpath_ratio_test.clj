@@ -77,7 +77,11 @@
 ;;                      reference arm is the SAME search with a CHAR needle,
 ;;                      which takes str-char-index and never had an inner call,
 ;;                      so it is unaffected by the regression and measures 23 ms
-;;                      on both sides (0.80 -> 2.43).
+;;                      on both sides (0.80 -> 2.43). str-char-index later
+;;                      tested four characters per bound check (ab25d83a7),
+;;                      which made the reference arm 2.3x faster and the
+;;                      healthy ratio ~1.7 (up to 2.1 by runner CPU); the
+;;                      regression would now read ~5, so the ceiling is 3.0.
 ;;
 ;;   trim-no-copy       clojure.string/trim was (trimr (triml s)), and triml
 ;;                      copied the whole string even with nothing to trim, so
@@ -144,6 +148,20 @@
 ;;                      per compare: ~225 ns against ~36 for two one-element
 ;;                      vectors, and a small map keyed on records scans with =.
 ;;                      The reference is = on two equal vectors (6.8 -> 1.36).
+;;
+;;   record-hash        hash of a fresh record mixed every entry's key and value
+;;                      hash per call, outside fixnums; the reference is the same
+;;                      sixteen keys and values hashed as a fresh vector.
+;;
+;;   bool-hash          hash of a vector of nine booleans against the same vector
+;;                      of nine keywords. A boolean had no arm ahead of the walk,
+;;                      so each one asked every registered hash arm (both
+;;                      registries) before the fallback answered Boolean.hashCode:
+;;                      ~1060 ns a vector against ~130 for the keywords (#2370).
+;;
+;;   apply-fixed        (apply f v) walked v as a seq and consed an argument
+;;   apply-variadic     list before calling f; a variadic got a copy as its rest.
+;;                      The references spread v by hand, and fold it with reduce.
 ;;
 ;;   record-count       a plain defrecord (one declaring none of the collection
 ;;   record-contains    methods) against the array map holding the same three
@@ -263,7 +281,9 @@
 ;;                      thunk closing over every free variable of the body. The
 ;;                      body runs in place now behind a one-shot escape (rt.ss
 ;;                      jolt-guard-body): 2.59 -> 1.31 for twenty nested tries
-;;                      under 200 frames against the bare recursion.
+;;                      under 200 frames against the bare recursion. The time
+;;                      varies too much by CPU to judge, so it is reported and
+;;                      try-deep-alloc judges the allocation.
 ;;
 ;;   dyn-read-deep      a read of a dynamic var that has ever been bound walked
 ;;                      every binding frame on the thread to its binding, and a
@@ -342,6 +362,10 @@
 ;;                      Object are keyed (1.0, and ~1.2 now that a primitive
 ;;                      array's kind is read at the site).
 ;;
+;;   reduce-extended    once a program extended CollReduce to any host class, each
+;;                      reduce resolved its own source's class against the protocol,
+;;                      3.5x a small list's whole reduce.
+;;
 ;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
 ;;                      class name and walked the class graph on every call,
 ;;                      ~4x a String hit. The site reads a primitive array's kind
@@ -349,7 +373,9 @@
 ;;                      (~1.3).
 ;;
 (ns fastpath-ratio-test
-  (:require [clojure.string :as str]))
+  (:require [clojure.core.protocols :as p]
+            [clojure.data.json :as json]
+            [clojure.string :as str]))
 
 (def ^:private samples 3)
 
@@ -397,6 +423,15 @@
     [(reduce min (map first ps)) (reduce min (map second ps))]))
 
 (def ^:private failures (atom []))
+
+(defn- gate-delims [sep q] #{sep q \return \newline})
+(def ^:private gate-eqv ==)
+(def ^:private gate-tr-map {:a 1})
+(def ^:private gate-tr (transient {:a 1}))
+(def ^:private gate-bt (Exception. "backtrack"))
+(defn- gate-backtrack [t]
+  (try (if t (throw gate-bt) 1)
+       (catch Exception e (if (identical? e gate-bt) 2 (throw e)))))
 
 (defn- judge!
   "Measure SLOW-ARM against FAST-ARM and record a failure when the ratio exceeds
@@ -466,6 +501,15 @@
 ;; with the machine, so they need no ceiling slack and no re-measure.
 (def ^:private scheme (fn [s] (jolt.host/scheme-eval-string s)))
 
+(defn- report!
+  "Print the ratio of SLOW-ARM to FAST-ARM without judging it, for a reading
+   that varies by CPU more than a regression would move it. A check! beside it
+   has to hold the property."
+  [label fast-arm slow-arm]
+  (when (judged? label)
+    (let [[f s] (best-of-pair samples fast-arm slow-arm)]
+      (println (format "  %-18s ratio %6.2f  (not judged)" label (/ s (max f 0.05)))))))
+
 (defn- check!
   "Record a failure under LABEL unless OK?. DETAIL says what was seen."
   [label ok? detail]
@@ -511,6 +555,9 @@
   (str "(ns bench.sample\n  \"Namespace docstring.\"\n  (:require [clojure.string :as str]))\n"
        (apply str (repeat 60 one-form))))
 
+(def ^:private gate-list (list 1 2 3))
+(def ^:private gate-list-vec [1 2 3])
+
 (def ^:private line
   (str "{\"role\":\"assistant\",\"content\":\"" (apply str (repeat 40 "abcdefghij")) "\"}"))
 
@@ -518,6 +565,13 @@
 ;; noise, small enough that a regressed run still finishes and fails fast.
 (def ^:private payload (str/join "\n" (repeat 4000 line)))
 (def ^:private crlf-payload (str/join "\r\n" (repeat 4000 line)))
+
+(defn- split-by-index [^String s ^String sep]
+  (loop [from 0 parts (transient [])]
+    (let [at (.indexOf s sep (int from))]
+      (if (neg? at)
+        (persistent! (conj! parts (subs s from)))
+        (recur (+ at (count sep)) (conj! parts (subs s from at)))))))
 
 (def ^:private tmpdir (System/getProperty "java.io.tmpdir"))
 (def ^:private src-path (str tmpdir "/jolt-fastpath-src.clj"))
@@ -645,6 +699,11 @@
 (def ^:private eq-rec-b (->EqRec 7))
 (def ^:private eq-vec-a [7])
 (def ^:private eq-vec-b [7])
+;; an eight-field record built fresh for each hash (a record keeps its hash once
+;; asked), and a fixed-arity fn and a vector of its arguments for the apply arms
+(defrecord HashRec [a b c d e f g h])
+(defn- apply-f8 [a b c d e f g h] a)
+(def ^:private apply-args [1 2 3 4 5 6 7 8])
 ;; a plain record and the map holding the same entries, for the record-* arms
 (defrecord PlainRec [x y z])
 (def ^:private plain-rec (->PlainRec 1 2 3))
@@ -707,6 +766,82 @@
 (def ^:private gate-inst-n 1)
 (def ^:private gate-inst-bytes (byte-array 1))
 
+;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
+;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
+(defn- judge-library-steps! []
+  ;; The rest of what reading a CSV, writing JSON with a value-fn and a
+  ;; core.match backtrack do per character, per entry and per level.
+  ;;
+  ;; A PushbackReader reads from the reader under it by a cached method; looked
+  ;; up by name for every character it was 10x the StringReader's own read.
+  (let [s (apply str (repeat 20000 "abcde"))
+        drain (fn [^java.io.Reader r] (loop [] (when-not (neg? (.read r)) (recur))))]
+    (judge! "pushback-read"
+            #(drain (java.io.StringReader. s))
+            #(drain (java.io.PushbackReader. (java.io.StringReader. s)))
+            ;; 2.3 after, 10.4 before
+            5.0))
+  ;; Malli tags each schema reify with :type. Attaching that metadata should
+  ;; cost about as much as attaching it to a vector of fixed size.
+  (judge! "reify-with-meta"
+          #(let [v gate-meta-vec m gate-meta] (dotimes [_ 200000] (with-meta v m)))
+          #(let [r made-reify m gate-meta] (dotimes [_ 200000] (with-meta r m)))
+          4.0)
+  ;; data.csv constructs this set once per cell. Four successive persistent
+  ;; inserts allocate 736 bytes on 64-bit Chez. Only the final root is needed.
+  (let [per-set (/ (bytes-of #(dotimes [_ 10000] (gate-delims \, \"))) 10000.0)]
+    (check! "set-literal-alloc" (< per-set 450)
+            (format "%.0f bytes per four-character set (ceiling 450)" per-set)))
+  ;; == held as a value, which is how (condp == x ...) calls it.
+  (let [f gate-eqv g identical?]
+    (judge! "num-equiv-value"
+            #(dotimes [_ gate-n] (g 97 44))
+            #(dotimes [_ gate-n] (f 97 44))
+            ;; 1.25 after, 6.1 before
+            3.0))
+  ;; A fn against a number has no equality arm to ask.
+  (let [f gate-fn1 k :a]
+    (judge! "fn-eq"
+            #(dotimes [_ 200000] (= k "s"))
+            #(dotimes [_ 200000] (= f 5))
+            ;; 3.4 after, 104 before
+            12.0))
+  (let [vs (vec (for [i (range 300)] {:id i :name (str "n" i) :tags ["a" "b"]}))
+        ls (doall (map identity vs))
+        vf (fn [_ v] v)]
+    (judge! "json-value-fn"
+            #(json/write-str vs)
+            #(json/write-str vs :value-fn vf)
+            ;; 1.6 after, 6.4 before
+            3.0)
+    (judge! "json-value-fn-lazy"
+            #(json/write-str vs :value-fn vf)
+            #(json/write-str ls :value-fn vf)
+            ;; 1.1 after, 3.6 before
+            2.0))
+  (judge! "transient-instance"
+          #(dotimes [_ 200000] (instance? java.util.Map gate-tr-map))
+          #(dotimes [_ 200000] (instance? java.util.Map gate-tr))
+          ;; 2.4 after, 67 before
+          8.0)
+  (judge! "transient-find"
+          #(dotimes [_ 200000] (get gate-tr :a))
+          #(dotimes [_ 200000] (find gate-tr :a))
+          ;; One lookup reads 1.4, contains? followed by get read 3.8.
+          3.0)
+  ;; A backtrack is a throw the try can jump for: against the same try with
+  ;; nothing thrown.
+  (judge! "sentinel-throw"
+          #(dotimes [_ 200000] (gate-backtrack false))
+          #(dotimes [_ 200000] (gate-backtrack true))
+          ;; 1.2 after, 4.7 before
+          2.5)
+  (judge! "throwable-instance"
+          #(dotimes [_ 200000] (instance? Exception gate-tr-map))
+          #(dotimes [_ 200000] (instance? Exception gate-bt))
+          ;; 2.4 after, 22 before
+          8.0))
+
 (defn -main [& _]
   (spit src-path source-text)
   (spit data-path payload)
@@ -723,15 +858,15 @@
   (judge! "chunked-vs-slurp" slurp-whole drain-chunked 2.0)
 
   ;; A literal pattern must not reach the regex engine. The reference arm is the
-  ;; same split with a literal STRING separator, which never did.
+  ;; same split made with .indexOf and subs.
   (judge! "literal-split"
-          #(count (str/split payload "\n"))
+          #(count (split-by-index payload "\n"))
           #(count (str/split payload #"\n"))
           3.0)
 
   ;; split-lines is #"\r?\n" — not a literal, so it needs its own recognition.
   (judge! "split-lines"
-          #(count (str/split crlf-payload "\r\n"))
+          #(count (str/split crlf-payload #"\r\n"))
           #(count (str/split-lines crlf-payload))
           3.0)
 
@@ -779,7 +914,7 @@
   (judge! "substring-scan"
           #(str/index-of chars-text absent-char)
           #(str/index-of chars-text absent-str)
-          1.8)
+          3.0)
 
   ;; Trimming a string that needs no trimming must not copy it: 64x the length
   ;; must not cost 64x the time. A copying trim is linear here.
@@ -883,6 +1018,33 @@
           #(dotimes [_ dispatch-n] (= eq-rec-a eq-rec-b))
           2.5)
 
+  ;; Hashing a fresh record costs about what hashing a fresh vector of its keys
+  ;; and values does. 0.92 (macOS arm64), and 1.73 before a record type kept
+  ;; the key half of each entry's hash and the mix stayed in fixnums (v0.8.34).
+  (judge! "record-hash"
+          #(dotimes [i 20000] (hash [:a i :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8]))
+          #(dotimes [i 20000] (hash (->HashRec i 2 3 4 5 6 7 8)))
+          1.3)
+  ;; Hashing a fresh vector of booleans costs about what one of keywords does.
+  (judge! "bool-hash"
+          #(dotimes [i 20000] (hash [:a :b :c :d :e :f :g :h (even? i)]))
+          #(dotimes [i 20000] (hash [true false true false true false true false (even? i)]))
+          2.0)
+  ;; (apply f v) of a fixed-arity f costs about what spreading v by hand does.
+  ;; 1.6, and 5.1 when apply walked v as a seq and built an argument list.
+  (judge! "apply-fixed"
+          #(dotimes [_ dispatch-n]
+             (let [v apply-args]
+               (apply-f8 (nth v 0) (nth v 1) (nth v 2) (nth v 3) (nth v 4) (nth v 5) (nth v 6) (nth v 7))))
+          #(dotimes [_ dispatch-n] (apply apply-f8 apply-args))
+          2.8)
+  ;; (apply + v) costs about what (reduce + v) does: a variadic gets v's seq as
+  ;; its rest, as RestFn.applyTo hands it. 1.5, and 4.0 with a copied list.
+  (judge! "apply-variadic"
+          #(dotimes [_ dispatch-n] (reduce + apply-args))
+          #(dotimes [_ dispatch-n] (apply + apply-args))
+          2.5)
+
   ;; The core collection ops on a plain record cost about what they cost on the
   ;; map holding the same entries. record-count read up to 5.34 on x86 CI
   ;; (2026-11, the Xeon 6975P-C most), over its old 5.0 on ten first passes, so
@@ -965,24 +1127,31 @@
   (let [al (java.util.ArrayList. (range 64))
         hs (java.util.HashSet. (range 64))
         hm (java.util.HashMap. (zipmap (range 64) (range 64)))]
-    ;; Ceilings at 1.2x the highest x86 CI reading (2026-11: 3.52, 2.87, 3.83).
+    ;; Ceilings at 1.2x the highest CI reading (#2276). GitHub's x86 pool mixes
+    ;; CPUs, and the reading follows the machine: a Xeon 8370C or an EPYC
+    ;; 9V74/9V45 reads 3.50-3.87 / 3.22-3.30 / 3.76-3.87, an EPYC 7763 up to
+    ;; 4.47 / 4.01 / 4.69, steady across every resample and a fresh process.
+    ;; The bionic runners read in two levels, 3.86 / 3.13 / 3.72 and 4.40 /
+    ;; 3.62 / 4.56, for the same reason, so one ceiling covers both.
+    ;;
     ;; With the tag predicates unmemoized (define-jhost-tag-pred, the 0.8.24
     ;; slowdown) a Xeon 6975P-C read arraylist-count 4.7-5.5 and hashmap-count
-    ;; 5.4-5.7, over these; hashset-count read 2.7-3.0 and contains? on a
-    ;; HashMap 1.7, both inside main's own spread, so hashmap-contains is no
-    ;; longer a row and the memo is checked directly (tag-pred-memo below).
+    ;; 5.4-5.7, which these ceilings catch only at the top; hashset-count read
+    ;; 2.7-3.0 and contains? on a HashMap 1.7, both inside main's own spread, so
+    ;; hashmap-contains is no longer a row. The memo is checked directly
+    ;; (tag-pred-memo below), which no CPU moves.
     (judge! "arraylist-count"
             #(dotimes [_ 200000] (.size al))
             #(dotimes [_ 200000] (count al))
-            4.3)
+            5.4)
     (judge! "hashset-count"
             #(dotimes [_ 200000] (.size hs))
             #(dotimes [_ 200000] (count hs))
-            3.5)
+            4.8)
     (judge! "hashmap-count"
             #(dotimes [_ 200000] (.size hm))
             #(dotimes [_ 200000] (count hm))
-            4.6)
+            5.6)
     ;; The memo answers by the tag OBJECT, so a host object whose tag string is
     ;; changed after a first question keeps its first answer; an unmemoized
     ;; predicate re-reads the string and changes its answer.
@@ -1060,12 +1229,13 @@
   ;; under a deep stack paid for the stack, and one in a big fn for its free
   ;; variables. Twenty nested tries under 200 frames, against the same
   ;; recursion without them.
-  (judge! "try-deep"
-          #(dotimes [_ 20000] (gate-under 200 (fn [] (gate-rec 20))))
-          #(dotimes [_ 20000] (gate-under 200 (fn [] (gate-rec-try 20))))
-          ;; x86 CI read up to 2.18 (2026-11), so 2.6; guard reads ~4.7 there
-          2.6)
-  ;; ...and by what a try allocates under that stack: ~220 bytes each, where the
+  ;; The time is only reported. An AMD EPYC 9V45 reads 3.4-3.9 with the fast path
+  ;; taken where five other x86 CPUs read 1.7-1.9 (CI, 2026-12-24), and guard
+  ;; reads ~4.7, so no ceiling clears the one and catches the other.
+  (report! "try-deep"
+           #(dotimes [_ 20000] (gate-under 200 (fn [] (gate-rec 20))))
+           #(dotimes [_ 20000] (gate-under 200 (fn [] (gate-rec-try 20)))))
+  ;; What is judged is what a try allocates under that stack: ~220 bytes each, where the
   ;; R6RS guard's continuation took ~4500 (macOS arm64, 2026-11). Read from a
   ;; fresh collection, smallest of three: without the collect the same binary
   ;; read ~970 for a stretch after the earlier rows (stack segments they left).
@@ -1117,6 +1287,14 @@
   (judge! "deftype-method"
           #(let [t gate-t] (dotimes [_ gate-n] (gate-pm t)))
           #(let [^GateT t gate-t] (dotimes [_ gate-n] (.gate-pm t)))
+          3.0)
+  ;; (.compareTo ^Comparable a b) on two keywords costs about what (compare a b)
+  ;; does: the site keeps the keyword's compareTo (host-static.ss
+  ;; keyword-compare-to). It walked every dispatch arm to the base's by-name
+  ;; chain on every call, ~200 ns against compare's 20. Reads ~1.5.
+  (judge! "keyword-compareto"
+          #(let [a :gate/amount b :gate/account] (dotimes [_ gate-n] (compare a b)))
+          #(let [a :gate/amount b :gate/account] (dotimes [_ gate-n] (.compareTo ^Comparable a b)))
           3.0)
   ;; (.-a t) costs about what a plain fn call does: the site's hit is open-coded
   ;; (rt.ss jrec-field-site-ref/i), a descriptor test and a load. It was a call
@@ -1202,13 +1380,23 @@
             ;; behind the earlier type tests; 44 without it
             8.0))
 
+  (judge-library-steps!)
+
   (judge! "aget-untyped"
           #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))
           #(dotimes [_ 2000] (gate-scan-unhinted gate-scan-untyped))
           ;; 1.24 after, 2.1-2.45 before
           1.8)
 
-  ;; Last, since the library check it registers stays for the rest of the process.
+  ;; These two last, since what they register stays for the rest of the process.
+  ;; Once a program extends CollReduce to any class of the host's, a reduce asks
+  ;; whether its own source's class has an impl: once per class, not per call.
+  (extend java.util.LinkedList p/CollReduce {:coll-reduce (fn ([c f] c) ([c f init] c))})
+  (judge! "reduce-extended"
+          #(dotimes [_ dispatch-n] (reduce + 0 gate-list-vec))
+          #(dotimes [_ dispatch-n] (reduce + 0 gate-list))
+          ;; 1.3 after, 3.5 before
+          2.4)
   (clojure.core/__register-instance-check! (fn [_ _] nil))
   (judge! "lib-instance-miss"
           #(dotimes [_ 200000] (instance? String gate-inst-s))

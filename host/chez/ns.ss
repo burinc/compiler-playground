@@ -132,17 +132,106 @@
 (define ns-refer-table (make-hashtable string-hash string=?))
 (define (chez-refer-raw cns name) (ns-sub-ref ns-refer-table cns name))
 (define (chez-refer-unmapped? cns name) (eq? (chez-refer-raw cns name) 'unmapped))
-(define (chez-register-refer! cns name target . source-name)
-  (jolt-with-mutex ns-map-mu
-    (let ((t (ns-sub-table/locked ns-refer-table cns))
-          (new (cons target (if (pair? source-name) (car source-name) name))))
-      ;; a name referred to another var than before (specialize.ss reads this)
-      (let ((old (hashtable-ref t name #f)))
-        (when (and old (not (equal? old new))) (jolt-resolve-epoch-bump!)))
-      (hashtable-set! t name new))))
+;; What NAME means in CNS before a refer replaces it: the ns's own var, a refer,
+;; or clojure.core's -- the one the compiler falls back on (CORE), or only one
+;; the namespace map holds, as the JVM reports replacements (ns-core-mapped-cell).
+;; #f if nothing.
+;; What NAME means in CNS now, as the compiler would resolve it: during the
+;; seed mint a var the walk has not reached is invisible (host-contract.ss
+;; hc-mint-visible), so a previous seed's interned var that the new source
+;; moved to another namespace and refers is no prior to refuse the refer over.
+(define (refer-prior-cell cns name core)
+  (let ((own (hc-mint-visible (var-cell-lookup cns name))))
+    (if (and own (var-cell-defined? own))
+        own
+        (let ((r (chez-resolve-refer cns name)))
+          (hc-mint-visible
+            (if r
+                (var-cell-lookup (car r) (cdr r))
+                (core cns name)))))))
+(define (var-cell-display c) (string-append "#'" (var-cell-ns c) "/" (var-cell-name c)))
+;; Namespace.checkReplacement's report, for a refer of NEW over PRIOR: an interned
+;; var is kept (REJECTED, silently when the newcomer is clojure.core's), anything
+;; else is replaced with a WARNING. Answers whether the refer goes ahead.
+(define (refer-replacement-ok? cns name prior new quiet?)
+  (cond
+    ((or (not prior) (not new) (eq? prior new)) #t)
+    ((string=? (var-cell-ns prior) cns)
+     (unless (or quiet? (string=? (var-cell-ns new) "clojure.core"))
+       (ns-err-println (string-append "REJECTED: attempt to replace interned var "
+                                      (var-cell-display prior) " with " (var-cell-display new)
+                                      " in " cns ", you must ns-unmap first")))
+     #f)
+    (else
+     (unless quiet?
+       (ns-err-println (string-append "WARNING: " name " already refers to: " (var-cell-display prior)
+                                      " in namespace: " cns ", being replaced by: "
+                                      (var-cell-display new))))
+     #t)))
+;; (chez-register-refer! cns name target [source-name [quiet?]]). QUIET? for the
+;; speculative pre-analysis scan (chez-register-spec!), which the form's own
+;; require repeats. A refer that changes what NAME means in CNS moves CNS's
+;; resolve epoch (rt.ss jolt-resolve-epoch-in): code compiled against the old
+;; var keeps it.
+(define (chez-register-refer! cns name target . more)
+  (let* ((src (if (pair? more) (car more) name))
+         (quiet? (and (pair? more) (pair? (cdr more)) (cadr more)))
+         (new-cell (var-cell-lookup target src))
+         (prior (refer-prior-cell cns name chez-core-refer-cell)))
+    (when (refer-replacement-ok? cns name (refer-prior-cell cns name ns-core-mapped-cell) new-cell quiet?)
+      (jolt-with-mutex ns-map-mu
+        (hashtable-set! (ns-sub-table/locked ns-refer-table cns) name (cons target src)))
+      (when (and prior (not (eq? prior new-cell))) (jolt-ns-resolve-bump! cns)))))
 ;; refer-all (a bare `use`): cns -> list of fully-referred target ns names. A name
 ;; not found per-name resolves to the first refer-all target that defines it.
 (define ns-refer-all-table (make-hashtable string-hash string=?))
+;; A refer-all as require :refer :all and use make it: TARGET's publics, minus
+;; EXCL. The runtime require (QUIET? #f) runs after TARGET has loaded and does
+;; what the JVM's refer does: it copies the publics TARGET has NOW, one refer
+;; per name, so a var TARGET defines later is not referred. Each is reported
+;; and moves the resolve epoch as a refer does.
+;;
+;; The pre-analysis scan (QUIET? #t) runs before TARGET loads, so it can only
+;; record "every public of TARGET", looked up when a name resolves; that lets
+;; the rest of the form analyze. The runtime require that follows drops that
+;; record for its copy.
+(define (chez-refer-all! cns target excl quiet?)
+  (if quiet?
+      (chez-refer-all-live! cns target excl quiet?)
+      (begin
+        (chez-unregister-refer-all! cns target)
+        (for-each (lambda (c)
+                    (let ((nm (var-cell-name c)))
+                      (when (and (var-cell-defined? c) (not (var-private? c)) (not (member nm excl)))
+                        (chez-register-refer! cns nm target nm #f))))
+                  (ns-cells-list target)))))
+;; Drop TARGET from CNS's live refer-all set, with its excludes. Names it
+;; answered may change meaning, so CNS's resolve epoch moves.
+(define (chez-unregister-refer-all! cns target)
+  (when (jolt-with-mutex ns-map-mu
+          (let ((cur (hashtable-ref ns-refer-all-table cns '())))
+            (and (member target cur)
+                 (begin
+                   (hashtable-set! ns-refer-all-table cns (remove target cur))
+                   (hashtable-delete! ns-refer-all-exclude-table (cons cns target))
+                   #t))))
+    (jolt-ns-resolve-bump! cns)))
+(define (chez-refer-all-live! cns target excl quiet?)
+  (let ((taken (filter (lambda (c)
+                         (and (var-cell-defined? c) (not (var-private? c))
+                              (not (member (var-cell-name c) excl))
+                              (let ((p (refer-prior-cell cns (var-cell-name c) chez-core-refer-cell)))
+                                (and p (not (eq? p c))))))
+                       (ns-cells-list target))))
+    (for-each (lambda (c)
+                (let ((nm (var-cell-name c)))
+                  (unless (refer-replacement-ok? cns nm (refer-prior-cell cns nm ns-core-mapped-cell) c quiet?)
+                    ;; an interned var keeps its name: out of the refer-all
+                    (set! excl (cons nm excl)))))
+              taken)
+    (chez-register-refer-all! cns target)
+    (chez-register-refer-all-excludes! cns target excl)
+    (unless (null? taken) (jolt-ns-resolve-bump! cns))))
 (define (chez-register-refer-all! cns target)
   ;; read-modify-write of a list, so it is one step: two threads `use`-ing
   ;; different namespaces into one cns would otherwise each cons onto the value
@@ -317,13 +406,12 @@
                    ;; name is excluded from the walk and referred per-name under
                    ;; its local name, since the per-name table is consulted first.
                    ((and (keyword? v) (string=? (keyword-t-name v) "all"))
-                    (chez-register-refer-all! cns target)
                     (let ((renamed (if rename
                                        (map symbol-t-name
                                             (filter symbol-t? (seq->list (jolt-keys rename))))
                                        '())))
-                      (chez-register-refer-all-excludes! cns target (append excl renamed))
-                      (for-each (lambda (nm) (chez-register-refer! cns (local nm) target nm))
+                      (chez-refer-all! cns target (append excl renamed) (not check-alias?))
+                      (for-each (lambda (nm) (chez-register-refer! cns (local nm) target nm (not check-alias?)))
                                 renamed)))
                    ;; A set, map, string or other keyword is clojure.core/refer's
                    ;; refusal, raised before anything is referred: :refer #{a}
@@ -338,7 +426,7 @@
                                   ;; not in the speculative pre-analysis scan: the
                                   ;; target may not be loaded yet there
                                   (when check-alias? (refer-name-check! target nm))
-                                  (chez-register-refer! cns (local nm) target nm)))
+                                  (chez-register-refer! cns (local nm) target nm (not check-alias?))))
                               (libspec-names v))))))))
           opts)))))
 
@@ -410,14 +498,12 @@
             (chez-register-spec! (chez-current-ns) s)
             (when (and use? target
                        (not (or (member "only" opt-names) (member "refer" opt-names))))
-              (chez-register-refer-all! (chez-current-ns) target)
               ;; [ns :exclude [names]] — the excluded names stay OUT of the
               ;; refer-all set (load-lib applies the same filter to its refer).
               (let ((excl (assoc "exclude" (cdr parsed))))
-                (when excl
-                  (chez-register-refer-all-excludes!
-                    (chez-current-ns) target
-                    (map symbol-t-name (filter symbol-t? (seq->list (cdr excl))))))))))
+                (chez-refer-all! (chez-current-ns) target
+                                 (if excl (map symbol-t-name (filter symbol-t? (seq->list (cdr excl)))) '())
+                                 #f)))))
         (expand-libspec s0)))
     specs))
 
@@ -446,15 +532,114 @@
         ((symbol-t? d) (symbol-t-name d))
         ((jolt-nil? d)
          (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
-                                          "namespace designator is nil")))
+                                          (jolt-null-invoke "Object.hashCode()" "key"))))
         (else
          (jolt-throw (jolt-host-throwable
                       "java.lang.ClassCastException"
-                      (string-append "class " (jolt-class-name d)
+                      (string-append "class " (jolt-class-label d)
                                      " cannot be cast to class clojure.lang.Symbol"))))))
 
+;; --- namespaces whose code loads on demand (#2196) --------------------------
+;; The jolt binary loads clojure.pprint, clojure.repl and clojure.main together
+;; on first use (unit "prelude-tools"). Each unit is the fasl
+;; "lazy:NAME" in the embedded blob, registered by the build at the point in the
+;; boot where its forms used to run (build.ss bld-emit-seed-split!). Its code
+;; loads the first time anything reaches one of its namespaces: a require
+;; (loader.ss load-namespace**), a namespace lookup (ns-has-vars? below), a var
+;; looked up or interned in it, its vars read (rt.ss var-table-miss-hook,
+;; ns-cells-list). A runtime with no units --
+;; a source boot, an app build, Gambit -- registers none, and a var-table miss
+;; pays one test of a #f hook.
+;;
+;; A unit: #(name state namespaces ns). STATE is pending, loading or loaded.
+;; NS is the namespace current where the unit was registered, which its forms
+;; ran in when they were part of the boot (a defmulti interns into it).
+(define lazy-ns-unit-mu (make-mutex))
+(define lazy-ns-unit-by-ns (make-hashtable string-hash string=?))
+(define lazy-ns-units '())
+(define (lazy-ns-unit-namespaces u) (vector-ref u 2))
+(define (register-lazy-ns-unit! name namespaces)
+  (let ((u (vector name 'pending namespaces (chez-current-ns))))
+    (set! lazy-ns-units (cons u lazy-ns-units))
+    (for-each (lambda (nm) (hashtable-set! lazy-ns-unit-by-ns nm u)) namespaces)
+    (when (null? (cdr lazy-ns-units))
+      (add-var-table-miss-hook! (lambda (ns k) (ns-lazy-unit-hook ns))))))
+(define (lazy-ns-units-namespaces)
+  (apply append (map lazy-ns-unit-namespaces lazy-ns-units)))
+;; #f only for a registered unit whose code is not in yet.
+(define (lazy-ns-unit-loaded? u)
+  (or (not u)
+      (and (eq? (vector-ref u 1) 'loaded) (begin (memory-order-acquire) #t))))
+;; Chez's fasl loader and io.ss's blob reader, found by name: Gambit shares
+;; this file and registers no units.
+(define (lazy-ns-unit-load-code! u)
+  (let* ((name (vector-ref u 0))
+         (fetch (sa-baked-global 'jolt-embedded-fasl))
+         (bv (and (procedure? fetch) (fetch (string-append "lazy:" name))))
+         (dbg (getenv "JOLT_DEBUG_LAZY_UNITS")))
+    (unless bv
+      (error 'jolt (string-append "the lazy unit lazy:" name " is not in this binary")))
+    (when dbg
+      (display (string-append "jolt: loading lazy unit " name "\n") (current-error-port))
+      ;; =trace names who asked: the frames, innermost first
+      (when (equal? dbg "trace")
+        (let ((frames (sa-baked-global 'sa-continuation-frame-names)))
+          (when (procedure? frames)
+            (for-each (lambda (n)
+                        (display "  " (current-error-port))
+                        (display n (current-error-port))
+                        (newline (current-error-port)))
+                      (frames))))))
+    (let ((saved (chez-current-ns)))
+      (dynamic-wind
+        (lambda () (set-chez-ns! (vector-ref u 3)))
+        ;; compiled code: its literals register strongly (fn-form-registry.ss)
+        (lambda ()
+          (jolt-with-fn-forms-transient #f
+            (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))))
+        (lambda () (set-chez-ns! saved))))))
+;; Load U's code if it is not in. Another thread's load holds the mutex until it
+;; is done, so taking it waits for that load; this thread's own (a trigger from
+;; inside the unit's top level) re-enters the recursive mutex, finds it loading
+;; and returns. Answers #t when this call loaded U.
+(define (ensure-lazy-ns-unit! u)
+  (and
+    (not (lazy-ns-unit-loaded? u))
+    (jolt-with-mutex lazy-ns-unit-mu
+      ;; loading on this thread (a trigger from inside the unit) or loaded by
+      ;; the thread this one waited for: nothing to do here
+      (and
+        (eq? (vector-ref u 1) 'pending)
+        (begin
+        (vector-set! u 1 'loading)
+        (let ((ok #f))
+          (dynamic-wind
+            (lambda () #f)
+            (lambda ()
+              ;; no collection mid-load (sa-call-deferring-collections): the
+              ;; load is a 12-27MB burst made while the program is paused
+              ;; wherever it asked, and collections inside it age the
+              ;; program's live objects, not the load's
+              (sa-call-deferring-collections (* 64 1024 1024)
+                (lambda () (lazy-ns-unit-load-code! u)))
+              (set! ok #t))
+            (lambda ()
+              (if ok
+                  (begin (memory-order-release) (vector-set! u 1 'loaded))
+                  ;; a load that raised stays pending: the next use tries again
+                  (vector-set! u 1 'pending))))
+          ok))))))
+;; NM's unit, loaded if it is pending: #t when that made NM's code available.
+;; Only a miss pays for it, so a namespace that exists never reaches it.
+(define (ns-lazy-unit-hook nm)
+  (let ((u (hashtable-ref lazy-ns-unit-by-ns nm #f)))
+    (and u
+         (not (lazy-ns-unit-loaded? u))
+         (begin (ensure-lazy-ns-unit! u) (lazy-ns-unit-loaded? u)))))
 (define (ns-has-vars? nm)
-  (hashtable-ref ns-has-vars-set nm #f))
+  (or (hashtable-ref ns-has-vars-set nm #f)
+      (and (ns-lazy-unit-hook nm)
+           (hashtable-ref ns-has-vars-set nm #f))))
 
 ;; Does this NAME string denote a live namespace? Same rule find-ns uses (the
 ;; registry, or any var interned under the name), without the designator
@@ -504,6 +689,10 @@
   (let* ((nm (ns-desig->name desig)) (_ (ns-undefer! nm)) (n (intern-ns! nm)))
     ;; set the THREAD-LOCAL current ns; *ns* reads derive from it (dyn-binding.ss),
     ;; so this is per-thread — concurrent nREPL sessions don't clobber each other.
+    ;; A binding conveyed from another thread is that thread's own, and in-ns is a
+    ;; set! of it.
+    (let ((f (and star-ns-cell (dyn-find-binding-frame star-ns-cell))))
+      (when f (dyn-check-owner f star-ns-cell)))
     (set-chez-ns! nm)
     (ns-entered-hook nm)
     n))
@@ -522,15 +711,19 @@
     ;; A deferred namespace is held back until its overlay interns it (above).
     (vector-for-each (lambda (k) (unless (ns-deferred? k) (hashtable-set! seen k #t)))
                      (ns-index-names))
+    ;; and the namespaces of lazy units: listed without loading their code,
+    ;; which reading one's vars does (rt.ss ns-cells-list)
+    (for-each (lambda (k) (hashtable-set! seen k #t)) (lazy-ns-units-namespaces))
     (list->cseq (map intern-ns! (vector->list (hashtable-keys seen))))))
 
 ;; ns-publics / ns-map / ns-interns: a {sym -> var-cell} jolt map built by scanning
 ;; the var-table for defined cells in the namespace. ns-interns/ns-map keep every
 ;; var; ns-publics drops the ones marked ^:private (defn-/def ^:private), like the
 ;; JVM. ns-aliases is an empty map (map? is true).
+(define kw-private (keyword #f "private"))
 (define (var-private? c)
   (let ((m (var-cell-meta c)))
-    (and m (jolt-truthy? (jolt-get m (keyword #f "private"))))))
+    (and m (jolt-truthy? (jolt-get m kw-private)))))
 ;; A namespace maps class names as well as vars, and the JVM keeps the two apart:
 ;; a class mapping is an IMPORT, never an intern, so ns-interns / ns-publics /
 ;; ns-map's intern layer must skip it. jolt holds a class mapping as a cell —
@@ -737,6 +930,12 @@
     (pmap-fold (jolt-ns-interns desig)
                (lambda (k v acc) (jolt-assoc acc k v)) m)))
 
+;; What resolve, ns-resolve and find-var answer for the cell a name led to. A
+;; macro holding the var can call it or read its metadata.
+(define (ns-answer-var c)
+  (if (and c (var-cell-defined? c))
+      (begin (note-compile-input! (var-cell-ns c)) c)
+      jolt-nil))
 ;; resolve: an unqualified symbol resolves in the current ns then clojure.core; a
 ;; qualified one in its own ns. Returns the var iff genuinely defined, else nil —
 ;; never interns an empty cell (var-cell-lookup is non-creating).
@@ -744,6 +943,7 @@
 ;; (then a real ns); an unqualified name resolves in the current ns, its :refers,
 ;; then clojure.core. (ns-resolve does the same against an explicit ns.)
 (define (jolt-resolve-1 sym)
+  (check-var-symbol sym "sym")
   (let* ((cns (chez-current-ns))
          (sns (symbol-t-ns sym)) (nm (symbol-t-name sym))
          (c (if (string? sns)
@@ -758,7 +958,7 @@
                     ;; the implicit clojure.core refer — blocked by a :refer-clojure
                     ;; exclusion or an ns-unmap tombstone
                     (chez-core-refer-cell cns nm)))))
-    (if (and c (var-cell-defined? c)) c jolt-nil)))
+    (ns-answer-var c)))
 ;; (resolve sym) resolves globally; (resolve &env sym) additionally answers nil
 ;; when sym names a local in env (the &env map's keys) — a macro's resolve avoids
 ;; mistaking a local binding for a global var. schema's macros use the 2-arity.
@@ -770,14 +970,19 @@
 
 ;; find-var is Var.find: a namespace that does not exist is the JVM's
 ;; IllegalArgumentException, not a missing var.
+(define (check-var-symbol sym param)
+  (unless (symbol-t? sym)
+    (jolt-cast-throw sym "clojure.lang.Symbol"
+                     (string-append "Cannot read field \"ns\" because \"" param "\" is null"))))
 (define (jolt-find-var sym)
+  (check-var-symbol sym "nsQualifiedSym")
   (let ((sns (symbol-t-ns sym)) (nm (symbol-t-name sym)))
     (cond ((not (string? sns))
            (throw-jvm (quote IllegalArgumentException) "Symbol must be namespace-qualified"))
           ((not (chez-ns-exists? sns))
            (throw-jvm (quote IllegalArgumentException) (string-append "No such namespace: " sns)))
           (else
-           (let ((c (var-cell-lookup sns nm))) (if (and c (var-cell-defined? c)) c jolt-nil))))))
+           (ns-answer-var (var-cell-lookup sns nm))))))
 
 ;; ns-unmap: clear the mapping — drop defined? and reset the root to unbound, so a
 ;; later resolve returns nil. Also records an 'unmapped tombstone in the refer table
@@ -788,7 +993,8 @@
          (c   (var-cell-lookup cns nm)))
     (when c (var-cell-defined?-set! c #f)
             (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c))))
-    (jolt-resolve-epoch-bump!)
+    (jolt-ns-resolve-bump! cns)
+    (note-var-edit! cns 'def)
     ;; tombstone: block resolution of this name in this ns via refers/all
     (jolt-with-mutex ns-map-mu
       (hashtable-set! (ns-sub-table/locked ns-refer-table cns) nm 'unmapped)))
@@ -811,7 +1017,7 @@
                     (let ((ref (chez-resolve-refer cns nm)))
                       (and ref (var-cell-lookup (car ref) (cdr ref))))
                     (chez-core-refer-cell cns nm)))))
-    (if (and c (var-cell-defined? c)) c jolt-nil)))
+    (ns-answer-var c)))
 
 ;; remove-ns: drop the namespace from the registry AND its vars, so find-ns
 ;; (which also derives existence from the var-table) returns nil afterward.
@@ -819,6 +1025,9 @@
   (let* ((nm (ns-desig->name desig))
          (n  (jolt-find-ns desig)))            ; the removed Namespace (JVM returns it), or nil
     (jolt-with-mutex ns-registry-mu (hashtable-delete! ns-registry nm))
+    ;; a qualified name into nm, from any namespace, would now resolve to a
+    ;; fresh var: what was compiled against the old ones is not to be redone
+    (jolt-resolve-epoch-bump!)
     ;; the sweep is a var-table mutation, so it runs under rt.ss's var-table-mu
     ;; like every other one — including the hashtable-keys snapshot, which would
     ;; otherwise be taken while another thread interned into the table.
@@ -834,6 +1043,7 @@
                         ;; table is strong (rt.ss), and a re-def makes a new cell
                         (jolt-with-mutex var-linked-mu (hashtable-delete! var-linked-tbl c)))))
         (hashtable-keys var-table)))
+    (note-var-edit! nm 'removed)
     n))
 
 ;; --- Namespace.checkReplacement ---------------------------------------------
@@ -862,21 +1072,21 @@
   (let ((own (var-cell-lookup cns nm)))
     (and (not (and own (var-cell-defined? own)))
          (let* ((ref (chez-resolve-refer cns nm))
-                (c (cond (ref (var-cell-lookup (car ref) (cdr ref)))
-                         ;; not chez-core-refer-cell: it keeps ns / in-ns visible
-                         ;; whatever the ns excluded (the compiler resolves them
-                         ;; specially), but an excluded ns is unmapped all the same
-                         ;; and sci.core's own (def ns ...) replaces nothing
-                         ((and (or (string=? cns "user")
-                                   (hashtable-ref ns-core-exclude-table cns #f))
-                               (ns-reference-core-public? nm)
-                               (not (chez-core-excluded? cns nm))
-                               (not (chez-refer-unmapped? cns nm)))
-                          (var-cell-lookup "clojure.core" nm))
-                         (else #f))))
+                (c (if ref (var-cell-lookup (car ref) (cdr ref)) (ns-core-mapped-cell cns nm))))
            (and c (var-cell-defined? c)
                 (not (string=? (var-cell-ns c) cns))
                 c)))))
+;; The clojure.core var NM is MAPPED to in CNS, as the JVM's namespace map holds
+;; it, or #f. Not chez-core-refer-cell, which answers what the compiler falls
+;; back on: a namespace before its refer-clojure has run has no core mappings on
+;; the JVM (user has them from the start), ns / in-ns stay resolvable whatever
+;; the ns excluded, and sci.core's own (def ns ...) replaces nothing.
+(define (ns-core-mapped-cell cns nm)
+  (and (or (string=? cns "user") (hashtable-ref ns-core-exclude-table cns #f))
+       (ns-reference-core-public? nm)
+       (not (chez-core-excluded? cns nm))
+       (not (chez-refer-unmapped? cns nm))
+       (var-cell-lookup "clojure.core" nm)))
 (define (ns-refer-replace-message cns nm old)
   (string-append "WARNING: " nm " already refers to: #'" (var-cell-ns old) "/"
                  (var-cell-name old) " in namespace: " cns
@@ -910,7 +1120,7 @@
   (let ((old (ns-replaced-refer cns nm)))
     (and old
          ;; the name now resolves to another var (rt.ss jolt-resolve-epoch)
-         (begin (jolt-resolve-epoch-bump!) #t)
+         (begin (jolt-ns-resolve-bump! cns) #t)
          (let ((msg (ns-refer-replace-message cns nm old)))
            (ns-err-println msg)
            msg))))
@@ -1052,9 +1262,7 @@
     (ns-check-replacement! nm s)
     (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
           (m (jolt-meta sym)))
-      (unless (jolt-nil? m)
-        (var-cell-meta-set! cell m)
-        (var-meta-sync-macro! cell m))
+      (unless (jolt-nil? m) (jolt-reset-meta! cell m))
       cell)))
 
 ;; alias / ns-unalias: register/drop an :as alias under the current (or given) ns.
@@ -1269,6 +1477,36 @@
     (chez-register-core-refer! cns
                                (append excl (map (lambda (p) (symbol-t-name (car p))) renames))
                                only)
+    ;; the JVM's refer maps core's publics OVER what the ns referred before, so a
+    ;; name an earlier :require or use referred is core's now (with a WARNING);
+    ;; an interned var keeps its name (refer-replacement-ok?)
+    (let ((core-public? (lambda (nm)
+                          (let ((c (var-cell-lookup "clojure.core" nm)))
+                            (and c (var-cell-defined? c) (not (var-private? c))))))
+          (taken (let ((e (ns-sub-entries ns-refer-table cns)))
+                   (append
+                     (if e
+                         (let loop ((i 0) (acc '()))
+                           (if (fx=? i (vector-length (car e)))
+                               acc
+                               (let ((v (vector-ref (cdr e) i)))
+                                 (loop (fx+ i 1)
+                                       (if (and (pair? v) (not (string=? (car v) "clojure.core")))
+                                           (cons (vector-ref (car e) i) acc)
+                                           acc)))))
+                         '())
+                     (apply append
+                            (map (lambda (t)
+                                   (filter (lambda (nm) (not (chez-refer-all-excluded? cns t nm)))
+                                           (map var-cell-name
+                                                (filter (lambda (c) (and (var-cell-defined? c) (not (var-private? c))))
+                                                        (ns-cells-list t)))))
+                                 (hashtable-ref ns-refer-all-table cns '())))))))
+      (for-each (lambda (nm)
+                  (when (and (referred? nm) (core-public? nm)
+                             (not (assoc nm (map (lambda (p) (cons (symbol-t-name (car p)) #t)) renames))))
+                    (chez-register-refer! cns nm "clojure.core" nm)))
+                taken))
     (for-each (lambda (p)
                 (let ((from (symbol-t-name (car p))))
                   (when (referred? from)
@@ -1287,7 +1525,7 @@
 ;; defmacro vars derive :macro rather than storing it.
 (define (var-meta-sync-macro! cell m)
   (when (jolt-truthy? (jolt-get m jolt-kw-var-macro))
-    (var-cell-macro?-set! cell #t)))
+    (var-cell-macro-flag! cell #t)))
 ;; A deftype/reify declaring clojure.lang.IReference keeps its metadata in its
 ;; OWN field — its IMeta arm reads that field, never jolt's identity side table —
 ;; so writing the side table for such a value puts the metadata somewhere `meta`
@@ -1304,29 +1542,50 @@
 ;; the interface is the JVM's failed cast, not a write `meta` never reads back.
 (define (jolt-builtin-ireference? ref)
   (or (jolt-atom? ref) (jns? ref) (jolt-ref? ref) (jolt-agent? ref)))
+;; alterMeta and resetMeta are synchronized on the JVM, so an alter-meta! reads,
+;; applies f and writes while it holds the reference's own monitor, the one
+;; `locking` takes. Without it two threads read the same metadata and one write
+;; replaced the other. Until a second thread starts there is nobody to race, so
+;; boot's alter-meta! calls on core vars don't make a monitor each.
+;; jolt-with-monitor is in java/concurrency.ss, loaded after this file, and
+;; resolves at call time as it does for jolt-alter-var-root (dyn-binding.ss).
+(define (jolt-with-meta-monitor ref thunk)
+  (if jolt-mt? (jolt-with-monitor ref thunk) (thunk)))
 (define (jolt-alter-meta! ref f . args)
   (cond
     ((var-cell? ref)
-     (let* ((cur (or (var-cell-meta ref) (jolt-hash-map)))
-            (new (apply jolt-invoke f cur args)))
-       (var-cell-meta-set! ref new)
-       (var-meta-sync-macro! ref new)
-       new))
+     (jolt-with-meta-monitor ref
+       (lambda ()
+         (let* ((cur (or (var-cell-meta ref) (jolt-hash-map)))
+                (new (apply jolt-invoke f cur args)))
+           (check-meta-map new)
+           (var-cell-meta-set! ref new)
+           (note-var-edit! (var-cell-ns ref) 'def)
+           (var-meta-sync-macro! ref new)
+           new))))
     ((jolt-builtin-ireference? ref)
-     (let* ((cur (let ((m (jolt-meta ref))) (if (jolt-nil? m) (jolt-hash-map) m)))
-            (new (apply jolt-invoke f cur args)))
-       (meta-table-set! ref new)
-       new))
+     (jolt-with-meta-monitor ref
+       (lambda ()
+         (let* ((cur (let ((m (jolt-meta ref))) (if (jolt-nil? m) (jolt-hash-map) m)))
+                (new (apply jolt-invoke f cur args)))
+           (check-meta-map new)
+           (meta-table-set! ref new)
+           new))))
     (else
      (jolt-invoke (jolt-ref-iface-method ref "clojure.lang.IReference" "alterMeta" 3)
                   ref f (list->cseq args)))))
 (define (jolt-reset-meta! ref m)
+  (check-meta-map m)
   (cond
     ((var-cell? ref)
-     (var-cell-meta-set! ref m)
-     (var-meta-sync-macro! ref m)
-     m)
-    ((jolt-builtin-ireference? ref) (meta-table-set! ref m) m)
+     (jolt-with-meta-monitor ref
+       (lambda ()
+         (var-cell-meta-set! ref m)
+         (note-var-edit! (var-cell-ns ref) 'def)
+         (var-meta-sync-macro! ref m)
+         m)))
+    ((jolt-builtin-ireference? ref)
+     (jolt-with-meta-monitor ref (lambda () (meta-table-set! ref m) m)))
     (else
      (jolt-invoke (jolt-ref-iface-method ref "clojure.lang.IReference" "resetMeta" 2) ref m))))
 
@@ -1429,6 +1688,11 @@
       (if (and c (var-cell-defined? c)
                (not (jolt-var-unbound? (var-cell-root c))))
           c jolt-nil))))
+;; The analyzer's lookup: the var, bound or not, else nil.
+(def-var! "jolt.host" "var-of"
+  (lambda (ns name)
+    (let ((c (var-cell-lookup ns name)))
+      (if (and c (var-cell-defined? c)) c jolt-nil))))
 
 ;; --- printer patches ----------------------------------------------------------
 ;; A Namespace has no printer of its own on the JVM, so pr and print write

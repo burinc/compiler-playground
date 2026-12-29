@@ -8,9 +8,8 @@
 ;; extended to java.util.Date, the class a jinst reports.
 ;;
 ;; This file owns the always-available java.util / java.text layer: java.util.Date,
-;; java.sql.Date / Timestamp, Calendar, TimeZone, java.text.SimpleDateFormat,
-;; and the UTC/GMT format-ms / parse-ms pattern engine that backs them (and HTTP
-;; date headers). The java.time.* API is the jolt-lang/time base — portable Clojure
+;; java.sql.Date / Timestamp, Calendar and TimeZone; java.text.SimpleDateFormat is
+;; java/simple-date-format.ss, loaded after it. The java.time.* API is the jolt-lang/time base — portable Clojure
 ;; under stdlib/jolt/time/, autoloaded on first use (host-static.ss, RFC 0008) — so
 ;; it is NOT registered here; the one bridge is .toInstant, which routes a Date /
 ;; #inst / FileTime to the base Instant through set-instant-ctor! + mk-instant.
@@ -37,6 +36,12 @@
          (d (+ (- doy (quotient (+ (* 153 mp) 2) 5)) 1))
          (m (+ mp (if (< mp 10) 3 -9))))
     (values (if (<= m 2) (+ y 1) y) m d)))
+
+;; The day D of the month MO0 months after January of year Y, whichever year that is in.
+(define (days-from-month y mo0 d)
+  (if (<= 0 mo0 11)
+      (days-from-civil y (+ mo0 1) d)
+      (days-from-civil (+ y (inst-floor-div mo0 12)) (+ 1 (inst-floor-mod mo0 12)) d)))
 
 ;; --- RFC3339 parse: yyyy[-MM[-dd[Thh[:mm[:ss[.fff]]]]]][Z|±hh:mm] -> ms -------
 (define-record-type jinst (fields ms) (nongenerative chez-jinst-v1))
@@ -124,12 +129,21 @@
     (string-append "-" (pad4 (- n)))
     (let ((s (number->string n))) (string-append (make-string (max 0 (- 4 (string-length s))) #\0) s))))
 (define (pad3 n) (let ((s (number->string n))) (string-append (make-string (max 0 (- 3 (string-length s))) #\0) s)))
-(define (inst-floor-div a b) (let ((q (quotient a b)) (r (remainder a b))) (if (and (not (= r 0)) (< (* a b) 0)) (- q 1) q)))
-(define (inst-floor-mod a b) (- a (* (inst-floor-div a b) b)))
+(define (inst-floor-div a b)
+  (if (and (fixnum? a) (fixnum? b) (fx>=? a 0) (fx>? b 0))
+      (fxquotient a b)
+      (inst-floor-div-signed a b)))
+(define (inst-floor-div-signed a b) (let ((q (quotient a b)) (r (remainder a b))) (if (and (not (= r 0)) (< (* a b) 0)) (- q 1) q)))
+(define (inst-floor-mod a b)
+  (if (and (fixnum? a) (fixnum? b) (fx>=? a 0) (fx>? b 0))
+      (fxremainder a b)
+      (inst-floor-mod-signed a b)))
+(define (inst-floor-mod-signed a b) (- a (* (inst-floor-div a b) b)))
 
 (define (inst-fields ms)                ; -> list (y mo d hh mm ss frac dow)
-  (let* ((total-s (inst-floor-div (exact (truncate ms)) 1000))
-         (frac (- (exact (truncate ms)) (* total-s 1000)))
+  (let* ((ms (if (fixnum? ms) ms (exact (truncate ms))))
+         (total-s (inst-floor-div ms 1000))
+         (frac (- ms (* total-s 1000)))
          (days (inst-floor-div total-s 86400))
          (sod (inst-floor-mod total-s 86400))
          (hh (quotient sod 3600)) (mm (quotient (remainder sod 3600) 60)) (ss (remainder sod 60))
@@ -143,17 +157,11 @@
                    "T" (pad2 (list-ref f 3)) ":" (pad2 (list-ref f 4)) ":" (pad2 (list-ref f 5))
                    "." (pad3 (list-ref f 6)) "-00:00")))
 
-;; --- DateTimeFormatter pattern engine -----
-;; month-names backs .parse's month-name matching only; format-time names come
-;; from the :date-names extension point (sdf-date-names below).
+;; The English month names a SimpleDateFormat parses beside its locale's
+;; (java/simple-date-format.ss).
 (define month-names (vector "January" "February" "March" "April" "May" "June" "July"
                             "August" "September" "October" "November" "December"))
 
-;; names is sdf-date-names' vector: #(months months-short days days-short), the
-;; days Monday-first (CLDR order); inst-fields' dow is 0=Sunday, hence dow-mon.
-;; format-ms renders UTC unless a zone (a TimeZone jhost) is given, in which
-;; case the fields are that zone's clock and z / Z / X render its name and
-;; offset. The zone-less form is what the HTTP date formats use.
 (define (offset-string off-s style)   ; style: 'rfc822 ±hhmm | 'iso-h ±hh | 'iso-hm ±hhmm | 'iso-hcm ±hh:mm
   (let* ((sign (if (< off-s 0) "-" "+")) (a (abs off-s))
          (h (pad2 (quotient a 3600))) (m (pad2 (quotient (remainder a 3600) 60))))
@@ -161,183 +169,6 @@
       ((rfc822 iso-hm) (string-append sign h m))
       ((iso-h) (string-append sign h))
       (else (string-append sign h ":" m)))))
-(define (format-ms pattern ms names . opt)
-  (let* ((zone (and (pair? opt) (car opt)))
-         (off-ms (if zone (tz-offset-ms zone ms) 0))
-         (off-s (quotient off-ms 1000))
-         (f (inst-fields (+ ms off-ms))) (n (string-length pattern)) (out (open-output-string)))
-    ;; let* — dow-mon is derived from dow, so the bindings must be sequential.
-    (let* ((y (list-ref f 0)) (mo (list-ref f 1)) (d (list-ref f 2))
-           (hh (list-ref f 3)) (mi (list-ref f 4)) (se (list-ref f 5)) (dow (list-ref f 7))
-           (months (vector-ref names 0)) (months-short (vector-ref names 1))
-           (days (vector-ref names 2)) (days-short (vector-ref names 3))
-           (dow-mon (modulo (+ dow 6) 7)))
-      (define (run-len i c) (let loop ((j i)) (if (and (< j n) (char=? (string-ref pattern j) c)) (loop (+ j 1)) (- j i))))
-      (let loop ((i 0))
-        (when (< i n)
-          (let* ((c (string-ref pattern i)) (k (run-len i c)))
-            (cond
-              ((char=? c #\')
-               (if (and (< (+ i 1) n) (char=? (string-ref pattern (+ i 1)) #\'))
-                   (begin (write-char #\' out) (loop (+ i 2)))
-                   (let close ((j (+ i 1)))
-                     (cond ((>= j n) (loop j))
-                           ((char=? (string-ref pattern j) #\') (loop (+ j 1)))
-                           (else (write-char (string-ref pattern j) out) (close (+ j 1)))))))
-              ((char=? c #\y) (display (if (>= k 4) (number->string y) (pad2 (modulo y 100))) out) (loop (+ i k)))
-              ((char=? c #\M)
-               (display (cond ((= k 1) (number->string mo)) ((= k 2) (pad2 mo))
-                              ((= k 3) (vector-ref months-short (- mo 1)))
-                              (else (vector-ref months (- mo 1)))) out)
-               (loop (+ i k)))
-              ((char=? c #\d) (display (if (= k 1) (number->string d) (pad2 d)) out) (loop (+ i k)))
-              ((char=? c #\E)
-               (display (vector-ref (if (>= k 4) days days-short) dow-mon) out)
-               (loop (+ i k)))
-              ((char=? c #\H) (display (if (= k 1) (number->string hh) (pad2 hh)) out) (loop (+ i k)))
-              ((char=? c #\h)
-               (let ((h12 (let ((h (modulo hh 12))) (if (= h 0) 12 h))))
-                 (display (if (= k 1) (number->string h12) (pad2 h12)) out)) (loop (+ i k)))
-              ((char=? c #\m) (display (if (= k 1) (number->string mi) (pad2 mi)) out) (loop (+ i k)))
-              ((char=? c #\s) (display (if (= k 1) (number->string se) (pad2 se)) out) (loop (+ i k)))
-              ((char=? c #\a) (display (if (< hh 12) "AM" "PM") out) (loop (+ i k)))
-              ;; timezone: with no zone format-ms renders UTC and the HTTP zone is
-              ;; GMT (z/zzz -> GMT, Z -> +0000, X -> Z); with one, z is its short
-              ;; name, Z its RFC822 offset, X/XX/XXX its ISO offset (Z at zero).
-              ((char=? c #\z) (display (if zone (tz-abbrev zone ms) "GMT") out) (loop (+ i k)))
-              ((char=? c #\Z) (display (if zone (offset-string off-s 'rfc822) "+0000") out) (loop (+ i k)))
-              ((char=? c #\X) (display (cond ((or (not zone) (= off-s 0)) "Z")
-                                              ((= k 1) (offset-string off-s 'iso-h))
-                                              ((= k 2) (offset-string off-s 'iso-hm))
-                                              (else (offset-string off-s 'iso-hcm)))
-                                        out)
-               (loop (+ i k)))
-              (else (write-char c out) (loop (+ i 1)))))))
-      (get-output-string out))))
-
-;; --- SimpleDateFormat .parse: pattern-driven parse to epoch-ms (UTC/GMT) ------
-(define (month-from-name s)
-  (let ((m3 (ascii-string-down (substring s 0 (min 3 (string-length s))))))
-    (let loop ((i 0))
-      (cond ((= i 12) #f)
-            ((string=? (ascii-string-down (substring (vector-ref month-names i) 0 3)) m3) (+ i 1))
-            (else (loop (+ i 1)))))))
-;; parse-ms reads the civil fields as UTC unless the input carries a zone (a
-;; z/Z/X directive consumed one) or a zone is given, in which case a zone-less
-;; input is that zone's clock, as SimpleDateFormat.parse reads it.
-(define (parse-ms pattern input . opt)
-  (let ((pn (string-length pattern)) (inn (string-length input))
-        (zone (and (pair? opt) (car opt))) (tz-seen #f)
-        (y 1970) (mo 1) (d 1) (hh 0) (mi 0) (ss 0) (frac-ms 0) (pm 'none) (off-s 0))
-    ;; a parse failure is a java.time.format.DateTimeParseException (typed, so a
-    ;; (catch DateTimeParseException …) over a bad date matches), like the JVM.
-    (define (pfail)
-      (jolt-throw (jolt-host-throwable "java.time.format.DateTimeParseException"
-                                       (string-append "unparseable date \"" input "\"") jolt-nil)))
-    (define (run-len i c) (let loop ((j i)) (if (and (< j pn) (char=? (string-ref pattern j) c)) (loop (+ j 1)) (- j i))))
-    ;; read up to `maxw` digits (#f = unbounded). A fixed-width field (k>=2, e.g.
-    ;; HHmm) caps the read at its run length so adjacent numeric fields split.
-    (define (read-digits-w ii maxw)      ; -> (val . next), pfail if none
-      (let loop ((j ii) (acc 0) (n 0) (any #f))
-        (if (and (< j inn) (digit? (string-ref input j)) (or (not maxw) (< n maxw)))
-            (loop (+ j 1) (+ (* acc 10) (- (char->integer (string-ref input j)) 48)) (+ n 1) #t)
-            (if any (cons acc j) (pfail)))))
-    (define (read-digits ii) (read-digits-w ii #f))
-    (define (read-alpha ii)              ; -> (str . next)
-      (let loop ((j ii)) (if (and (< j inn) (char-alphabetic? (string-ref input j))) (loop (+ j 1))
-                             (cons (substring input ii j) j))))
-    (define (read-tz ii)                 ; consume GMT/UTC/Z or ±hh[:]mm; -> next, sets off-s
-      (cond ((>= ii inn) ii)
-            ((char-alphabetic? (string-ref input ii)) (set! tz-seen #t) (cdr (read-alpha ii)))
-            ((or (char=? (string-ref input ii) #\+) (char=? (string-ref input ii) #\-))
-             (let* ((sign (if (char=? (string-ref input ii) #\-) -1 1))
-                    (oh (or (and (< (+ ii 1) inn) (digits-at input (+ ii 1) 2)) 0))
-                    (has-colon (and (> oh 0) (< (+ ii 3) inn) (char=? (string-ref input (+ ii 3)) #\:)))
-                    (om (if has-colon
-                            (or (digits-at input (+ ii 4) 2) 0)
-                            (or (digits-at input (+ ii 3) 2) 0)))
-                    (end (+ ii (if (> oh 0) (if has-colon 6 (if (> om 0) 5 3)) 0))))
-               (set! off-s (* sign (+ (* oh 3600) (* om 60))))
-               (set! tz-seen #t)
-               end))
-            (else ii)))
-    ;; skip a '[' optional section to just past its matching ']' (nestable;
-    ;; ']' inside a '…' literal is not a delimiter). `j` is just past the '['.
-    (define (skip-optional pj)
-      (let loop ((j pj) (depth 0) (inq #f))
-        (cond ((>= j pn) j)
-              (inq (loop (+ j 1) depth (not (char=? (string-ref pattern j) #\'))))
-              ((char=? (string-ref pattern j) #\') (loop (+ j 1) depth #t))
-              ((char=? (string-ref pattern j) #\[) (loop (+ j 1) (+ depth 1) #f))
-              ((char=? (string-ref pattern j) #\]) (if (= depth 0) (+ j 1) (loop (+ j 1) (- depth 1) #f)))
-              (else (loop (+ j 1) depth #f)))))
-    (let loop ((pi 0) (ii 0))
-      (if (>= pi pn)
-          (begin
-            (when (eq? pm 'pm) (when (< hh 12) (set! hh (+ hh 12))))
-            (when (eq? pm 'am) (when (= hh 12) (set! hh 0)))
-            (let ((local (- (+ (* 1000 (+ (* (days-from-civil y mo d) 86400) (* hh 3600) (* mi 60) ss)) frac-ms) (* off-s 1000))))
-              (make-jinst (if (and zone (not tz-seen)) (local->utc zone local) local))))
-          (let ((c (string-ref pattern pi)))
-            (cond
-              ((char-alphabetic? c)
-               (let ((k (run-len pi c)))
-                 (cond
-                   ((char=? c #\y) (let ((r (read-digits-w ii (if (>= k 3) #f k))))
-                                     ;; 2-digit year (value < 100): JVM sliding window — 00-68 -> 20xx,
-                                     ;; 69-99 -> 19xx (rfc1036 HTTP dates). A full year stays as-is.
-                                     (set! y (let ((v (car r))) (if (and (= k 2) (< v 100)) (if (< v 69) (+ 2000 v) (+ 1900 v)) v)))
-                                     (loop (+ pi k) (cdr r))))
-                   ((char=? c #\M) (if (>= k 3)
-                                       (let ((r (read-alpha ii))) (set! mo (or (month-from-name (car r)) (pfail))) (loop (+ pi k) (cdr r)))
-                                       (let ((r (read-digits-w ii (if (>= k 2) k #f)))) (set! mo (car r)) (loop (+ pi k) (cdr r)))))
-                   ((char=? c #\d) (let ((r (read-digits-w ii (if (>= k 2) k #f)))) (set! d (car r)) (loop (+ pi k) (cdr r))))
-                   ((or (char=? c #\H) (char=? c #\h)) (let ((r (read-digits-w ii (if (>= k 2) k #f)))) (set! hh (car r)) (loop (+ pi k) (cdr r))))
-                   ((char=? c #\m) (let ((r (read-digits-w ii (if (>= k 2) k #f)))) (set! mi (car r)) (loop (+ pi k) (cdr r))))
-                   ((char=? c #\s) (let ((r (read-digits-w ii (if (>= k 2) k #f))))
-                                     (set! ss (car r))
-                                     ;; an ISO formatter (modeled here as an ss-pattern with no S
-                                     ;; field) still accepts an optional fractional second; consume
-                                     ;; .fff -> millis from the input. Skip when the pattern carries
-                                     ;; the fraction itself (a following '.'/S handles it).
-                                     (let ((j (cdr r)) (pnext (if (< (+ pi k) pn) (string-ref pattern (+ pi k)) #\nul)))
-                                       (if (and (not (char=? pnext #\.)) (not (char=? pnext #\S))
-                                                (< j inn) (char=? (string-ref input j) #\.)
-                                                (< (+ j 1) inn) (digit? (string-ref input (+ j 1))))
-                                           (let frac ((p (+ j 1)) (kk 0) (acc 0))
-                                             (if (and (< p inn) (digit? (string-ref input p)))
-                                                 (frac (+ p 1) (+ kk 1) (if (< kk 3) (+ (* acc 10) (- (char->integer (string-ref input p)) 48)) acc))
-                                                 (begin (set! frac-ms (* acc (expt 10 (max 0 (- 3 kk))))) (loop (+ pi k) p))))
-                                           (loop (+ pi k) j)))))
-                   ((char=? c #\S) (let frac ((p ii) (kk 0) (acc 0))
-                                     (if (and (< p inn) (< kk k) (digit? (string-ref input p)))
-                                         (frac (+ p 1) (+ kk 1) (+ (* acc 10) (- (char->integer (string-ref input p)) 48)))
-                                         (begin (set! frac-ms (* acc (expt 10 (max 0 (- 3 kk))))) (loop (+ pi k) p)))))
-                   ((char=? c #\E) (loop (+ pi k) (cdr (read-alpha ii))))
-                   ((char=? c #\a) (let ((r (read-alpha ii)))
-                                     (set! pm (if (string=? (ascii-string-down (car r)) "pm") 'pm 'am))
-                                     (loop (+ pi k) (cdr r))))
-                   ((or (char=? c #\z) (char=? c #\Z) (char=? c #\X) (char=? c #\x) (char=? c #\V) (char=? c #\v)) (loop (+ pi k) (read-tz ii)))
-                   (else (loop (+ pi k) ii)))))
-              ((char=? c #\')
-               (if (and (< (+ pi 1) pn) (char=? (string-ref pattern (+ pi 1)) #\'))
-                   (loop (+ pi 2) (if (and (< ii inn) (char=? (string-ref input ii) #\')) (+ ii 1) ii))
-                   (let lit ((pj (+ pi 1)) (ij ii))
-                     (cond ((>= pj pn) (loop pj ij))
-                           ((char=? (string-ref pattern pj) #\') (loop (+ pj 1) ij))
-                           ((and (< ij inn) (char=? (string-ref input ij) (string-ref pattern pj))) (lit (+ pj 1) (+ ij 1)))
-                           (else (pfail))))))
-              ;; [ ] Java optional section: if the input is exhausted, skip the
-              ;; whole section to its matching ] (absent fields keep defaults —
-              ;; a bare yyyy-MM-dd yields midnight UTC); otherwise parse through.
-              ((char=? c #\[) (if (>= ii inn) (loop (skip-optional (+ pi 1)) ii) (loop (+ pi 1) ii)))
-              ((char=? c #\]) (loop (+ pi 1) ii))
-              ;; literal: match it; a pattern space tolerates missing/extra spaces.
-              ((char=? c #\space)
-               (let skip ((ij ii)) (if (and (< ij inn) (char=? (string-ref input ij) #\space)) (skip (+ ij 1)) (loop (+ pi 1) ij))))
-              ((and (< ii inn) (char=? (string-ref input ii) c)) (loop (+ pi 1) (+ ii 1)))
-              (else (pfail))))))))
-
 ;; --- value integration: get / = / hash / pr / type / instance? --------------
 (define kw-jolt-type (keyword "jolt" "type"))
 (define kw-ms (keyword #f "ms"))
@@ -368,10 +199,11 @@
     (int32-low (bitwise-xor t (bitwise-arithmetic-shift-right t 32)))))
 (register-hash-arm! jinst? (lambda (x) (date-hashcode (jinst-ms x))))
 
-;; a java.util.Date is Comparable (compareTo / clojure.core compare), by epoch ms.
-(register-compare-arm! (lambda (a b) (and (jinst? a) (jinst? b)))
-                       (lambda (a b) (let ((x (jinst-ms a)) (y (jinst-ms b)))
-                                       (cond ((< x y) -1) ((> x y) 1) (else 0)))))
+;; a java.util.Date is Comparable (compareTo / clojure.core compare), by epoch
+;; ms, and any Date kind compares with any other.
+(define (date-ms-compare x y) (cond ((< x y) -1) ((> x y) 1) (else 0)))
+(register-compare-arm! (lambda (a b) (and (date-value? a) (date-value? b)))
+                       (lambda (a b) (date-ms-compare (date-value-ms a) (date-value-ms b))))
 
 ;; #inst is a java.util.Date — (class x) / (type x) report that, not the internal
 ;; :jolt/inst tag (which print-method still dispatches on via __type-tag).
@@ -465,30 +297,46 @@
 ;; java.util.Date / java.sql.Timestamp: #inst's classes. (Date.) = now, (Date. ms)
 ;; or (Date. another-date) -> a jinst (ms-of accepts a number / jinst / instant), so
 ;; .getTime / inst? / instance? Date|Timestamp work.
+(define (date-long? x)
+  (and (number? x) (exact? x) (<= -9223372036854775808 x 9223372036854775807) (integer? x)))
 (define (date-ctor . args)
   (cond
     ((null? args) (make-jinst (now-ms)))
-    ((null? (cdr args)) (make-jinst (ms->exact (ms-of (car args)))))
+    ((null? (cdr args))
+     ;; Date(long), and Date(String) beside it: the overload is chosen by class, so
+     ;; a double or a ratio has none. Date(Date) is jolt's
+     (let ((x (car args)))
+       (unless (or (date-long? x) (string? x) (jolt-nil? x) (date-value? x) (jhost? x))
+         (throw-no-ctor "java.util.Date"))
+       (make-jinst (ms->exact (ms-of x)))))
     ;; deprecated (Date. year-1900 month0 date [hrs min sec]): civil fields on
     ;; the default zone's clock, as the JVM reads them.
     (else
+     (unless (memv (length args) '(3 5 6))
+       (throw-no-ctor "java.util.Date"))
      (let* ((y  (+ 1900 (jnum->exact (list-ref args 0))))
-            (mo (+ 1 (jnum->exact (list-ref args 1))))
+            (mo (jnum->exact (list-ref args 1)))
             (d  (jnum->exact (list-ref args 2)))
             (hh (if (> (length args) 3) (jnum->exact (list-ref args 3)) 0))
             (mm (if (> (length args) 4) (jnum->exact (list-ref args 4)) 0))
             (ss (if (> (length args) 5) (jnum->exact (list-ref args 5)) 0)))
        (make-jinst (local->utc (default-timezone)
-                               (* 1000 (+ (* (days-from-civil y mo d) 86400) (* hh 3600) (* mm 60) ss))))))))
+                               (* 1000 (+ (* (days-from-month y mo d) 86400) (* hh 3600) (* mm 60) ss))))))))
 (register-class-ctor! "Date" date-ctor)
 (register-class-ctor! "java.util.Date" date-ctor)
+;; The epoch-ms of Timestamp(long) and java.sql.Date(long). Each is the one
+;; constructor of its arity, so the compiler casts the argument to a long, and a
+;; double truncates. A Date there is jolt's.
+(define (sql-ms-arg x) (if (date-value? x) (ms->exact (ms-of x)) (jolt-unbox-long x)))
 ;; (Timestamp. ms), and the deprecated (Timestamp. year-1900 month0 date hrs
 ;; min sec nanos), whose nanos keep their milliseconds here.
-(define (timestamp-ctor . args)
-  (let ((ms (jinst-ms (apply date-ctor (if (> (length args) 6) (list-head args 6) args)))))
-    (make-jts (if (> (length args) 6)
-                  (+ ms (quotient (jnum->exact (list-ref args 6)) 1000000))
-                  ms))))
+(define timestamp-ctor
+  (case-lambda
+    ((ms) (make-jts (sql-ms-arg ms)))
+    ((y mo d h mi s nanos)
+     (make-jts (+ (jinst-ms (date-ctor y mo d h mi s))
+                  (quotient (jnum->exact nanos) 1000000))))
+    (_ (throw-no-ctor "java.sql.Timestamp"))))
 (register-class-ctor! "Timestamp" timestamp-ctor)
 (register-class-ctor! "java.sql.Timestamp" timestamp-ctor)
 ;; Date/from(Instant) is owned by the base java.time (stdlib/jolt/time/instant.clj):
@@ -502,22 +350,32 @@
 ;; default zone's clock; valueOf parses "yyyy-MM-dd" to the same instant, and
 ;; toLocalDate reads the civil date back on that clock (so the three agree).
 (define (mk-sql-date ms) (make-jhost "sql-date" (vector (ms->exact ms))))
-(define (sql-date-midnight y mo d)
-  (mk-sql-date (local->utc (default-timezone) (* 1000 (* (days-from-civil y mo d) 86400)))))
+(define (sql-date-midnight epoch-day)
+  (mk-sql-date (local->utc (default-timezone) (* 86400000 epoch-day))))
+;; Date.valueOf: a LocalDate, or yyyy-[m]m-[d]d with a day past the end of its month
+;; rolling over as far as the 31st.
+(define (sql-date-value-of s)
+  (define (bad) (throw-jvm 'IllegalArgumentException jolt-nil))
+  (define (parse s)
+    (let* ((n (string-length s))
+           (d1 (let loop ((i 0)) (cond ((= i n) (bad)) ((char=? (string-ref s i) #\-) i) (else (loop (+ i 1))))))
+           (d2 (let loop ((i (+ d1 1))) (cond ((= i n) (bad)) ((char=? (string-ref s i) #\-) i) (else (loop (+ i 1))))))
+           (part (lambda (from to least most)
+                   (or (and (<= least (- to from) most) (digits-at s from (- to from))) (bad))))
+           (y (part 0 d1 4 4)) (m (part (+ d1 1) d2 1 2)) (d (part (+ d2 1) n 1 2)))
+      (if (and (<= 1 m 12) (<= 1 d 31)) (sql-date-midnight (days-from-civil y m d)) (bad))))
+  (cond ((string? s) (parse s))
+        ((jolt-nil? s) (bad))
+        ((string=? (jolt-class-name s) "java.time.LocalDate")
+         (sql-date-midnight (record-method-dispatch s "toEpochDay" jolt-nil)))
+        (else (jolt-cast-throw s "java.lang.String"))))
 (register-class-ctor! "java.sql.Date"
   (case-lambda
-    ((ms) (mk-sql-date (ms-of ms)))   ; (Date. epoch-ms)
-    ((y m d) (sql-date-midnight (+ 1900 (jnum->exact y)) (+ 1 (jnum->exact m)) (jnum->exact d)))))
+     ((ms) (mk-sql-date (sql-ms-arg ms)))   ; (Date. epoch-ms)
+    ((y m d) (sql-date-midnight (days-from-month (+ 1900 (jnum->exact y)) (jnum->exact m) (jnum->exact d))))
+    (_ (throw-no-ctor "java.sql.Date"))))
 (register-class-statics! "java.sql.Date"
-  (list (cons "valueOf" (lambda (s) (mk-sql-date (jinst-ms (parse-ms "yyyy-MM-dd" (if (string? s) s (jolt-str-render-one s)) (default-timezone))))))))
-(register-host-methods! "sql-date"
-  (list (cons "getTime" (lambda (self) (ms-of self)))
-        (cons "hashCode" (lambda (self) (date-hashcode (ms-of self))))
-        (cons "toInstant" (lambda (self) (mk-instant (ms-of self))))
-        (cons "toLocalDate" (lambda (self)
-                              (let ((f (date-local-fields (ms-of self))))
-                                (host-static-call "java.time.LocalDate" "of" (list-ref f 0) (list-ref f 1) (list-ref f 2)))))
-        (cons "toString" (lambda (self) (sql-date-string (ms-of self))))))
+  (list (cons "valueOf" sql-date-value-of)))
 ;; A java.sql.Date prints as the #inst it is (it is a java.util.Date).
 (register-pr-arm! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "sql-date")))
                   (lambda (x) (inst-pr (make-jinst (ms-of x)))))
@@ -564,42 +422,88 @@
                               (else #f))))))))))
 
 (define (tz-custom-offset id)            ; seconds | #f when the id is a named zone
-  (let ((body (tz-strip-gmt id)))
-    (cond ((string=? body "") 0)
-          ((string-ci=? body "Z") 0)
-          (else (tz-parse-offset body)))))
+  (if (and (fx>? (string-length id) 0) (not (memv (string-ref id 0) '(#\G #\g #\U #\u #\Z #\z #\+ #\-))))
+      #f
+      (let ((body (tz-strip-gmt id)))
+        (cond ((string=? body "") 0)
+              ((string-ci=? body "Z") 0)
+              (else (tz-parse-offset body))))))
 
-(define tz-probe-jan 1767225600)         ; 2026-01-01T00:00:00Z
-(define tz-probe-jul 1782864000)         ; 2026-07-01T00:00:00Z
+;; Far enough on that a change already decided has happened (British Columbia
+;; stays on daylight time from the end of 2026), as the JDK reads a zone's last
+;; rules, and still inside a 32-bit time.
+(define tz-probe-jan 2114380800)         ; 2037-01-01T00:00:00Z
+(define tz-probe-jul 2130019200)         ; 2037-07-01T00:00:00Z
+
+;; The three-letter ids TimeZone knows besides the tz database's own, and the
+;; region each stands for (ZoneId.SHORT_IDS; EST, MST and HST are zones already).
+(define tz-short-ids
+  '(("ACT" . "Australia/Darwin") ("AET" . "Australia/Sydney") ("AGT" . "America/Argentina/Buenos_Aires")
+    ("ART" . "Africa/Cairo") ("AST" . "America/Anchorage") ("BET" . "America/Sao_Paulo")
+    ("BST" . "Asia/Dhaka") ("CAT" . "Africa/Harare") ("CNT" . "America/St_Johns")
+    ("CST" . "America/Chicago") ("CTT" . "Asia/Shanghai") ("EAT" . "Africa/Addis_Ababa")
+    ("ECT" . "Europe/Paris") ("IET" . "America/Indiana/Indianapolis") ("IST" . "Asia/Kolkata")
+    ("JST" . "Asia/Tokyo") ("MIT" . "Pacific/Apia") ("NET" . "Asia/Yerevan")
+    ("NST" . "Pacific/Auckland") ("PLT" . "Asia/Karachi") ("PNT" . "America/Phoenix")
+    ("PRT" . "America/Puerto_Rico") ("PST" . "America/Los_Angeles") ("SST" . "Pacific/Guadalcanal")
+    ("VST" . "Asia/Ho_Chi_Minh")))
+(define (tz-region id)
+  (cond ((and (fx=? (string-length id) 3) (assoc id tz-short-ids)) => cdr)
+        (else id)))
 
 (define (tz-offset-seconds id epoch-secs)
-  (or (tz-custom-offset id) (tzp-tz-offset id epoch-secs) 0))
+  (or (tz-custom-offset id) (tzp-tz-offset (tz-region id) epoch-secs) 0))
+
+;; #(from to offset): the seconds around EPOCH-SECS that have its offset, as far as
+;; the zone's data tells, or #f.
+(define (tz-offset-stretch id epoch-secs)
+  (let ((custom (tz-custom-offset id)))
+    (if custom
+        (vector tzp-always-from tzp-always-to custom)
+        (tzp-tz-stretch (tz-region id) epoch-secs))))
 
 ;; The JVM's raw offset is standard time. DST only ever adds, so the smaller of a
 ;; midwinter and a midsummer probe is standard time in either hemisphere.
+;; Morocco, Western Sahara and Namibia sit on what the JDK's data calls daylight
+;; time all year (Morocco drops back for Ramadan), so no date shows their own.
+(define tz-permanent-daylight
+  '(("Africa/Casablanca" . 0) ("Africa/El_Aaiun" . 0) ("Africa/Windhoek" . 3600)))
 (define (tz-raw-offset-seconds id)
   (or (tz-custom-offset id)
-      (let ((a (tzp-tz-offset id tz-probe-jan)) (b (tzp-tz-offset id tz-probe-jul)))
+      (cond ((assoc id tz-permanent-daylight) => cdr) (else #f))
+      (let* ((zone (tz-region id))
+             (a (tzp-tz-offset zone tz-probe-jan)) (b (tzp-tz-offset zone tz-probe-jul)))
         (and a b (min a b)))
       0))
 
-;; state: #(id period last-abbrev). period is #(from to offset) or #f: the
+;; How much of the offset at an instant is daylight time: what the zone's data says,
+;; else what is over the raw offset.
+(define (tz-save-ms tz ms)
+  (let ((id (tz-id tz)) (sec (inst-floor-div (ms->exact ms) 1000)))
+    (* 1000 (cond ((tz-custom-offset id) 0)
+                  ((tzp-tz-save (tz-region id) sec))
+                  (else (- (tz-offset-seconds id sec) (tz-raw-offset-seconds id)))))))
+
+;; state: #(id period last-name). period is #(from to offset) or #f: the
 ;; seconds [from, to] over which this zone's offset is known to be `offset`.
 ;; A lookup inside it asks libc nothing, so a log line's timestamp, a loop
 ;; over dates or a Date's toString pays for the zone once per stretch rather
 ;; than per instant. The period is one immutable vector written in one slot,
 ;; so a reader on another thread sees a whole period or the previous one.
 ;;
-;; It only grows from what was asked. A lookup outside it probes libc once, as
-;; it would anyway; when that instant lies within an hour of the period and
+;; Where the zone's own data has the steps on either side, the period is all that
+;; lies between them. Elsewhere it only grows from what was asked. A lookup
+;; outside it probes libc once, as
+;; it would anyway; when that instant lies within six days of the period and
 ;; has its offset, the stretch between them is the same offset too, since no
-;; zone changes offset twice within an hour, and the period takes it in. That
-;; is the sequential case, so it then probes one hour further on and, if the
-;; offset still holds, extends to there, and the next instants are hits.
+;; zone in tzdata changes offset twice in that time (the closest pair is a
+;; week apart), and the period takes it in. That is the sequential case, so it
+;; then probes six days further on and, if the offset still holds, extends to
+;; there, and the next instants are hits.
 ;; Scattered lookups never pay that second probe: a lookup far from the
 ;; period just starts a new one at that instant.
-;; The third slot is the abbreviation cache (tz-abbrev-cached below).
-(define tz-period-reach 3600)
+;; The third slot is the name cache (tz-name-cached below).
+(define tz-period-reach 518400)
 (define (timezone-of id) (make-jhost "timezone" (vector (if (string? id) id (jolt-str-render-one id)) #f #f)))
 (define-jhost-tag-pred (timezone? t) (string=? t "timezone"))
 (define (tz-id tz) (if (timezone? tz) (vector-ref (jhost-state tz) 0) (jolt-str-render-one tz)))
@@ -608,9 +512,11 @@
          (p (vector-ref st 1)))
     (if (and p (<= (vector-ref p 0) sec) (<= sec (vector-ref p 1)))
         (vector-ref p 2)
-        (let ((off (tz-offset-seconds id sec)))
-          (vector-set! st 1
+        (let* ((stretch (tz-offset-stretch id sec))
+               (off (if stretch (vector-ref stretch 2) (tz-offset-seconds id sec))))
+          (vector-set! st 1 (jolt-published
             (cond
+              (stretch stretch)
               ((and p (eqv? off (vector-ref p 2))
                     (> sec (vector-ref p 1)) (<= (- sec (vector-ref p 1)) tz-period-reach))
                (let ((ahead (+ sec tz-period-reach)))
@@ -623,7 +529,7 @@
                  (vector (if (eqv? off (tz-offset-seconds id behind)) behind sec)
                          (vector-ref p 1)
                          off)))
-              (else (vector sec sec off))))
+              (else (vector sec sec off)))))
           off))))
 (define (tz-offset-ms tz ms)
   (let ((sec (inst-floor-div (ms->exact ms) 1000)))
@@ -652,8 +558,7 @@
                           (tz-offset-seconds id tz-probe-jul))))))
         (cons "inDaylightTime"
               (lambda (self d)
-                (> (tz-offset-ms self (ms-of d))
-                   (* 1000 (tz-raw-offset-seconds (tz-id self))))))))
+                (> (tz-save-ms self (ms-of d)) 0)))))
 
 ;; The default zone is the machine's, as the JVM's is: TZ from the process's
 ;; own environment (a leading colon is the POSIX file form; a zoneinfo path is
@@ -750,166 +655,515 @@
         (let ((tz (timezone-of id)))
           (set! default-timezone-memo tz)
           tz))))
-;; The zone's short name at an instant, as SimpleDateFormat's z renders it:
-;; UTC and GMT are themselves, a custom GMT±hh:mm id is its own name, a named
-;; zone answers through libc ("EST", "BST"), and a zone libc cannot name
-;; falls back to its id.
-(define (tz-abbrev zone ms)
+;; :zone-names -- the names of time zones in a locale, which core does not carry:
+;; it knows the abbreviations tzdata has. A provider's :name is a function of a
+;; zone id, an instant in epoch seconds and whether the full name is wanted,
+;; answering the name or nil; its :match is one of a text, an index and the ids to
+;; prefer, answering [end zone-id kind] for the name the text has there, kind being
+;; :standard, :daylight or, when the zone calls both the same, :either.
+(let ((kw (lambda (n) (keyword #f n))))
+  (jolt-register-extension-point! (kw "zone-names")
+    (jolt-hash-map
+      (kw "key") (kw "string")
+      (kw "root") ""
+      (kw "fields") (jolt-hash-map (kw "name") (kw "any") (kw "match") (kw "any"))
+      (kw "default") (jolt-hash-map (kw "name") jolt-nil (kw "match") jolt-nil)
+      (kw "fallback") (kw "default")
+      (kw "parent") "-"
+      (kw "hint") "The jolt-lang/time library carries time-zone names.")))
+(define kw-zone-names (keyword #f "zone-names"))
+(define kw-zone-name (keyword #f "name"))
+(define kw-zone-match (keyword #f "match"))
+;; what FIELD of the point answers for ARGS in a locale, English's provider standing
+;; in for a locale with none: #f when there is no provider or it has no answer. A
+;; locale's own provider is not second-guessed, so a name it does not have is none.
+(define (zone-names-ask field loc args)
+  (let* ((f (zone-names-fn field loc))
+         (r (if f (apply jolt-invoke f args) jolt-nil)))
+    (and (not (jolt-nil? r)) r)))
+(define (zone-names-fn field loc)         ; #f when no provider has one
+  (define (look loc)
+    (let ((f (jolt-get-dispatch (jolt-extension-value kw-zone-names loc) field jolt-nil)))
+      (and (not (jolt-nil? f)) f)))
+  (or (and loc (look loc)) (look "en")))
+(define (zone-names-match text i ids loc)     ; -> (end id . kind) | #f
+  (let ((m (zone-names-ask kw-zone-match loc (list text i (apply jolt-vector ids)))))
+    (and m (let ((l (seq->list (jolt-seq m))))
+             (cons* (car l) (cadr l) (string->symbol (keyword-t-name (caddr l))))))))
+
+;; The zone's name at an instant in a locale (an id, or #f for English), as
+;; SimpleDateFormat's z and zzzz render it. A custom GMT+hh:mm id is its own name.
+;; With no provider a zone answers its abbreviation, or GMT+hh:mm where tzdata has
+;; only a number for it.
+(define (tz-display-name zone ms full? loc)
   (let ((id (tz-id zone)))
     (cond ((string=? id "Z") "UTC")
-          ((member id '("UTC" "GMT" "UT")) id)
-          ((tz-custom-offset id) id)
-          ((timezone? zone) (tz-abbrev-cached zone id ms))
-          ((tzp-tz-abbrev id (inst-floor-div (exact (truncate ms)) 1000)) => values)
-          (else id))))
-;; A zone's short name follows its offset (EST at -05:00, EDT at -04:00), so a
-;; TimeZone keeps the last (offset . name) it answered in slot 2, one immutable
-;; pair like the offset slot, and a Date's toString or a zzz format over many
-;; instants in one season asks libc once.
-(define (tz-abbrev-cached zone id ms)
+          ((timezone? zone) (tz-name-cached zone id ms full? loc))
+          (else (tz-name-of id ms full? loc)))))
+(define (tz-name-of id ms full? loc)
+  (let ((sec (inst-floor-div (exact (truncate ms)) 1000)))
+    (or (zone-names-ask kw-zone-name loc (list id sec full?))
+        (and (or (member id '("UTC" "GMT" "UT")) (tz-custom-offset id)) id)
+        (let ((a (tzp-tz-abbrev (tz-region id) sec)))
+          (cond ((not a) id)
+                ((memv (string-ref a 0) '(#\+ #\-))
+                 (string-append "GMT" (offset-string (tz-offset-seconds id sec) 'iso-hcm)))
+                (else a))))))
+(define (tz-abbrev zone ms) (tz-display-name zone ms #f #f))
+;; A TimeZone keeps the last name it answered in slot 2, good for the same day,
+;; offset, style and locale until a provider registers, so a Date's toString or a
+;; zzz format over many instants looks it up once. A day, since a zone can change
+;; what it calls an offset: Moscow's +04:00 was MSD, then MSK.
+(define (tz-name-cached zone id ms full? loc)
   (let* ((st (jhost-state zone))
          (off (tz-offset-ms zone ms))
+         (day (inst-floor-div (exact (truncate ms)) 86400000))
          (last (vector-ref st 2)))
-    (if (and last (eqv? (car last) off))
-        (cdr last)
-        (let ((name (or (tzp-tz-abbrev id (inst-floor-div (exact (truncate ms)) 1000)) id)))
-          (vector-set! st 2 (cons off name))
+    (if (and (vector? last) (eqv? (vector-ref last 0) day) (eqv? (vector-ref last 1) off)
+             (eq? (vector-ref last 2) full?) (equal? (vector-ref last 3) loc)
+             (eqv? (vector-ref last 4) extension-epoch-n))
+        (vector-ref last 5)
+        (let* ((epoch extension-epoch-n) (name (tz-name-of id ms full? loc)))
+          (vector-set! st 2 (vector day off full? loc epoch name))
           name))))
-;; A local-clock reading in `zone` (a civil time taken as if it were UTC) to
-;; the instant it names: subtract the offset, then re-read the offset AT that
-;; instant so a reading across a DST step lands on the right side of it.
+;; A local-clock reading in `zone` (a civil time taken as if it were UTC) to the
+;; instant it names. A reading the clock went through twice is the later one, in
+;; standard time, and one it skipped keeps the offset from before the step, which
+;; lands it after; both as GregorianCalendar resolves them.
+;; With one offset from the instant to a day past it there is nothing to resolve,
+;; which the zone's cached period can tell.
 (define (local->utc zone local)
-  (let* ((o1 (tz-offset-ms zone local))
-         (ms1 (- local o1))
-         (o2 (tz-offset-ms zone ms1)))
-    (- local o2)))
+  (let ((p (and (timezone? zone) (vector-ref (jhost-state zone) 1))))
+    (if p
+        (let* ((ms (- local (* 1000 (vector-ref p 2)))) (sec (inst-floor-div ms 1000)))
+          (if (and (<= (vector-ref p 0) sec) (<= (+ sec 86400) (vector-ref p 1)))
+              ms
+              (local->utc-probing zone local)))
+        (local->utc-probing zone local))))
+(define (local->utc-probing zone local)
+  (let* ((at (lambda (ms) (tz-offset-ms zone ms)))
+         (o1 (at local))
+         (o2 (at (- local o1)))
+         (o (cond ((= o1 o2) o1)
+                  ((= o2 (at (- local o2))) o2)
+                  (else (min o1 o2))))
+         (ms (- local o))
+         (o3 (at (+ ms 86400000))))
+    (if (and (< o3 o) (= o3 (at (- local o3)))) (- local o3) ms)))
+;; The instant a local reading names in a zone called by its standard or its
+;; daylight name, whichever the zone keeps on that date.
+(define (named-zone-local->utc zone kind local)
+  (let ((off (and (not (eq? kind 'either)) (named-zone-offset (tz-id zone) kind local))))
+    (if off (- local (* 1000 off)) (local->utc zone local))))
+;; The offset ID keeps under that name in LOCAL's year, or #f where it has no daylight
+;; time to name. The last answer, with the year's first ms and the next one's, is one
+;; immutable value in one slot.
+(define named-zone-last '#("" #f 0 0 #f))
+(define (named-zone-offset id kind local)
+  (let ((c named-zone-last))
+    (if (and (eq? kind (vector-ref c 1)) (<= (vector-ref c 2) local) (< local (vector-ref c 3))
+             (or (eq? id (vector-ref c 0)) (string=? id (vector-ref c 0))))
+        (vector-ref c 4)
+        (let* ((y (car (inst-fields local))) (off (named-zone-offset-in id kind y))
+               (start (lambda (y) (* 86400000 (days-from-civil y 1 1)))))
+          (set! named-zone-last (jolt-published (vector id kind (start y) (start (+ y 1)) off)))
+          off))))
+(define (named-zone-offset-in id kind y)
+  (let* ((secs (lambda (sec) (tz-offset-seconds id sec)))
+         (saving (abs (- (secs tz-probe-jul) (secs tz-probe-jan)))))
+    (and (not (and (eq? kind 'daylight) (= saving 0)))
+         (+ (or (and (>= y 2018) (cond ((assoc id tz-permanent-daylight) => cdr) (else #f)))
+                (min (secs (* 86400 (days-from-civil y 1 1))) (secs (* 86400 (days-from-civil y 7 1)))))
+            (if (eq? kind 'daylight) saving 0)))))
+;; TimeZone.getTimeZone(id): a zone of the tz database and a short id keep their
+;; id, GMT+h, +hh, +hmm, +hhmm, +h:mm, +hh:mm and +hh:mm:ss are written out as
+;; GMT+hh:mm, and everything else is GMT.
+(define (tz-gmt-custom-id id)            ; the normalized id | #f
+  (let ((n (string-length id)))
+    (define (digits lo hi)               ; the number in id[lo, hi) | #f
+      (let loop ((i lo) (v 0))
+        (cond ((fx=? i hi) v)
+              ((tzp-ascii-digit? (string-ref id i))
+               (loop (fx+ i 1) (fx+ (fx* v 10) (fx- (char->integer (string-ref id i)) 48))))
+              (else #f))))
+    (define (colon? i) (char=? (string-ref id i) #\:))
+    (define (two v) (if (fx<? v 10) (string-append "0" (number->string v)) (number->string v)))
+    (define (make h m sec)
+      (and h m (fx<=? h 23) (fx<=? m 59) (or (not sec) (fx<=? sec 59))
+           (string-append (substring id 0 4) (two h) ":" (two m)
+                          (if (and sec (fx>? sec 0)) (string-append ":" (two sec)) ""))))
+    (case (fx- n 4)
+      ((1 2) (make (digits 4 n) 0 #f))
+      ((3) (make (digits 4 5) (digits 5 7) #f))
+      ((4) (if (colon? 5)
+               (make (digits 4 5) (digits 6 8) #f)
+               (make (digits 4 6) (digits 6 8) #f)))
+      ((5) (and (colon? 6) (make (digits 4 6) (digits 7 9) #f)))
+      ((8) (and (colon? 6) (colon? 9)
+                (let ((sec (digits 10 12))) (and sec (make (digits 4 6) (digits 7 9) sec)))))
+      (else #f))))
+;; Every part of a zone's name starts with a capital, which the tz directory's
+;; other files do not, nor a name a case-insensitive file system answers to.
+(define (tz-name-shape? id)
+  (let ((n (string-length id)))
+    (let loop ((i 0) (start? #t))
+      (cond ((fx=? i n) (not start?))
+            ((and start? (not (char<=? #\A (string-ref id i) #\Z))) #f)
+            (else (loop (fx+ i 1) (char=? (string-ref id i) #\/)))))))
+(define (tz-known-id? id)
+  (or (string=? id "GMT") (string=? id "UTC") (not (eq? id (tz-region id)))
+      (and (tz-name-shape? id) (not (member id '("Factory" "ROC")))
+           ;; a host with no tz files cannot tell a newer id, and keeps it
+           (or (tzp-tzif-lookup-entry id) (tzp-listed-zone? id)
+               (not (tzp-tzif-lookup-entry "America/New_York")))
+           #t)))
+;; The ids asked for and what each came to, an immutable pair per slot, so a zone
+;; asked for in a loop is not worked out again each time: by the string object in
+;; tz-asked-last, a slot per length, then by the text in tz-asked. An id that lands
+;; in another's slot replaces it.
+;;
+;; An argument that is not a string is a ZoneId, whose own spellings
+;; getTimeZone(String) does not take: see tz-zone-id-spelling.
+(define tz-asked-last (make-vector 64 '("UTC" . "UTC")))
+(define tz-asked (make-vector 256 '("UTC" . "UTC")))
+(define (tz-asked-slot id)
+  (let ((n (string-length id)))
+    (if (fx=? n 0)
+        0
+        (fxand 255 (fx+ (fx* 7 n) (fx* 5 (char->integer (string-ref id (fx- n 1))))
+                        (fx* 3 (char->integer (string-ref id (fxsrl n 1)))))))))
+(define (timezone-get id)
+  (if (string? id)
+      (let ((e (vector-ref tz-asked-last (fxand 63 (string-length id)))))
+        (if (eq? id (car e))
+            (make-jhost "timezone" (vector (cdr e) #f #f))
+            (let ((e (tz-ask id)))
+              (vector-set! tz-asked-last (fxand 63 (string-length id)) (if (eq? id (car e)) e (jolt-published (cons id (cdr e)))))
+              (timezone-of (cdr e)))))
+      (if (jolt-nil? id)
+          (throw-jvm 'NullPointerException jolt-nil)
+          (timezone-of (cdr (tz-ask (tz-zone-id-spelling (jolt-str-render-one id))))))))
+(define (tz-ask id)                       ; -> (id . the id getTimeZone answers with)
+  (let* ((k (tz-asked-slot id)) (e (vector-ref tz-asked k)))
+    (if (string=? id (car e))
+        e
+        (let ((e (jolt-published (cons id (tz-java-id id)))))
+          (vector-set! tz-asked k e)
+          e))))
+;; getTimeZone(ZoneId): the TimeZone id a ZoneId's id stands for. An offset, bare
+;; or after UTC, UT or GMT, is a GMT custom id, and Z is UTC; a region is itself.
+(define (tz-zone-id-spelling id)
+  (let ((body (tz-strip-gmt id)))
+    (cond ((string=? id "Z") "UTC")
+          ((and (fx>? (string-length body) 0) (memv (string-ref body 0) '(#\+ #\-)))
+           (string-append "GMT" body))
+          (else id))))
+(define (tz-java-id id)
+  (cond ((and (fx>? (string-length id) 4) (string=? (substring id 0 3) "GMT")
+              (memv (string-ref id 3) '(#\+ #\-)))
+         (or (tz-gmt-custom-id id) "GMT"))
+        ((tz-known-id? id) id)
+        (else "GMT")))
+;; getAvailableIDs: every id, or the ones whose raw offset is the one given, which
+;; the JDK answers sorted.
+(define tz-tz-database-short-ids '("EST" "HST" "MST"))
+(define (tz-available-ids)
+  (append (tzp-zone-ids) tz-tz-database-short-ids (map car tz-short-ids)))
+(define (tz-string-array ids) (make-jolt-array (list->vector ids) (na-name-kind "java.lang.String")))
+(define timezone-available-ids
+  (case-lambda
+    (() (tz-string-array (tz-available-ids)))
+    ((raw)
+     (let ((raw (->idx raw)))
+       (tz-string-array
+         (list-sort string<? (filter (lambda (id) (eqv? raw (* 1000 (tz-raw-offset-seconds id)))) (tz-available-ids))))))))
 (define timezone-statics
-  (list (cons "getTimeZone" timezone-of)
+  (list (cons "SHORT" 0)
+        (cons "LONG" 1)
+        (cons "getTimeZone" timezone-get)
+        (cons "getAvailableIDs" timezone-available-ids)
         (cons "getDefault" (lambda () (timezone-of (system-tz-id))))
         (cons "setDefault" (lambda (tz) (set! tz-default-override (if (jolt-nil? tz) #f (tz-id tz))) jolt-nil))))
 (register-class-statics! "TimeZone" timezone-statics)
 (register-class-statics! "java.util.TimeZone" timezone-statics)
 
-;; java.util.Calendar / GregorianCalendar: a broken-down time plus the zone it is
-;; read in. Either the instant or the fields are authoritative, never both, and the
-;; other is derived on demand. That is what makes
-;;   (doto (GregorianCalendar. y m d h mi s) (.set Calendar/MILLISECOND n)
-;;                                           (.setTimeZone tz))
-;; mean what it does on the JVM: the fields are resolved in whichever zone is
-;; current when the instant is finally asked for, so setting the zone last still
-;; decides what the fields meant.
-;; Field constants are Java's int values so .set/.get dispatch on the right field.
+;; --- the fields of a date ------------------------------------------------------
+;; java.util.Calendar's field numbers, which are Java's int values so .set/.get
+;; dispatch on the right field, and the week year a SimpleDateFormat also reads.
 (define cal-ERA 0) (define cal-YEAR 1) (define cal-MONTH 2)
 (define cal-WEEK_OF_YEAR 3) (define cal-WEEK_OF_MONTH 4) (define cal-DAY_OF_MONTH 5)
 (define cal-DAY_OF_YEAR 6) (define cal-DAY_OF_WEEK 7) (define cal-DAY_OF_WEEK_IN_MONTH 8)
 (define cal-AM_PM 9) (define cal-HOUR 10)
 (define cal-HOUR_OF_DAY 11) (define cal-MINUTE 12) (define cal-SECOND 13)
 (define cal-MILLISECOND 14) (define cal-ZONE_OFFSET 15) (define cal-DST_OFFSET 16)
-(define (cal-ms->fields ms)            ; -> vector [y mo0 d hh mi ss frac] (MONTH 0-based, JVM)
-  (let ((f (inst-fields ms)))
-    (vector (list-ref f 0) (- (list-ref f 1) 1) (list-ref f 2)
-            (list-ref f 3) (list-ref f 4) (list-ref f 5) (list-ref f 6))))
-(define (cal-fields->ms v)
-  (+ (* 1000 (+ (* (days-from-civil (vector-ref v 0) (+ 1 (vector-ref v 1)) (vector-ref v 2)) 86400)
-                (* (vector-ref v 3) 3600) (* (vector-ref v 4) 60) (vector-ref v 5)))
-     (vector-ref v 6)))
-(define (cal-field-index fld)
-  (cond ((= fld cal-YEAR) 0) ((= fld cal-MONTH) 1) ((= fld cal-DAY_OF_MONTH) 2)
-        ((= fld cal-HOUR_OF_DAY) 3) ((= fld cal-MINUTE) 4) ((= fld cal-SECOND) 5)
-        ((= fld cal-MILLISECOND) 6) (else #f)))
-;; state: #(instant-ms | #f, field-vector | #f, TimeZone). At most one of the
-;; first two is #f, and asking for it fills it in from the other.
-(define (cal-zone c) (vector-ref (jhost-state c) 2))
+(define cal-WEEK_YEAR 17)
 
+;; Weeks start on the day FD (1 = Sunday) and the first of a year or month is the
+;; first with MD days in it. A day is an epoch day; week-one is where week 1 of the
+;; year or month that begins on START starts, which can be before it.
+(define (week-one start fd md)
+  (let* ((into (inst-floor-mod (- (+ start 5) fd) 7)))  ; START's place in its week
+    (if (>= (- 7 into) md) (- start into) (+ (- start into) 7))))
+(define (week-of-year day fd md)         ; -> (week-year . week)
+  (let* ((y (car (inst-fields (* 86400000 day))))
+         (one (lambda (y) (week-one (days-from-civil y 1 1) fd md)))
+         (wy (cond ((>= day (one (+ y 1))) (+ y 1)) ((< day (one y)) (- y 1)) (else y))))
+    (cons wy (+ 1 (quotient (- day (one wy)) 7)))))
+(define (week-of-month day into fd md)   ; INTO: the days of the month before DAY
+  (+ 1 (inst-floor-div (- day (week-one (- day into) fd md)) 7)))
+
+;; The day a date's fields name, by the rules GregorianCalendar resolves them with,
+;; for a Calendar and a SimpleDateFormat alike. V holds the values by field number and
+;; T the order they were set in: 0 for unset, 1 for one computed from the time.
+(define (cal-week-on-or-before day dow) (- day (inst-floor-mod (- (+ day 5) dow) 7)))
+(define (cal-resolve-day v t year fd md)
+  (define (val f default) (or (vector-ref v f) default))
+  (define (stamp f) (vector-ref t f))
+  (define (both a b) (if (or (= a 0) (= b 0)) 0 (max a b)))
+  (define dow (val cal-DAY_OF_WEEK fd))
+  (define (month-start) (days-from-month year (val cal-MONTH 0) 1))
+  (define (nth-week start n dow)          ; the dow of the Nth week counted from START
+    (+ (week-one start fd md) (* 7 (- n 1)) (inst-floor-mod (- dow fd) 7)))
+  (define (month-day) (+ (month-start) (- (val cal-DAY_OF_MONTH 1) 1)))
+  (define week-year? (and (> (stamp cal-WEEK_YEAR) 0) (> (stamp cal-WEEK_YEAR) (stamp cal-YEAR))))
+  (cond
+    ;; the day of the month was set after every other day field: the usual case
+    ((and (not week-year?)
+          (let ((dom (stamp cal-DAY_OF_MONTH)))
+            (and (fx>? dom 0) (fx>=? dom (stamp cal-DAY_OF_WEEK)) (fx>=? dom (stamp cal-DAY_OF_YEAR))
+                 (fx>=? dom (stamp cal-WEEK_OF_MONTH)) (fx>=? dom (stamp cal-DAY_OF_WEEK_IN_MONTH))
+                 (fx>=? dom (stamp cal-WEEK_OF_YEAR)))))
+     (month-day))
+    (week-year?
+      (let ((start (days-from-civil (vector-ref v cal-WEEK_YEAR) 1 1)) (week (val cal-WEEK_OF_YEAR 1)))
+        (if (<= 1 dow 7)
+            (nth-week start week dow)
+            ;; a number that is no weekday counts on from Monday
+            (nth-week start (+ week (inst-floor-div (- dow 1) 7)) (+ 2 (inst-floor-mod (- dow 1) 7))))))
+    (else
+      (let* ((ds (stamp cal-DAY_OF_WEEK))
+             (dom (stamp cal-DAY_OF_MONTH)) (doy (stamp cal-DAY_OF_YEAR))
+             (wom0 (stamp cal-WEEK_OF_MONTH)) (dim0 (stamp cal-DAY_OF_WEEK_IN_MONTH)) (woy0 (stamp cal-WEEK_OF_YEAR))
+             (set (max dom doy (both wom0 ds) (both dim0 ds) (both woy0 ds)))
+             (wom (if (> set 0) (both wom0 ds) wom0))
+             (dim (if (> set 0) (both dim0 ds) (max dim0 ds)))
+             (woy (if (> set 0) (both woy0 ds) woy0))
+             (best (if (> set 0) set (max wom dim woy))))
+        (cond
+          ((or (= best 0) (= best dom)) (month-day))
+          ((or (and (= best wom) (>= wom0 woy0)) (and (= best dim) (>= dim0 woy0)))
+           (if (and (= best wom) (or (not (= wom dim)) (>= wom0 dim0)))
+               (nth-week (month-start) (val cal-WEEK_OF_MONTH 1) dow)
+               (let ((n (val cal-DAY_OF_WEEK_IN_MONTH 1)))
+                 (if (>= n 0)
+                     (cal-week-on-or-before (+ (month-start) (* 7 n) -1) dow)
+                     (cal-week-on-or-before
+                       (+ (days-from-month year (+ 1 (val cal-MONTH 0)) 1) (* 7 (+ n 1)) -1) dow)))))
+          ((= best doy) (+ (days-from-civil year 1 1) (- (vector-ref v cal-DAY_OF_YEAR) 1)))
+          (else (nth-week (days-from-civil year 1 1) (val cal-WEEK_OF_YEAR 1) dow)))))))
+(define (cal-resolve-hour v t)
+  (let ((hod (vector-ref t cal-HOUR_OF_DAY)) (hour (vector-ref t cal-HOUR)) (ap (vector-ref t cal-AM_PM)))
+    (if (and (> hod 0) (or (= hour 0) (= ap 0) (>= hod (max hour ap))))
+        (vector-ref v cal-HOUR_OF_DAY)
+        (+ (or (vector-ref v cal-HOUR) 0) (* 12 (or (vector-ref v cal-AM_PM) 0))))))
+;; The wall clock the fields name, in ms as if it were UTC. WEEK is #(fd md). A
+;; count past a long wraps, as Calendar's does.
+(define (cal-resolve-local v t week extra-years)
+  (let* ((y (+ extra-years (or (vector-ref v cal-YEAR) 1970)))
+         (year (if (eqv? 0 (vector-ref v cal-ERA)) (- 1 y) y)))
+    (jolt-wrap64
+      (+ (* 86400000 (cal-resolve-day v t year (vector-ref week 0) (vector-ref week 1)))
+         (* 3600000 (cal-resolve-hour v t))
+         (* 60000 (or (vector-ref v cal-MINUTE) 0))
+         (* 1000 (or (vector-ref v cal-SECOND) 0))
+         (or (vector-ref v cal-MILLISECOND) 0)))))
+
+;; java.util.Calendar / GregorianCalendar: an instant, the zone it is read in, and
+;; the fields set since it was last known. Those resolve when the instant or a field
+;; is asked for, in whichever zone is current by then and in the order they were set,
+;; which is what makes
+;;   (doto (GregorianCalendar. y m d h mi s) (.set Calendar/MILLISECOND n)
+;;                                           (.setTimeZone tz))
+;; mean what it does on the JVM, and MONTH then DATE on a 31st not roll over between.
+;; state: #(instant-ms|#f civil|#f TimeZone pending|#f set-zone|#f). The instant or
+;; pending is #f, never both. civil is the instant's #(y mo0 d hh mi ss frac) in the
+;; zone, filled in on demand. After setTimeZone the JVM's set goes on from the fields
+;; of the zone before it, until something reads a field: set-zone is that zone.
+;; pending: #(values order next civil), the first two as cal-resolve-day takes them;
+;; civil is what the week fields' values are still to be read from, or #f.
+(define-jhost-tag-pred (calendar? t) (string=? t "calendar"))
+(define (calendar-of-ms ms zone) (make-jhost "calendar" (vector (ms->exact ms) #f zone #f #f)))
+(define (cal-zone c) (vector-ref (jhost-state c) 2))
+(define (cal-civil ms zone)
+  (apply (lambda (y mo d hh mm ss frac dow) (vector y (- mo 1) d hh mm ss frac))
+         (inst-fields (+ ms (tz-offset-ms zone ms)))))
+
+;; An image from 0.8.35 or before has #(instant-ms|#f civil|#f zone), one of the two set.
+(register-image-read-check! '("calendar")
+  (lambda (c)
+    (let ((st (jhost-state c)))
+      (when (fx=? (vector-length st) 3)
+        (let ((ms (vector-ref st 0)) (f (vector-ref st 1)) (zone (vector-ref st 2)))
+          (jhost-state-set! c
+            (vector (or ms
+                        (local->utc zone
+                          (+ (* 86400000 (days-from-month (vector-ref f 0) (vector-ref f 1) (vector-ref f 2)))
+                             (* 3600000 (vector-ref f 3)) (* 60000 (vector-ref f 4))
+                             (* 1000 (vector-ref f 5)) (vector-ref f 6))))
+                    #f zone #f #f))))
+      #f)))
+
+(define (cal-pending-ms p zone)
+  (let* ((v (vector-ref p 0)) (t (vector-ref p 1)) (era (vector-ref v cal-ERA)))
+    (unless (memv era '(#f 0 1)) (throw-jvm 'IllegalArgumentException "Invalid era"))
+    (let* ((local (cal-resolve-local v t sdf-root-week 0))
+           (raw? (> (vector-ref t cal-ZONE_OFFSET) 1)) (dst? (> (vector-ref t cal-DST_OFFSET) 1))
+           (ms (local->utc zone local)))
+      (if (or raw? dst?)
+          (let ((save (tz-save-ms zone ms)))
+            (- local
+               (if raw? (vector-ref v cal-ZONE_OFFSET) (- (tz-offset-ms zone ms) save))
+               (if dst? (vector-ref v cal-DST_OFFSET) save)))
+          ms))))
 (define (cal-ms c)
   (let ((st (jhost-state c)))
     (or (vector-ref st 0)
-        (let* ((local (cal-fields->ms (vector-ref st 1)))
-               (id (tz-id (vector-ref st 2)))
-               ;; the offset depends on the instant and the instant on the offset,
-               ;; so probe with the local reading and correct once.
-               (o (* 1000 (tz-offset-seconds id (inst-floor-div local 1000))))
-               (ms (- local (* 1000 (tz-offset-seconds id (inst-floor-div (- local o) 1000))))))
-          (vector-set! st 0 ms)
+        (let ((ms (cal-pending-ms (vector-ref st 3) (vector-ref st 2))))
+          (cal-set-ms! c ms)
           ms))))
-
-(define (cal-fields c)
-  (let ((st (jhost-state c)))
-    (or (vector-ref st 1)
-        (let* ((ms (vector-ref st 0))
-               (f (cal-ms->fields (+ ms (tz-offset-ms (vector-ref st 2) ms)))))
-          (vector-set! st 1 f)
-          f))))
-
 (define (cal-set-ms! c ms)
   (let ((st (jhost-state c)))
-    (vector-set! st 0 (ms->exact ms)) (vector-set! st 1 #f) jolt-nil))
+    (vector-set! st 0 (ms->exact ms)) (vector-set! st 1 #f) (vector-set! st 3 #f) (vector-set! st 4 #f)
+    jolt-nil))
+;; Reading a field settles the ones set, so a MONTH 13 or DAY_OF_MONTH 32 reads back
+;; normalized.
+(define (cal-complete! c)                ; -> civil
+  (let* ((ms (cal-ms c)) (st (jhost-state c)))
+    (vector-set! st 4 #f)
+    (or (vector-ref st 1)
+        (let ((f (cal-civil ms (vector-ref st 2)))) (vector-set! st 1 f) f))))
 
-;; Reading or editing a field completes the calendar first, as the JVM does:
-;; pending fields resolve to an instant in the current zone and are then re-derived
-;; from it, so an out-of-range MONTH 13 or DAY_OF_MONTH 32 reads back normalized.
-(define (cal-complete! c)
-  (let ((st (jhost-state c)))
-    (unless (vector-ref st 0)
-      (cal-ms c)
-      (vector-set! st 1 #f)))
-  (cal-fields c))
+(define (civil-day f) (days-from-civil (vector-ref f 0) (+ 1 (vector-ref f 1)) (vector-ref f 2)))
+(define (civil-dow f) (+ 1 (inst-floor-mod (+ (civil-day f) 4) 7)))
+(define (civil-dow-in-month f) (+ 1 (quotient (- (vector-ref f 2) 1) 7)))
+(define (civil-week-of-year f) (cdr (week-of-year (civil-day f) 1 1)))
+(define (civil-week-of-month f) (week-of-month (civil-day f) (- (vector-ref f 2) 1) 1 1))
+(define (civil-year-of-era f) (let ((y (vector-ref f 0))) (if (> y 0) y (- 1 y))))
+(define (civil-era f) (if (> (vector-ref f 0) 0) 1 0))
 
-;; hand back the fields for mutation: the instant they described is now stale.
-(define (cal-edit-fields! c)
-  (let ((f (cal-complete! c))) (vector-set! (jhost-state c) 0 #f) f))
-
-(define (cal-days-in-month y m)          ; m is 1-12
-  (- (days-from-civil (if (= m 12) (+ y 1) y) (if (= m 12) 1 (+ m 1)) 1)
-     (days-from-civil y m 1)))
-
-;; Derived fields are computed, not stored, so they cannot go stale under .set.
+(define (cal-bad-field fld)
+  (throw-jvm 'ArrayIndexOutOfBoundsException
+             (string-append "Index " (number->string fld) " out of bounds for length 17")))
 (define (cal-get c fld)
-  (let* ((f (cal-complete! c))
-         (y (vector-ref f 0)) (mo0 (vector-ref f 1))
-         (d (vector-ref f 2)) (h (vector-ref f 3)))
+  (let ((f (cal-complete! c)))
     (cond
-      ((cal-field-index fld) => (lambda (i) (vector-ref f i)))
-      ((= fld cal-ERA) (if (> y 0) 1 0))
-      ((= fld cal-DAY_OF_WEEK) (+ 1 (inst-floor-mod (+ (days-from-civil y (+ mo0 1) d) 4) 7)))
-      ((= fld cal-DAY_OF_YEAR) (+ 1 (- (days-from-civil y (+ mo0 1) d) (days-from-civil y 1 1))))
-      ((= fld cal-AM_PM) (if (< h 12) 0 1))
-      ((= fld cal-HOUR) (modulo h 12))
-      ((= fld cal-ZONE_OFFSET) (* 1000 (tz-raw-offset-seconds (tz-id (cal-zone c)))))
-      ((= fld cal-DST_OFFSET)
-       (let ((id (tz-id (cal-zone c))))
-         (- (* 1000 (tz-offset-seconds id (inst-floor-div (cal-ms c) 1000)))
-            (* 1000 (tz-raw-offset-seconds id)))))
-      (else 0))))
+      ((= fld cal-YEAR) (civil-year-of-era f))
+      ((= fld cal-MONTH) (vector-ref f 1))
+      ((= fld cal-DAY_OF_MONTH) (vector-ref f 2))
+      ((= fld cal-HOUR_OF_DAY) (vector-ref f 3))
+      ((= fld cal-MINUTE) (vector-ref f 4))
+      ((= fld cal-SECOND) (vector-ref f 5))
+      ((= fld cal-MILLISECOND) (vector-ref f 6))
+      ((= fld cal-ERA) (civil-era f))
+      ((= fld cal-DAY_OF_WEEK) (civil-dow f))
+      ((= fld cal-DAY_OF_YEAR) (+ 1 (- (civil-day f) (days-from-civil (vector-ref f 0) 1 1))))
+      ((= fld cal-DAY_OF_WEEK_IN_MONTH) (civil-dow-in-month f))
+      ((= fld cal-WEEK_OF_YEAR) (civil-week-of-year f))
+      ((= fld cal-WEEK_OF_MONTH) (civil-week-of-month f))
+      ((= fld cal-AM_PM) (quotient (vector-ref f 3) 12))
+      ((= fld cal-HOUR) (modulo (vector-ref f 3) 12))
+      ((= fld cal-ZONE_OFFSET)
+       (let ((ms (cal-ms c)) (zone (cal-zone c))) (- (tz-offset-ms zone ms) (tz-save-ms zone ms))))
+      ((= fld cal-DST_OFFSET) (tz-save-ms (cal-zone c) (cal-ms c)))
+      (else (cal-bad-field fld)))))
+
+;; The pending fields to set more in, begun from the instant's.
+(define (cal-pending! c)
+  (let ((st (jhost-state c)))
+    (or (vector-ref st 3)
+        (let* ((f (if (vector-ref st 4) (cal-civil (vector-ref st 0) (vector-ref st 4)) (cal-complete! c)))
+               (h (vector-ref f 3))
+               ;; by field number, ERA to DST_OFFSET and WEEK_YEAR
+               (v (vector (civil-era f) (civil-year-of-era f) (vector-ref f 1) #f #f (vector-ref f 2) #f #f #f
+                          (quotient h 12) (modulo h 12) h (vector-ref f 4) (vector-ref f 5) (vector-ref f 6)
+                          #f #f #f))
+               (p (vector v (vector 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0) 2 f)))
+          (vector-set! st 0 #f) (vector-set! st 1 #f) (vector-set! st 3 p) (vector-set! st 4 #f)
+          p))))
+(define (cal-put! p fld x)
+  (let ((v (vector-ref p 0)) (f (vector-ref p 3)) (n (vector-ref p 2)))
+    ;; only a week or weekday field makes the others of its kind matter
+    (when (and f (or (= fld cal-DAY_OF_WEEK) (= fld cal-WEEK_OF_YEAR) (= fld cal-WEEK_OF_MONTH)
+                     (= fld cal-DAY_OF_WEEK_IN_MONTH)))
+      (vector-set! v cal-DAY_OF_WEEK (civil-dow f))
+      (vector-set! v cal-WEEK_OF_YEAR (civil-week-of-year f))
+      (vector-set! v cal-WEEK_OF_MONTH (civil-week-of-month f))
+      (vector-set! v cal-DAY_OF_WEEK_IN_MONTH (civil-dow-in-month f))
+      (vector-set! p 3 #f))
+    (vector-set! v fld x)
+    (vector-set! (vector-ref p 1) fld n)
+    (vector-set! p 2 (+ n 1))))
+(define (cal-set! c fld x)
+  (unless (<= 0 fld cal-DST_OFFSET) (cal-bad-field fld))
+  (cal-put! (cal-pending! c) fld x))
 
 ;; add moves YEAR and MONTH in calendar steps, clamping the day (Jan 31 plus one
 ;; month is Feb 28); day-scale fields keep the wall-clock time and shift the date;
 ;; time-scale fields add real elapsed time, as on the JVM.
-(define (cal-add-days! c n)
-  (let ((f (cal-edit-fields! c))) (vector-set! f 2 (+ (vector-ref f 2) n)) jolt-nil))
-
+(define (cal-add-months! c n)
+  (let* ((f (cal-complete! c)) (y0 (vector-ref f 0))
+         (tot (+ (* 12 y0) (vector-ref f 1) n))
+         (y (inst-floor-div tot 12)) (mo0 (inst-floor-mod tot 12))
+         (days (- (days-from-month y (+ mo0 1) 1) (days-from-month y mo0 1))))
+    (unless (= y y0)
+      (cal-set! c cal-YEAR (if (> y 0) y (- 1 y)))
+      (cal-set! c cal-ERA (if (> y 0) 1 0)))
+    (cal-set! c cal-MONTH mo0)
+    (when (> (vector-ref f 2) days) (cal-set! c cal-DAY_OF_MONTH days))))
+(define (cal-add-wall-ms! c n)
+  (let* ((zone (cal-zone c)) (ms0 (cal-ms c)) (off0 (tz-offset-ms zone ms0))
+         (ms (+ ms0 n)) (moved (- off0 (tz-offset-ms zone ms))))
+    (cal-set-ms! c
+      (if (= moved 0)
+          ms
+          ;; the offset is another one there: keep the reading, unless that takes
+          ;; the date with it
+          (let* ((ms2 (+ ms moved)) (day (lambda (local) (inst-floor-div local 86400000))))
+            (if (= (day (+ ms2 (tz-offset-ms zone ms2))) (day (+ ms off0))) ms2 ms))))))
 (define (cal-add! c fld amount)
-  (cond
-    ((= fld cal-MONTH)
-     (let* ((f (cal-edit-fields! c))
-            (tot (+ (* 12 (vector-ref f 0)) (vector-ref f 1) amount))
-            (y (inst-floor-div tot 12)) (mo0 (inst-floor-mod tot 12)))
-       (vector-set! f 0 y) (vector-set! f 1 mo0)
-       (vector-set! f 2 (min (vector-ref f 2) (cal-days-in-month y (+ mo0 1))))))
-    ((= fld cal-YEAR)
-     (let* ((f (cal-edit-fields! c)) (y (+ (vector-ref f 0) amount)))
-       (vector-set! f 0 y)
-       (vector-set! f 2 (min (vector-ref f 2) (cal-days-in-month y (+ (vector-ref f 1) 1))))))
-    ((or (= fld cal-DAY_OF_MONTH) (= fld cal-DAY_OF_YEAR) (= fld cal-DAY_OF_WEEK))
-     (cal-add-days! c amount))
-    ((or (= fld cal-WEEK_OF_YEAR) (= fld cal-WEEK_OF_MONTH) (= fld cal-DAY_OF_WEEK_IN_MONTH))
-     (cal-add-days! c (* 7 amount)))
-    ((or (= fld cal-HOUR_OF_DAY) (= fld cal-HOUR)) (cal-set-ms! c (+ (cal-ms c) (* 3600000 amount))))
-    ((= fld cal-MINUTE) (cal-set-ms! c (+ (cal-ms c) (* 60000 amount))))
-    ((= fld cal-SECOND) (cal-set-ms! c (+ (cal-ms c) (* 1000 amount))))
-    ((= fld cal-MILLISECOND) (cal-set-ms! c (+ (cal-ms c) amount)))
-    (else jolt-nil))
+  (define (elapsed unit) (cal-set-ms! c (+ (cal-ms c) (* unit amount))))
+  (unless (= amount 0)
+    (cond
+      ((= fld cal-MONTH) (cal-add-months! c amount))
+      ((= fld cal-YEAR) (cal-add-months! c (* 12 amount)))
+      ((= fld cal-ERA) (cal-set! c cal-ERA (max 0 (min 1 (+ amount (civil-era (cal-complete! c)))))))
+      ((or (= fld cal-DAY_OF_MONTH) (= fld cal-DAY_OF_YEAR) (= fld cal-DAY_OF_WEEK))
+       (cal-add-wall-ms! c (* 86400000 amount)))
+      ((or (= fld cal-WEEK_OF_YEAR) (= fld cal-WEEK_OF_MONTH) (= fld cal-DAY_OF_WEEK_IN_MONTH))
+       (cal-add-wall-ms! c (* 604800000 amount)))
+      ((= fld cal-AM_PM) (cal-add-wall-ms! c (* 43200000 amount)))
+      ((or (= fld cal-HOUR_OF_DAY) (= fld cal-HOUR)) (elapsed 3600000))
+      ((= fld cal-MINUTE) (elapsed 60000))
+      ((= fld cal-SECOND) (elapsed 1000))
+      ((= fld cal-MILLISECOND) (elapsed 1))
+      (else (throw-jvm 'IllegalArgumentException jolt-nil))))
   jolt-nil)
+
+;; Calendar.equals: the same instant in the same zone. compareTo is by the instant.
+(define (cal=? a b)
+  (and (calendar? a) (calendar? b) (= (cal-ms a) (cal-ms b))
+       (string=? (tz-id (cal-zone a)) (tz-id (cal-zone b)))))
+(define (cal-hash c) (int32-low (bitwise-xor (date-hashcode (cal-ms c)) (jolt-hash (tz-id (cal-zone c))))))
+(define (cal-compare a b) (date-ms-compare (cal-ms a) (cal-ms b)))
+(register-eq-arm! (lambda (a b) (or (calendar? a) (calendar? b))) cal=?)
+(register-hash-arm! calendar? cal-hash)
+(register-compare-arm! (lambda (a b) (and (calendar? a) (calendar? b))) cal-compare)
+;; clojure.instant prints a Calendar on its own zone's clock, with the offset.
+(register-pr-arm! calendar?
+  (lambda (c)
+    (let* ((ms (cal-ms c)) (off (tz-offset-ms (cal-zone c) ms)) (s (inst-rfc3339 (make-jinst (+ ms off)))))
+      (string-append "#inst \"" (substring s 0 (- (string-length s) 6))
+                     (offset-string (quotient off 1000) 'iso-hcm) "\""))))
 
 (register-host-methods! "calendar"
   (list (cons "setTime" (lambda (self d) (cal-set-ms! self (ms-of d))))
@@ -920,57 +1174,60 @@
         (cons "setTimeZone"
               (lambda (self tz)
                 (let ((st (jhost-state self)))
-                  ;; the JVM invalidates the fields here, so a calendar that has an
-                  ;; instant re-reads its fields in the new zone, while one still
-                  ;; holding pending fields resolves them in it instead.
-                  (when (vector-ref st 0) (vector-set! st 1 #f))
+                  (when (vector-ref st 0)
+                    (unless (vector-ref st 4) (vector-set! st 4 (vector-ref st 2)))
+                    (vector-set! st 1 #f))
                   (vector-set! st 2 (if (timezone? tz) tz (timezone-of (jolt-str-render-one tz)))))
                 jolt-nil))
         (cons "set"
               (lambda (self . a)
-                (let ((n (length a)) (f (cal-edit-fields! self)))
-                  (cond
-                    ((= n 2)
-                     (let ((idx (cal-field-index (jnum->exact (car a)))))
-                       (when idx (vector-set! f idx (jnum->exact (cadr a))))))
-                    ((memv n '(3 5 6))
-                     (let ((v (map jnum->exact a)))
-                       (vector-set! f 0 (list-ref v 0))
-                       (vector-set! f 1 (list-ref v 1))
-                       (vector-set! f 2 (list-ref v 2))
-                       ;; the multi-field arities set only the fields they name —
-                       ;; the JVM leaves the rest, MILLISECOND included, alone.
-                       (when (>= n 5)
-                         (vector-set! f 3 (list-ref v 3))
-                         (vector-set! f 4 (list-ref v 4)))
-                       (when (= n 6) (vector-set! f 5 (list-ref v 5)))))
+                (let ((v (map jnum->exact a)))
+                  (case (length v)
+                    ((2) (cal-set! self (car v) (cadr v)))
+                    ;; the multi-field arities set only the fields they name:
+                    ;; the JVM leaves the rest, MILLISECOND included, alone
+                    ((3 5 6)
+                     (for-each (lambda (fld x) (cal-set! self fld x))
+                               (list-head (list cal-YEAR cal-MONTH cal-DAY_OF_MONTH
+                                                cal-HOUR_OF_DAY cal-MINUTE cal-SECOND)
+                                          (length v))
+                               v))
                     (else (throw-jvm (quote IllegalArgumentException)
                                      "No matching method set for calendar")))
                   jolt-nil)))
         (cons "get" (lambda (self field) (cal-get self (jnum->exact field))))
         (cons "add" (lambda (self field amount) (cal-add! self (jnum->exact field) (jnum->exact amount))))
-        (cons "before" (lambda (self o) (< (cal-ms self) (ms-of o))))
-        (cons "after" (lambda (self o) (> (cal-ms self) (ms-of o))))))
+        (cons "equals" cal=?)
+        (cons "hashCode" cal-hash)
+        (cons "compareTo" (lambda (self o)
+                            (if (calendar? o) (cal-compare self o) (jolt-cast-throw o "java.util.Calendar"))))
+        ;; false for anything but a Calendar
+        (cons "before" (lambda (self o) (and (calendar? o) (< (cal-ms self) (cal-ms o)))))
+        (cons "after" (lambda (self o) (and (calendar? o) (> (cal-ms self) (cal-ms o)))))))
 
 (define (calendar-arg-zone args)
   (or (let loop ((a args)) (cond ((null? a) #f) ((timezone? (car a)) (car a)) (else (loop (cdr a)))))
       (default-timezone)))
 
-(define (calendar-of-ms ms zone) (make-jhost "calendar" (vector (ms->exact ms) #f zone)))
-
-;; GregorianCalendar(): now. (y month day [hour minute [second]]): those fields in
-;; the default zone, with MILLISECOND 0. A TimeZone argument sets the zone; a
-;; Locale argument is accepted and ignored — jolt has the one calendar system.
+;; GregorianCalendar(): now. (y month day [hour minute [second]]): those fields set in
+;; the default zone. A TimeZone argument sets the zone; a Locale argument is accepted
+;; and ignored: jolt has the one calendar system.
 (define (gregorian-calendar-ctor . args)
   (if (and (pair? args) (number? (car args)))
       (let ((n (length args)))
         (when (< n 3)
           (throw-jvm (quote IllegalArgumentException)
                      "No matching ctor found for class GregorianCalendar"))
-        (let ((at (lambda (i dflt) (if (> n i) (jnum->exact (list-ref args i)) dflt))))
+        (let* ((at (lambda (i) (if (> n i) (jnum->exact (list-ref args i)) 0)))
+               (h (at 3)) (pm? (<= 12 h 23)))
+          ;; by field number, as cal-pending! has them. HOUR and AM_PM go with the hour,
+          ;; so setting one of them later counts
           (make-jhost "calendar"
-                      (vector #f (vector (at 0 0) (at 1 0) (at 2 1) (at 3 0) (at 4 0) (at 5 0) 0)
-                              (calendar-arg-zone '())))))
+            (vector #f #f (calendar-arg-zone '())
+              (vector (vector #f (at 0) (at 1) #f #f (at 2) #f #f #f
+                              (if pm? 1 0) (if pm? (- h 12) h) h (at 4) (at 5) #f #f #f #f)
+                      (vector 0 2 3 0 0 4 0 0 0 1 1 5 6 7 0 0 0 0) 8 #f)
+              #f))))
       (calendar-of-ms (now-ms) (calendar-arg-zone args))))
 
 (register-class-ctor! "GregorianCalendar" gregorian-calendar-ctor)
@@ -1000,9 +1257,8 @@
 (register-class-statics! "GregorianCalendar" gregorian-statics)
 (register-class-statics! "java.util.GregorianCalendar" gregorian-statics)
 
-;; java.text.SimpleDateFormat: holds a pattern and an optional locale id;
-;; .setTimeZone is accepted (format-ms is UTC); .format(date) renders the date
-;; per the pattern via the format-ms engine.
+;; The month and day names java.text.SimpleDateFormat (java/simple-date-format.ss)
+;; and Formatter's %t conversions render.
 ;;
 ;; Month and day names are per-locale CLDR data core does not carry beyond the
 ;; ROOT locale, declared as an extension point. :fallback is :default, NOT
@@ -1019,7 +1275,9 @@
 (define sdf-root-months (vector "Jan" "Feb" "Mar" "Apr" "May" "Jun"
                                 "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))
 (define sdf-root-days (vector "Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun"))  ; Monday-first, CLDR order
-(define sdf-root-names (vector sdf-root-months sdf-root-months sdf-root-days sdf-root-days))
+(define sdf-root-am-pm (vector "AM" "PM"))
+(define sdf-root-eras (vector "BCE" "CE"))
+(define sdf-root-week (vector 1 1))       ; weeks start on Sunday, and any is a first one
 (let ((kw (lambda (n) (keyword #f n))))
   (jolt-register-extension-point! (kw "date-names")
     (jolt-hash-map
@@ -1037,7 +1295,12 @@
                                    (kw "months-standalone") (kw "any")
                                    (kw "months-short-standalone") (kw "any")
                                    (kw "days-standalone") (kw "any")
-                                   (kw "days-short-standalone") (kw "any"))
+                                   (kw "days-short-standalone") (kw "any")
+                                   ;; [AM PM], [BC AD], and [first-day-of-week
+                                   ;; minimal-days] with 1 for Sunday
+                                   (kw "am-pm") (kw "any")
+                                   (kw "eras") (kw "any")
+                                   (kw "week") (kw "any"))
       (kw "default") (jolt-hash-map (kw "months") (apply jolt-vector (vector->list sdf-root-months))
                                     (kw "months-short") (apply jolt-vector (vector->list sdf-root-months))
                                     (kw "days") (apply jolt-vector (vector->list sdf-root-days))
@@ -1046,7 +1309,8 @@
                                     ;; reader derives from the format forms
                                     (kw "months-narrow") jolt-nil (kw "days-narrow") jolt-nil
                                     (kw "months-standalone") jolt-nil (kw "months-short-standalone") jolt-nil
-                                    (kw "days-standalone") jolt-nil (kw "days-short-standalone") jolt-nil)
+                                    (kw "days-standalone") jolt-nil (kw "days-short-standalone") jolt-nil
+                                    (kw "am-pm") jolt-nil (kw "eras") jolt-nil (kw "week") jolt-nil)
       (kw "fallback") (kw "default")
       (kw "parent") "-"
       (kw "hint") "The jolt-lang/time library carries per-locale month and day names.")))
@@ -1067,15 +1331,36 @@
       (kw "parent") "-"
       (kw "hint") "The jolt-lang/time library carries per-locale field names.")))
 
-;; Project the point's map for a locale id to format-ms' names vector. A field a
-;; provider set to nil (the field type is :any, so it can) falls back to ROOT's.
+;; Project the point's map for a locale id to the names vector the renderers index:
+;; #(months months-short days days-short am-pm months-standalone
+;; months-short-standalone eras root? week), days Monday-first (CLDR order). A field
+;; a provider set to nil (the field type is :any, so it can) falls back to ROOT's,
+;; and a standalone one to the format form.
+;; The locales asked for lately, each (locale . names), and the extension epoch
+;; they were read at: one immutable value replaced whole.
+(define date-names-cache (cons -1 '()))
+(define (date-names-for loc)              ; loc: a locale id, or #f for none given
+  (let* ((c date-names-cache) (epoch extension-epoch-n)
+         (l (if (eqv? (car c) epoch) (cdr c) '()))
+         (hit (assoc loc l)))
+    (if hit
+        (cdr hit)
+        (let ((names (sdf-date-names (or loc ""))))
+          (set! date-names-cache (jolt-published (cons epoch (cons (cons loc names) (if (> (length l) 20) '() l)))))
+          names))))
 (define (sdf-date-names id)
-  (let ((data (jolt-extension-value (keyword #f "date-names") id)))
-    (let ((f (lambda (name i)
-               (let* ((v (jolt-get-dispatch data (keyword #f name) jolt-nil))
-                      (s (if (jolt-nil? v) jolt-nil (jolt-seq v))))
-                 (if (jolt-nil? s) (vector-ref sdf-root-names i) (list->vector (seq->list s)))))))
-      (vector (f "months" 0) (f "months-short" 1) (f "days" 2) (f "days-short" 3)))))
+  (let* ((data (jolt-extension-value (keyword #f "date-names") id))
+         (f (lambda (name default)
+              (let* ((v (jolt-get-dispatch data (keyword #f name) jolt-nil))
+                     (s (if (jolt-nil? v) jolt-nil (jolt-seq v))))
+                (if (jolt-nil? s) default (list->vector (seq->list s))))))
+         (months (f "months" sdf-root-months)) (months-short (f "months-short" sdf-root-months)))
+    (vector months months-short (f "days" sdf-root-days) (f "days-short" sdf-root-days)
+            (f "am-pm" sdf-root-am-pm)
+            (f "months-standalone" months) (f "months-short-standalone" months-short)
+            (f "eras" sdf-root-eras)
+            (equal? months sdf-root-months)
+            (f "week" sdf-root-week))))
 
 ;; --- %t / %T: java.util.Formatter's date-time conversions --------------------
 ;; natives-format.ss owns the format grammar; it scans %t<sub>, hands the
@@ -1160,7 +1445,7 @@
       (let-values (((ms zone) (fmt-dt-ms+zone a)))
         (if (not ms)
             (jolt-throw (jolt-host-throwable "java.util.IllegalFormatConversionException"
-                                             (string-append (string sub) " != " (jolt-class-name a))))
+                                             (string-append (string sub) " != " (jolt-class-label a))))
             (let* ((off-ms (tz-offset-ms zone ms))
                    (f (inst-fields (+ ms off-ms)))
                    (hh (list-ref f 3)))
@@ -1169,32 +1454,8 @@
                             (modulo (+ (list-ref f 7) 6) 7)
                             (let ((h (modulo hh 12))) (if (= h 0) 12 h))
                             (quotient off-ms 1000) ms zone
-                            (sdf-date-names "")))))))
+                            (date-names-for #f)))))))
 (set-format-datetime! fmt-datetime-render)
-
-;; state: #(pattern locale-id zone). The zone is the machine's at construction,
-;; as the JVM's is, and setTimeZone replaces it: format renders the instant on
-;; that zone's clock and parse reads a zone-less input on it.
-(define (sdf-ctor pat . rest)
-  (make-jhost "sdf" (vector (if (string? pat) pat (jolt-str-render-one pat))
-                            (and (pair? rest) (jolt-locale-key (car rest)))
-                            (default-timezone))))
-(register-class-ctor! "SimpleDateFormat" sdf-ctor)
-(register-class-ctor! "java.text.SimpleDateFormat" sdf-ctor)
-(register-host-methods! "sdf"
-  (list (cons "setTimeZone" (lambda (self tz) (vector-set! (jhost-state self) 2 tz) jolt-nil))
-        (cons "getTimeZone" (lambda (self) (vector-ref (jhost-state self) 2)))
-        (cons "setLenient" (lambda (self b) jolt-nil))
-        (cons "applyPattern" (lambda (self p) (vector-set! (jhost-state self) 0 (jolt-str-render-one p)) jolt-nil))
-        (cons "toPattern" (lambda (self) (vector-ref (jhost-state self) 0)))
-        (cons "parse" (lambda (self s)
-                        (let ((st (jhost-state self)))
-                          (parse-ms (vector-ref st 0) (jolt-str-render-one s) (vector-ref st 2)))))
-        (cons "format" (lambda (self d)
-                         (let ((st (jhost-state self)))
-                           (format-ms (vector-ref st 0) (ms-of d)
-                                      (sdf-date-names (or (vector-ref st 1) ""))
-                                      (vector-ref st 2)))))))
 
 ;; The civil fields of an instant on the default zone's clock.
 (define (date-local-fields ms)
@@ -1226,40 +1487,104 @@
 (define (sql-date-string ms)
   (let ((f (date-local-fields ms)))
     (string-append (pad4 (list-ref f 0)) "-" (pad2 (list-ref f 1)) "-" (pad2 (list-ref f 2)))))
-;; a jinst's java.util.Date method surface (record-method-dispatch arm).
+;; The java.util.Date method surface, over any Date kind (date-value?): a jinst,
+;; its Timestamp child, and the java.sql.Date jhost.
+(define (date-hashcode-of obj) (date-hashcode (date-value-ms obj)))
+;; deprecated java.util.Date accessors: the default zone's clock.
+(define (date-get-year obj) (- (list-ref (date-local-fields (date-value-ms obj)) 0) 1900))
+(define (date-get-month obj) (- (list-ref (date-local-fields (date-value-ms obj)) 1) 1))
+(define (date-get-date obj) (list-ref (date-local-fields (date-value-ms obj)) 2))
+(define (date-get-hours obj) (list-ref (date-local-fields (date-value-ms obj)) 3))
+(define (date-get-minutes obj) (list-ref (date-local-fields (date-value-ms obj)) 4))
+(define (date-get-seconds obj) (list-ref (date-local-fields (date-value-ms obj)) 5))
+(define (date-get-day obj) (list-ref (date-local-fields (date-value-ms obj)) 7))
+;; minutes WEST of UTC, as the JVM signs it
+(define (date-get-timezone-offset obj)
+  (- (quotient (tz-offset-ms (default-timezone) (date-value-ms obj)) 60000)))
+(define (date-to-instant obj) (mk-instant (date-value-ms obj)))
+(define (date-to-string obj) (date-string (jinst-ms obj)))
+;; The argument of before / after / compareTo is declared Date: nil is the JVM's
+;; NullPointerException and anything else, a number or a Calendar included, fails
+;; the cast.
+(define (date-arg-ms o)
+  (if (date-value? o) (date-value-ms o) (jolt-cast-throw o "java.util.Date")))
+(define (date-before? obj o) (< (date-value-ms obj) (date-arg-ms o)))
+(define (date-after? obj o) (> (date-value-ms obj) (date-arg-ms o)))
+;; by epoch ms, as compare on two dates
+(define (date-compare-to obj o) (date-ms-compare (date-value-ms obj) (date-arg-ms o)))
+(define (jts-get-nanos obj)
+  (* 1000000 (inst-floor-mod (exact (truncate (jinst-ms obj))) 1000)))
+;; Resolvers by method name and argument count for java.util.Date (jinst) and
+;; java.sql.Timestamp (jts, its child record type — distinct RTDs, with getNanos
+;; and toString differing). The record call sites cache what they answer, and the
+;; dispatch arm below asks the same ones, so the two cannot list different methods.
+;; No arm ahead of arm-priority-date claims a jinst/jts, and
+;; arm-priority-user-override disables the resolver in rec-site-miss.
+(define (date-shared-method-resolve name n)
+  (cond ((string=? name "getTime")           (and (fx=? n 0) jinst-ms))
+        ((string=? name "hashCode")          (and (fx=? n 0) date-hashcode-of))
+        ((string=? name "equals")            (and (fx=? n 1) date-values=?))
+        ((string=? name "before")            (and (fx=? n 1) date-before?))
+        ((string=? name "after")             (and (fx=? n 1) date-after?))
+        ((string=? name "compareTo")         (and (fx=? n 1) date-compare-to))
+        ((string=? name "toInstant")         (and (fx=? n 0) date-to-instant))
+        ((string=? name "getYear")           (and (fx=? n 0) date-get-year))
+        ((string=? name "getMonth")          (and (fx=? n 0) date-get-month))
+        ((string=? name "getDate")           (and (fx=? n 0) date-get-date))
+        ((string=? name "getHours")          (and (fx=? n 0) date-get-hours))
+        ((string=? name "getMinutes")        (and (fx=? n 0) date-get-minutes))
+        ((string=? name "getSeconds")        (and (fx=? n 0) date-get-seconds))
+        ((string=? name "getDay")            (and (fx=? n 0) date-get-day))
+        ((string=? name "getTimezoneOffset") (and (fx=? n 0) date-get-timezone-offset))
+        (else #f)))
+(define (date-method-resolve name n)
+  (if (string=? name "toString")
+      (and (fx=? n 0) date-to-string)
+      (date-shared-method-resolve name n)))
+(define (timestamp-method-resolve name n)
+  (cond ((string=? name "toString") (and (fx=? n 0) timestamp-string))
+        ((string=? name "getNanos") (and (fx=? n 0) jts-get-nanos))
+        (else (date-shared-method-resolve name n))))
+(register-record-method-resolver! (record-type-descriptor jinst) date-method-resolve)
+(register-record-method-resolver! (record-type-descriptor jts) timestamp-method-resolve)
 (register-method-arm! arm-priority-date
   (lambda (obj method-name rest-args)
-    (cond
-      ((jinst? obj)
-       (cond ((string=? method-name "getTime") (jinst-ms obj))
-             ((string=? method-name "hashCode") (date-hashcode (jinst-ms obj)))
-             ;; deprecated java.util.Date accessors: the default zone's clock.
-             ((string=? method-name "getYear") (- (list-ref (date-local-fields (jinst-ms obj)) 0) 1900))
-             ((string=? method-name "getMonth") (- (list-ref (date-local-fields (jinst-ms obj)) 1) 1))
-             ((string=? method-name "getDate") (list-ref (date-local-fields (jinst-ms obj)) 2))
-             ((string=? method-name "getHours") (list-ref (date-local-fields (jinst-ms obj)) 3))
-             ((string=? method-name "getMinutes") (list-ref (date-local-fields (jinst-ms obj)) 4))
-             ((string=? method-name "getSeconds") (list-ref (date-local-fields (jinst-ms obj)) 5))
-             ((string=? method-name "getDay") (list-ref (date-local-fields (jinst-ms obj)) 7))
-             ;; minutes WEST of UTC, as the JVM signs it
-             ((string=? method-name "getTimezoneOffset")
-              (- (quotient (tz-offset-ms (default-timezone) (jinst-ms obj)) 60000)))
-             ((string=? method-name "toInstant") (mk-instant (jinst-ms obj)))
-             ((and (string=? method-name "getNanos") (jts? obj))
-              (* 1000000 (inst-floor-mod (exact (truncate (jinst-ms obj))) 1000)))
-             ((string=? method-name "toString") (if (jts? obj) (timestamp-string obj) (date-string (jinst-ms obj))))
-             ((string=? method-name "equals") (and (pair? (if (jolt-nil? rest-args) '() (seq->list rest-args)))
-                                                   (jinst? (car (seq->list rest-args)))
-                                                   (= (jinst-ms obj) (jinst-ms (car (seq->list rest-args))))))
-             ((string=? method-name "before") (< (jinst-ms obj) (ms-of (car (seq->list rest-args)))))
-             ((string=? method-name "after") (> (jinst-ms obj) (ms-of (car (seq->list rest-args)))))
-             (else (dispatch-miss obj method-name (if (jolt-nil? rest-args) '() (seq->list rest-args))))))
-      (else 'pass))))
+    (if (jinst? obj)
+        (let* ((args (if (jolt-nil? rest-args) '() (seq->list rest-args)))
+               (m ((if (jts? obj) timestamp-method-resolve date-method-resolve)
+                   method-name (length args))))
+          (if m (apply m obj args) (dispatch-miss obj method-name args)))
+        'pass)))
+;; java.sql.Date has the day accessors and refuses the time ones, so it lists its
+;; own.
+(register-host-methods! "sql-date"
+  (list (cons "getTime" date-value-ms)
+        (cons "hashCode" date-hashcode-of)
+        (cons "equals" date-values=?)
+        (cons "before" date-before?)
+        (cons "after" date-after?)
+        (cons "compareTo" date-compare-to)
+        (cons "getYear" date-get-year)
+        (cons "getMonth" date-get-month)
+        (cons "getDate" date-get-date)
+        (cons "getDay" date-get-day)
+        (cons "getTimezoneOffset" date-get-timezone-offset)
+        (cons "toInstant" date-to-instant)
+        (cons "toLocalDate" (lambda (self)
+                              (let ((f (date-local-fields (date-value-ms self))))
+                                (host-static-call "java.time.LocalDate" "of" (list-ref f 0) (list-ref f 1) (list-ref f 2)))))
+        (cons "toString" (lambda (self) (sql-date-string (date-value-ms self))))))
 
 ;; Clojure's built-in data readers, so a library that merges default-data-readers
 ;; or binds *data-readers* (e.g. aero's reader opts) resolves #inst / #uuid.
 ;; Keyed by symbol, like Clojure. *data-readers* is the bindable user table.
+;; inst is the reader's own #inst path, validation first: the JVM's entry is
+;; clojure.instant/read-instant-date, which refuses 2020-02-30 where
+;; jolt-inst-from-string alone rolls it into March.
+(define (jolt-inst-data-reader s)
+  (when (string? s) (rdr-validate-inst! s))
+  (jolt-inst-from-string s))
 (def-var! "clojure.core" "default-data-readers"
-  (jolt-hash-map (jolt-symbol #f "inst") jolt-inst-from-string
+  (jolt-hash-map (jolt-symbol #f "inst") jolt-inst-data-reader
                  (jolt-symbol #f "uuid") jolt-uuid-from-string))
 (def-dynvar! "clojure.core" "*data-readers*" empty-pmap)

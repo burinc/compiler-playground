@@ -309,7 +309,7 @@
 (define (npath-string-of x)
   (cond ((nio-path? x) (nio-path-str x))
         ((jfile? x) (jfile-path x))
-        (else (jolt-str-render-one x))))
+        (else (jolt-str-piece x))))
 
 ;; The ROOTS must match, not merely the absoluteness: "C:/a" does not start with
 ;; "D:/", and both are rooted. Comparing the roots also makes the answer
@@ -548,7 +548,7 @@
          (provider (and (string? scheme) (hashtable-ref nio-scheme-providers scheme #f))))
     (or provider
         (zip-throw "java.nio.file.ProviderNotFoundException"
-                   (string-append "Provider \"" (if (string? scheme) scheme (jolt-str-render-one uri))
+                   (string-append "Provider \"" (if (string? scheme) scheme (jolt-str-piece uri))
                                   "\" not found")))))
 ;; newFileSystem(Path ...): the zip filesystem's, once zipfs.ss is loaded; no
 ;; provider here opens a file as a filesystem.
@@ -737,7 +737,7 @@
     (lambda (out)
       (let loop ((s (jolt-seq data)))
         (unless (jolt-nil? s)
-          (put-string out (jolt-str-render-one (jolt-first s)))
+          (put-string out (jolt-str-piece (jolt-first s)))
           (put-char out #\newline)
           (loop (jolt-next s)))))))
 (define (nio-output-data->bv data)
@@ -1231,7 +1231,7 @@
 ;; A permission set is a mutable java.util.Set (like the JVM): callers do
 ;; (.add perms OWNER_WRITE) before setPosixFilePermissions.
 (define (make-perm-set elems)
-  ((hashtable-ref class-ctors-tbl "HashSet" #f) (list->cseq elems)))
+  (make-hs "hashset" elems))
 (define (posix-set->mode s)                    ; a jolt set of PosixFilePermission -> mode int
   (fold-left (lambda (acc p)
                (let ((nm (if (pfp? p) (jhost-state p) (npath-string-of p))))
@@ -1786,7 +1786,7 @@
         (cons "isRegularFile" (lambda (p . opts)
                                 (let ((fp (nfp p)))
                                   (if (and (nio-opts-nofollow? opts) (nio-is-symlink? fp)) #f
-                                      (if (and (file-exists? fp) (not (file-directory? fp))) #t #f))))))))
+                                      (if (file-regular? fp) #t #f))))))))
   (set! files-accum-chunks (cons files-nofollow files-accum-chunks)))
 (register-host-methods! "user-principal"
   (list (cons "getName" (lambda (self) (jhost-state self)))
@@ -2133,7 +2133,7 @@
             (else (throw-jvm 'UnsupportedOperationException (unknown-msg o)))))
     '() opts))
 (define (fc-posix-unknown-option o)
-  (string-append (if (link-option? o) "NOFOLLOW_LINKS" (jolt-str-render-one o)) " not supported"))
+  (string-append (if (link-option? o) "NOFOLLOW_LINKS" (jolt-str-piece o)) " not supported"))
 ;; newFileChannel's defaults and checks, before anything touches the disk: with
 ;; neither READ nor WRITE a channel reads, or writes when APPEND is given; READ
 ;; with APPEND, and APPEND with TRUNCATE_EXISTING, are IllegalArgumentException.
@@ -2690,6 +2690,35 @@
           ch)))))
 (hashtable-set! (nio-provider-path-ops default-nio-provider) "newFileChannel" nio-host-file-channel)
 
+;; FileChannel.getChannel on a FileInputStream, FileOutputStream or
+;; RandomAccessFile: POSIX shares the stream's own port and descriptor, so the
+;; channel and the stream see one position and closing the channel closes the
+;; stream, as they do on the JVM. A host without a descriptor shares a channel
+;; opened on the same path instead.
+(define (nio-file-channel-closed path)
+  (let* ((np (make-nio-path (or path "")))
+         (fp (nfp np)))
+    (make-jhost "file-channel"
+                (vector fp -1 #f #f #f #f (make-mutex) '() #f #f #f))))
+(define (nio-file-channel-on-port port path readable? writable? append?)
+  (let ((fd (and (not (nio-windows?))
+                 (guard (_ (#t #f)) (port-file-descriptor port)))))
+    (if (and (integer? fd) (>= fd 0))
+        (let* ((np (make-nio-path (or path "")))
+               (fp (nfp np))
+               (ops (fc-ops))
+               (id ((vector-ref ops 4) fd fp))
+               (st (vector fp fd #t readable? writable? id (make-mutex) '() #f
+                           (and append? #t)
+                           (and (not (nio-windows?)) (fc-posix-stream? fd))))
+               (ch (make-jhost "file-channel" st)))
+          (vector-set! st 8 (vector port file-length set-port-length! #t))
+          ch)
+        (let ((opts (append (if readable? (list (make-oopt 'read)) '())
+                            (if writable? (list (make-oopt 'write)) '())
+                            (if append? (list (make-oopt 'append)) '()))))
+          (apply nio-host-file-channel (make-nio-path (or path "")) opts)))))
+
 ;; ---- FileChannel.lock / tryLock -----------------------------------------------
 ;; State: #(channel position size shared? valid?)
 (define (fl-channel l) (vector-ref (jhost-state l) 0))
@@ -3089,8 +3118,11 @@
     (unless (fc-open? self)
       (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
     (when (fc-stream? self) (throw-jvm 'IOException (fc-posix-error-message fc-ESPIPE)))
-    (let ((pv (fc-port-of self)))
-      (proc (vector-ref pv 0) (vector-ref pv 1) (vector-ref pv 2)))))
+    (let* ((pv (fc-port-of self)) (port (vector-ref pv 0)))
+      ;; a shared FileOutputStream port buffers: make its bytes visible to the
+      ;; descriptor lseek/fstat and port-position the channel uses
+      (when (output-port? port) (flush-output-port port))
+      (proc port (vector-ref pv 1) (vector-ref pv 2)))))
 (define (fc-check-readable! self)
   (fc-ensure-open! self)
   (unless (fc-readable? self)
@@ -3378,6 +3410,10 @@
 (define (fc-size self)
   (fc-ensure-open! self)
   (fc-begin! self)
+  (let ((pv (vector-ref (jhost-state self) 8)))
+    (when pv
+      (let ((port (vector-ref pv 0)))
+        (when (output-port? port) (flush-output-port port)))))
   ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self)))
 (register-host-methods! "file-channel"
   (list (cons "close" fc-close!)
@@ -3850,6 +3886,25 @@
                                          (not (file-directory? fp)) (not (file-regular? fp)) #t))
     ((string=? nm "fileKey")        (nio-file-key fp (not link?)))
     (else jolt-nil)))
+;; File.length (java/io.ss) is a stat: st_size without opening the path, 0 when
+;; stat fails, as the JDK answers. Installed into io.ss's hook.
+(define (nio-stat-file-size fp)
+  (let ((lay (and (not (nio-windows?)) (nio-stat-layout))))
+    (cond
+      ((and lay c-stat)
+       (let ((buf (make-bytevector 256 0)))
+         (let-values (((r err) (io-call+errno (c-stat fp buf))))
+           (if (= r 0)
+               (bytevector-s64-ref buf (nio-layout-size-off lay) (native-endianness))
+               0))))
+      ((nio-windows?)
+       (let ((data (guard (_ (#t #f)) (win32-file-attribute-data fp))))
+         (if data
+             (+ (* (bytevector-u32-ref data 28 (endianness little)) #x100000000)
+                (bytevector-u32-ref data 32 (endianness little)))
+             0)))
+      (else (guard (_ (#t 0)) (nio-size fp))))))
+(set! file-stat-size nio-stat-file-size)
 
 ;; What getOwner answered on a host with no stat layout before snapshots.
 (define (nio-owner-without-layout)
@@ -4830,14 +4885,14 @@
 (define (acl-entry-perms e) (vector-ref (jhost-state e) 2))
 (define (acl-entry-flags e) (vector-ref (jhost-state e) 3))
 (define (acl-ordinal-sort xs) (list-sort (lambda (a b) (< (cdr (enum-of a)) (cdr (enum-of b)))) xs))
-(define (acl-hash-set xs) ((hashtable-ref class-ctors-tbl "HashSet" #f) (list->cseq xs)))
+(define (acl-hash-set xs) (make-hs "hashset" xs))
 ;; AclEntry.toString: "who:PERM/PERM:FLAG/FLAG:TYPE", the flags part only when
 ;; there are some. With no permissions the JDK's dropped slash takes the colon.
 (define (acl-entry-string e)
   (define (joined xs) (let loop ((xs xs) (acc ""))
                         (if (null? xs) acc
                             (loop (cdr xs) (string-append acc (enum-name (car xs)) "/")))))
-  (let* ((s (string-append (jolt-str-render-one (record-method-dispatch (acl-entry-who e) "getName" (jolt-vector)))
+  (let* ((s (string-append (jolt-str-piece (record-method-dispatch (acl-entry-who e) "getName" (jolt-vector)))
                            ":" (joined (acl-entry-perms e))))
          (s (string-append (substring s 0 (- (string-length s) 1)) ":"))
          (s (if (null? (acl-entry-flags e))
@@ -5058,8 +5113,7 @@
                            (win32-set-owner! (nio-xview-fp self) (nio-xview-shown self) (nio-xview-follow? self) owner)
                            jolt-nil))
         (cons "getAcl" (lambda (self)
-                         ((hashtable-ref class-ctors-tbl "ArrayList" #f)
-                          (list->cseq (win32-get-acl (nio-xview-fp self) (nio-xview-shown self) (nio-xview-follow? self))))))
+                         (make-arraylist (win32-get-acl (nio-xview-fp self) (nio-xview-shown self) (nio-xview-follow? self)))))
         (cons "setAcl" (lambda (self acl)
                          (win32-set-acl! (nio-xview-fp self) (nio-xview-shown self) (nio-xview-follow? self) acl)
                          jolt-nil))))
@@ -5436,7 +5490,7 @@
                       (apply nio-files-call "newOutputStream" p (nio-after-charset args))
                       (record-method-dispatch (charset-for-name (nio-charset-name args)) "newEncoder" jolt-nil))))
 (define (nio-files-write-string p text . args)
-  (let ((bytes (charset-encode-report (jolt-str-render-one text) (nio-charset-name args))))
+  (let ((bytes (charset-encode-report (jolt-str-piece text) (nio-charset-name args))))
     (apply nio-files-call "write" p (na-bv->bytearray bytes) (nio-after-charset args))))
 (define (nio-files-mismatch a b)
   (let* ((x (nio-path-bytes a)) (y (nio-path-bytes b))
@@ -5823,6 +5877,6 @@
                    (hashtable-keys host))
   (for-each (lambda (p) (hashtable-set! nio-files-table (car p) (cdr p))) nio-files-shared)
   (let-values (((ks vs) (hashtable-entries nio-files-table)))
-    (let ((live (map cons (vector->list ks) (vector->list vs))))
+    (let ((live (vectors->alist ks vs)))
       (register-class-statics! "Files" live)
       (register-class-statics! "java.nio.file.Files" live))))

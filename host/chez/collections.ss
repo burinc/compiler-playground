@@ -215,7 +215,14 @@
 ;; coerce an integer-valued index to a Scheme fixnum before bounds math.
 ;; A double index is RT.intCast's longCast first (jolt-long-of-double): NaN is
 ;; 0 and an infinity is "Value out of range for long", not Chez's exact error.
-(define (->idx i) (if (fixnum? i) i (if (flonum? i) (jolt-long-of-double i) i)))
+;; An index that is no number is the JVM's failed cast.
+(define (->idx i) (if (fixnum? i) i (idx-of-nonfixnum i)))
+(define (idx-of-nonfixnum i)
+  (cond ((flonum? i) (jolt-long-of-double i))
+        ((number? i) (if (integer? i) i (truncate i)))
+        ((jfloat? i) (jolt-long-of-double (jfloat-fl i)))
+        ((jolt-num-slow? i) (jolt-cast-truncate-slow i))
+        (else (jolt-nth-index-throw i))))
 ;; An int-indexed op (nth, aget, aset, subs, subvec, .charAt) takes its index
 ;; through RT.intCast on the JVM before it looks at the collection: longCast
 ;; (a double or bignum past the long range is IllegalArgumentException "Value
@@ -307,14 +314,12 @@
            miss)))))
 (define (pvec-nth! p i)
   (pvec-ref-or p i
-    (if (jolt-nil? i)
-        (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" "nth index"))
-        (let ((i (->idx i)))
-          (if (and (fixnum? i) (fx>=? i 0) (fx<? i (pvec-cnt p)))
-              (pvec-nth-in-range p i)
-              (begin
-                (index-int-check! i)
-                (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil))))))))
+    (let ((i (->idx i)))
+      (if (and (fixnum? i) (fx>=? i 0) (fx<? i (pvec-cnt p)))
+          (pvec-nth-in-range p i)
+          (begin
+            (index-int-check! i)
+            (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))))))
 (define (pvec-nth-d p i d)
   (let ((i (->idx i)))
     (if (and (fixnum? i) (fx>=? i 0) (fx<? i (pvec-cnt p)))
@@ -433,9 +438,9 @@
       ((fx>? (vector-length (pvec-tail p)) 1)
        (mk-pvec (fx- cnt 1) shift (pvec-root p) (vec-drop-last (pvec-tail p)) (pv-derived-ent p)))
       ((rrbnode? (pvec-root p))
-       ;; relaxed trie: pop is a slice — O(log n) via the take machinery;
-       ;; re-stamp the kind the slice result should carry (slice is unstamped)
-       (pvec-with-ent (pvec-slice p 0 (fx- cnt 1)) (pv-derived-ent p)))
+       ;; relaxed trie: pop is a slice — O(log n) via the take machinery —
+       ;; built with the kind the popped vector carries
+       (pvec-slice/ent p 0 (fx- cnt 1) (pv-derived-ent p)))
       (else
        (let* ((new-tail (pv-chunk-for p (fx- cnt 2)))
               (popped (pv-pop-tail cnt shift (pvec-root p)))
@@ -459,6 +464,18 @@
 ;; 210 KB of leaves and took 1 ms; this is ~12 bytes per element. vec, (apply
 ;; vector …), mapv, into [] (persistent! hands its buffer here) and
 ;; jolt-vector with many arguments all end in this call.
+;; The branches over a vector of full leaves -> (values root shift).
+(define (pv-build-branches leaves)
+  (let loop ((nodes leaves) (shift pv-bits))
+    (if (fx<=? (vector-length nodes) pv-width)
+        (values nodes shift)
+        (let* ((m (vector-length nodes))
+               (k (fxsra (fx+ m pv-mask) pv-bits))
+               (parents (make-vector k)))
+          (do ((j 0 (fx+ j 1))) ((fx=? j k))
+            (vector-set! parents j
+              (vec-copy-range nodes (fxsll j pv-bits) (fxmin m (fxsll (fx+ j 1) pv-bits)))))
+          (loop parents (fx+ shift pv-bits))))))
 (define (pv-build-trie v n)          ; n > pv-width -> (values root shift tail)
   (let* ((tail-len (fx+ 1 (fxand (fx- n 1) pv-mask)))
          (trie-n (fx- n tail-len))
@@ -467,16 +484,8 @@
          (leaves (make-vector nleaves)))
     (do ((i 0 (fx+ i 1))) ((fx=? i nleaves))
       (vector-set! leaves i (vec-copy-range v (fxsll i pv-bits) (fxsll (fx+ i 1) pv-bits))))
-    (let loop ((nodes leaves) (shift pv-bits))
-      (if (fx<=? (vector-length nodes) pv-width)
-          (values nodes shift tail)
-          (let* ((m (vector-length nodes))
-                 (k (fxsra (fx+ m pv-mask) pv-bits))
-                 (parents (make-vector k)))
-            (do ((j 0 (fx+ j 1))) ((fx=? j k))
-              (vector-set! parents j
-                (vec-copy-range nodes (fxsll j pv-bits) (fxmin m (fxsll (fx+ j 1) pv-bits)))))
-            (loop parents (fx+ shift pv-bits)))))))
+    (let-values (((root shift) (pv-build-branches leaves)))
+      (values root shift tail))))
 (define make-pvec
   (case-lambda
     ((v) (make-pvec v #f))
@@ -513,6 +522,7 @@
     ((a b c) (make-pvec (vector a b c)))
     ((a b c d) (make-pvec (vector a b c d)))
     (xs (make-pvec (list->vector xs)))))
+(define (list->jolt-vector xs) (if (null? xs) empty-pvec (make-pvec (list->vector xs))))
 (define (make-map-entry k v) (make-pvec (vector k v) #t))
 (define (jolt-map-entry? x) (and (pvec? x) (eq? (pvec-ent x) #t)))
 ;; A HOST java.util.Map$Entry (a TreeMap$Entry, an AbstractMap$SimpleImmutableEntry)
@@ -846,39 +856,13 @@
                      ((root level) (rrb-concat-subtree ra la rb lb)))
          (rrb-tree->pvec root level (fx+ ca cb)))))))
 
-;; O(log n) structural slice [start, end)
-(define (pvec-slice p start end)
-  (let ((start (->idx start)) (end (->idx end)) (cnt (pvec-cnt p)))
-    (cond
-      ((or (not (fixnum? start)) (not (fixnum? end))
-           (fx<? start 0) (fx>? end cnt) (fx>? start end))
-       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
-      ((and (fx=? start 0) (fx=? end cnt)) p)
-      ((fx=? start end) empty-pvec)
-      ((fx<=? (fx- end start) pv-width)
-       ;; small windows flatten to a tail-only classic vector
-       (let* ((n (fx- end start)) (out (make-vector n)))
-         (let loop ((i start))
-           (when (fx<? i end)
-             (let-values (((chunk off) (pv-leaf-for p i)))
-               (let ((run (fxmin (fx- (vector-length chunk) off) (fx- end i))))
-                 (let cp ((j 0))
-                   (when (fx<? j run)
-                     (vector-set! out (fx+ (fx- i start) j) (vector-ref chunk (fx+ off j)))
-                     (cp (fx+ j 1))))
-                 (loop (fx+ i run))))))
-         (mk-pvec n pv-bits pv-empty-node out #f)))
-      (else
-       (let-values (((root level) (pvec->rrb-tree p)))
-         (let*-values (((root level) (if (fx=? end cnt)
-                                         (values root level)
-                                         (let ((r (rrb-take-node root level (fx- end 1))))
-                                           (rrb-squash r level))))
-                       ((root level) (if (fx=? start 0)
-                                         (values root level)
-                                         (let ((r (rrb-drop-node root level start)))
-                                           (rrb-squash r level)))))
-           (rrb-tree->pvec root level (fx- end start))))))))
+;; O(log n) structural slice [start, end), unstamped: a plain vector, the
+;; kind pop and the rrb-vector overlay want. pvec-slice/ent, after jolt-pop
+;; further down, builds the slice with a given kind. It sits there rather than
+;; here because the release build compiles everything as one file and code
+;; added here, ahead of jolt-count, moved the fastpathratio hashset-count row
+;; over its ceiling.
+(define (pvec-slice p start end) (pvec-slice/ent p start end #f))
 
 ;; ============================================================================
 ;; bitmap HAMT — keys hashed by jolt-hash, leaves compared by jolt=
@@ -937,6 +921,7 @@
     ((fixnum? k) (murmur3-hash-fixnum-u32 k))
     ((keyword-t? k) (hamt-and (keyword-t-khash k) hmask))
     ((string? k) (hamt-and (string-hasheq k) hmask))
+    ((char? k) (char->integer k))  ; Character.hashCode, also in hash-fast-probes
     (else
      (let ((h (jolt-hasheq k)))
        (if (fixnum? h) (hamt-and h hmask) (bitwise-and h hmask))))))
@@ -1267,12 +1252,13 @@
 ;; including entries with false or nil keys and values -- the chez-hnode-v1
 ;; layout, which costs a pair per entry written but keeps an editable node at
 ;; 32 slots: a node of key/value slot pairs would be 64, and a build claims an
-;; editable node for every node it reaches. The bitmap is kept for the compact
-;; node produced at freeze, which splits it into dmap and nmap.
-(define-record-type enode (fields (mutable bm) arr) (nongenerative chez-enode-v3) (sealed #t))
+;; editable node for every node it reaches. Tracking dmap and nmap separately
+;; (matching hnode) lets enode-freeze skip its first bitmap-scanning pass and
+;; freeze leaf nodes in a single unchecked pass over dm.
+(define-record-type enode (fields (mutable dm) (mutable nm) arr) (nongenerative chez-enode-v4) (sealed #t))
 (define enode-width 32)
 
-(define (enode-empty) (make-enode 0 (make-vector enode-width #f)))
+(define (enode-empty) (make-enode 0 0 (make-vector enode-width #f)))
 
 ;; With low = bits - 1, (low & ~bits) has a one in every position
 ;; below the lowest occupied slot. Its population count is that slot's index.
@@ -1286,16 +1272,18 @@
 (define (hnode->enode nd)
   (let* ((dm (hnode-dmap nd)) (nm (hnode-nmap nd)) (src (hnode-arr nd))
          (out (make-vector enode-width #f)))
-    (let loop ((bits (hamt-ior dm nm)) (di 0) (ni (fx- (vector-length src) 1)))
-      (unless (hamt=? 0 bits)
-        (let* ((below (hamt-sub bits 1)) (s (hamt-lowest-slot bits below))
-               (low (hamt-and bits (hamt-not below))))
-          (if (hamt=? 0 (hamt-and dm low))
-              (begin (vector-set! out s (vector-ref src ni))
-                     (loop (hamt-and bits below) di (fx- ni 1)))
-              (begin (vector-set! out s (cons (vector-ref src di) (vector-ref src (fx+ di 1))))
-                     (loop (hamt-and bits below) (fx+ di 2) ni))))))
-    (make-enode (hamt-ior dm nm) out)))
+    (let dloop ((bits dm) (di 0))
+      (unless (hamt-u=? 0 bits)
+        (let ((below (hamt-usub bits 1)))
+          (sa-uvector-set! out (hamt-lowest-slot bits below)
+                           (cons (sa-uvector-ref src di) (sa-uvector-ref src (sa-ufx+ di 1))))
+          (dloop (hamt-uand bits below) (sa-ufx+ di 2)))))
+    (let nloop ((bits nm) (ni (sa-ufx- (vector-length src) 1)))
+      (unless (hamt-u=? 0 bits)
+        (let ((below (hamt-usub bits 1)))
+          (sa-uvector-set! out (hamt-lowest-slot bits below) (sa-uvector-ref src ni))
+          (nloop (hamt-uand bits below) (sa-ufx- ni 1)))))
+    (make-enode dm nm out)))
 (define (enode-claim nd) (if (enode? nd) nd (hnode->enode nd)))
 
 ;; Fast key equality for editable HAMT nodes: handles the scalar types whose
@@ -1320,26 +1308,30 @@
     (let* ((i (hamt-chunk h shift)) (arr (enode-arr nd)) (child (sa-uvector-ref arr i)))
       (cond
         ((not child)
-         (vector-set! arr i (cons k v))
-         (enode-bm-set! nd (hamt-ior (enode-bm nd) (hamt-sll 1 i)))
+         (sa-uvector-set! arr i (cons k v))
+         (enode-dm-set! nd (hamt-ior (enode-dm nd) (hamt-sll 1 i)))
          #t)
         ((pair? child)
          (let ((ck (car child)))
            (if (enode-key=? ck k)
                (begin (set-cdr! child v) #f)
-               (begin (vector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k v)) #t))))
+               (let ((bit (hamt-sll 1 i)))
+                 (sa-uvector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k v))
+                 (enode-dm-set! nd (hamt-and (enode-dm nd) (hamt-not bit)))
+                 (enode-nm-set! nd (hamt-ior (enode-nm nd) bit))
+                 #t))))
         ((enode? child) (loop child (fx+ shift 5)))
         ((hnode? child)
          (let ((c (hnode->enode child)))
-           (vector-set! arr i c)
+           (sa-uvector-set! arr i c)
            (loop c (fx+ shift 5))))
         ((not (hamt=? h (hcoll-hash child)))
-         (vector-set! arr i (nest-bucket (fx+ shift 5) child h k v))
+         (sa-uvector-set! arr i (nest-bucket (fx+ shift 5) child h k v))
          #t)
         ;; collisions are rare, so the bucket stays immutable and is replaced
         (else
          (let* ((al (hcoll-alist child)) (existing (assoc-jolt k al)))
-           (vector-set! arr i
+           (sa-uvector-set! arr i
              (make-hcoll (hcoll-hash child)
                (if existing (alist-replace existing v al) (bucket-add al k v))))
            (not existing)))))))
@@ -1364,29 +1356,33 @@
          (let ((ck (car child)))
            (if (enode-key=? ck k)
                (begin (set-cdr! child (freq-count-inc (cdr child))) #f)
-               (begin (vector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k 1)) #t))))
+               (let ((bit (hamt-sll 1 i)))
+                 (sa-uvector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k 1))
+                 (enode-dm-set! nd (hamt-and (enode-dm nd) (hamt-not bit)))
+                 (enode-nm-set! nd (hamt-ior (enode-nm nd) bit))
+                 #t))))
         ((enode? child) (loop child (fx+ shift 5)))
         ((not child)
-         (vector-set! arr i (cons k 1))
-         (enode-bm-set! nd (hamt-ior (enode-bm nd) (hamt-sll 1 i)))
+         (sa-uvector-set! arr i (cons k 1))
+         (enode-dm-set! nd (hamt-ior (enode-dm nd) (hamt-sll 1 i)))
          #t)
         ((hnode? child)
          (let ((c (hnode->enode child)))
-           (vector-set! arr i c)
+           (sa-uvector-set! arr i c)
            (loop c (fx+ shift 5))))
         ((not (hamt=? h (hcoll-hash child)))
-         (vector-set! arr i (nest-bucket (fx+ shift 5) child h k 1))
+         (sa-uvector-set! arr i (nest-bucket (fx+ shift 5) child h k 1))
          #t)
         (else
          (let* ((al (hcoll-alist child)) (existing (assoc-jolt k al)))
            (if existing
                (begin
-                 (vector-set! arr i
+                 (sa-uvector-set! arr i
                    (make-hcoll (hcoll-hash child)
                      (alist-replace existing (freq-count-inc (cdr existing)) al)))
                  #f)
                (begin
-                 (vector-set! arr i
+                 (sa-uvector-set! arr i
                    (make-hcoll (hcoll-hash child) (bucket-add al k 1)))
                  #t))))))))
 
@@ -1395,26 +1391,33 @@
 ;; (alist-remove-swap).
 (define (enode-dissoc! nd shift h k removed)
   (let* ((i (hamt-chunk h shift)) (arr (enode-arr nd)) (child (vector-ref arr i)))
-    (define (drop-slot!)
+    (define (drop-entry!)
       (vector-set! arr i #f)
-      (enode-bm-set! nd (hamt-and (enode-bm nd) (hamt-not (hamt-sll 1 i)))))
+      (enode-dm-set! nd (hamt-and (enode-dm nd) (hamt-not (hamt-sll 1 i)))))
+    (define (drop-branch!)
+      (vector-set! arr i #f)
+      (enode-nm-set! nd (hamt-and (enode-nm nd) (hamt-not (hamt-sll 1 i)))))
     (cond
       ((not child) #f)
-      ((pair? child) (when (jolt=2 (car child) k) (set-box! removed #t) (drop-slot!)))
+      ((pair? child) (when (jolt=2 (car child) k) (set-box! removed #t) (drop-entry!)))
       ((or (enode? child) (hnode? child))
        (let ((c (enode-claim child)))
          (vector-set! arr i c)
          (enode-dissoc! c (fx+ shift 5) h k removed)
-         (when (hamt=? 0 (enode-bm c)) (drop-slot!))))
+         (when (and (hamt=? 0 (enode-dm c)) (hamt=? 0 (enode-nm c))) (drop-branch!))))
       (else
        (let ((entry (assoc-jolt k (hcoll-alist child))))
          (when entry
            (set-box! removed #t)
            (let ((al (alist-remove-swap entry (hcoll-alist child))))
-             (cond ((null? al) (drop-slot!))
+             (cond ((null? al) (drop-branch!))
                    ;; Fresh pair: hcoll's pair may be shared with a persistent map,
                    ;; while every pair in an enode must be exclusively owned.
-                   ((null? (cdr al)) (vector-set! arr i (cons (caar al) (cdar al))))
+                   ((null? (cdr al))
+                    (let ((bit (hamt-sll 1 i)))
+                      (vector-set! arr i (cons (caar al) (cdar al)))
+                      (enode-nm-set! nd (hamt-and (enode-nm nd) (hamt-not bit)))
+                      (enode-dm-set! nd (hamt-ior (enode-dm nd) bit))))
                    (else (vector-set! arr i (make-hcoll (hcoll-hash child) al)))))))))))
 
 ;; Reads work over a MIXED tree: the part the transient has written to is
@@ -1441,26 +1444,49 @@
 ;; O(claimed nodes), not O(entries).
 (define (enode-freeze nd)
   (if (enode? nd)
-      (let* ((bm (enode-bm nd)) (arr (enode-arr nd))
-             ;; which fragments hold an entry: the pairs
-             (dm (let loop ((bits bm) (dm 0))
-                   (if (hamt=? 0 bits) dm
-                       (let* ((below (hamt-sub bits 1)))
-                         (loop (hamt-and bits below)
-                               (if (pair? (vector-ref arr (hamt-lowest-slot bits below)))
-                                   (hamt-ior dm (hamt-and bits (hamt-not below)))
-                                   dm))))))
-             (nm (hamt-and bm (hamt-not dm)))
-             (out (make-vector (fx+ (fx* 2 (hamt-popcount dm)) (hamt-popcount nm)))))
-        (let loop ((bits bm) (di 0) (ni (fx- (vector-length out) 1)))
-          (if (hamt=? 0 bits)
-              (make-hnode dm nm out)
-              (let* ((below (hamt-sub bits 1)) (x (vector-ref arr (hamt-lowest-slot bits below))))
-                (if (pair? x)
-                    (begin (vector-set! out di (car x)) (vector-set! out (fx+ di 1) (cdr x))
-                           (loop (hamt-and bits below) (fx+ di 2) ni))
-                    (begin (vector-set! out ni (enode-freeze x))
-                           (loop (hamt-and bits below) di (fx- ni 1))))))))
+      (let* ((dm (enode-dm nd)) (nm (enode-nm nd)) (arr (enode-arr nd)))
+        (cond
+          ((hamt-u=? 0 nm)
+           (if (hamt-u=? 0 dm)
+               empty-hnode
+               (let ((out (make-vector (sa-ufxsll (hamt-popcount dm) 1))))
+                 (let loop ((bits dm) (di 0))
+                   (if (hamt-u=? 0 bits)
+                       (make-hnode dm 0 out)
+                       (let* ((below (hamt-usub bits 1))
+                              (x (sa-uvector-ref arr (hamt-lowest-slot bits below))))
+                         (sa-uvector-set! out di (car x))
+                         (sa-uvector-set! out (sa-ufx+ di 1) (cdr x))
+                         (loop (hamt-uand bits below) (sa-ufx+ di 2))))))))
+          ((hamt-u=? 0 dm)
+           (let* ((cnt (hamt-popcount nm))
+                  (out (make-vector cnt)))
+             (let loop ((bits nm) (ni (sa-ufx- cnt 1)))
+               (if (hamt-u=? 0 bits)
+                   (make-hnode 0 nm out)
+                   (let* ((below (hamt-usub bits 1))
+                          (x (sa-uvector-ref arr (hamt-lowest-slot bits below))))
+                     (sa-uvector-set! out ni (enode-freeze x))
+                     (loop (hamt-uand bits below) (sa-ufx- ni 1)))))))
+          (else
+           (let* ((dc (hamt-popcount dm))
+                  (nc (hamt-popcount nm))
+                  (len (sa-ufx+ (sa-ufxsll dc 1) nc))
+                  (out (make-vector len)))
+             (let dloop ((bits dm) (di 0))
+               (unless (hamt-u=? 0 bits)
+                 (let* ((below (hamt-usub bits 1))
+                        (x (sa-uvector-ref arr (hamt-lowest-slot bits below))))
+                   (sa-uvector-set! out di (car x))
+                   (sa-uvector-set! out (sa-ufx+ di 1) (cdr x))
+                   (dloop (hamt-uand bits below) (sa-ufx+ di 2)))))
+             (let nloop ((bits nm) (ni (sa-ufx- len 1)))
+               (unless (hamt-u=? 0 bits)
+                 (let* ((below (hamt-usub bits 1))
+                        (x (sa-uvector-ref arr (hamt-lowest-slot bits below))))
+                   (sa-uvector-set! out ni (enode-freeze x))
+                   (nloop (hamt-uand bits below) (sa-ufx- ni 1)))))
+             (make-hnode dm nm out)))))
       nd))
 
 ;; ============================================================================
@@ -1848,8 +1874,46 @@
 (define (hash-from-kvs kvs)
   (let loop ((m empty-pmap-hash) (kvs kvs))
     (if (null? kvs) m (loop (pmap-put-hash m (car kvs) (cadr kvs)) (cddr kvs)))))
-(define (odd-kvs-error who)
-  (throw-jvm (quote IllegalArgumentException) (string-append "odd number of " who)))
+;; KVS is an odd list, its last key without a value
+(define (odd-kvs-error kvs)
+  (throw-jvm (quote IllegalArgumentException)
+             (string-append "No value supplied for key: "
+                            (java-string-of (list-ref kvs (fx- (length kvs) 1))))))
+;; map, in order and with no stack by the element: Chez's map is not a loop.
+(define (map-flat f xs)
+  (let loop ((xs xs) (acc '()))
+    (if (null? xs) (reverse acc) (loop (cdr xs) (cons (f (car xs)) acc)))))
+;; hashtable-entries' two vectors as (key . value) pairs, likewise
+(define (vectors->alist ks vs)
+  (let loop ((i (fx- (vector-length ks) 1)) (acc '()))
+    (if (fx<? i 0) acc (loop (fx- i 1) (cons (cons (vector-ref ks i) (vector-ref vs i)) acc)))))
+;; The elements of a large literal, as a list: the back end renders one as TREE,
+;; vectors of rows DEPTH levels above the rows of elements, so that no call has an
+;; argument for every element (literals.clj rows-text). The constructors that take
+;; the list are the list->jolt-... and kvs->jolt-... ones. Stack by the depth only.
+(define (jolt-rows depth tree)
+  (let walk ((d depth) (row tree) (acc '()))
+    (let loop ((i (fx- (vector-length row) 1)) (acc acc))
+      (cond ((fx<? i 0) acc)
+            ((fx=? d 0) (loop (fx- i 1) (cons (vector-ref row i) acc)))
+            (else (loop (fx- i 1) (walk (fx- d 1) (vector-ref row i) acc)))))))
+(define (kvs->jolt-hash-map kvs)
+  (let ((n2 (length kvs)))
+    (when (fxodd? n2) (odd-kvs-error kvs))
+    (let ((n (fxsra n2 1)))
+      (if (pam-literal-kvs? kvs n)
+          (amap-slots->pmap (amap-from-kvs kvs n))
+          (hash-from-kvs kvs)))))
+;; The elements of a large literal whose elements must evaluate in order: THUNKS
+;; each evaluate a row of them and answer it as a vector (literals.clj
+;; large-ordered-call).
+(define (jolt-run-rows thunks)
+  (let loop ((ts thunks) (acc '()))
+    (if (null? ts)
+        (reverse acc)
+        (let* ((row ((car ts))) (n (vector-length row)))
+          (let fill ((i 0) (acc acc))
+            (if (fx=? i n) (loop (cdr ts) acc) (fill (fx+ i 1) (cons (vector-ref row i) acc))))))))
 ;; The one- and two-entry shapes are fixed arities so a dynamic literal of that
 ;; size ({:a x :b y}, the commonest) builds without a rest list.
 (define jolt-hash-map
@@ -1858,22 +1922,16 @@
     ((k v) (make-pmap (vector k v) 1))
     ((k1 v1 k2 v2)
      (if (jolt=2 k1 k2) (make-pmap (vector k1 v2) 1) (make-pmap (vector k1 v1 k2 v2) 2)))
-    (kvs
-     (let ((n2 (length kvs)))
-       (when (fxodd? n2) (odd-kvs-error "map literal entries"))
-       (let ((n (fxsra n2 1)))
-         (if (pam-literal-kvs? kvs n)
-             (amap-slots->pmap (amap-from-kvs kvs n))
-             (hash-from-kvs kvs)))))))
+    (kvs (kvs->jolt-hash-map kvs))))
 ;; array-map ctor: insertion-ordered (PersistentArrayMap, createAsIfByAssoc).
 ;; Never promotes — an explicit array-map stays an array map at any size.
 (define (jolt-array-map-build kvs)
   (let ((n2 (length kvs)))
-    (when (fxodd? n2) (odd-kvs-error "map entries"))
+    (when (fxodd? n2) (odd-kvs-error kvs))
     (if (fx=? n2 0) empty-pmap (amap-slots->pmap (amap-from-kvs kvs (fxsra n2 1))))))
 ;; hash-map-build: CL function hash-map — always hash-ordered (JVM PersistentHashMap).
 (define (jolt-hash-map-build kvs)
-  (when (fxodd? (length kvs)) (odd-kvs-error "map entries"))
+  (when (fxodd? (length kvs)) (odd-kvs-error kvs))
   ;; (hash-map) with no entries is {} on the JVM, an array map
   (if (null? kvs) empty-pmap (hash-from-kvs kvs)))
 
@@ -1930,7 +1988,8 @@
 (define (pset-fold-pairs s proc acc) (pmap-fold (pset-m s) proc acc))
 (define (pset-from-pairs pairs)   ; pairs: list of (key . lookup-value)
   (make-pset (fold-left (lambda (m p) (pmap-put-hash m (car p) (cdr p))) empty-pmap-hash pairs)))
-(define (jolt-hash-set . xs) (let loop ((s empty-pset) (xs xs)) (if (null? xs) s (loop (pset-conj s (car xs)) (cdr xs)))))
+(define (jolt-hash-set . xs) (list->jolt-hash-set xs))
+(define (list->jolt-hash-set xs) (let loop ((s empty-pset) (xs xs)) (if (null? xs) s (loop (pset-conj s (car xs)) (cdr xs)))))
 
 ;; Trie subtraction is valid only after both maps are proved stable. Pointer
 ;; identity is no proof of membership for a NaN or collection holding one.
@@ -2079,36 +2138,64 @@
 
 ;; A literal whose keys or elements are not all distinct constants is built
 ;; through these: the JVM builds it with createWithCheck, so keys that turn out
-;; equal at run time throw IllegalArgumentException naming the first of them.
+;; equal at run time throw IllegalArgumentException naming one of them. An array
+;; map takes each key and looks for it further on, so it names the first key that
+;; comes again; a set or a hash map adds them in turn (LATER? #t), so it names
+;; the first element an earlier one equals: [a b b a] is a for one, b for the other.
 ;; ((let [x 1 y 1] #{x y}) is "Duplicate key: 1".) The check is a count compare;
 ;; only a literal that did collapse pays for finding the key.
-(define (literal-duplicate-key xs stride)
-  (let loop ((xs xs))
-    (let ((k (car xs)))
-      (if (let scan ((ys (list-tail xs stride)))
-            (and (pair? ys) (or (jolt=2 k (car ys)) (scan (list-tail ys stride)))))
-          (throw-jvm (quote IllegalArgumentException)
-                     (string-append "Duplicate key: " (jolt-str-render-one k)))
-          (loop (list-tail xs stride))))))
+(define (literal-duplicate-key xs stride later?)
+  (define (in? k ys stop)
+    (and (not (eq? ys stop)) (or (jolt=2 k (car ys)) (in? k (list-tail ys stride) stop))))
+  (let loop ((ys xs))
+    (if (if later? (in? (car ys) xs ys) (in? (car ys) (list-tail ys stride) '()))
+        (throw-jvm (quote IllegalArgumentException)
+                   (string-append "Duplicate key: " (java-string-of (car ys))))
+        (loop (list-tail ys stride)))))
+(define (kvs->jolt-hash-map-checked kvs)
+  (let ((n2 (length kvs)))
+    (when (fxodd? n2) (odd-kvs-error kvs))
+    (let* ((n (fxsra n2 1))
+           (array? (pam-literal-kvs? kvs n))
+           (m (if array?
+                  (amap-slots->pmap (amap-from-kvs kvs n))
+                  (hash-from-kvs kvs))))
+      (if (fx=? (pmap-cnt m) n) m (literal-duplicate-key kvs 2 (not array?))))))
 (define jolt-hash-map-checked
   (case-lambda
     ((k1 v1 k2 v2)
      (if (jolt=2 k1 k2)
-         (literal-duplicate-key (list k1 v1 k2 v2) 2)
+         (literal-duplicate-key (list k1 v1 k2 v2) 2 #f)
          (make-pmap (vector k1 v1 k2 v2) 2)))
-    (kvs
-     (let ((n2 (length kvs)))
-       (when (fxodd? n2) (odd-kvs-error "map literal entries"))
-       (let* ((n (fxsra n2 1))
-              (m (if (pam-literal-kvs? kvs n)
-                     (amap-slots->pmap (amap-from-kvs kvs n))
-                     (hash-from-kvs kvs))))
-         (if (fx=? (pmap-cnt m) n) m (literal-duplicate-key kvs 2)))))))
-(define (jolt-hash-set-checked . xs)
-  (let loop ((s empty-pset) (ys xs) (n 0))
-    (if (null? ys)
-        (if (fx=? (pset-count s) n) s (literal-duplicate-key xs 1))
-        (loop (pset-conj s (car ys)) (cdr ys) (fx+ n 1)))))
+    (kvs (kvs->jolt-hash-map-checked kvs))))
+(define (jolt-hash-set-checked . xs) (list->jolt-hash-set-checked xs))
+;; A small set literal often fits entirely in the root. In data.csv the
+;; separator and quote are locals, so the writer builds such a set per cell.
+;; Distinct root bits prove distinct keys. Remember each bit on the stack,
+;; then fill the one fresh array in hash order on the way back. Only inspect
+;; keys whose hash cannot call user code, so a retry repeats no effects.
+(define (literal-set-root xs dm)
+  (cond
+    ((null? xs) (make-hnode dm 0 (make-vector (fx* 2 (hamt-popcount dm)))))
+    ((stable-hamt-key? (car xs))
+     (let* ((k (car xs)) (bit (hamt-bitpos (key-hash k) 0)))
+       (and (hamt=? 0 (hamt-and dm bit))
+            (let ((root (literal-set-root (cdr xs) (hamt-ior dm bit))))
+              (when root
+                (let ((arr (hnode-arr root))
+                      (i (fx* 2 (hamt-arr-index (hnode-dmap root) bit))))
+                  (vector-set! arr i k)
+                  (vector-set! arr (fx+ i 1) k)))
+              root))))
+    (else #f)))
+(define (list->jolt-hash-set-checked xs)
+  (let ((root (and (pair? xs) (literal-set-root xs 0))))
+    (if root
+        (make-proved-pset (make-pmap root (hamt-popcount (hnode-dmap root))) #t)
+        (let loop ((s empty-pset) (ys xs) (n 0))
+          (if (null? ys)
+              (if (fx=? (pset-count s) n) s (literal-duplicate-key xs 1 #t))
+              (loop (pset-conj s (car ys)) (cdr ys) (fx+ n 1)))))))
 
 ;; ============================================================================
 ;; leaf ops the emitter lowers core/clojure fns to (mirrors native-ops)
@@ -2132,9 +2219,9 @@
             ;; a MapEntry, not any pair: each element is cast to Map$Entry, so a
             ;; plain [k v] vector here is the ClassCastException
             ((jolt-map-entry? e)
-             (loop (jolt-seq (seq-more s)) (f (pvec-nth-d e 0 jolt-nil) (pvec-nth-d e 1 jolt-nil) acc)))
+             (loop (seq-step s) (f (pvec-nth-d e 0 jolt-nil) (pvec-nth-d e 1 jolt-nil) acc)))
             ((jolt-host-entry e)
-             => (lambda (kv) (loop (jolt-seq (seq-more s)) (f (car kv) (cdr kv) acc))))
+             => (lambda (kv) (loop (seq-step s) (f (car kv) (cdr kv) acc))))
             ;; the cast lets null through and getKey fails on it
             ((jolt-nil? e)
              (throw-jvm (quote NullPointerException) "nil where a java.util.Map$Entry is required"))
@@ -2142,7 +2229,7 @@
               (jolt-throw
                (jolt-host-throwable
                 "java.lang.ClassCastException"
-                (string-append "class " (guard (c (#t "?")) (jolt-class-name e))
+                (string-append "class " (guard (c (#t "?")) (jolt-class-label e))
                                " cannot be cast to class java.util.Map$Entry")))))))))
 (define (conj-map-entries m x) (fold-map-entries x (lambda (k v acc) (pmap-assoc acc k v)) m))
 
@@ -2194,8 +2281,10 @@
         (else (let loop ((as jolt-conj1-arms))
                 (cond ((null? as)
                        (cond ((rec-coll-method coll "cons") => (lambda (m) (jolt-invoke m coll x)))
+                             ((reify-coll-method coll "clojure.lang.IPersistentCollection" "cons")
+                              => (lambda (m) (jolt-invoke m coll x)))
                              (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                                                (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                                                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                                                " cannot be cast to class clojure.lang.IPersistentCollection"))))))
                       (((caar as) coll) ((cdar as) coll x))
                       (else (loop (cdr as))))))))
@@ -2279,7 +2368,7 @@
   (probe-if-available (lambda () (jolt-transient-new empty-pmap))))
 
 (define (get-fast-probes)
-  (append (list (probe-pmap) (probe-pvec) (probe-pset) "s" jolt-nil)
+  (append (list (probe-pmap) (probe-pvec) (probe-pset) "s" jolt-nil (keyword #f "k") 1 1.5)
           (probe-jrecs)
           (probe-transients)))
 (define (get-arm-reject-fast-type! who pred)
@@ -2332,8 +2421,8 @@
 ;; descriptor with another's slot; a racing writer can drop an entry, which is
 ;; one more miss. Only a defrecord's slot is cached: a record's field-first
 ;; lookup is fixed for the life of its descriptor (a redefinition makes a new
-;; descriptor, which misses), while a bare deftype's fields can be masked later
-;; by a valAt it gains (records.ss jrdesc-mask-fields!).
+;; descriptor, which misses), and a bare deftype has no field-first lookup at
+;; all (records.ss jrec-ref).
 (define jolt-kw-site-poly 3)
 (define (jolt-kw-site) (make-vector 3 0))
 (define (jolt-kw-entries-add x e)
@@ -2360,8 +2449,9 @@
               ;; megamorphic: the record's own lookup, nothing remembered
               ((eq? x #t) (jrec-ref m k d))
               (else
-               (let ((i (jrec-get-index m k)))
-                 (when (and (fx>? n 1) (jrec-record? m) (not (eq? k jolt-deftype-kw)))
+               (let* ((rec? (jrec-record? m))
+                      (i (and rec? (jrec-field-index m k))))
+                 (when (and (fx>? n 1) rec? (not (eq? k jolt-deftype-kw)))
                    (let ((e (if i (cons desc i) (vector desc))))
                      (cond ((eqv? c 0) (vector-set! site 1 e))
                            ((fx<=? n 2))
@@ -2392,7 +2482,10 @@
 (define jolt-kw-get-site
   (case-lambda
     ((m k site) (jolt-kw-get-site* m k site jolt-nil))
-    ((m k site d) (jolt-kw-get-site* m k site d))))
+    ((m k site d)
+     (if (and (eq? d jolt-nil) (not (pmap? m)))
+         (jolt-kw-get-nil-default m k site)
+         (jolt-kw-get-site* m k site d)))))
 
 ;; jrec? / jrec-ref live in records.ss (loaded later); these are forward references
 ;; resolved at call time. Check concrete types first, then records, then arms.
@@ -2412,6 +2505,11 @@
         ;; transients (t-get in transients.ss, loaded later): answered here
         ;; instead of walking every registered arm (no arm may claim one).
         ((jolt-transient? coll) (t-get coll k d))
+        ;; a keyword or a number is not a lookup on either host (RT.getFrom
+        ;; answers null), and a type checker asks one for a field it lacks on
+        ;; every node ((get :long :vec), types/lattice.clj): answered here, not
+        ;; after every arm's predicate. No arm may claim one (get-fast-probes).
+        ((or (keyword? coll) (fixnum? coll) (flonum? coll)) d)
         (else (let loop ((as jolt-get-arms))
                 (cond ((null? as) (jolt-get-base coll k d))
                       (((caar as) coll) ((cdar as) coll k d))
@@ -2422,8 +2520,12 @@
     ;; the pmap? test inline; everything else pays jolt-get-dispatch's walk).
     ((coll k)
      (if (pmap? coll) (pmap-fast-get coll k jolt-nil) (jolt-get-dispatch coll k jolt-nil)))
+    ;; a nil default given is still a default: a type's own valAt sees which of
+    ;; the two was called (records-dispatch.ss)
     ((coll k d)
-     (if (pmap? coll) (pmap-fast-get coll k d) (jolt-get-dispatch coll k d)))))
+     (cond ((pmap? coll) (pmap-fast-get coll k d))
+           ((and (eq? d jolt-nil) (not (pvec? coll))) (jolt-get-nil-default coll k))
+           (else (jolt-get-dispatch coll k d))))))
 
 ;; A deftype implementing a clojure.lang collection interface (Indexed/Counted/
 ;; Associative/ILookup/ISeq/IPersistentCollection) carries the interface method
@@ -2432,9 +2534,6 @@
 (define (rec-coll-method coll name)
   (and (jrec? coll) (jrec-method coll name)))
 
-(define (jolt-nth-nil-idx! i)
-  (when (jolt-nil? i)
-    (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" "nth index"))))
 ;; RT.nth / RT.count word their refusal off getClass().getSimpleName(), not the
 ;; canonical name — "Keyword", not "clojure.lang.Keyword"; "core$inc", not
 ;; "clojure.core$inc" (a fn class is top level, so only the package is stripped).
@@ -2443,11 +2542,10 @@
 (define (unsupported-on-type who coll)
   (throw-jvm (quote UnsupportedOperationException)
              (string-append who " not supported on this type: "
-                            (simple-class-name (jolt-class-name coll)))))
+                            (simple-class-name (jolt-class-label coll)))))
 (define jolt-nth
   (case-lambda
      ((coll i0)
-      (jolt-nth-nil-idx! i0)
       (let ((i (->idx i0)))
         (cond ((pvec? coll) (pvec-nth! coll i))
               ;; pvec is the dominant receiver (every vector destructure lowers to nth);
@@ -2461,7 +2559,7 @@
                                                                                   " out of bounds for length "
                                                                                   (number->string (string-length coll)))))))
               ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #f jolt-nil))
-              ((rec-coll-method coll "nth") => (lambda (m) (jolt-invoke m coll i)))
+              ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i)))
               ;; RT.nth reads a CharSequence by charAt once Indexed has missed —
               ;; jrec-charseq-method (records.ss) resolves at call time.
               ((jrec-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
@@ -2469,11 +2567,11 @@
               ((jolt-host-entry coll)
                => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv))
                                  (else (throw-jvm 'IndexOutOfBoundsException jolt-nil)))))
-              ;; RT.nthFrom walks the seq of any other Sequential (a queue)
-              ((jolt-sequential? coll) (seq-nth coll i #f jolt-nil))
+              ;; RT.nthFrom walks the seq of any other Sequential (a queue, an
+              ;; eduction)
+              ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #f jolt-nil))
               (else (unsupported-on-type "nth" coll)))))
     ((coll i0 d)
-     (jolt-nth-nil-idx! i0)
      (let ((i (->idx i0)))
        (cond ((pvec? coll) (pvec-nth-cast-d coll i d))
              ;; notFound answers an out-of-range index, not one RT.intCast refuses
@@ -2482,16 +2580,16 @@
              ;; so is a negative index on anything but an Indexed type, before
              ;; RT.nthFrom looks at the type: (nth {:a 1} -1 :nf) is :nf, and a
              ;; lazy seq is not realized
-             ((and (fx<? i 0) (not (rec-coll-method coll "nth"))) d)
+             ((and (fx<? i 0) (not (iface-method coll "nth" #f))) d)
              ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i) d))
              ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #t d))
-             ((rec-coll-method coll "nth") => (lambda (m) (jolt-invoke m coll i d)))
+             ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i d)))
              ((jrec-charseq-method coll "charAt")
               => (lambda (m) (let ((n (jolt-count coll)))
                                (if (and (fx>=? i 0) (fx<? i n)) (jolt-invoke m coll i) d))))
              ((jolt-host-entry coll)
               => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv)) (else d))))
-             ((jolt-sequential? coll) (seq-nth coll i #t d))
+             ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #t d))
              ;; NOT (else d). RT.nth's notFound answers an out-of-range INDEX on a
              ;; type that HAS nth; a type with no nth raises here exactly as it does
              ;; in the two-arity above. Returning d instead turned "you cannot index
@@ -2572,7 +2670,7 @@
                         (let ((k (range-rest-count cr)))
                           (if k (+ m k) (loop (jolt-seq cr) m)))
                         m)))
-                 (else (loop (jolt-seq (seq-more s)) (fx+ n 1))))))
+                 (else (loop (seq-step s) (fx+ n 1))))))
         ;; a plain defrecord answers from its slots ahead of the arm walk
         ;; (records-coll.ss jrec-plain?, loaded later — resolved at call time;
         ;; jrec? first so nothing reaches it before a record can exist)
@@ -2587,8 +2685,9 @@
         ((pvec? coll) (pvec-assoc coll (pvec-key-index! k) v))
         ((jolt-nil? coll) (pmap-assoc empty-pmap k v))
         ((rec-coll-method coll "assoc") => (lambda (m) (jolt-invoke m coll k v)))
+        ((reify-coll-method coll "clojure.lang.Associative" "assoc") => (lambda (m) (jolt-invoke m coll k v)))
         (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                           (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                           (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                           " cannot be cast to class clojure.lang.Associative"))))))
 (define (jolt-assoc-fb2 coll k1 v1 k2 v2)
   (meta-carry coll (jolt-assoc1 (jolt-assoc1 coll k1 v1) k2 v2)))
@@ -2683,19 +2782,28 @@
      (amap-assoc-pairs coll (jolt-assoc-fb4 coll k1 v1 k2 v2 k3 v3 k4 v4) (vector k1 v1 k2 v2 k3 v3 k4 v4)
        (i1 k1 v1) (i2 k2 v2) (i3 k3 v3) (i4 k4 v4)))
     ((coll k v) (jolt-assoc3 coll k v))
+    ((coll k)
+     (throw-jvm (quote ArityException) "Wrong number of args (2) passed to: clojure.core/assoc"))
     ((coll . kvs)
      (meta-carry coll
        (let loop ((coll coll) (kvs kvs))
          (cond ((null? kvs) coll)
-               ((null? (cdr kvs)) (throw-jvm (quote IllegalArgumentException) "assoc expects an even number of key/vals"))
+               ((null? (cdr kvs))
+                (throw-jvm (quote IllegalArgumentException)
+                           "assoc expects even number of arguments after map/vector, found odd number"))
                (else (loop (jolt-assoc1 coll (car kvs) (cadr kvs)) (cddr kvs)))))))))
 (define (jolt-assoc3 coll k v)
-  (if (pmap? coll)
-      (let ((r (pmap-assoc coll k v)) (mt (pmap-meta coll)))
-        (if (or (eq? mt jolt-nil) (eq? r coll))
-            r
-            (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt)))
-      (meta-carry coll (jolt-assoc1 coll k v))))
+  (cond
+    ((pmap? coll)
+     (let ((r (pmap-assoc coll k v)) (mt (pmap-meta coll)))
+       (if (or (eq? mt jolt-nil) (eq? r coll))
+           r
+           (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt))))
+    ;; a record's assoc keeps its meta in the copy, and a deftype's own assoc
+    ;; answers what it answers, as RT.assoc does on the JVM: no meta-carry, and
+    ;; none of the wrappers ahead of the record arm (records-coll.ss jrec-assoc1)
+    ((jrec? coll) (jrec-assoc1 coll k v))
+    (else (meta-carry coll (jolt-assoc1 coll k v)))))
 
 ;; The edits of a fused cond-> chain (jolt.passes.edit-chains), each behind
 ;; its clause's test: (jolt-assoc-when m t1 k1 v1 ...) and (jolt-dissoc-when
@@ -2896,8 +3004,14 @@
 
 (define (jolt-dissoc-throw coll)
   (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                " cannot be cast to class clojure.lang.IPersistentMap"))))
+;; dissoc of a receiver that is no native map: a reify of IPersistentMap
+;; answers through its own without, a key at a time, and the rest is the cast.
+(define (jolt-dissoc-other coll ks)
+  (cond ((reify-coll-method coll "clojure.lang.IPersistentMap" "without")
+         => (lambda (m) (fold-left jolt-dissoc2 (jolt-invoke m coll (car ks)) (cdr ks))))
+        (else (jolt-dissoc-throw coll))))
 ;; Multi-key dissoc (2..4 keys, the common multi-key call shapes) takes
 ;; a single-allocation order-preserving block-copy fast path on array-mode pmaps
 ;; with callback-free keys (keyword, fixnum, char). Duplicate keys in a batch
@@ -2950,7 +3064,7 @@
                            (%mk-pmap out (fx- cnt hits) 0 (pmap-meta coll))))))))
               (meta-carry coll fallback))))
        ((jolt-nil? coll) jolt-nil)
-       (else (jolt-dissoc-throw coll))))))
+       (else (jolt-dissoc-other coll (list k ...)))))))
 (define jolt-dissoc
   (case-lambda
     ((coll k1 k2)
@@ -2963,15 +3077,12 @@
     ((coll k)
      (cond ((pmap? coll) (meta-carry coll (pmap-dissoc coll k)))
            ((jolt-nil? coll) jolt-nil)
-           (else (jolt-dissoc-throw coll))))
-    ((coll)
-     (cond ((pmap? coll) coll)
-           ((jolt-nil? coll) jolt-nil)
-           (else (jolt-dissoc-throw coll))))
+           (else (jolt-dissoc-other coll (list k)))))
+    ((coll) coll)   ; whatever it is: ([map] map)
     ((coll . ks)
      (cond ((jolt-nil? coll) jolt-nil)
            ((pmap? coll) (meta-carry coll (fold-left pmap-dissoc coll ks)))
-           (else (jolt-dissoc-throw coll))))))
+           (else (jolt-dissoc-other coll ks))))))
 ;; (dissoc-override mine? handle next): the jolt-dissoc an override layer
 ;; (host-table.ss, records-coll.ss) installs. A receiver MINE? accepts is
 ;; answered by (HANDLE coll keys), keys a list; any other goes to NEXT, the
@@ -2995,7 +3106,7 @@
 (define jolt-dissoc2 (lambda (coll k)
   (cond ((jolt-nil? coll) jolt-nil)
         ((pmap? coll) (meta-carry coll (pmap-dissoc coll k)))
-        (else (jolt-dissoc-throw coll)))))
+        (else (jolt-dissoc-other coll (list k))))))
 
 (define (jolt-contains? coll k)
   (cond ((pmap? coll) (pmap-contains? coll k))
@@ -3020,15 +3131,18 @@
          (jolt-throw (jolt-host-throwable
                       "java.lang.IllegalArgumentException"
                       (string-append "contains? not supported on type: "
-                                     (guard (e (#t "?")) (jolt-class-name coll))))))
+                                     (guard (e (#t "?")) (jolt-class-label coll))))))
         ;; any type with no contains arm (lazy seqs, fns, atoms, …) is not
         ;; associative: throw like the eager-seq branch above, not a silent false.
         (else (let loop ((as jolt-contains-arms))
                 (cond ((null? as)
-                       (jolt-throw (jolt-host-throwable
-                         "java.lang.IllegalArgumentException"
-                         (string-append "contains? not supported on type: "
-                                        (guard (e (#t "?")) (jolt-class-name coll))))))
+                       (let ((m (reify-contains-method coll)))
+                         (if m
+                             (jolt-truthy? (jolt-invoke m coll k))
+                             (jolt-throw (jolt-host-throwable
+                               "java.lang.IllegalArgumentException"
+                               (string-append "contains? not supported on type: "
+                                              (guard (e (#t "?")) (jolt-class-label coll))))))))
                       (((caar as) coll) ((cdar as) coll k))
                       (else (loop (cdr as))))))))
 
@@ -3087,7 +3201,7 @@
 (define (jolt-stack-throw coll)
   (jolt-throw (jolt-host-throwable
                "java.lang.ClassCastException"
-               (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+               (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                               " cannot be cast to class clojure.lang.IPersistentStack"))))
 (define (jolt-peek coll)
   (cond ((pvec? coll) (pvec-peek coll))
@@ -3096,6 +3210,7 @@
         ((and (cseq? coll) (cseq-list? coll)) (jolt-first coll))
         ((empty-list-t? coll) (jolt-first coll))
         ((jolt-nil? coll) jolt-nil)
+        ((reify-coll-method coll "clojure.lang.IPersistentStack" "peek") => (lambda (m) (jolt-invoke m coll)))
         (else (jolt-stack-throw coll))))
 (define (jolt-pop coll)
   (cond ((jolt-nil? coll) jolt-nil)                                 ; RT.pop(nil) is nil
@@ -3106,7 +3221,55 @@
         ((and (cseq? coll) (cseq-list? coll))
          (let ((r (jolt-rest coll))) (if (empty-list-t? r) (meta-carry coll r) r)))
         ((empty-list-t? coll) (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException" "Can't pop empty list")))
+        ((reify-coll-method coll "clojure.lang.IPersistentStack" "pop") => (lambda (m) (jolt-invoke m coll)))
         (else (jolt-stack-throw coll))))
+
+;; O(log n) structural slice [start, end) whose result carries the kind `ent`
+;; (#f for a plain vector; pvec-slice, by the RRB concat code, passes #f). The
+;; kind is set in the same allocation, so subvec's 'subvec stamp no longer
+;; costs a second record (slice then as-subvec was 192 B for a one-element
+;; subvec of a two-element vector). The full range is p itself whatever ent
+;; asks for: the caller stamps that case.
+(define (pvec-slice/ent p start end ent)
+  (let ((start (->idx start)) (end (->idx end)) (cnt (pvec-cnt p)))
+    (cond
+      ((or (not (fixnum? start)) (not (fixnum? end))
+           (fx<? start 0) (fx>? end cnt) (fx>? start end))
+       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
+      ((and (fx=? start 0) (fx=? end cnt)) p)
+      ((fx=? start end) empty-pvec)
+      ((fx>=? start (fx- cnt (vector-length (pvec-tail p))))
+       ;; the window lies in the tail (always, for 32 or fewer elements): one
+       ;; block copy instead of a leaf lookup and a checked store per element
+       (let ((toff (pv-tailoff-of p)))
+         (mk-pvec (fx- end start) pv-bits pv-empty-node
+                  (sa-subvector (pvec-tail p) (fx- start toff) (fx- end toff)) ent)))
+      ((fx<=? (fx- end start) pv-width)
+       ;; small windows flatten to a tail-only classic vector, a block copy
+       ;; per leaf run
+       (let* ((n (fx- end start)) (out (make-vector n)))
+         (let loop ((i start))
+           (when (fx<? i end)
+             (let-values (((chunk off) (pv-leaf-for p i)))
+               (let ((run (fxmin (fx- (vector-length chunk) off) (fx- end i))))
+                 (sa-vector-copy-range! out (fx- i start) chunk off (fx+ off run))
+                 (loop (fx+ i run))))))
+         (mk-pvec n pv-bits pv-empty-node out ent)))
+      (else
+       ;; past 32 elements the trie work dominates the one extra record a
+       ;; stamp costs, so the built vector is re-stamped rather than threading
+       ;; ent through every rrb-tree->pvec emitter
+       (let-values (((root level) (pvec->rrb-tree p)))
+         (let*-values (((root level) (if (fx=? end cnt)
+                                         (values root level)
+                                         (let ((r (rrb-take-node root level (fx- end 1))))
+                                           (rrb-squash r level))))
+                       ((root level) (if (fx=? start 0)
+                                         (values root level)
+                                         (let ((r (rrb-drop-node root level start)))
+                                           (rrb-squash r level)))))
+           (let ((r (rrb-tree->pvec root level (fx- end start))))
+             (if ent (pvec-with-ent r ent) r))))))))
 
 ;; ============================================================================
 ;; equality / hash hooks called from values.ss (jolt=2 / jolt-hash)
@@ -3177,21 +3340,17 @@
     ;; (APersistentMap.mapHasheq = Murmur3.hashUnordered, MapEntry.hasheq = ordered [k v])
     ((pmap? x)
      (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
-         (let* ((result (pmap-fold x
-                        (lambda (k v acc)
-                          (cons (add32 (car acc) (entry-hasheq k v))
-                                (fx+ (cdr acc) 1)))
-                        (cons 0 0)))
-                (h (mix-coll-hash (car result) (cdr result))))
+         (let ((h (mix-coll-hash
+                   (pmap-fold x (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
+                   (pmap-cnt x))))
            (pmap-hasheq-set! x h)
            h)))
     ;; sets hash as hashUnordered of elements
     ((pset? x)
      (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
-         (let* ((result (pset-fold x
-                        (lambda (e acc) (cons (+ (car acc) (jolt-hasheq e)) (fx+ (cdr acc) 1)))
-                        (cons 0 0)))
-                (h (mix-coll-hash (car result) (cdr result))))
+         (let ((h (mix-coll-hash
+                   (pset-fold x (lambda (e acc) (add32 acc (jolt-hasheq e))) 0)
+                   (pset-count x))))
            (pset-hasheq-set! x h)
            h)))
     (else (equal-hash x))))
