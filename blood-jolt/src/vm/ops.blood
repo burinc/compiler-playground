@@ -9863,6 +9863,24 @@ pub fn vec_conj_multi_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, 
     .Ok(acc)
 }
 
+// Callers must own the vector wrapper and guard arena writes. Its tail
+// may still be shared with an older value, so append to a fresh slice
+// unless the slab can be extended without changing the original prefix.
+@inline(always)
+@overflow(wrap)
+pub fn try_append_private_tail(mut heap: jolt.vm.heap.Heap, oid: u32, item: jolt.vm.value.JVal) -> bool {
+    let u = oid.to_u64()
+    let .Vector { count, shift, root, tail_off, tail_len, meta, .. } = heap.objs[u].obj else { return false }
+    if tail_len >= 32 { return false }
+    let off = jolt.vm.heap.alloc_jval_slice_copy_push(mut heap, tail_off, tail_len, item)
+    heap.objs[u].obj = .Vector {
+        count: count + 1, shift, root, tail_off: off, tail_len: tail_len + 1,
+        meta, hash_cache: 0, has_hash: false
+    }
+    jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+    true
+}
+
 @overflow(wrap)
 pub fn vec_conj_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     if !v.is_obj() { return .Err("not a vector") }
@@ -9871,18 +9889,11 @@ pub fn vec_conj_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: 
     if u >= heap.objs.len() || !heap.objs[u].alive { return .Err("invalid vector") }
     if active_owned_edit_id(heap, oid) is .Some(edit_id) {
         if heap.arena_depth > 0u32 { jolt.vm.arena.arena_guard_outer_transient(mut heap, oid) }
+        if try_append_private_tail(mut heap, oid, item) {
+            heap.owned_edit_count += 1
+            return .Ok(v)
+        }
         if heap.objs[u].obj is .Vector { count, shift, root, tail_off, tail_len, meta, .. } {
-            // Ownership covers the wrapper. Slices can still be shared with an older value.
-            if tail_len < 32u8 {
-                let off = jolt.vm.heap.alloc_jval_slice_copy_push(mut heap, tail_off, tail_len, item)
-                heap.objs[u].obj = .Vector {
-                    count: count + 1u32, shift, root, tail_off: off, tail_len: tail_len + 1u8,
-                    meta, hash_cache: 0, has_hash: false
-                }
-                jolt.vm.heap.mark_obj_dirty(mut heap, oid)
-                heap.owned_edit_count += 1u64
-                return .Ok(v)
-            }
             let tail_node = jolt.vm.heap.alloc_vec_node(mut heap, 0, .Leaf { off: tail_off, len: tail_len })
             let new_shift = shift
             let new_root = if root == jolt.vm.value.NO_ID {

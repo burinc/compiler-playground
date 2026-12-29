@@ -196,6 +196,40 @@ priv fn commit(
     jolt.vm.eval.fast_lazy_commit(mut heap, coll, head)
 }
 
+// The partition-all transducer keeps its unfinished vector in a private
+// cell. Only the reducing function sees it, after the cell has been
+// reset. The completion arity uses the same reset-before-callback rule.
+// Nil means no work was done, false means the batch is still open.
+pub fn try_partition_step(
+    mut vm: jolt.vm.eval.Vm, cell: jolt.vm.value.JVal, item: jolt.vm.value.JVal, n: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !n.is_fixnum() || n.as_fixnum() <= 0 || n.as_fixnum() > LIMIT.to_i64()
+        || !cell.is_obj() || vm.active_fiber_count > 1 || vm.multicore_active
+        || vm.heap.arena_depth > 0 || vm.heap.tx_recording { return miss }
+    let width = n.as_fixnum().to_u32()
+    let i = cell.as_obj_id().to_u64()
+    if i >= vm.heap.objs.len() || !vm.heap.objs[i].alive { return miss }
+    let .MutCell { val } = vm.heap.objs[i].obj else { return miss }
+    if !val.is_obj() { return miss }
+    let u = val.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
+    let .Vector { count, .. } = vm.heap.objs[u].obj else { return miss }
+    if count >= width { return miss }
+    let acc = if count == 0 {
+        jolt.vm.ops.vec_from_slice(mut vm.heap, [item])
+    } else {
+        if !jolt.vm.ops.try_append_private_tail(mut vm.heap, val.as_obj_id(), item) { return miss }
+        val
+    }
+    let full = count + 1 == width
+    if count == 0 || full {
+        vm.heap.objs[i].obj = .MutCell { val: if full { vm.heap.empty_vec_val } else { acc } }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, i.to_u32())
+    }
+    if full { acc } else { jolt.vm.value.JVal.bool_val(false) }
+}
+
 pub fn try_window(
     mut vm: jolt.vm.eval.Vm, n: jolt.vm.value.JVal, acc: jolt.vm.value.JVal,
     coll: jolt.vm.value.JVal, marker: jolt.vm.value.JVal

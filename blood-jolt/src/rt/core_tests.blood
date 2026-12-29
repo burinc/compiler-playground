@@ -2219,6 +2219,52 @@ test "jolt_rt_core_lazy_strict_vector_demand_and_aliases" {
         "[false [0 1 :a 2 :b] {:id 8} true true true [1] false [1 :a 2 :b] false [nil 0 8 false 1 9] [nil 0 8 false 1 9] [false :s nil :s 1] [nil 1] [] false :retry [1 8 2 3] 2 [7] [:changed :changed :changed :changed]]")
 }
 
+test "jolt_rt_core_partition_step_reuses_its_private_vector" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (fn [n]
+      (let [step ((partition-all 32) conj)]
+        (loop [i 0 acc []]
+          (if (= i n) acc (recur (inc i) (step acc i))))))
+    """
+    let run = keep(mut vm, core(mut vm, mut rt, "load-string", [sv(mut vm, src)]))
+    // Compare calls with identical setup so only the unpublished prefix differs.
+    let start = vm.heap.total_allocs
+    let one = jolt.rt.core_natives.call_with_host(mut vm, mut rt, run, [fx(1)])
+    let middle = vm.heap.total_allocs
+    let many = jolt.rt.core_natives.call_with_host(mut vm, mut rt, run, [fx(31)])
+    assert one == .Ok(vm.heap.empty_vec_val) && many == one
+    assert vm.heap.total_allocs - middle == middle - start
+}
+
+test "jolt_rt_core_partition_step_detaches_completed_and_flushed_batches" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [saved (atom nil)
+          seen (atom [])
+          rf (fn ([r] r)
+               ([r part]
+                (swap! seen conj part)
+                (when (= part [0 nil false]) (@saved r :nested))
+                (conj r part)))
+          step ((partition-all 3) rf)
+          _ (reset! saved step)
+          a (step [] 0)
+          _ (System/gc)
+          b (step (step a nil) false)
+          c (step (step b 4) 5)
+          d (step (step c 6))
+          e (step (step (step (step d 7) 8) 9))
+          stop (into [] (comp (partition-all 2) (take 1)) (range 10))]
+      [e @seen (every? vector? @seen) stop
+       (mapv (fn [n] (mapv count (into [] (partition-all n) (range 65)))) [32 33])
+       (into [] (partition-all 1) [nil false :x])])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[[0 nil false] [:nested 4 5] [6] [7 8 9]] [[0 nil false] [:nested 4 5] [6] [7 8 9]] true [[0 1]] [[32 32 1] [33 32]] [[nil] [false] [:x]]]")
+}
+
 test "jolt_rt_core_lazy_partition_windows" {
     let (vm, rt) = boot_vm()
     let src = """
