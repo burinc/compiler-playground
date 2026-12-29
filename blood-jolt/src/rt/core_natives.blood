@@ -4785,6 +4785,7 @@ priv fn hier_get_rel(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, key_name: s
 priv fn hier_set_add(mut vm: jolt.vm.eval.Vm, m: jolt.vm.value.JVal, k: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     let s = jolt.vm.ops.map_get(vm.heap, m, k, vm.heap.empty_set_val)
     let ns = jolt.vm.ops.set_conj(mut vm.heap, s, item).ok() ?? s
+    if ns == s { return m }
     jolt.vm.ops.map_assoc(mut vm.heap, m, k, ns).ok() ?? m
 }
 
@@ -4834,6 +4835,26 @@ priv fn hier_rebuild_transitives(mut vm: jolt.vm.eval.Vm, parents_map: jolt.vm.v
     jolt.vm.ops.map_from_pairs(mut vm.heap, [(kp, parents_map), (ka, ancs), (kd, descs)])
 }
 
+priv fn hier_extend_index(
+    mut vm: jolt.vm.eval.Vm,
+    index: jolt.vm.value.JVal,
+    keys: [jolt.vm.value.JVal],
+    additions: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    let out = index
+    for key in keys {
+        let old = jolt.vm.ops.map_get(vm.heap, index, key, vm.heap.empty_set_val)
+        let updated = old
+        for item in additions {
+            updated = jolt.vm.ops.set_conj(mut vm.heap, updated, item).ok() ?? updated
+        }
+        if updated != old {
+            out = jolt.vm.ops.map_assoc(mut vm.heap, out, key, updated).ok() ?? out
+        }
+    }
+    out
+}
+
 priv fn hier_derive(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, tag: jolt.vm.value.JVal, parent: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     if jolt.vm.ops.equiv(vm.heap, tag, parent) {
         return .Ok(h)
@@ -4844,7 +4865,24 @@ priv fn hier_derive(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, tag: jolt.vm
     let kp = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "parents")
     let pm = jolt.vm.ops.map_get(vm.heap, h, kp, vm.heap.empty_map_val)
     let pm2 = hier_set_add(mut vm, pm, tag, parent)
-    .Ok(hier_rebuild_transitives(mut vm, pm2))
+    let ka = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "ancestors")
+    let kd = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "descendants")
+    let ancs = jolt.vm.ops.map_get(vm.heap, h, ka, jolt.vm.value.JVal.nil())
+    let descs = jolt.vm.ops.map_get(vm.heap, h, kd, jolt.vm.value.JVal.nil())
+    if !jolt.vm.ops.is_map_val(vm.heap, ancs) || !jolt.vm.ops.is_map_val(vm.heap, descs) {
+        return .Ok(hier_rebuild_transitives(mut vm, pm2))
+    }
+    if pm2 == pm { return .Ok(h) }
+
+    // Every new path crosses tag -> parent. Extend both indexes using
+    // the original endpoints so unrelated branches stay shared.
+    let below = jolt.vm.ops.set_items_raw(vm.heap, jolt.vm.ops.map_get(vm.heap, descs, tag, vm.heap.empty_set_val))
+    let above = jolt.vm.ops.set_items_raw(vm.heap, jolt.vm.ops.map_get(vm.heap, ancs, parent, vm.heap.empty_set_val))
+    below.push(tag)
+    above.push(parent)
+    let ancs2 = hier_extend_index(mut vm, ancs, below, above)
+    let descs2 = hier_extend_index(mut vm, descs, above, below)
+    .Ok(jolt.vm.ops.map_from_pairs(mut vm.heap, [(kp, pm2), (ka, ancs2), (kd, descs2)]))
 }
 
 priv fn hier_underive(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, tag: jolt.vm.value.JVal, parent: jolt.vm.value.JVal) -> jolt.vm.value.JVal {

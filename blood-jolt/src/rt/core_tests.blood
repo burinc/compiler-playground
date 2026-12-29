@@ -1554,6 +1554,35 @@ test "jolt_rt_core_protocol_numeric_extensions_keep_parent_methods" {
         "[[[:int :base] [:double :base] [:num :base]] [[:long :base] [:double :base] [:num :base]] true false]")
 }
 
+test "jolt_rt_core_hierarchy_bridge_updates_both_indexes_and_shares_unrelated_sets" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [old (-> (make-hierarchy)
+                  (derive :leaf :low)
+                  (derive :sibling :low)
+                  (derive :high :root)
+                  (derive :high :other)
+                  (derive :side :unrelated))
+          joined (derive old :low :high)
+          rebuilt (underive (derive joined :temporary :leaf) :temporary :leaf)
+          diamond (-> joined (derive :leaf :alternate) (derive :alternate :high))
+          removed (underive diamond :low :high)]
+      [(= joined rebuilt)
+       (= joined (derive {:parents (:parents old)} :low :high))
+       (= #{:low} (ancestors old :leaf))
+       (= #{:low :high :root :other} (ancestors joined :leaf))
+       (= #{:high :low :leaf :sibling} (descendants joined :root))
+       (= #{:low} (parents joined :leaf))
+       (identical? (ancestors old :side) (ancestors joined :side))
+       (identical? joined (derive joined :low :high))
+       (isa? removed :leaf :root)
+       (not (isa? removed :sibling :root))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[true true true true true true true true true true]")
+}
+
 test "jolt_rt_core_ex_hierarchy_protocols_multimethods" {
     let (vm, rt) = boot_vm()
     let data = map_of(mut vm, [(kw(mut vm, "code"), fx(404))])
