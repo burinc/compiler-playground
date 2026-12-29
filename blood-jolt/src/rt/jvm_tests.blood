@@ -2,7 +2,7 @@ namespace jolt.rt.tests_jvm
 
 // Exhaustive tests for Blood Jolt JVM compatibility shims and babashka.fs runtime:
 //   - Class hierarchy & assignability
-//   - Every jvm/* and babashka/fs/* call from bench/clj200k/features.bb
+//   - Every jvm/* and babashka/fs/* call from benchmarks/clj200k/features.bb
 //   - ByteBuffer unaligned NaN raw-bit round-trip & putFloat/asFloatBuffer quiet-sNaN (corpus.edn:6354-6356)
 //   - HashMap / HashSet / ArrayList JVM Object.equals (0.0 != -0.0, NaN == NaN, corpus.edn:3006-3007)
 //   - Double/valueOf & (Double. ...) distinct identity boxes (corpus.edn:3010)
@@ -101,7 +101,7 @@ test "jolt_rt_jvm_class_hierarchy" {
 }
 
 // ============================================================================
-// 2. Every single jvm/* and babashka/fs/* call from bench/clj200k/features.bb
+// 2. Every single jvm/* and babashka/fs/* call from benchmarks/clj200k/features.bb
 // ============================================================================
 
 test "jolt_rt_jvm_features_bb_all" {

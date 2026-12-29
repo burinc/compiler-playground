@@ -1,6 +1,6 @@
 # Verifying Blood Jolt
 
-Run these commands in `experiments/blood-jolt` with Blood 0.0.26. The lockfile
+Run these commands in `blood-jolt` with Blood 0.0.26. The lockfile
 pins Blood's `verify` package as a test-only dependency (`test_deps` in
 `package.blood`), so production binaries are unaffected.
 
@@ -9,10 +9,9 @@ need that version. Blood now keeps the workspace store in the user cache.
 You can leave an existing 0.0.22 store in place.
 
 Run `make bloodlint` from the repository root to reproduce the
-[lint gate](../../ci/blood-lint.sh). It uses `jq` to fail on advisories as
-well as warnings. One Linux test shard runs it in full CI and on PRs that
-change Blood Jolt sources, the package manifest, the lockfile or the lint
-script. CI downloads Blood 0.0.26 and checks the archive's SHA-256 digest.
+[lint gate](../ci/blood-lint.sh). It uses `jq` to fail on advisories as
+well as warnings. The Blood Jolt workflow runs on pushes to main, merge groups,
+manual runs and PRs that change Blood Jolt or its lint setup. CI downloads Blood 0.0.26 and checks the archive's SHA-256 digest.
 
 ```sh
 blood pkg fetch
@@ -22,8 +21,8 @@ blood test src/vm/spine_property_tests.blood src/vm/value_hash_property_tests.bl
 blood test src/vm/spine_property_tests.blood src/vm/value_hash_property_tests.blood src/vm/fiber_lifecycle_spec.blood src/rt/reentrant_map_spec.blood --release --timeout 30
 blood test --all-reaching --timeout 30
 blood test -k jolt_jit_ --release --timeout 30
-mkdir -p ../../target/blood-jolt
-blood build jolt.cli.main --opt 3 --lto thin -o ../../target/blood-jolt/jolt
+mkdir -p ../target/blood-jolt
+blood build jolt.cli.main --opt 3 --lto thin -o ../target/blood-jolt/jolt
 ```
 
 `lint src/` checks the project, including tests. Keep test fixtures in
@@ -36,8 +35,8 @@ After building the release executable above, run these commands from the
 repository root with Babashka and Chez Jolt (`jolt`) on `PATH`.
 
 ```sh
-bb bench/chez-gaps.bb all
-JOLT_NO_JIT=1 bb bench/chez-gaps.bb all
+bb benchmarks/chez-gaps.bb all
+JOLT_NO_JIT=1 bb benchmarks/chez-gaps.bb all
 ```
 
 Use the first run for timing and the second for an independent check of

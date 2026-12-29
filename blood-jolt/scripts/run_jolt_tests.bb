@@ -7,10 +7,10 @@
 ;;   --mode root    Run test/*_test.clj root test scripts
 ;;
 ;; Examples:
-;;   bb experiments/blood-jolt/scripts/run_jolt_tests.bb --binary target/release/jolt --mode corpus --limit 25
-;;   bb experiments/blood-jolt/scripts/run_jolt_tests.bb --binary target/blood-jolt/jolt --oracle target/release/jolt --mode corpus --portability common --limit 200
-;;   bb experiments/blood-jolt/scripts/run_jolt_tests.bb --binary target/release/jolt --mode chez --filter jolt-scheme-test
-;;   bb experiments/blood-jolt/scripts/run_jolt_tests.bb --binary target/release/jolt --mode root --filter cli_shim
+;;   bb blood-jolt/scripts/run_jolt_tests.bb --binary jolt/target/release/jolt --mode corpus --limit 25
+;;   bb blood-jolt/scripts/run_jolt_tests.bb --binary target/blood-jolt/jolt --oracle jolt/target/release/jolt --mode corpus --portability common --limit 200
+;;   bb blood-jolt/scripts/run_jolt_tests.bb --binary jolt/target/release/jolt --mode chez --filter jolt-scheme-test
+;;   bb blood-jolt/scripts/run_jolt_tests.bb --binary jolt/target/release/jolt --mode root --filter cli_shim
 
 (ns run-jolt-tests
   (:require [babashka.fs :as fs]
@@ -18,13 +18,14 @@
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
-(def repo-root
-  (str (fs/normalize (fs/path (fs/parent *file*) ".." ".." ".."))))
+(def playground-root
+  (fs/normalize (fs/path (fs/parent (fs/absolutize *file*)) ".." "..")))
+(def repo-root (str (fs/path playground-root "jolt")))
 
 (def ^:private usage-text
   (str/join
    "\n"
-   ["Usage: bb experiments/blood-jolt/scripts/run_jolt_tests.bb [OPTIONS]"
+   ["Usage: bb blood-jolt/scripts/run_jolt_tests.bb [OPTIONS]"
     ""
     "Options:"
     "  --mode corpus|chez|root       Test suite mode (default: corpus)"
@@ -128,7 +129,7 @@
 
 (defn- resolve-binary [path]
   (let [p1 (fs/path path)
-        p2 (fs/path repo-root path)]
+        p2 (fs/path playground-root path)]
     (cond
       (fs/exists? p1) (str (fs/absolutize p1))
       (fs/exists? p2) (str (fs/absolutize p2))

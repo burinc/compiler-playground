@@ -4,3 +4,7 @@
 .clj-kondo/
 .lsp/
 .calva/
+
+# Blood package downloads and local benchmark builds
+/blood-jolt/.blood/
+/target/

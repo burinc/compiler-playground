@@ -78,7 +78,7 @@ test "jolt_comp_deps_parse_clj200k_fixture" {
 
     // Also validate live target/clj200k/deps.edn if accessible on this checkout.
     provide { std.sys.Host } {
-        let live_path = "../../target/clj200k/deps.edn"
+        let live_path = "../target/clj200k/deps.edn"
         let exists = std.sys.Fs.exists(live_path) catch {
             std.sys.IoError { .. } => false
         }

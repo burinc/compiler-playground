@@ -1186,7 +1186,7 @@ test "jolt_vm_exec_oneshot_call_cc_and_three_rules" {
 
 test "jolt_vm_exec_multishot_call_cc_clj200k_and_reentry_guard" {
     let vm = jolt.vm.eval.Vm.new()
-    // Exact clj200k multi-shot pattern (bench/clj200k/features.bb):
+    // Exact clj200k multi-shot pattern (benchmarks/clj200k/features.bb):
     //   let x = 11, salt = 7
     //   saved = atom(nil), visits = atom(0), total = atom(0)
     //   value = capture(fn [resume] reset!(saved, resume); x)
