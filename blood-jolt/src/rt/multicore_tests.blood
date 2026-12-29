@@ -804,7 +804,7 @@ test "jolt_multicore_m1_worker_scratch_arena_eligibility_after_many_tasks" {
     }
 }
 
-priv fn check_domains(src: str, expected: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn check_domains(src: str, expected: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     for jit in [false, true] {
         match jolt.rt.domain_pool.eval_multicore_source(src, jit) {
             .Ok(r) => {
@@ -823,7 +823,7 @@ priv fn check_domains(src: str, expected: str) needs { std.sys.Fs, std.sys.Clock
 
 test "jolt_review_shared_delay_lazy_force_and_error" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [a (atom 0) b (atom 0) c (atom 0)
               d (delay (swap! a inc))
               l (lazy-seq (list (swap! b inc)))
@@ -837,7 +837,7 @@ test "jolt_review_shared_delay_lazy_force_and_error" {
 
 test "jolt_review_deref_and_stm_binding" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [a (ref 0) b (ref 0) r (reduced 42) p (promise) x (atom 0)
               f (future (reset! x 10) (deliver p 9) [@r @a @b])]
           [(.deref f) (.deref p) (.deref x)
@@ -850,7 +850,7 @@ test "jolt_review_deref_and_stm_binding" {
 
 test "jolt_review_multimethod_and_worker_closure" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (do (defmulti m identity) (defmethod m :x [_] 42)
             (let [a (atom nil) f (future (reset! a (fn [] (m :x))) (m :x))]
               [@f (@a)]))
@@ -859,7 +859,7 @@ test "jolt_review_multimethod_and_worker_closure" {
 
 test "jolt_review_migrated_promise_and_sibling_dependency" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [p (promise) s (jolt.fibers/spawn (fn [] @p))
               _ (jolt.fibers/yield) f (future (deliver p :ok))
               _ @f q (promise) g (future (Thread/sleep 20) :done)
@@ -873,7 +873,7 @@ test "jolt_review_migrated_promise_and_sibling_dependency" {
 
 test "jolt_review_future_lifetime_and_nested_unsupported" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [f (future 42) first-read @f
               _ (dotimes [_ 4097] @(future 0))
               unsupported (try @(future [(transient [])]) :bad
@@ -885,7 +885,7 @@ test "jolt_review_future_lifetime_and_nested_unsupported" {
 
 test "jolt_review_executor_dispatch_and_timed_wait" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [ex (java.util.concurrent.Executors/newSingleThreadExecutor)
               p (promise) first-job (.submit ex (fn [] @p))
               pending (mapv (fn [i] (.submit ex (fn [] i))) (range 16))
@@ -906,7 +906,7 @@ test "jolt_review_executor_dispatch_and_timed_wait" {
 
 test "jolt_review_monitor_keys_and_arenas" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [check-key (fn [k]
                           (let [f (locking k
                                     (let [job (future (locking k 42))]
@@ -927,7 +927,7 @@ test "jolt_review_monitor_keys_and_arenas" {
 
 test "jolt_review_snapshot_eviction_skips_user_catch" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [r (ref 0) n (atom 0) log (atom [])
               _ @(future @r)
               v (dosync
@@ -941,7 +941,7 @@ test "jolt_review_snapshot_eviction_skips_user_catch" {
 
 test "jolt_review_shutdown_drains_child_after_quarter_second" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let source = "(do (future (Thread/sleep 300) @(future 101)) :accepted)"
         jolt.tests_cli_e2e.check_cached_domain_source(source, ":accepted")
         for jit in [false, true] {
@@ -958,7 +958,7 @@ test "jolt_review_shutdown_drains_child_after_quarter_second" {
 
 test "jolt_review_pmap_cancel_on_input_error" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [submitted (atom 0) cancelled (atom 0)]
           (with-redefs [clojure.core/future-call (fn [_] (swap! submitted inc) (promise))
                         clojure.core/future-cancel (fn [_] (swap! cancelled inc))]
@@ -970,7 +970,7 @@ test "jolt_review_pmap_cancel_on_input_error" {
 
 test "multicore_pmap_mapped_input_memoization_and_window_slide" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.Random.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [reads (atom 0)
               xs (map (fn [x] (swap! reads inc) x) (vec (range 40)))
               ys (pmap inc xs)
@@ -994,7 +994,7 @@ test "multicore_pmap_mapped_input_memoization_and_window_slide" {
 
 test "jolt_review_eval_code_delta_through_atoms_and_promises" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [a (atom nil) b (promise)
               f (future (reset! a (eval '(fn [] 11))) nil)
               g (future (deliver b (eval '(fn [] 22))) nil)]
@@ -1004,7 +1004,7 @@ test "jolt_review_eval_code_delta_through_atoms_and_promises" {
 
 test "jolt_review_arena_channel_throwable_and_method_tables" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (do (defmulti dispatch identity)
             (defprotocol P (read-it [x]))
             (deftype T [])
@@ -1023,7 +1023,7 @@ test "jolt_review_arena_channel_throwable_and_method_tables" {
 
 test "multicore_shared_swap_retries_after_an_intervening_reset" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [a (atom 0) started (promise) resume (promise)
               writer (future
                        (swap-vals! a (fn [old x y]
@@ -1041,7 +1041,7 @@ test "multicore_shared_swap_retries_after_an_intervening_reset" {
 
 test "jolt_review_concurrent_validator_and_watch_installation" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [a (atom 0) n (atom 0) go (promise) resume (promise)
               install (future
                         (try (set-validator! a (fn [v]
@@ -1060,7 +1060,7 @@ test "jolt_review_concurrent_validator_and_watch_installation" {
 
 test "jolt_review_commute_replay_above_16_bits" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [r (ref 0)]
           (dosync (dotimes [_ 65537] (commute r inc)))
           @r)
@@ -1069,7 +1069,7 @@ test "jolt_review_commute_replay_above_16_bits" {
 
 test "jolt_review_multimethod_cross_domain_mutations" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
-    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (do
           ;; 1. defmulti + defmethod AFTER multicore is already active
           (let [_ @(future 1)]

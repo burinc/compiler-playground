@@ -9757,7 +9757,10 @@ priv fn dispatch_clojure_core(
                 jolt.vm.arena.arena_guard_store(mut vm.heap, .None, args[1])
             }
             let vi = args[0].as_var_id().to_u64()
-            if vi < vm.env.vars.len() { vm.env.vars[vi].meta = args[1] }
+            if vi < vm.env.vars.len() {
+                vm.env.vars[vi].meta = args[1]
+                vm.env.var_epoch += 1u64
+            }
             return .Ok(args[1])
         }
         if get_ns_obj_id(vm.heap, rt, args[0]) is .Some(nid) {
@@ -11691,6 +11694,7 @@ priv fn dispatch_clojure_core(
                 jolt.vm.arena.arena_guard_store(mut vm.heap, .None, merged)
             }
             vm.env.vars[vid.to_u64()].meta = merged
+            vm.env.var_epoch += 1u64
         }
         if args.len() == 3 {
             if vm.heap.arena_depth > 0u32 {
@@ -12565,6 +12569,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         vm.env.vars[go_vid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [
             (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "macro"), jolt.vm.value.JVal.true_val())
         ])
+        vm.env.var_epoch += 1u64
     }
     let _ = reg_ns_fn(mut vm, "clojure.core.async", "go-loop")
     if jolt.vm.var_ns.find_var(vm.env, "clojure.core.async", "go-loop") is .Some(gl_vid) {
@@ -12573,6 +12578,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         vm.env.vars[gl_vid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [
             (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "macro"), jolt.vm.value.JVal.true_val())
         ])
+        vm.env.var_epoch += 1u64
     }
     let _ = reg_ns_fn(mut vm, "clojure.core.async", "to-chan!")
     let _ = reg_ns_fn(mut vm, "clojure.core.async", "thread")
@@ -12582,6 +12588,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         vm.env.vars[th_vid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [
             (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "macro"), jolt.vm.value.JVal.true_val())
         ])
+        vm.env.var_epoch += 1u64
     }
     let _ = reg_ns_fn(mut vm, "clojure.core.async", "io-thread")
     if jolt.vm.var_ns.find_var(vm.env, "clojure.core.async", "io-thread") is .Some(ith_vid) {
@@ -12590,6 +12597,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         vm.env.vars[ith_vid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [
             (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "macro"), jolt.vm.value.JVal.true_val())
         ])
+        vm.env.var_epoch += 1u64
     }
     // `clojure.core.async/thread-call`: runs `f` via `future-call` on a real OS worker domain
     // and delivers non-nil result to a 1-buffered channel before closing it.
@@ -12641,9 +12649,11 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core.async", "io-thread-call", tc_cl)
     let fcc_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core.async", "*fiber-carrier-count*")
     vm.env.vars[fcc_vid.to_u64()].is_dynamic = true
+    vm.env.var_epoch += 1u64
     jolt.vm.var_ns.set_var_root(mut vm.env, fcc_vid, jolt.vm.value.JVal.fixnum(8))
     let gb_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core.async", "*go-backend*")
     vm.env.vars[gb_vid.to_u64()].is_dynamic = true
+    vm.env.var_epoch += 1u64
     let kw_fiber = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "fiber")
     jolt.vm.var_ns.set_var_root(mut vm.env, gb_vid, kw_fiber)
 

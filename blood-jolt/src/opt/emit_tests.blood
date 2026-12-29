@@ -1,0 +1,976 @@
+namespace jolt.opt.emit_tests
+
+// End-to-end ARM64 emission & execution tests for `jolt.opt.arm64_emit`.
+// Builds compact `AllocatedLir` fixtures using Worker C's `LirGraph`,
+// `LirBlock`, `MachineInst`, `Operand`, `LirExit`, and `AllocatedLir` types,
+// publishes emitted machine code into `CodePool`, executes via `call_native`,
+// and verifies bit-exact results, cold exit stubs, snapshot spills, and
+// direct self-recursive BL calls.
+
+priv fn dummy_origin(proto_id: u32, pc: u32) -> jolt.opt.ir.Origin {
+    jolt.opt.ir.Origin {
+        proto_id
+        pc
+        completed_steps: 0u32
+        phase: .BeforeInstruction
+        inline_parent: jolt.opt.lir.NO_ID
+    }
+}
+
+priv fn mk_empty_alloc(
+    kind: jolt.opt.ir.OptRegionKind,
+    proto_id: u32,
+    return_rep: jolt.opt.ir.Rep,
+    param_reps: Vec<jolt.opt.ir.Rep>
+) -> jolt.opt.regalloc.AllocatedLir {
+    let lir = jolt.opt.lir.LirGraph.empty(kind, proto_id, 0u32, jolt.opt.lir.NO_ID, return_rep)
+    lir.param_count = if kind is .Function { param_reps.len().to_u16() } else { 0u16 }
+    lir.param_reps = param_reps.clone()
+    jolt.opt.regalloc.AllocatedLir {
+        lir
+        op_locs: []
+        vreg_home: []
+        spill_count: 0u32
+        edge_copies: []
+        exit_recs_resolved: []
+        used_callee_gp_mask: 0u32
+        used_callee_fp_mask: 0u32
+        inst_moves: []
+        inst_move_start: []
+        inst_move_count: []
+        inst_after_moves: []
+        inst_after_start: []
+        inst_after_count: []
+    }
+}
+
+priv fn add_vreg(mut alloc: jolt.opt.regalloc.AllocatedLir, rep: jolt.opt.ir.Rep) -> u32 {
+    let v = alloc.lir.vreg_rep.len().to_u32()
+    let cls: jolt.opt.lir.RegClass = if rep.is_fp() { .Fp } else { .Gp }
+    alloc.lir.vreg_class.push(cls)
+    alloc.lir.vreg_rep.push(rep)
+    alloc.vreg_home.push(.Unassigned)
+    v
+}
+
+priv fn add_op(
+    mut alloc: jolt.opt.regalloc.AllocatedLir,
+    vreg: u32,
+    class: jolt.opt.lir.RegClass,
+    kind: jolt.opt.lir.OpKind,
+    loc: jolt.opt.regalloc.PhysLoc
+) {
+    let pos: jolt.opt.lir.OpPos = if kind is .Def { .Late } else { .Early }
+    alloc.lir.operands.push(jolt.opt.lir.Operand {
+        vreg
+        class
+        kind
+        pos
+        constraint: .AnyReg
+    })
+    alloc.op_locs.push(loc)
+}
+
+priv fn emit_inst(
+    mut alloc: jolt.opt.regalloc.AllocatedLir,
+    op: jolt.opt.lir.LirOp,
+    op_start: u32,
+    op_count: u16,
+    exit_id: u32,
+    aux_u64: u64,
+    imm: u32,
+    target0: u32,
+    target1: u32
+) {
+    alloc.lir.insts.push(jolt.opt.lir.MachineInst {
+        op
+        op_start
+        op_count
+        clobber_gp: 0u32
+        clobber_fp: 0u32
+        exit_id
+        aux_u64
+        imm
+        target0
+        target1
+    })
+    alloc.inst_move_start.push(0u32)
+    alloc.inst_move_count.push(0u16)
+    alloc.inst_after_start.push(0u32)
+    alloc.inst_after_count.push(0u16)
+}
+
+priv fn push_block(mut alloc: jolt.opt.regalloc.AllocatedLir, inst_start: u32, inst_count: u32) -> u32 {
+    let bid = alloc.lir.blocks.len().to_u32()
+    alloc.lir.blocks.push(jolt.opt.lir.LirBlock {
+        inst_start
+        inst_count
+        param_start: 0u32
+        param_count: 0u16
+        loop_depth: 0u16
+        pred_start: 0u32
+        pred_count: 0u16
+        succ0: jolt.opt.lir.NO_ID
+        succ1: jolt.opt.lir.NO_ID
+        succ_count: 0u16
+        bc_pc: 0u32
+    })
+    alloc.lir.block_order.push(bid)
+    bid
+}
+
+priv fn publish_outer(
+    mut pool: jolt.jit.host.CodePool,
+    alloc: jolt.opt.regalloc.AllocatedLir
+) -> (u64, jolt.opt.arm64_emit.EmittedCode) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let .Ok(emitted) = jolt.opt.arm64_emit.emit_arm64(alloc) else {
+        assert false
+        return (0u64, jolt.opt.arm64_emit.EmittedCode {
+            code: []
+            outer_entry_off: 0u32
+            internal_entry_off: 0u32
+            call_fixups: []
+            asm_text: ""
+        })
+    }
+    let (base_addr, _cid) = pool.publish_code_with_chunk(emitted.code.view_of())
+    assert base_addr != 0u64
+    (base_addr + emitted.outer_entry_off.to_u64(), emitted)
+}
+
+test "opt_emit_sum_loop_step_poll" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let _ = pool.ensure_ptr_stub()
+
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer ctx.destroy()
+            let .Some(entry_regs) = jolt.jit.host.RawU64Buf.alloc(4u64) else {
+                assert false
+                return
+            }
+            defer entry_regs.destroy()
+            let .Some(exit_buf) = jolt.jit.host.RawU64Buf.alloc(4u64) else {
+                assert false
+                return
+            }
+            defer exit_buf.destroy()
+
+            // sum(n): acc = 0; i = 0; while (i < n) { step_poll(1); acc += i; i += 1 }; return acc
+            let alloc = mk_empty_alloc(.Function, 10u32, .I64, [.I64])
+            let v_n = add_vreg(mut alloc, .I64)
+            let v_acc = add_vreg(mut alloc, .I64)
+            let v_i = add_vreg(mut alloc, .I64)
+            let v_one = add_vreg(mut alloc, .I64)
+
+            alloc.lir.exits.push(jolt.opt.lir.LirExit {
+                origin: dummy_origin(10u32, 0u32)
+                exit_status: jolt.opt.abi.EXIT_PREEMPT
+                rec_start: 0u32
+                rec_count: 2u16
+                dst_reg: 0u16
+                exit_pc: 0u32
+                is_normal_loop_exit: false
+            })
+            alloc.exit_recs_resolved.push(jolt.opt.regalloc.ResolvedRec {
+                vm_reg: 0u16, kind: .NodeVal, loc: .Reg(jolt.jit.arm64_asm.X9), rep: .I64, const_bits: 0u64, aux: 0u32
+            })
+            alloc.exit_recs_resolved.push(jolt.opt.regalloc.ResolvedRec {
+                vm_reg: 1u16, kind: .NodeVal, loc: .Reg(jolt.jit.arm64_asm.X10), rep: .I64, const_bits: 0u64, aux: 0u32
+            })
+
+            let b0_start = alloc.lir.insts.len().to_u32()
+            let s0 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_acc, .Gp, .Def, .Reg(jolt.jit.arm64_asm.X9))
+            emit_inst(mut alloc, .ConstImm64, s0, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s1 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_i, .Gp, .Def, .Reg(jolt.jit.arm64_asm.X10))
+            emit_inst(mut alloc, .ConstImm64, s1, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s2 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_one, .Gp, .Def, .Reg(jolt.jit.arm64_asm.X11))
+            emit_inst(mut alloc, .ConstImm64, s2, 1u16, jolt.opt.lir.NO_ID, 1u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            emit_inst(mut alloc, .Jump, 0u32, 0u16, jolt.opt.lir.NO_ID, 0u64, 0u32, 1u32, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b0_start, 4u32)
+
+            let b1_start = alloc.lir.insts.len().to_u32()
+            let s3 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X10))
+            add_op(mut alloc, v_n, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X0))
+            emit_inst(mut alloc, .BranchI64Cmp, s3, 2u16, jolt.opt.lir.NO_ID, 0u64, jolt.opt.lir.COND_LT, 2u32, 3u32)
+            let _ = push_block(mut alloc, b1_start, 1u32)
+
+            let b2_start = alloc.lir.insts.len().to_u32()
+            emit_inst(mut alloc, .StepPoll, 0u32, 0u16, 0u32, 0u64, 1u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s4 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_acc, .Gp, .Def, .Reg(jolt.jit.arm64_asm.X9))
+            add_op(mut alloc, v_acc, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X9))
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X10))
+            emit_inst(mut alloc, .I64Add, s4, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s5 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_i, .Gp, .Def, .Reg(jolt.jit.arm64_asm.X10))
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X10))
+            add_op(mut alloc, v_one, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X11))
+            emit_inst(mut alloc, .I64Add, s5, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            emit_inst(mut alloc, .Jump, 0u32, 0u16, jolt.opt.lir.NO_ID, 0u64, 0u32, 1u32, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b2_start, 4u32)
+
+            let b3_start = alloc.lir.insts.len().to_u32()
+            let s6 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_acc, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X9))
+            emit_inst(mut alloc, .Return, s6, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b3_start, 1u32)
+
+            let (entry, emitted) = publish_outer(mut pool, alloc)
+            assert entry != 0u64 && !emitted.asm_text.is_empty()
+
+            let er = std.ffi.MutPtr.from_raw<u64>(entry_regs.addr)
+            er.write_at(0u64, 100u64)
+
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            cp.write_at(jolt.opt.abi.CTX_ENTRY_REGS_PTR, entry_regs.addr)
+            cp.write_at(jolt.opt.abi.CTX_EXIT_BUF_PTR, exit_buf.addr)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 1000u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 16u64)
+            cp.write_at(jolt.opt.abi.CTX_EXIT_STATUS, 99u64)
+
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_OK
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_STATUS) == jolt.opt.abi.EXIT_OK.to_u64()
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == 4950u64
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_REP) == jolt.opt.abi.REP_TAG_I64
+            assert cr.read_at(jolt.opt.abi.CTX_STEPS_REMAINING) == 900u64
+
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 5u64)
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_PREEMPT
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_STATUS) == jolt.opt.abi.EXIT_PREEMPT.to_u64()
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_ID) == 0u64
+            let ep = std.ffi.Ptr.from_raw<u64>(exit_buf.addr)
+            assert ep.read_at(0u64) == 6u64
+            assert ep.read_at(1u64) == 4u64
+        }
+    }
+}
+
+test "opt_emit_double_array_sqrt_pow_loop" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let stub = pool.ensure_ptr_stub()
+            assert stub != 0u64
+
+            let .Some(math_tbl) = jolt.opt.math.OptMathTable.init() else {
+                assert false
+                return
+            }
+            defer math_tbl.destroy()
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer ctx.destroy()
+            let .Some(descs) = jolt.jit.host.RawU64Buf.alloc(2u64 * jolt.opt.abi.ARRAY_DESC_WORDS) else {
+                assert false
+                return
+            }
+            defer descs.destroy()
+
+            let inp: Vec<u64> = [4.0f64.to_bits(), 9.0f64.to_bits(), (-1.0f64).to_bits(), std.f64.NAN.to_bits()]
+            let exps: Vec<u64> = [2.0f64.to_bits(), 0.5f64.to_bits(), std.f64.INFINITY.to_bits(), 0.0f64.to_bits()]
+            let inp_ptr = bbp.host.sys.BbpHostSys.ptr_of_u64_mut(stub, mut inp.items.slice_mut(0u64, inp.len()))
+            let exp_ptr = bbp.host.sys.BbpHostSys.ptr_of_u64_mut(stub, mut exps.items.slice_mut(0u64, exps.len()))
+
+            let dp = std.ffi.MutPtr.from_raw<u64>(descs.addr)
+            dp.write_at(0u64, inp_ptr)
+            dp.write_at(1u64, 4u64)
+            dp.write_at(2u64, jolt.opt.abi.ARR_KIND_DOUBLE)
+            dp.write_at(3u64, exp_ptr)
+            dp.write_at(4u64, 4u64)
+            dp.write_at(5u64, jolt.opt.abi.ARR_KIND_DOUBLE)
+
+            let alloc = mk_empty_alloc(.NaturalLoop, 11u32, .F64, [])
+            alloc.used_callee_gp_mask = (1u32 << 22) | (1u32 << 23) | (1u32 << 24) | (1u32 << 25) | (1u32 << 26)
+            alloc.used_callee_fp_mask = (1u32 << 8)
+            alloc.lir.exits.push(jolt.opt.lir.LirExit {
+                origin: dummy_origin(11u32, 0u32)
+                exit_status: jolt.opt.abi.EXIT_BOUNDS
+                rec_start: 0u32
+                rec_count: 0u16
+                dst_reg: 0u16
+                exit_pc: 0u32
+                is_normal_loop_exit: false
+            })
+
+            let v_p0 = add_vreg(mut alloc, .ArrayPtr)
+            let v_len = add_vreg(mut alloc, .I64)
+            let v_p1 = add_vreg(mut alloc, .ArrayPtr)
+            let v_i = add_vreg(mut alloc, .I64)
+            let v_one = add_vreg(mut alloc, .I64)
+            let v_acc = add_vreg(mut alloc, .F64)
+            let v_x = add_vreg(mut alloc, .F64)
+            let v_e = add_vreg(mut alloc, .F64)
+
+            let x22 = jolt.jit.arm64_asm.X22
+            let x23 = jolt.jit.arm64_asm.X23
+            let x24 = jolt.jit.arm64_asm.X24
+            let x25 = jolt.jit.arm64_asm.X25
+            let x26 = jolt.jit.arm64_asm.X26
+            let d0 = jolt.jit.arm64_asm.D0
+            let d1 = jolt.jit.arm64_asm.D1
+            let d8 = jolt.jit.arm64_asm.D8
+
+            let b0_start = alloc.lir.insts.len().to_u32()
+            let t0 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_p0, .Gp, .Def, .Reg(x22))
+            emit_inst(mut alloc, .LoadArrayPtr, t0, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t1 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_len, .Gp, .Def, .Reg(x23))
+            emit_inst(mut alloc, .LoadArrayLen, t1, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t2 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_p1, .Gp, .Def, .Reg(x24))
+            emit_inst(mut alloc, .LoadArrayPtr, t2, 1u16, jolt.opt.lir.NO_ID, 0u64, 1u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t3 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_i, .Gp, .Def, .Reg(x25))
+            emit_inst(mut alloc, .ConstImm64, t3, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t4 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_one, .Gp, .Def, .Reg(x26))
+            emit_inst(mut alloc, .ConstImm64, t4, 1u16, jolt.opt.lir.NO_ID, 1u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t5 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_acc, .Fp, .Def, .Reg(d8))
+            emit_inst(mut alloc, .ConstF64Bits, t5, 1u16, jolt.opt.lir.NO_ID, 0.0f64.to_bits(), 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            emit_inst(mut alloc, .Jump, 0u32, 0u16, jolt.opt.lir.NO_ID, 0u64, 0u32, 1u32, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b0_start, 7u32)
+
+            let b1_start = alloc.lir.insts.len().to_u32()
+            let t6 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(x25))
+            add_op(mut alloc, v_len, .Gp, .Use, .Reg(x23))
+            emit_inst(mut alloc, .BranchI64Cmp, t6, 2u16, jolt.opt.lir.NO_ID, 0u64, jolt.opt.lir.COND_LT, 2u32, 3u32)
+            let _ = push_block(mut alloc, b1_start, 1u32)
+
+            let b2_start = alloc.lir.insts.len().to_u32()
+            let t7 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(x25))
+            add_op(mut alloc, v_len, .Gp, .Use, .Reg(x23))
+            emit_inst(mut alloc, .BoundsCheck, t7, 2u16, 0u32, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t8 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_x, .Fp, .Def, .Reg(d0))
+            add_op(mut alloc, v_p0, .Gp, .Use, .Reg(x22))
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(x25))
+            emit_inst(mut alloc, .LoadF64Scaled, t8, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t9 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_e, .Fp, .Def, .Reg(d1))
+            add_op(mut alloc, v_p1, .Gp, .Use, .Reg(x24))
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(x25))
+            emit_inst(mut alloc, .LoadF64Scaled, t9, 3u16, jolt.opt.lir.NO_ID, 0u64, 1u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t10 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_x, .Fp, .Def, .Reg(d0))
+            add_op(mut alloc, v_x, .Fp, .Use, .Reg(d0))
+            add_op(mut alloc, v_e, .Fp, .Use, .Reg(d1))
+            emit_inst(mut alloc, .MathCall2, t10, 3u16, jolt.opt.lir.NO_ID, 0u64, jolt.opt.math.MATH_POW.to_u32(), jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t11 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_x, .Fp, .Def, .Reg(d0))
+            add_op(mut alloc, v_x, .Fp, .Use, .Reg(d0))
+            emit_inst(mut alloc, .F64Sqrt, t11, 2u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t12 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_p0, .Gp, .Use, .Reg(x22))
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(x25))
+            add_op(mut alloc, v_x, .Fp, .Use, .Reg(d0))
+            emit_inst(mut alloc, .StoreF64Scaled, t12, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t13 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_acc, .Fp, .Def, .Reg(d8))
+            add_op(mut alloc, v_acc, .Fp, .Use, .Reg(d8))
+            add_op(mut alloc, v_x, .Fp, .Use, .Reg(d0))
+            emit_inst(mut alloc, .F64Add, t13, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let t14 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_i, .Gp, .Def, .Reg(x25))
+            add_op(mut alloc, v_i, .Gp, .Use, .Reg(x25))
+            add_op(mut alloc, v_one, .Gp, .Use, .Reg(x26))
+            emit_inst(mut alloc, .I64Add, t14, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            emit_inst(mut alloc, .Jump, 0u32, 0u16, jolt.opt.lir.NO_ID, 0u64, 0u32, 1u32, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b2_start, 9u32)
+
+            let b3_start = alloc.lir.insts.len().to_u32()
+            let t15 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_acc, .Fp, .Use, .Reg(d8))
+            emit_inst(mut alloc, .Return, t15, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b3_start, 1u32)
+
+            let (entry, _emitted) = publish_outer(mut pool, alloc)
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            cp.write_at(jolt.opt.abi.CTX_ARRAY_DESCS_PTR, descs.addr)
+            cp.write_at(jolt.opt.abi.CTX_MATH_TABLE_PTR, math_tbl.buf.addr)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 100u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 16u64)
+
+            let rc = jolt.jit.host.call_native(entry, ctx.addr)
+            assert exps.len() == 4u64
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            assert rc == jolt.opt.abi.EXIT_OK
+
+            let w0 = std.f64.sqrt(std.f64.pow(4.0f64, 2.0f64))
+            let w1 = std.f64.sqrt(std.f64.pow(9.0f64, 0.5f64))
+            let w2 = std.f64.sqrt(std.f64.pow(-1.0f64, std.f64.INFINITY))
+            let w3 = std.f64.sqrt(std.f64.pow(std.f64.NAN, 0.0f64))
+            assert inp[0] == w0.to_bits()
+            assert inp[1] == w1.to_bits()
+            assert inp[2] == w2.to_bits()
+            assert inp[3] == w3.to_bits()
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (w0 + w1 + w2 + w3).to_bits()
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_REP) == jolt.opt.abi.REP_TAG_F64
+        }
+    }
+}
+
+test "opt_emit_checked_mul_overflow_exit_stub" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let _ = pool.ensure_ptr_stub()
+
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer ctx.destroy()
+            let .Some(entry_regs) = jolt.jit.host.RawU64Buf.alloc(4u64) else {
+                assert false
+                return
+            }
+            defer entry_regs.destroy()
+            let .Some(exit_buf) = jolt.jit.host.RawU64Buf.alloc(4u64) else {
+                assert false
+                return
+            }
+            defer exit_buf.destroy()
+
+            // Spill arg0 into slot 0, then compute I64MulChecked with dst == a (aliasing check!).
+            let alloc = mk_empty_alloc(.Function, 12u32, .I64, [.I64, .I64])
+            alloc.spill_count = 1u32
+            let v_a = add_vreg(mut alloc, .I64)
+            let v_b = add_vreg(mut alloc, .I64)
+            alloc.lir.exits.push(jolt.opt.lir.LirExit {
+                origin: dummy_origin(12u32, 0u32)
+                exit_status: jolt.opt.abi.EXIT_OVERFLOW
+                rec_start: 0u32
+                rec_count: 2u16
+                dst_reg: 0u16
+                exit_pc: 0u32
+                is_normal_loop_exit: false
+            })
+            alloc.exit_recs_resolved.push(jolt.opt.regalloc.ResolvedRec {
+                vm_reg: 0u16, kind: .NodeVal, loc: .Spill(0u32), rep: .I64, const_bits: 0u64, aux: 0u32
+            })
+            alloc.exit_recs_resolved.push(jolt.opt.regalloc.ResolvedRec {
+                vm_reg: 1u16, kind: .NodeVal, loc: .Reg(jolt.jit.arm64_asm.X1), rep: .I64, const_bits: 0u64, aux: 0u32
+            })
+
+            let b0_start = alloc.lir.insts.len().to_u32()
+            let s0 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_a, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X0))
+            emit_inst(mut alloc, .StoreSpill, s0, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s1 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_a, .Gp, .Def, .Reg(jolt.jit.arm64_asm.X0))
+            add_op(mut alloc, v_a, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X0))
+            add_op(mut alloc, v_b, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X1))
+            emit_inst(mut alloc, .I64MulChecked, s1, 3u16, 0u32, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s2 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_a, .Gp, .Use, .Reg(jolt.jit.arm64_asm.X0))
+            emit_inst(mut alloc, .Return, s2, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b0_start, 3u32)
+
+            let (entry, _emitted) = publish_outer(mut pool, alloc)
+            let er = std.ffi.MutPtr.from_raw<u64>(entry_regs.addr)
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            let ep = std.ffi.Ptr.from_raw<u64>(exit_buf.addr)
+            cp.write_at(jolt.opt.abi.CTX_ENTRY_REGS_PTR, entry_regs.addr)
+            cp.write_at(jolt.opt.abi.CTX_EXIT_BUF_PTR, exit_buf.addr)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 100u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 16u64)
+
+            er.write_at(0u64, 6u64)
+            er.write_at(1u64, 7u64)
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == 42u64
+
+            let big = 1u64 << 40
+            er.write_at(0u64, big)
+            er.write_at(1u64, big)
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_OVERFLOW
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_STATUS) == jolt.opt.abi.EXIT_OVERFLOW.to_u64()
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_ID) == 0u64
+            assert ep.read_at(0u64) == big
+            assert ep.read_at(1u64) == big
+        }
+    }
+}
+
+test "opt_emit_f64_div_zero_finite_vs_nan" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let _ = pool.ensure_ptr_stub()
+
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer ctx.destroy()
+            let .Some(entry_regs) = jolt.jit.host.RawU64Buf.alloc(4u64) else {
+                assert false
+                return
+            }
+            defer entry_regs.destroy()
+
+            let alloc = mk_empty_alloc(.Function, 13u32, .F64, [.F64, .F64])
+            let v_a = add_vreg(mut alloc, .F64)
+            let v_b = add_vreg(mut alloc, .F64)
+            alloc.lir.exits.push(jolt.opt.lir.LirExit {
+                origin: dummy_origin(13u32, 0u32)
+                exit_status: jolt.opt.abi.EXIT_DIV_ZERO
+                rec_start: 0u32
+                rec_count: 0u16
+                dst_reg: 0u16
+                exit_pc: 0u32
+                is_normal_loop_exit: false
+            })
+
+            let b0_start = alloc.lir.insts.len().to_u32()
+            let s0 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_a, .Fp, .Def, .Reg(jolt.jit.arm64_asm.D0))
+            add_op(mut alloc, v_a, .Fp, .Use, .Reg(jolt.jit.arm64_asm.D0))
+            add_op(mut alloc, v_b, .Fp, .Use, .Reg(jolt.jit.arm64_asm.D1))
+            emit_inst(mut alloc, .F64Div, s0, 3u16, 0u32, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s1 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_a, .Fp, .Use, .Reg(jolt.jit.arm64_asm.D0))
+            emit_inst(mut alloc, .Return, s1, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b0_start, 2u32)
+
+            let (entry, _emitted) = publish_outer(mut pool, alloc)
+            let er = std.ffi.MutPtr.from_raw<u64>(entry_regs.addr)
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            cp.write_at(jolt.opt.abi.CTX_ENTRY_REGS_PTR, entry_regs.addr)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 100u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 16u64)
+
+            er.write_at(0u64, 5.0f64.to_bits())
+            er.write_at(1u64, 0.0f64.to_bits())
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_DIV_ZERO
+
+            er.write_at(0u64, 5.0f64.to_bits())
+            er.write_at(1u64, (-0.0f64).to_bits())
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_DIV_ZERO
+
+            er.write_at(0u64, std.f64.NAN.to_bits())
+            er.write_at(1u64, 0.0f64.to_bits())
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert std.f64.from_bits(cr.read_at(jolt.opt.abi.CTX_RESULT_WORD)).is_nan()
+
+            er.write_at(0u64, 7.5f64.to_bits())
+            er.write_at(1u64, 2.5f64.to_bits())
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == 3.0f64.to_bits()
+        }
+    }
+}
+
+test "opt_emit_recursive_fib_direct_bl" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let _ = pool.ensure_ptr_stub()
+
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer ctx.destroy()
+            let .Some(entry_regs) = jolt.jit.host.RawU64Buf.alloc(4u64) else {
+                assert false
+                return
+            }
+            defer entry_regs.destroy()
+
+            // fib(n): if n < 2 { return n } else { return fib(n - 1) + fib(n - 2) }
+            // Also exercises `inst_after_moves` by spilling & reloading `fib(n - 1)` around the 2nd call.
+            let fib_proto = 42u32
+            let alloc = mk_empty_alloc(.Function, fib_proto, .I64, [.I64])
+            alloc.used_callee_gp_mask = (1u32 << 22) | (1u32 << 23)
+            alloc.spill_count = 1u32
+
+            let v_n = add_vreg(mut alloc, .I64)
+            let v_k = add_vreg(mut alloc, .I64)
+            let v_arg = add_vreg(mut alloc, .I64)
+            let v_t1 = add_vreg(mut alloc, .I64)
+            let v_t2 = add_vreg(mut alloc, .I64)
+
+            let x0 = jolt.jit.arm64_asm.X0
+            let x9 = jolt.jit.arm64_asm.X9
+            let x22 = jolt.jit.arm64_asm.X22
+            let x23 = jolt.jit.arm64_asm.X23
+
+            let b0_start = alloc.lir.insts.len().to_u32()
+            let s0 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_k, .Gp, .Def, .Reg(x9))
+            emit_inst(mut alloc, .ConstImm64, s0, 1u16, jolt.opt.lir.NO_ID, 2u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s1 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_n, .Gp, .Use, .Reg(x0))
+            add_op(mut alloc, v_k, .Gp, .Use, .Reg(x9))
+            emit_inst(mut alloc, .BranchI64Cmp, s1, 2u16, jolt.opt.lir.NO_ID, 0u64, jolt.opt.lir.COND_LT, 1u32, 2u32)
+            let _ = push_block(mut alloc, b0_start, 2u32)
+
+            let b1_start = alloc.lir.insts.len().to_u32()
+            let s2 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_n, .Gp, .Use, .Reg(x0))
+            emit_inst(mut alloc, .Return, s2, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b1_start, 1u32)
+
+            let b2_start = alloc.lir.insts.len().to_u32()
+            let s3 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_n, .Gp, .Def, .Reg(x22))
+            add_op(mut alloc, v_n, .Gp, .Use, .Reg(x0))
+            emit_inst(mut alloc, .Copy, s3, 2u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s4 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_k, .Gp, .Def, .Reg(x9))
+            emit_inst(mut alloc, .ConstImm64, s4, 1u16, jolt.opt.lir.NO_ID, 1u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s5 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_arg, .Gp, .Def, .Reg(x0))
+            add_op(mut alloc, v_n, .Gp, .Use, .Reg(x22))
+            add_op(mut alloc, v_k, .Gp, .Use, .Reg(x9))
+            emit_inst(mut alloc, .I64Sub, s5, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let call1_idx = alloc.lir.insts.len()
+            let s6 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_t1, .Gp, .Def, .Reg(x0))
+            add_op(mut alloc, v_arg, .Gp, .Use, .Reg(x0))
+            emit_inst(mut alloc, .CallDirectNative, s6, 2u16, jolt.opt.lir.NO_ID, 1u64 << 32u64, fib_proto, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            // After call 1: move x0 -> spill[0] via inst_after_moves.
+            alloc.inst_after_start[call1_idx] = alloc.inst_after_moves.len().to_u32()
+            alloc.inst_after_count[call1_idx] = 1u16
+            alloc.inst_after_moves.push(jolt.opt.regalloc.EdgeCopy {
+                from_blk: 2u32, to_blk: 2u32, class: .Gp, src: .Reg(x0), dst: .Spill(0u32)
+            })
+            let s7 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_k, .Gp, .Def, .Reg(x9))
+            emit_inst(mut alloc, .ConstImm64, s7, 1u16, jolt.opt.lir.NO_ID, 2u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s8 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_arg, .Gp, .Def, .Reg(x0))
+            add_op(mut alloc, v_n, .Gp, .Use, .Reg(x22))
+            add_op(mut alloc, v_k, .Gp, .Use, .Reg(x9))
+            emit_inst(mut alloc, .I64Sub, s8, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let call2_idx = alloc.lir.insts.len()
+            let s9 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_t2, .Gp, .Def, .Reg(x0))
+            add_op(mut alloc, v_arg, .Gp, .Use, .Reg(x0))
+            emit_inst(mut alloc, .CallDirectNative, s9, 2u16, jolt.opt.lir.NO_ID, 1u64 << 32u64, fib_proto, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            // After call 2: reload spill[0] -> x23 via inst_after_moves.
+            alloc.inst_after_start[call2_idx] = alloc.inst_after_moves.len().to_u32()
+            alloc.inst_after_count[call2_idx] = 1u16
+            alloc.inst_after_moves.push(jolt.opt.regalloc.EdgeCopy {
+                from_blk: 2u32, to_blk: 2u32, class: .Gp, src: .Spill(0u32), dst: .Reg(x23)
+            })
+            let s10 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_t2, .Gp, .Def, .Reg(x0))
+            add_op(mut alloc, v_t1, .Gp, .Use, .Reg(x23))
+            add_op(mut alloc, v_t2, .Gp, .Use, .Reg(x0))
+            emit_inst(mut alloc, .I64Add, s10, 3u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s11 = alloc.lir.operands.len().to_u32()
+            add_op(mut alloc, v_t2, .Gp, .Use, .Reg(x0))
+            emit_inst(mut alloc, .Return, s11, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut alloc, b2_start, 9u32)
+
+            let (entry, emitted) = publish_outer(mut pool, alloc)
+            assert emitted.call_fixups.is_empty()
+
+            let er = std.ffi.MutPtr.from_raw<u64>(entry_regs.addr)
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            cp.write_at(jolt.opt.abi.CTX_ENTRY_REGS_PTR, entry_regs.addr)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 1000u64)
+
+            er.write_at(0u64, 10u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 64u64)
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == 55u64
+
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 4u64)
+            assert jolt.jit.host.call_native(entry, ctx.addr) == jolt.opt.abi.EXIT_DEPTH_LIMIT
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_STATUS) == jolt.opt.abi.EXIT_DEPTH_LIMIT.to_u64()
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_ID) == jolt.opt.abi.EXIT_ID_NESTED_RESTART
+        }
+    }
+}
+
+priv fn build_jval_branch_alloc(op: jolt.opt.lir.LirOp, proto_id: u32, spilled: bool) -> jolt.opt.regalloc.AllocatedLir {
+    let alloc = mk_empty_alloc(.Function, proto_id, .I64, [.JVal])
+    let v_in = add_vreg(mut alloc, .JVal)
+    let v_res = add_vreg(mut alloc, .I64)
+    let x0 = jolt.jit.arm64_asm.X0
+    let x9 = jolt.jit.arm64_asm.X9
+
+    let b0_start = alloc.lir.insts.len().to_u32()
+    if spilled {
+        alloc.spill_count = 1u32
+        let ss = alloc.lir.operands.len().to_u32()
+        add_op(mut alloc, v_in, .Gp, .Use, .Reg(x0))
+        emit_inst(mut alloc, .StoreSpill, ss, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    }
+    let s0 = alloc.lir.operands.len().to_u32()
+    let cond_loc: jolt.opt.regalloc.PhysLoc = if spilled { .Spill(0u32) } else { .Reg(x0) }
+    add_op(mut alloc, v_in, .Gp, .Use, cond_loc)
+    emit_inst(mut alloc, op, s0, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, 1u32, 2u32)
+    let b0_count = alloc.lir.insts.len().to_u32() - b0_start
+    let _ = push_block(mut alloc, b0_start, b0_count)
+
+    let b1_start = alloc.lir.insts.len().to_u32()
+    let s1 = alloc.lir.operands.len().to_u32()
+    add_op(mut alloc, v_res, .Gp, .Def, .Reg(x9))
+    emit_inst(mut alloc, .ConstImm64, s1, 1u16, jolt.opt.lir.NO_ID, 1u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    let s2 = alloc.lir.operands.len().to_u32()
+    add_op(mut alloc, v_res, .Gp, .Use, .Reg(x9))
+    emit_inst(mut alloc, .Return, s2, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    let _ = push_block(mut alloc, b1_start, 2u32)
+
+    let b2_start = alloc.lir.insts.len().to_u32()
+    let s3 = alloc.lir.operands.len().to_u32()
+    add_op(mut alloc, v_res, .Gp, .Def, .Reg(x9))
+    emit_inst(mut alloc, .ConstImm64, s3, 1u16, jolt.opt.lir.NO_ID, 2u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    let s4 = alloc.lir.operands.len().to_u32()
+    add_op(mut alloc, v_res, .Gp, .Use, .Reg(x9))
+    emit_inst(mut alloc, .Return, s4, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    let _ = push_block(mut alloc, b2_start, 2u32)
+    alloc
+}
+
+test "opt_emit_branch_jval_falsy_reg_and_spilled" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let _ = pool.ensure_ptr_stub()
+
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer ctx.destroy()
+            let .Some(entry_regs) = jolt.jit.host.RawU64Buf.alloc(2u64) else {
+                assert false
+                return
+            }
+            defer entry_regs.destroy()
+
+            let (entry_reg, _er) = publish_outer(mut pool, build_jval_branch_alloc(.BranchJValFalsy, 20u32, false))
+            let (entry_sp, _es) = publish_outer(mut pool, build_jval_branch_alloc(.BranchJValFalsy, 21u32, true))
+
+            let er = std.ffi.MutPtr.from_raw<u64>(entry_regs.addr)
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            cp.write_at(jolt.opt.abi.CTX_ENTRY_REGS_PTR, entry_regs.addr)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 100u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 16u64)
+
+            let words: Vec<u64> = [
+                jolt.opt.abi.JVAL_NIL
+                jolt.opt.abi.JVAL_FALSE
+                jolt.opt.abi.JVAL_TRUE
+                jolt.opt.abi.JVAL_FIXNUM_TAG
+                0.0f64.to_bits()
+                std.f64.NAN.to_bits()
+                0xFFFA_0000_0000_0001u64
+            ]
+            let expects: Vec<u64> = [1u64, 1u64, 2u64, 2u64, 2u64, 2u64, 2u64]
+            for i in 0..words.len() {
+                er.write_at(0u64, words[i])
+                assert jolt.jit.host.call_native(entry_reg, ctx.addr) == jolt.opt.abi.EXIT_OK
+                assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == expects[i]
+                assert jolt.jit.host.call_native(entry_sp, ctx.addr) == jolt.opt.abi.EXIT_OK
+                assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == expects[i]
+            }
+        }
+    }
+}
+
+test "opt_emit_branch_jval_nil_reg_and_spilled" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let _ = pool.ensure_ptr_stub()
+
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer ctx.destroy()
+            let .Some(entry_regs) = jolt.jit.host.RawU64Buf.alloc(2u64) else {
+                assert false
+                return
+            }
+            defer entry_regs.destroy()
+
+            let (entry_reg, _er) = publish_outer(mut pool, build_jval_branch_alloc(.BranchJValNil, 22u32, false))
+            let (entry_sp, _es) = publish_outer(mut pool, build_jval_branch_alloc(.BranchJValNil, 23u32, true))
+
+            let er = std.ffi.MutPtr.from_raw<u64>(entry_regs.addr)
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            cp.write_at(jolt.opt.abi.CTX_ENTRY_REGS_PTR, entry_regs.addr)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 100u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 16u64)
+
+            let words: Vec<u64> = [
+                jolt.opt.abi.JVAL_NIL
+                jolt.opt.abi.JVAL_FALSE
+                jolt.opt.abi.JVAL_TRUE
+                jolt.opt.abi.JVAL_FIXNUM_TAG
+            ]
+            let expects: Vec<u64> = [1u64, 2u64, 2u64, 2u64]
+            for i in 0..words.len() {
+                er.write_at(0u64, words[i])
+                assert jolt.jit.host.call_native(entry_reg, ctx.addr) == jolt.opt.abi.EXIT_OK
+                assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == expects[i]
+                assert jolt.jit.host.call_native(entry_sp, ctx.addr) == jolt.opt.abi.EXIT_OK
+                assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == expects[i]
+            }
+        }
+    }
+}
+
+test "opt_emit_nested_exit_restart_and_exact_arity_call" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let _ = pool.ensure_ptr_stub()
+
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+                assert false
+                return
+            }
+            defer ctx.destroy()
+            let .Some(entry_regs) = jolt.jit.host.RawU64Buf.alloc(4u64) else {
+                assert false
+                return
+            }
+            defer entry_regs.destroy()
+            let .Some(call_tbl) = jolt.jit.host.RawU64Buf.alloc(1u64) else {
+                assert false
+                return
+            }
+            defer call_tbl.destroy()
+
+            // Caller proto 50, param_count=1 calling proto 50 with target_argc=2 must go via CTX_CALL_TABLE_PTR.
+            let shared_proto = 50u32
+            let caller = mk_empty_alloc(.Function, shared_proto, .I64, [.I64])
+            caller.lir.call_target_protos = [shared_proto]
+            caller.lir.call_target_argcs = [2u16]
+            let v_a = add_vreg(mut caller, .I64)
+            let v_b = add_vreg(mut caller, .I64)
+            let v_ret = add_vreg(mut caller, .I64)
+            let x0 = jolt.jit.arm64_asm.X0
+            let x1 = jolt.jit.arm64_asm.X1
+
+            let b0_start = caller.lir.insts.len().to_u32()
+            let s0 = caller.lir.operands.len().to_u32()
+            add_op(mut caller, v_b, .Gp, .Def, .Reg(x1))
+            emit_inst(mut caller, .ConstImm64, s0, 1u16, jolt.opt.lir.NO_ID, 7u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s1 = caller.lir.operands.len().to_u32()
+            add_op(mut caller, v_ret, .Gp, .Def, .Reg(x0))
+            add_op(mut caller, v_a, .Gp, .Use, .Reg(x0))
+            add_op(mut caller, v_b, .Gp, .Use, .Reg(x1))
+            emit_inst(mut caller, .CallDirectNative, s1, 3u16, jolt.opt.lir.NO_ID, 2u64 << 32u64, shared_proto, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s2 = caller.lir.operands.len().to_u32()
+            add_op(mut caller, v_ret, .Gp, .Use, .Reg(x0))
+            emit_inst(mut caller, .Return, s2, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut caller, b0_start, 3u32)
+
+            let (caller_entry, caller_emitted) = publish_outer(mut pool, caller)
+            assert caller_emitted.call_fixups.len() == 1u64
+            assert caller_emitted.call_fixups[0].1 == shared_proto
+
+            // Failing callee (proto 50, param_count=2) exits with EXIT_TYPE_GUARD and exit_id=0.
+            let fail_callee = mk_empty_alloc(.Function, shared_proto, .I64, [.I64, .I64])
+            fail_callee.lir.exits.push(jolt.opt.lir.LirExit {
+                origin: dummy_origin(shared_proto, 0u32)
+                exit_status: jolt.opt.abi.EXIT_TYPE_GUARD
+                rec_start: 0u32
+                rec_count: 0u16
+                dst_reg: 0u16
+                exit_pc: 0u32
+                is_normal_loop_exit: false
+            })
+            emit_inst(mut fail_callee, .ExitStub, 0u32, 0u16, 0u32, jolt.opt.abi.EXIT_TYPE_GUARD.to_u64(), 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut fail_callee, 0u32, 1u32)
+            let .Ok(fail_emitted) = jolt.opt.arm64_emit.emit_arm64(fail_callee) else {
+                assert false
+                return
+            }
+            let (fail_base, _fcid) = pool.publish_code_with_chunk(fail_emitted.code.view_of())
+            assert fail_base != 0u64
+
+            // Succeeding callee (proto 50, param_count=2) returns 77.
+            let ok_callee = mk_empty_alloc(.Function, shared_proto, .I64, [.I64, .I64])
+            let v_ok = add_vreg(mut ok_callee, .I64)
+            let os0 = ok_callee.lir.operands.len().to_u32()
+            add_op(mut ok_callee, v_ok, .Gp, .Def, .Reg(x0))
+            emit_inst(mut ok_callee, .ConstImm64, os0, 1u16, jolt.opt.lir.NO_ID, 77u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let os1 = ok_callee.lir.operands.len().to_u32()
+            add_op(mut ok_callee, v_ok, .Gp, .Use, .Reg(x0))
+            emit_inst(mut ok_callee, .Return, os1, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut ok_callee, 0u32, 2u32)
+            let .Ok(ok_emitted) = jolt.opt.arm64_emit.emit_arm64(ok_callee) else {
+                assert false
+                return
+            }
+            let (ok_base, _ocid) = pool.publish_code_with_chunk(ok_emitted.code.view_of())
+            assert ok_base != 0u64
+
+            let er = std.ffi.MutPtr.from_raw<u64>(entry_regs.addr)
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            let ct = std.ffi.MutPtr.from_raw<u64>(call_tbl.addr)
+            er.write_at(0u64, 3u64)
+            cp.write_at(jolt.opt.abi.CTX_ENTRY_REGS_PTR, entry_regs.addr)
+            cp.write_at(jolt.opt.abi.CTX_EXIT_BUF_PTR, 0u64)
+            cp.write_at(jolt.opt.abi.CTX_CALL_TABLE_PTR, call_tbl.addr)
+            cp.write_at(jolt.opt.abi.CTX_CALL_TABLE_LEN, 1u64)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 100u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 16u64)
+
+            ct.write_at(0u64, ok_base + ok_emitted.internal_entry_off.to_u64())
+            assert jolt.jit.host.call_native(caller_entry, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == 77u64
+
+            ct.write_at(0u64, fail_base + fail_emitted.internal_entry_off.to_u64())
+            assert jolt.jit.host.call_native(caller_entry, ctx.addr) == jolt.opt.abi.EXIT_TYPE_GUARD
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_STATUS) == jolt.opt.abi.EXIT_TYPE_GUARD.to_u64()
+            assert cr.read_at(jolt.opt.abi.CTX_EXIT_ID) == jolt.opt.abi.EXIT_ID_NESTED_RESTART
+        }
+    }
+}

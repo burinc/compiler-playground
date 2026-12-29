@@ -1,0 +1,1074 @@
+namespace jolt.opt.opt_pass_tests
+
+// Unit tests for jolt.opt.module and jolt.opt.optimize passes.
+// All tests are prefixed opt_pass_.
+
+priv fn make_dummy_proto(name: str, ns_name: str, arity: u16) -> jolt.vm.bytecode.FnProto {
+    jolt.vm.bytecode.FnProto {
+        id: 0u32
+        name: name.clone()
+        ns_name: ns_name.clone()
+        arities: [jolt.vm.bytecode.FnArity { param_count: arity, is_variadic: false, entry_pc: 0u32, max_regs: arity + 4u16 }]
+        max_regs: arity + 4u16
+        code: [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)]
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    }
+}
+
+priv fn add_blk_node(
+    mut g: jolt.opt.ir.Graph,
+    n: jolt.opt.ir.Node,
+    fact: jolt.opt.ir.Fact
+) -> u32 {
+    g.add_node(n, fact, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+}
+
+priv fn add_const(mut g: jolt.opt.ir.Graph, bits: u64) -> u32 {
+    let idx = g.constants.len().to_u32()
+    g.constants.push(bits)
+    idx
+}
+
+priv fn add_operand_span(mut g: jolt.opt.ir.Graph, vals: [u32]) -> (u32, u32) {
+    let start = g.operands.len().to_u32()
+    for v in vals {
+        g.operands.push(v)
+    }
+    (start, vals.len().to_u32())
+}
+
+priv fn opt_no_inline(
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    g: jolt.opt.ir.Graph
+) -> Result<jolt.opt.ir.Graph, str> {
+    jolt.opt.optimize.optimize_graph_with_inliner(m, vm, g, jolt.opt.optimize.OptConfig.default_cfg()) { _pid, _ar => .None }
+}
+
+priv fn add_const_jval_node(
+    mut g: jolt.opt.ir.Graph,
+    v: jolt.vm.value.JVal,
+    fact: jolt.opt.ir.Fact
+) -> u32 {
+    let ci = add_const(mut g, v.word)
+    add_blk_node(mut g, jolt.opt.ir.Node { op: .ConstJVal, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: ci }, fact)
+}
+
+priv fn has_op(g: jolt.opt.ir.Graph, op: jolt.opt.ir.Opcode) -> bool {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && n.op == op {
+            return true
+        }
+    }
+    false
+}
+
+priv fn block_has_op(g: jolt.opt.ir.Graph, bi: u64, op: jolt.opt.ir.Opcode) -> bool {
+    if bi >= g.blocks.len() { return false }
+    let blk = g.blocks[bi]
+    for ni in 0..blk.node_count.to_u64() {
+        let n = g.nodes[blk.first_node.to_u64() + ni]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && n.op == op {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_dep_kind(g: jolt.opt.ir.Graph, kind: jolt.opt.ir.DepKind) -> bool {
+    for i in 0..g.deps.len() {
+        if g.deps[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn find_loop_header_blk(g: jolt.opt.ir.Graph) -> Option<u64> {
+    for bi in 0..g.blocks.len() {
+        if (g.blocks[bi].flags & jolt.opt.ir.BLOCK_FLAG_LOOP_HEADER) != 0u16 {
+            return .Some(bi)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. sum-squares: loop params promote to Rep.I64 with checked/mod arithmetic
+// ---------------------------------------------------------------------------
+
+test "opt_pass_sum_squares_unboxes_to_i64" {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 10u32, 0u32, 8u16)
+
+    // b0: init i=0, acc=0, n=1000, jump b1(0, 0)
+    let b0_first = g.nodes.len().to_u32()
+    let c0 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let c1 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(1i64), jolt.opt.ir.Fact.exact_int(1i64))
+    let c97 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(97i64), jolt.opt.ir.Fact.exact_int(97i64))
+    let cn = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(1000i64), jolt.opt.ir.Fact.exact_int(1000i64))
+    let _j0 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b0_cnt = g.nodes.len().to_u32() - b0_first
+    let e0 = g.add_edge(1u32, [c0, c0], 0u16)
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: b0_cnt, first_param: 0u32, param_count: 0u16
+        loop_depth: 0u16, first_edge: e0, edge_count: 1u16
+        flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32
+    })
+
+    // b1 (header): params (i, acc); cond = i < 1000; br_falsy b3, b2
+    let b1_first = g.nodes.len().to_u32()
+    let b1_pstart = g.params.len().to_u32()
+    let pi = add_blk_node(mut g, jolt.opt.ir.Node.mk(.BlockParam, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, 0u32), jolt.opt.ir.Fact.top())
+    let pacc = add_blk_node(mut g, jolt.opt.ir.Node.mk(.BlockParam, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, 1u32), jolt.opt.ir.Fact.top())
+    g.params.push(pi)
+    g.params.push(pacc)
+    let cond = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynLt, .JVal, pi, cn, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _br = add_blk_node(mut g, jolt.opt.ir.Node.mk(.BranchFalsy, .Void, cond, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b1_cnt = g.nodes.len().to_u32() - b1_first
+    let e1_exit = g.add_edge(3u32, [], 0u16)
+    let _e1_body = g.add_edge(2u32, [], 0u16)
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b1_first, node_count: b1_cnt, first_param: b1_pstart, param_count: 2u16
+        loop_depth: 1u16, first_edge: e1_exit, edge_count: 2u16
+        flags: jolt.opt.ir.BLOCK_FLAG_LOOP_HEADER, idom: 0u32, bc_pc: 1u32
+    })
+
+    // b2 (body): sq = i*i; md = mod(sq, 97); acc2 = acc + md; i2 = i + 1; jmp b1(i2, acc2)
+    let b2_first = g.nodes.len().to_u32()
+    let sq = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynMul, .JVal, pi, pi, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let md = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynMod, .JVal, sq, c97, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let acc2 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynAdd, .JVal, pacc, md, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let i2 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynAdd, .JVal, pi, c1, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _j2 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b2_cnt = g.nodes.len().to_u32() - b2_first
+    let e2 = g.add_edge(1u32, [i2, acc2], 0u16)
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b2_first, node_count: b2_cnt, first_param: 0u32, param_count: 0u16
+        loop_depth: 1u16, first_edge: e2, edge_count: 1u16
+        flags: 0u16, idom: 1u32, bc_pc: 2u32
+    })
+
+    // b3 (exit): return acc
+    let b3_first = g.nodes.len().to_u32()
+    let _ret = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, pacc, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b3_cnt = g.nodes.len().to_u32() - b3_first
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b3_first, node_count: b3_cnt, first_param: 0u32, param_count: 0u16
+        loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16
+        flags: jolt.opt.ir.BLOCK_FLAG_EXIT, idom: 1u32, bc_pc: 3u32
+    })
+
+    let .Ok(opt) = opt_no_inline(m, vm, g) else {
+        assert false
+        return
+    }
+    let .Some(hbi) = find_loop_header_blk(opt) else {
+        assert false
+        return
+    }
+    let hblk = opt.blocks[hbi]
+    assert hblk.param_count == 2u16
+    assert opt.nodes[opt.params[hblk.first_param.to_u64()].to_u64()].rep is .I64
+    assert opt.nodes[opt.params[hblk.first_param.to_u64() + 1u64].to_u64()].rep is .I64
+    assert has_op(opt, .I64AddChecked)
+    assert has_op(opt, .I64MulChecked)
+    assert has_op(opt, .I64Mod)
+    assert has_op(opt, .I64Lt)
+    assert has_op(opt, .BoxI64Checked) || has_op(opt, .BoxI64Infallible)
+}
+
+// ---------------------------------------------------------------------------
+// 2. double[] / float[] + Math/pow + Math/sqrt: hoist, BCE, unboxed F64/F32
+// ---------------------------------------------------------------------------
+
+test "opt_pass_double_array_math_loop_hoists_and_bce" {
+    let vm = jolt.vm.eval.Vm.new()
+    let aget_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "aget")
+    let aset_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "aset")
+    let alen_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "alength")
+    let dummy_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+    jolt.vm.var_ns.set_var_root(mut vm.env, aget_vid, dummy_cl)
+    jolt.vm.var_ns.set_var_root(mut vm.env, aset_vid, dummy_cl)
+    jolt.vm.var_ns.set_var_root(mut vm.env, alen_vid, dummy_cl)
+    let math_cls_s = jolt.vm.heap.alloc_string(mut vm.heap, "java.lang.Math")
+    let pow_s = jolt.vm.heap.alloc_string(mut vm.heap, "pow")
+    let sqrt_s = jolt.vm.heap.alloc_string(mut vm.heap, "sqrt")
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+
+    let g = jolt.opt.ir.Graph.empty(.Function, 11u32, 0u32, 12u16)
+
+    // b0: arr = EntryReg(0) (ArrayDouble), alength(arr), jump b1(0)
+    let b0_first = g.nodes.len().to_u32()
+    let arr_fact = jolt.opt.ir.Fact {
+        tag: .ArrayDouble, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown()
+        known_const: false, const_bits: 0u64, non_nil: true
+    }
+    let arr = add_blk_node(mut g, jolt.opt.ir.Node.mk(.EntryReg, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, 0u32), arr_fact)
+    let c0 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let c1 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(1i64), jolt.opt.ir.Fact.exact_int(1i64))
+    let c2f = add_const_jval_node(mut g, jolt.vm.value.JVal.from_inline_f64_bits(2.0f64.to_bits()), jolt.opt.ir.Fact.exact_f64(2.0f64.to_bits()))
+    let math_c = add_const_jval_node(mut g, math_cls_s, jolt.opt.ir.Fact.top())
+    let pow_c = add_const_jval_node(mut g, pow_s, jolt.opt.ir.Fact.top())
+    let sqrt_c = add_const_jval_node(mut g, sqrt_s, jolt.opt.ir.Fact.top())
+    let gv_alen = add_blk_node(mut g, jolt.opt.ir.Node.mk(.GetVar, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, alen_vid), jolt.opt.ir.Fact.top())
+    let (sp_al, cn_al) = add_operand_span(mut g, [gv_alen, arr])
+    let n_len = add_blk_node(mut g, jolt.opt.ir.Node { op: .Call, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_al, b: cn_al, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let _j0 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b0_cnt = g.nodes.len().to_u32() - b0_first
+    let e0 = g.add_edge(1u32, [c0], 0u16)
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: b0_cnt, first_param: 0u32, param_count: 0u16
+        loop_depth: 0u16, first_edge: e0, edge_count: 1u16
+        flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32
+    })
+
+    // b1 (header): param i; i < len -> b2 else b3
+    let b1_first = g.nodes.len().to_u32()
+    let b1_pstart = g.params.len().to_u32()
+    let pi = add_blk_node(mut g, jolt.opt.ir.Node.mk(.BlockParam, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, 0u32), jolt.opt.ir.Fact.top())
+    g.params.push(pi)
+    let cond = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynLt, .JVal, pi, n_len, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _br = add_blk_node(mut g, jolt.opt.ir.Node.mk(.BranchFalsy, .Void, cond, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b1_cnt = g.nodes.len().to_u32() - b1_first
+    let e1_exit = g.add_edge(3u32, [], 0u16)
+    let _e1_body = g.add_edge(2u32, [], 0u16)
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b1_first, node_count: b1_cnt, first_param: b1_pstart, param_count: 1u16
+        loop_depth: 1u16, first_edge: e1_exit, edge_count: 2u16
+        flags: jolt.opt.ir.BLOCK_FLAG_LOOP_HEADER, idom: 0u32, bc_pc: 1u32
+    })
+
+    // b2 (body): v = aget(arr, i); p = Math/pow(v, 2.0); s = Math/sqrt(p); aset(arr, i, s); jmp b1(i + 1)
+    let b2_first = g.nodes.len().to_u32()
+    let gv_aget = add_blk_node(mut g, jolt.opt.ir.Node.mk(.GetVar, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, aget_vid), jolt.opt.ir.Fact.top())
+    let (sp_ag, cn_ag) = add_operand_span(mut g, [gv_aget, arr, pi])
+    let v_val = add_blk_node(mut g, jolt.opt.ir.Node { op: .Call, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_ag, b: cn_ag, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let (sp_pw, cn_pw) = add_operand_span(mut g, [math_c, pow_c, v_val, c2f])
+    let p_val = add_blk_node(mut g, jolt.opt.ir.Node { op: .InvokeStatic, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_pw, b: cn_pw, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let (sp_sq, cn_sq) = add_operand_span(mut g, [math_c, sqrt_c, p_val])
+    let s_val = add_blk_node(mut g, jolt.opt.ir.Node { op: .InvokeStatic, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_sq, b: cn_sq, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let gv_aset = add_blk_node(mut g, jolt.opt.ir.Node.mk(.GetVar, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, aset_vid), jolt.opt.ir.Fact.top())
+    let (sp_as, cn_as) = add_operand_span(mut g, [gv_aset, arr, pi, s_val])
+    let _st = add_blk_node(mut g, jolt.opt.ir.Node { op: .Call, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_as, b: cn_as, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let i2 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynAdd, .JVal, pi, c1, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _j2 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b2_cnt = g.nodes.len().to_u32() - b2_first
+    let e2 = g.add_edge(1u32, [i2], 0u16)
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b2_first, node_count: b2_cnt, first_param: 0u32, param_count: 0u16
+        loop_depth: 1u16, first_edge: e2, edge_count: 1u16
+        flags: 0u16, idom: 1u32, bc_pc: 2u32
+    })
+
+    // b3 (exit): return arr
+    let b3_first = g.nodes.len().to_u32()
+    let _ret = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, arr, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b3_cnt = g.nodes.len().to_u32() - b3_first
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b3_first, node_count: b3_cnt, first_param: 0u32, param_count: 0u16
+        loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16
+        flags: jolt.opt.ir.BLOCK_FLAG_EXIT, idom: 1u32, bc_pc: 3u32
+    })
+
+    let .Ok(opt) = opt_no_inline(m, vm, g) else {
+        assert false
+        return
+    }
+    assert block_has_op(opt, 0u64, .EntryArrayPtr)
+    assert block_has_op(opt, 0u64, .EntryArrayLen)
+    assert !has_op(opt, .ArrayBoundsCheck)
+    assert has_op(opt, .ArrayLoadF64)
+    assert has_op(opt, .ArrayStoreF64)
+    assert has_op(opt, .MathCall2)
+    assert has_op(opt, .F64Sqrt)
+    // Verify loop body stays fully unboxed in F64 with no BoxF64Checked / UnboxF64.
+    let saw_body_load = false
+    for bi in 0..opt.blocks.len() {
+        if opt.blocks[bi].loop_depth > 0u16 && block_has_op(opt, bi, .ArrayLoadF64) {
+            saw_body_load = true
+            assert !block_has_op(opt, bi, .ArrayBoundsCheck)
+            assert !block_has_op(opt, bi, .BoxF64Checked)
+            assert !block_has_op(opt, bi, .UnboxF64)
+        }
+    }
+    assert saw_body_load
+}
+
+test "opt_pass_float_array_specializes_f32" {
+    let vm = jolt.vm.eval.Vm.new()
+    let aget_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "aget")
+    let aset_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "aset")
+    let dummy_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: 0u32, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+    jolt.vm.var_ns.set_var_root(mut vm.env, aget_vid, dummy_cl)
+    jolt.vm.var_ns.set_var_root(mut vm.env, aset_vid, dummy_cl)
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+
+    let g = jolt.opt.ir.Graph.empty(.Function, 12u32, 0u32, 8u16)
+    let b0_first = g.nodes.len().to_u32()
+    let arr_fact = jolt.opt.ir.Fact {
+        tag: .ArrayFloat, shape_id: jolt.opt.ir.NO_ID, range: jolt.opt.ir.IntRange.unknown()
+        known_const: false, const_bits: 0u64, non_nil: true
+    }
+    let arr = add_blk_node(mut g, jolt.opt.ir.Node.mk(.EntryReg, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, 0u32), arr_fact)
+    let c0 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let gv_aget = add_blk_node(mut g, jolt.opt.ir.Node.mk(.GetVar, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, aget_vid), jolt.opt.ir.Fact.top())
+    let (sp_ag, cn_ag) = add_operand_span(mut g, [gv_aget, arr, c0])
+    let v = add_blk_node(mut g, jolt.opt.ir.Node { op: .Call, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_ag, b: cn_ag, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let gv_aset = add_blk_node(mut g, jolt.opt.ir.Node.mk(.GetVar, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, aset_vid), jolt.opt.ir.Fact.top())
+    let (sp_as, cn_as) = add_operand_span(mut g, [gv_aset, arr, c0, v])
+    let _st = add_blk_node(mut g, jolt.opt.ir.Node { op: .Call, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_as, b: cn_as, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    let _ret = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, v, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: g.nodes.len().to_u32() - b0_first
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+
+    let .Ok(opt) = opt_no_inline(m, vm, g) else {
+        assert false
+        return
+    }
+    assert has_op(opt, .ArrayLoadF32)
+    assert has_op(opt, .ArrayStoreF32)
+    assert has_op(opt, .EntryArrayPtr)
+}
+
+// ---------------------------------------------------------------------------
+// 3. proto-loop / rec-field-loop: devirtualization + hoisted EntryRecordField
+// ---------------------------------------------------------------------------
+
+test "opt_pass_proto_and_record_field_devirt" {
+    let vm = jolt.vm.eval.Vm.new()
+    let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "Point", true, ["x", "y"], [false, false])
+    let kw_x = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "x")
+    let pt_val = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+        type_id: tid
+        fields: [jolt.vm.value.JVal.fixnum(3i64), jolt.vm.value.JVal.fixnum(4i64)]
+        ext_map: vm.heap.empty_map_val
+        meta: jolt.vm.value.JVal.nil()
+    })
+    let pt_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "pt")
+    jolt.vm.var_ns.set_var_root(mut vm.env, pt_vid, pt_val)
+
+    let main_pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "Measurable", ["measure"])
+    let sub_pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "Measurable/measure", ["measure"])
+    let bi_atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: vm.heap.empty_map_val, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let mname_s = jolt.vm.heap.alloc_string(mut vm.heap, "measure")
+    let mp_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [(mname_s, jolt.vm.value.JVal.fixnum(sub_pid.to_i64()))])
+    let proto_map = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "proto-id"), jolt.vm.value.JVal.fixnum(main_pid.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "method-protos"), mp_map),
+        (jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "builtin-impls"), bi_atom)
+    ])
+
+    let .Ok(impl_pid) = jolt.vm.eval.register_proto(mut vm, make_dummy_proto("point_measure", "user", 1u16)) else {
+        assert false
+        return
+    }
+    let impl_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: impl_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
+    })
+    let .Ok(_) = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, sub_pid, tid, [impl_cl]) else {
+        assert false
+        return
+    }
+
+    let wrap_proto = make_dummy_proto("measure", "user", 1u16)
+    wrap_proto.consts = [proto_map, mname_s, bi_atom]
+    let .Ok(wrap_pid) = jolt.vm.eval.register_proto(mut vm, move wrap_proto) else {
+        assert false
+        return
+    }
+    let wrap_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: wrap_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
+    })
+    let measure_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "measure")
+    jolt.vm.var_ns.set_var_root(mut vm.env, measure_vid, wrap_cl)
+
+    let kw_ic = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_x.as_keyword_id())
+    let proto_ic = jolt.vm.bytecode.add_protocol_call_method_ic_u16(mut vm.ics, sub_pid, 0u16)
+
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    assert jolt.opt.module.lookup_proto_wrapper(m, wrap_pid).is_some()
+    let .Some((resolved_impl, _poid, _pver)) = jolt.opt.module.resolve_mono_proto_impl(m, vm, wrap_pid, tid) else {
+        assert false
+        return
+    }
+    assert resolved_impl == impl_pid
+
+    let g = jolt.opt.ir.Graph.empty(.Function, 20u32, 0u32, 8u16)
+    let b0_first = g.nodes.len().to_u32()
+    let gv_pt = add_blk_node(mut g, jolt.opt.ir.Node.mk(.GetVar, .JVal, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, pt_vid), jolt.opt.ir.Fact.top())
+    let fx = add_blk_node(mut g, jolt.opt.ir.Node.mk(.GetKeywordIc, .JVal, gv_pt, jolt.opt.ir.NO_ID, kw_ic.to_u32()), jolt.opt.ir.Fact.top())
+    let (sp_pc, cn_pc) = add_operand_span(mut g, [gv_pt])
+    let pm = add_blk_node(mut g, jolt.opt.ir.Node { op: .ProtocolCallIc, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_pc, b: cn_pc, aux: proto_ic.to_u32() }, jolt.opt.ir.Fact.top())
+    let sum = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynAdd, .JVal, fx, pm, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _ret = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, sum, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: g.nodes.len().to_u32() - b0_first
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+
+    let .Ok(opt) = opt_no_inline(m, vm, g) else {
+        assert false
+        return
+    }
+    assert block_has_op(opt, 0u64, .EntryRecordField)
+    assert has_op(opt, .CallDirectNative)
+    assert !has_op(opt, .ProtocolCallIc)
+    assert has_dep_kind(opt, .ProtocolDep)
+    assert has_dep_kind(opt, .BuiltinDep)
+    assert has_dep_kind(opt, .ShapeDep)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Scalar replacement: 3-element RGB MakeVec + constant Nth
+// ---------------------------------------------------------------------------
+
+test "opt_pass_scalar_replace_rgb_vec3" {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let g = jolt.opt.ir.Graph.empty(.Function, 30u32, 0u32, 8u16)
+
+    let b0_first = g.nodes.len().to_u32()
+    let r = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(10i64), jolt.opt.ir.Fact.exact_int(10i64))
+    let gr = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(20i64), jolt.opt.ir.Fact.exact_int(20i64))
+    let b = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(30i64), jolt.opt.ir.Fact.exact_int(30i64))
+    let i0 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let i2 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(2i64), jolt.opt.ir.Fact.exact_int(2i64))
+    let (sp_v, cn_v) = add_operand_span(mut g, [r, gr, b])
+    let vec3 = add_blk_node(mut g, jolt.opt.ir.Node { op: .MakeVec, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_v, b: cn_v, aux: jolt.opt.ir.NO_ID }, jolt.opt.ir.Fact.top())
+    g.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 3u16, kind: .NodeVal, value_id: vec3, aux: 0u32 })
+    let n0 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Nth, .JVal, vec3, i0, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let n2 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Nth, .JVal, vec3, i2, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let sum = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynAdd, .JVal, n0, n2, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _ret = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, sum, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: g.nodes.len().to_u32() - b0_first
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+
+    let .Ok(opt) = opt_no_inline(m, vm, g) else {
+        assert false
+        return
+    }
+    assert !has_op(opt, .MakeVec)
+    assert !has_op(opt, .Nth)
+    assert opt.recovery.len() == 1u64
+    assert opt.recovery[0].kind is .VirtualVec3
+    assert opt.recovery[0].aux == 3u32
+}
+
+// ---------------------------------------------------------------------------
+// 5. ^:redef and ^:dynamic vars are NOT direct-linkable
+// ---------------------------------------------------------------------------
+
+test "opt_pass_redef_and_dynamic_not_direct_linkable" {
+    let vm = jolt.vm.eval.Vm.new()
+    let fx1 = jolt.vm.value.JVal.fixnum(42i64)
+
+    let plain_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "plain_const")
+    jolt.vm.var_ns.set_var_root(mut vm.env, plain_vid, fx1)
+
+    let redef_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "redef_fn")
+    jolt.vm.var_ns.set_var_root(mut vm.env, redef_vid, fx1)
+    let kw_redef = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "redef")
+    vm.env.vars[redef_vid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_redef, jolt.vm.value.JVal.true_val())])
+
+    let dyn_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "*dyn_flag*")
+    jolt.vm.var_ns.set_var_root(mut vm.env, dyn_vid, fx1)
+    jolt.vm.var_ns.set_var_dynamic(mut vm.env, dyn_vid, true)
+
+    let meta_dyn_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "*meta_dyn*")
+    jolt.vm.var_ns.set_var_root(mut vm.env, meta_dyn_vid, fx1)
+    let kw_dyn = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "dynamic")
+    vm.env.vars[meta_dyn_vid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kw_dyn, jolt.vm.value.JVal.true_val())])
+
+    let bound_vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "ever_bound_var")
+    jolt.vm.var_ns.set_var_root(mut vm.env, bound_vid, fx1)
+    jolt.vm.var_ns.mark_var_ever_bound(mut vm.env, bound_vid)
+
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+
+    let .Some(vi_plain) = jolt.opt.module.lookup_var(m, plain_vid) else {
+        assert false
+        return
+    }
+    assert vi_plain.direct_linkable
+
+    let .Some(vi_redef) = jolt.opt.module.lookup_var(m, redef_vid) else {
+        assert false
+        return
+    }
+    assert vi_redef.is_redef
+    assert !vi_redef.direct_linkable
+
+    let .Some(vi_dyn) = jolt.opt.module.lookup_var(m, dyn_vid) else {
+        assert false
+        return
+    }
+    assert vi_dyn.is_dynamic
+    assert !vi_dyn.direct_linkable
+
+    let .Some(vi_mdyn) = jolt.opt.module.lookup_var(m, meta_dyn_vid) else {
+        assert false
+        return
+    }
+    assert vi_mdyn.is_dynamic
+    assert !vi_mdyn.direct_linkable
+
+    let .Some(vi_bound) = jolt.opt.module.lookup_var(m, bound_vid) else {
+        assert false
+        return
+    }
+    assert vi_bound.ever_bound
+    assert !vi_bound.direct_linkable
+}
+
+// ---------------------------------------------------------------------------
+// 6. Scalar replacement: MakeVec(1..=8) + NthDefault + DCE root protection
+// ---------------------------------------------------------------------------
+
+test "opt_pass_scalar_replace_vec_lengths_and_nth_default" {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let no_id = jolt.opt.ir.NO_ID
+    let lens: Vec<u64> = [1u64, 2u64, 3u64, 4u64, 8u64]
+
+    for li in 0u64..lens.len() {
+        let len = lens[li]
+        let g = jolt.opt.ir.Graph.empty(.Function, 40u32 + li.to_u32(), 0u32, 16u16)
+        let b0_first = g.nodes.len().to_u32()
+        let elems: Vec<u32> = []
+        for k in 0u64..len {
+            let v = (k + 1u64).to_i64() * 10i64
+            elems.push(add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(v), jolt.opt.ir.Fact.exact_int(v)))
+        }
+        let i_in = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum((len - 1u64).to_i64()), jolt.opt.ir.Fact.exact_int((len - 1u64).to_i64()))
+        let i_neg = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(-1i64), jolt.opt.ir.Fact.exact_int(-1i64))
+        let i_over = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(len.to_i64()), jolt.opt.ir.Fact.exact_int(len.to_i64()))
+        let def_v = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(99i64), jolt.opt.ir.Fact.exact_int(99i64))
+        let (sp_v, cn_v) = add_operand_span(mut g, elems)
+        let vec = add_blk_node(mut g, jolt.opt.ir.Node { op: .MakeVec, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_v, b: cn_v, aux: len.to_u32() }, jolt.opt.ir.Fact.top())
+        let (sp_in, cn_in) = add_operand_span(mut g, [vec, i_in, def_v])
+        let r_in = add_blk_node(mut g, jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_in, b: cn_in, aux: no_id }, jolt.opt.ir.Fact.top())
+        let (sp_neg, cn_neg) = add_operand_span(mut g, [vec, i_neg, def_v])
+        let r_neg = add_blk_node(mut g, jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_neg, b: cn_neg, aux: no_id }, jolt.opt.ir.Fact.top())
+        let (sp_ov, cn_ov) = add_operand_span(mut g, [vec, i_over, def_v])
+        let r_ov = add_blk_node(mut g, jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_ov, b: cn_ov, aux: no_id }, jolt.opt.ir.Fact.top())
+        let s1 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynAdd, .JVal, r_in, r_neg, no_id), jolt.opt.ir.Fact.top())
+        let s2 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynAdd, .JVal, s1, r_ov, no_id), jolt.opt.ir.Fact.top())
+        let oidx = g.origins.len().to_u32()
+        g.origins.push(jolt.opt.ir.Origin { proto_id: g.proto_id, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: no_id })
+        let re_s = g.recovery.len().to_u32()
+        g.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 3u16, kind: .NodeVal, value_id: vec, aux: no_id })
+        let sidx = g.snapshots.len().to_u32()
+        g.snapshots.push(jolt.opt.ir.Snapshot { origin_idx: oidx, entry_start: re_s, entry_count: 1u16, exit_reason: 0u8, flags: 0u8, dst_reg: 0xFFFFu16, pad: 0u16 })
+        let ret = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, s2, no_id, no_id), jolt.opt.ir.Fact.top())
+        g.node_origin[ret.to_u64()] = oidx
+        g.node_snapshot[ret.to_u64()] = sidx
+        g.blocks.push(jolt.opt.ir.Block {
+            first_node: b0_first, node_count: g.nodes.len().to_u32() - b0_first
+            first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+            first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+            idom: 0u32, bc_pc: 0u32
+        })
+        let .Ok(opt) = opt_no_inline(m, vm, g) else {
+            assert false
+            return
+        }
+        assert !has_op(opt, .MakeVec)
+        assert !has_op(opt, .NthDefault)
+        assert opt.recovery.len() == 1u64
+        assert opt.recovery[0].kind is .VirtualVec3
+        assert opt.recovery[0].aux == len.to_u32()
+        assert jolt.opt.verify.verify_graph(opt).is_ok()
+    }
+
+    // Out-of-i32-range index must NOT be scalar-replaced (preserves ArithmeticException).
+    let g_big = jolt.opt.ir.Graph.empty(.Function, 50u32, 0u32, 8u16)
+    let b_big = g_big.nodes.len().to_u32()
+    let e0 = add_const_jval_node(mut g_big, jolt.vm.value.JVal.fixnum(1i64), jolt.opt.ir.Fact.exact_int(1i64))
+    let big_i = std.i32.MAX.to_i64() + 1i64
+    let ci_big = add_const(mut g_big, big_i.to_u64())
+    let idx_big = add_blk_node(mut g_big, jolt.opt.ir.Node { op: .ConstI64, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_PURE, a: no_id, b: no_id, aux: ci_big }, jolt.opt.ir.Fact.exact_int(big_i))
+    let def_big = add_const_jval_node(mut g_big, jolt.vm.value.JVal.fixnum(5i64), jolt.opt.ir.Fact.exact_int(5i64))
+    let (sp_vb, cn_vb) = add_operand_span(mut g_big, [e0])
+    let vec_big = add_blk_node(mut g_big, jolt.opt.ir.Node { op: .MakeVec, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_vb, b: cn_vb, aux: 1u32 }, jolt.opt.ir.Fact.top())
+    let (sp_ndb, cn_ndb) = add_operand_span(mut g_big, [vec_big, idx_big, def_big])
+    let res_big = add_blk_node(mut g_big, jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_ndb, b: cn_ndb, aux: no_id }, jolt.opt.ir.Fact.top())
+    let _ret_big = add_blk_node(mut g_big, jolt.opt.ir.Node.mk(.Return, .Void, res_big, no_id, no_id), jolt.opt.ir.Fact.top())
+    g_big.blocks.push(jolt.opt.ir.Block {
+        first_node: b_big, node_count: g_big.nodes.len().to_u32() - b_big
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+    let .Ok(opt_big) = opt_no_inline(m, vm, g_big) else {
+        assert false
+        return
+    }
+    assert has_op(opt_big, .MakeVec)
+    assert has_op(opt_big, .NthDefault)
+
+    // Escaping as index or default must NOT be scalar-replaced.
+    let g_esc = jolt.opt.ir.Graph.empty(.Function, 51u32, 0u32, 8u16)
+    let b_esc = g_esc.nodes.len().to_u32()
+    let ex = add_const_jval_node(mut g_esc, jolt.vm.value.JVal.fixnum(1i64), jolt.opt.ir.Fact.exact_int(1i64))
+    let ez = add_const_jval_node(mut g_esc, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let (sp_ve, cn_ve) = add_operand_span(mut g_esc, [ex])
+    let vec_esc = add_blk_node(mut g_esc, jolt.opt.ir.Node { op: .MakeVec, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_ve, b: cn_ve, aux: 1u32 }, jolt.opt.ir.Fact.top())
+    let (sp_ei, cn_ei) = add_operand_span(mut g_esc, [vec_esc, vec_esc, ez])
+    let _r_ei = add_blk_node(mut g_esc, jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_ei, b: cn_ei, aux: no_id }, jolt.opt.ir.Fact.top())
+    let (sp_ed, cn_ed) = add_operand_span(mut g_esc, [vec_esc, ez, vec_esc])
+    let r_ed = add_blk_node(mut g_esc, jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_ed, b: cn_ed, aux: no_id }, jolt.opt.ir.Fact.top())
+    let _ret_esc = add_blk_node(mut g_esc, jolt.opt.ir.Node.mk(.Return, .Void, r_ed, no_id, no_id), jolt.opt.ir.Fact.top())
+    g_esc.blocks.push(jolt.opt.ir.Block {
+        first_node: b_esc, node_count: g_esc.nodes.len().to_u32() - b_esc
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+    let .Ok(opt_esc) = opt_no_inline(m, vm, g_esc) else {
+        assert false
+        return
+    }
+    assert has_op(opt_esc, .MakeVec)
+    assert has_op(opt_esc, .NthDefault)
+
+    // Unused NthDefault must NOT be deleted by DCE (may throw on bad index/coll).
+    let g_unused = jolt.opt.ir.Graph.empty(.Function, 52u32, 0u32, 8u16)
+    let b_un = g_unused.nodes.len().to_u32()
+    let er0 = add_blk_node(mut g_unused, jolt.opt.ir.Node.mk(.EntryReg, .JVal, no_id, no_id, 0u32), jolt.opt.ir.Fact.top())
+    let uz = add_const_jval_node(mut g_unused, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let (sp_un, cn_un) = add_operand_span(mut g_unused, [er0, uz, uz])
+    let _dead_nd = add_blk_node(mut g_unused, jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_un, b: cn_un, aux: no_id }, jolt.opt.ir.Fact.top())
+    let _ret_un = add_blk_node(mut g_unused, jolt.opt.ir.Node.mk(.Return, .Void, uz, no_id, no_id), jolt.opt.ir.Fact.top())
+    g_unused.blocks.push(jolt.opt.ir.Block {
+        first_node: b_un, node_count: g_unused.nodes.len().to_u32() - b_un
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+    let .Ok(opt_un) = opt_no_inline(m, vm, g_unused) else {
+        assert false
+        return
+    }
+    assert has_op(opt_un, .NthDefault)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Shared VirtualVec3 / VirtualRecord snapshot compaction & verifier checks
+// ---------------------------------------------------------------------------
+
+test "opt_pass_shared_virtual_snapshot_compaction_and_verify" {
+    let vm = jolt.vm.eval.Vm.new()
+    let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "Pair", true, ["a", "b"], [false, false])
+    let kw_a = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a")
+    let kw_b = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "b")
+    let ic_a = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_a.as_keyword_id())
+    let ic_b = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_b.as_keyword_id())
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let no_id = jolt.opt.ir.NO_ID
+
+    // Shared VirtualVec3 with dead nodes before elements so old_to_new_node shifts IDs.
+    let gv = jolt.opt.ir.Graph.empty(.Function, 60u32, 0u32, 8u16)
+    let bv = gv.nodes.len().to_u32()
+    let _dead1 = add_const_jval_node(mut gv, jolt.vm.value.JVal.fixnum(777i64), jolt.opt.ir.Fact.exact_int(777i64))
+    let _dead2 = add_const_jval_node(mut gv, jolt.vm.value.JVal.fixnum(888i64), jolt.opt.ir.Fact.exact_int(888i64))
+    let v0 = add_const_jval_node(mut gv, jolt.vm.value.JVal.fixnum(10i64), jolt.opt.ir.Fact.exact_int(10i64))
+    let v1 = add_const_jval_node(mut gv, jolt.vm.value.JVal.fixnum(20i64), jolt.opt.ir.Fact.exact_int(20i64))
+    let v2 = add_const_jval_node(mut gv, jolt.vm.value.JVal.fixnum(30i64), jolt.opt.ir.Fact.exact_int(30i64))
+    let vi0 = add_const_jval_node(mut gv, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let (sp_vec, cn_vec) = add_operand_span(mut gv, [v0, v1, v2])
+    let vec3 = add_blk_node(mut gv, jolt.opt.ir.Node { op: .MakeVec, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_vec, b: cn_vec, aux: 3u32 }, jolt.opt.ir.Fact.top())
+    let n0 = add_blk_node(mut gv, jolt.opt.ir.Node.mk(.Nth, .JVal, vec3, vi0, no_id), jolt.opt.ir.Fact.top())
+    let oidv = gv.origins.len().to_u32()
+    gv.origins.push(jolt.opt.ir.Origin { proto_id: 60u32, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: no_id })
+    let rv_s = gv.recovery.len().to_u32()
+    gv.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 3u16, kind: .NodeVal, value_id: vec3, aux: no_id })
+    gv.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 4u16, kind: .NodeVal, value_id: vec3, aux: no_id })
+    let sv = gv.snapshots.len().to_u32()
+    gv.snapshots.push(jolt.opt.ir.Snapshot { origin_idx: oidv, entry_start: rv_s, entry_count: 2u16, exit_reason: 0u8, flags: 0u8, dst_reg: 0xFFFFu16, pad: 0u16 })
+    let retv = add_blk_node(mut gv, jolt.opt.ir.Node.mk(.Return, .Void, n0, no_id, no_id), jolt.opt.ir.Fact.top())
+    gv.node_origin[retv.to_u64()] = oidv
+    gv.node_snapshot[retv.to_u64()] = sv
+    gv.blocks.push(jolt.opt.ir.Block {
+        first_node: bv, node_count: gv.nodes.len().to_u32() - bv
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+    let .Ok(opt_v) = opt_no_inline(m, vm, gv) else {
+        assert false
+        return
+    }
+    assert !has_op(opt_v, .MakeVec)
+    assert opt_v.recovery.len() == 2u64
+    assert opt_v.recovery[0].kind is .VirtualVec3
+    assert opt_v.recovery[1].kind is .VirtualVec3
+    assert opt_v.recovery[0].value_id == opt_v.recovery[1].value_id
+    assert jolt.opt.verify.verify_graph(opt_v).is_ok()
+
+    // Shared VirtualRecord with dead nodes before fields so old_to_new_node shifts IDs.
+    let gr = jolt.opt.ir.Graph.empty(.Function, 61u32, 0u32, 8u16)
+    let br = gr.nodes.len().to_u32()
+    let _dr1 = add_const_jval_node(mut gr, jolt.vm.value.JVal.fixnum(555i64), jolt.opt.ir.Fact.exact_int(555i64))
+    let _dr2 = add_const_jval_node(mut gr, jolt.vm.value.JVal.fixnum(666i64), jolt.opt.ir.Fact.exact_int(666i64))
+    let fa = add_const_jval_node(mut gr, jolt.vm.value.JVal.fixnum(3i64), jolt.opt.ir.Fact.exact_int(3i64))
+    let fb = add_const_jval_node(mut gr, jolt.vm.value.JVal.fixnum(4i64), jolt.opt.ir.Fact.exact_int(4i64))
+    let (sp_rec, cn_rec) = add_operand_span(mut gr, [fa, fb])
+    let rec_n = add_blk_node(mut gr, jolt.opt.ir.Node { op: .NewRecord, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_rec, b: cn_rec, aux: tid }, jolt.opt.ir.Fact.top())
+    let ga = add_blk_node(mut gr, jolt.opt.ir.Node.mk(.GetKeywordIc, .JVal, rec_n, no_id, ic_a.to_u32()), jolt.opt.ir.Fact.top())
+    let gb = add_blk_node(mut gr, jolt.opt.ir.Node.mk(.GetKeywordIc, .JVal, rec_n, no_id, ic_b.to_u32()), jolt.opt.ir.Fact.top())
+    let rsum = add_blk_node(mut gr, jolt.opt.ir.Node.mk(.DynAdd, .JVal, ga, gb, no_id), jolt.opt.ir.Fact.top())
+    let oidr = gr.origins.len().to_u32()
+    gr.origins.push(jolt.opt.ir.Origin { proto_id: 61u32, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: no_id })
+    let rr_s = gr.recovery.len().to_u32()
+    gr.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 2u16, kind: .NodeVal, value_id: rec_n, aux: no_id })
+    gr.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 5u16, kind: .NodeVal, value_id: rec_n, aux: no_id })
+    let sr = gr.snapshots.len().to_u32()
+    gr.snapshots.push(jolt.opt.ir.Snapshot { origin_idx: oidr, entry_start: rr_s, entry_count: 2u16, exit_reason: 0u8, flags: 0u8, dst_reg: 0xFFFFu16, pad: 0u16 })
+    let retr = add_blk_node(mut gr, jolt.opt.ir.Node.mk(.Return, .Void, rsum, no_id, no_id), jolt.opt.ir.Fact.top())
+    gr.node_origin[retr.to_u64()] = oidr
+    gr.node_snapshot[retr.to_u64()] = sr
+    gr.blocks.push(jolt.opt.ir.Block {
+        first_node: br, node_count: gr.nodes.len().to_u32() - br
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+    let .Ok(opt_r) = opt_no_inline(m, vm, gr) else {
+        assert false
+        return
+    }
+    assert !has_op(opt_r, .NewRecord)
+    assert opt_r.recovery.len() == 2u64
+    assert opt_r.recovery[0].kind is .VirtualRecord
+    assert opt_r.recovery[1].kind is .VirtualRecord
+    assert opt_r.recovery[0].value_id == opt_r.recovery[1].value_id
+    assert opt_r.operands[opt_r.recovery[0].value_id.to_u64()] == tid
+    assert jolt.opt.verify.verify_graph(opt_r).is_ok()
+
+    // verify_graph rejects VirtualVec3 containing an ArrayPtr.
+    let g_ptr = jolt.opt.ir.Graph.empty(.Function, 62u32, 0u32, 4u16)
+    let bp = g_ptr.nodes.len().to_u32()
+    let ptr_n = add_blk_node(mut g_ptr, jolt.opt.ir.Node.mk(.EntryArrayPtr, .ArrayPtr, no_id, no_id, 0u32), jolt.opt.ir.Fact.top())
+    let (sp_ptr, _cn_ptr) = add_operand_span(mut g_ptr, [ptr_n])
+    let oidp = g_ptr.origins.len().to_u32()
+    g_ptr.origins.push(jolt.opt.ir.Origin { proto_id: 62u32, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: no_id })
+    let rp_s = g_ptr.recovery.len().to_u32()
+    g_ptr.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 0u16, kind: .VirtualVec3, value_id: sp_ptr, aux: 1u32 })
+    let sp = g_ptr.snapshots.len().to_u32()
+    g_ptr.snapshots.push(jolt.opt.ir.Snapshot { origin_idx: oidp, entry_start: rp_s, entry_count: 1u16, exit_reason: 0u8, flags: 0u8, dst_reg: 0xFFFFu16, pad: 0u16 })
+    let czp = add_const_jval_node(mut g_ptr, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let retp = add_blk_node(mut g_ptr, jolt.opt.ir.Node.mk(.Return, .Void, czp, no_id, no_id), jolt.opt.ir.Fact.top())
+    g_ptr.node_origin[retp.to_u64()] = oidp
+    g_ptr.node_snapshot[retp.to_u64()] = sp
+    g_ptr.block_order.push(0u32)
+    g_ptr.blocks.push(jolt.opt.ir.Block {
+        first_node: bp, node_count: g_ptr.nodes.len().to_u32() - bp
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+    assert jolt.opt.verify.verify_graph(g_ptr).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Constant/numeric BranchFalsy and BranchNil folding
+// ---------------------------------------------------------------------------
+
+priv fn build_branch_test_graph(
+    pid: u32,
+    is_nil_branch: bool,
+    cond_kind: u8
+) -> jolt.opt.ir.Graph {
+    let no_id = jolt.opt.ir.NO_ID
+    let g = jolt.opt.ir.Graph.empty(.Function, pid, 0u32, 4u16)
+    let b0_first = g.nodes.len().to_u32()
+    let cond = match cond_kind {
+        0u8 => {
+            let ci = add_const(mut g, 42u64)
+            add_blk_node(mut g, jolt.opt.ir.Node { op: .ConstI64, rep: .I64, flags: jolt.opt.ir.NODE_FLAG_PURE, a: no_id, b: no_id, aux: ci }, jolt.opt.ir.Fact.exact_int(42i64))
+        }
+        1u8 => {
+            let nil_f = jolt.opt.ir.Fact { tag: .Nil, shape_id: no_id, range: jolt.opt.ir.IntRange.unknown(), known_const: true, const_bits: jolt.vm.value.VAL_NIL, non_nil: false }
+            add_const_jval_node(mut g, jolt.vm.value.JVal.nil(), nil_f)
+        }
+        2u8 => {
+            let bf = jolt.opt.ir.Fact { tag: .Bool, shape_id: no_id, range: jolt.opt.ir.IntRange.unknown(), known_const: true, const_bits: 1u64, non_nil: true }
+            add_blk_node(mut g, jolt.opt.ir.Node { op: .ConstBool, rep: .Bool, flags: jolt.opt.ir.NODE_FLAG_PURE, a: no_id, b: no_id, aux: 1u32 }, bf)
+        }
+        3u8 => {
+            let bf = jolt.opt.ir.Fact { tag: .Bool, shape_id: no_id, range: jolt.opt.ir.IntRange.unknown(), known_const: true, const_bits: 0u64, non_nil: true }
+            add_blk_node(mut g, jolt.opt.ir.Node { op: .ConstBool, rep: .Bool, flags: jolt.opt.ir.NODE_FLAG_PURE, a: no_id, b: no_id, aux: 0u32 }, bf)
+        }
+        _ => {
+            add_blk_node(mut g, jolt.opt.ir.Node.mk(.EntryReg, .JVal, no_id, no_id, 0u32), jolt.opt.ir.Fact.top())
+        }
+    }
+    let bop: jolt.opt.ir.Opcode = if is_nil_branch { .BranchNil } else { .BranchFalsy }
+    let _br = add_blk_node(mut g, jolt.opt.ir.Node.mk(bop, .Void, cond, no_id, no_id), jolt.opt.ir.Fact.top())
+    let b0_cnt = g.nodes.len().to_u32() - b0_first
+    let e0 = g.add_edge(1u32, [], 0u16)
+    let _e1 = g.add_edge(2u32, [], 0u16)
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: b0_cnt, first_param: 0u32, param_count: 0u16
+        loop_depth: 0u16, first_edge: e0, edge_count: 2u16
+        flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32
+    })
+
+    // b1 (edge 0: falsy / nil): return 111
+    let b1_first = g.nodes.len().to_u32()
+    let c111 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(111i64), jolt.opt.ir.Fact.exact_int(111i64))
+    let _r1 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, c111, no_id, no_id), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b1_first, node_count: g.nodes.len().to_u32() - b1_first
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_EXIT, idom: 0u32, bc_pc: 1u32
+    })
+
+    // b2 (edge 1: truthy / non-nil): return 222
+    let b2_first = g.nodes.len().to_u32()
+    let c222 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(222i64), jolt.opt.ir.Fact.exact_int(222i64))
+    let _r2 = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, c222, no_id, no_id), jolt.opt.ir.Fact.top())
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b2_first, node_count: g.nodes.len().to_u32() - b2_first
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_EXIT, idom: 0u32, bc_pc: 2u32
+    })
+    g
+}
+
+priv fn returned_fixnum_of(g: jolt.opt.ir.Graph) -> Option<i64> {
+    for i in 0u64..g.nodes.len() {
+        let n = g.nodes[i]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && (n.op is .Return) && n.a != jolt.opt.ir.NO_ID {
+            let rn = g.nodes[n.a.to_u64()]
+            if (rn.op is .ConstJVal) && rn.aux.to_u64() < g.constants.len() {
+                let jv = jolt.vm.value.JVal { word: g.constants[rn.aux.to_u64()] }
+                if jv.is_fixnum() {
+                    return .Some(jv.as_fixnum())
+                }
+            }
+        }
+    }
+    .None
+}
+
+test "opt_pass_branch_falsy_and_nil_folding" {
+    let vm = jolt.vm.eval.Vm.new()
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+
+    // BranchFalsy on I64 -> edge 1 (222).
+    let .Ok(bf_i64) = opt_no_inline(m, vm, build_branch_test_graph(70u32, false, 0u8)) else {
+        assert false
+        return
+    }
+    assert !has_op(bf_i64, .BranchFalsy) && has_op(bf_i64, .Jump)
+    assert bf_i64.blocks.len() == 2u64
+    assert returned_fixnum_of(bf_i64) == .Some(222i64)
+    assert jolt.opt.verify.verify_graph(bf_i64).is_ok()
+
+    // BranchFalsy on nil -> edge 0 (111).
+    let .Ok(bf_nil) = opt_no_inline(m, vm, build_branch_test_graph(71u32, false, 1u8)) else {
+        assert false
+        return
+    }
+    assert !has_op(bf_nil, .BranchFalsy) && has_op(bf_nil, .Jump)
+    assert bf_nil.blocks.len() == 2u64
+    assert returned_fixnum_of(bf_nil) == .Some(111i64)
+    assert jolt.opt.verify.verify_graph(bf_nil).is_ok()
+
+    // BranchFalsy on ConstBool(true) -> edge 1 (222).
+    let .Ok(bf_t) = opt_no_inline(m, vm, build_branch_test_graph(72u32, false, 2u8)) else {
+        assert false
+        return
+    }
+    assert !has_op(bf_t, .BranchFalsy) && has_op(bf_t, .Jump)
+    assert returned_fixnum_of(bf_t) == .Some(222i64)
+    assert jolt.opt.verify.verify_graph(bf_t).is_ok()
+
+    // BranchFalsy on ConstBool(false) -> edge 0 (111).
+    let .Ok(bf_f) = opt_no_inline(m, vm, build_branch_test_graph(73u32, false, 3u8)) else {
+        assert false
+        return
+    }
+    assert !has_op(bf_f, .BranchFalsy) && has_op(bf_f, .Jump)
+    assert returned_fixnum_of(bf_f) == .Some(111i64)
+    assert jolt.opt.verify.verify_graph(bf_f).is_ok()
+
+    // BranchFalsy on unknown JVal -> stays BranchFalsy with JVal condition.
+    let .Ok(bf_jv) = opt_no_inline(m, vm, build_branch_test_graph(74u32, false, 4u8)) else {
+        assert false
+        return
+    }
+    assert has_op(bf_jv, .BranchFalsy)
+    assert bf_jv.blocks.len() == 3u64
+    let saw_bf_jval = false
+    for i in 0u64..bf_jv.nodes.len() {
+        let n = bf_jv.nodes[i]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && (n.op is .BranchFalsy) {
+            saw_bf_jval = bf_jv.nodes[n.a.to_u64()].rep is .JVal
+        }
+    }
+    assert saw_bf_jval
+    assert jolt.opt.verify.verify_graph(bf_jv).is_ok()
+
+    // BranchNil on I64 -> edge 1 (222).
+    let .Ok(bn_i64) = opt_no_inline(m, vm, build_branch_test_graph(75u32, true, 0u8)) else {
+        assert false
+        return
+    }
+    assert !has_op(bn_i64, .BranchNil) && has_op(bn_i64, .Jump)
+    assert returned_fixnum_of(bn_i64) == .Some(222i64)
+    assert jolt.opt.verify.verify_graph(bn_i64).is_ok()
+
+    // BranchNil on nil -> edge 0 (111).
+    let .Ok(bn_nil) = opt_no_inline(m, vm, build_branch_test_graph(76u32, true, 1u8)) else {
+        assert false
+        return
+    }
+    assert !has_op(bn_nil, .BranchNil) && has_op(bn_nil, .Jump)
+    assert returned_fixnum_of(bn_nil) == .Some(111i64)
+    assert jolt.opt.verify.verify_graph(bn_nil).is_ok()
+
+    // BranchNil on unknown JVal -> stays BranchNil with JVal condition.
+    let .Ok(bn_jv) = opt_no_inline(m, vm, build_branch_test_graph(77u32, true, 4u8)) else {
+        assert false
+        return
+    }
+    assert has_op(bn_jv, .BranchNil)
+    assert bn_jv.blocks.len() == 3u64
+    let saw_bn_jval = false
+    for i in 0u64..bn_jv.nodes.len() {
+        let n = bn_jv.nodes[i]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && (n.op is .BranchNil) {
+            saw_bn_jval = bn_jv.nodes[n.a.to_u64()].rep is .JVal
+        }
+    }
+    assert saw_bn_jval
+    assert jolt.opt.verify.verify_graph(bn_jv).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// 9. is_builtin_impls_empty rejects non-maps and non-atoms
+// ---------------------------------------------------------------------------
+
+test "opt_pass_builtin_impls_empty_rejects_non_maps" {
+    let vm = jolt.vm.eval.Vm.new()
+    let empty_m = jolt.vm.ops.map_from_pairs(mut vm.heap, [])
+    let nonempty_m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.value.JVal.fixnum(1i64), jolt.vm.value.JVal.fixnum(2i64))])
+    let empty_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [])
+
+    let a_empty_canon = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: vm.heap.empty_map_val, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_empty_map = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: empty_m, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_nonempty_map = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: nonempty_m, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_fixnum = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: jolt.vm.value.JVal.fixnum(0i64), meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_nil = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_true = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: jolt.vm.value.JVal.true_val(), meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+    let a_vec = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom {
+        val: empty_v, meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil(), watches: jolt.vm.value.JVal.nil()
+    })
+
+    assert jolt.opt.module.is_builtin_impls_empty(vm, a_empty_canon.as_obj_id())
+    assert jolt.opt.module.is_builtin_impls_empty(vm, a_empty_map.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_nonempty_map.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_fixnum.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_nil.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_true.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, a_vec.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, empty_v.as_obj_id())
+    assert !jolt.opt.module.is_builtin_impls_empty(vm, 999999u32)
+}
+
+// ---------------------------------------------------------------------------
+// 10. VM invalidation epochs increment strictly on mutations
+// ---------------------------------------------------------------------------
+
+test "opt_pass_vm_epochs_increment_on_mutations" {
+    let vm = jolt.vm.eval.Vm.new()
+
+    let ve0 = vm.env.var_epoch
+    let vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "ep_test")
+    assert vm.env.var_epoch > ve0
+
+    let ve1 = vm.env.var_epoch
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.fixnum(1i64))
+    assert vm.env.var_epoch > ve1
+
+    let ve2 = vm.env.var_epoch
+    jolt.vm.var_ns.mark_var_ever_bound(mut vm.env, vid)
+    assert vm.env.var_epoch > ve2
+
+    let ve3 = vm.env.var_epoch
+    jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, true)
+    assert vm.env.var_epoch > ve3
+
+    let ve4 = vm.env.var_epoch
+    jolt.vm.var_ns.unbind_var_root(mut vm.env, vid)
+    assert vm.env.var_epoch > ve4
+
+    let pe0 = vm.env.protocol_epoch
+    let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "EpRec", true, ["a"], [false])
+    assert vm.env.protocol_epoch > pe0
+
+    let pe1 = vm.env.protocol_epoch
+    let pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "EpProto", ["m"])
+    assert vm.env.protocol_epoch > pe1
+
+    let .Ok(impl_pid) = jolt.vm.eval.register_proto(mut vm, make_dummy_proto("ep_impl", "user", 1u16)) else {
+        assert false
+        return
+    }
+    let dummy_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: impl_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
+    })
+    let pe2 = vm.env.protocol_epoch
+    let .Ok(_) = jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, pid, tid, [dummy_cl]) else {
+        assert false
+        return
+    }
+    assert vm.env.protocol_epoch > pe2
+
+    let ce0 = vm.proto_cache_epoch
+    jolt.vm.eval.Vm.invalidate_proto_caches(mut vm)
+    assert vm.proto_cache_epoch > ce0
+}

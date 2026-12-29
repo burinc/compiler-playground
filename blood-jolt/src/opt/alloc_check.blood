@@ -1,0 +1,495 @@
+namespace jolt.opt.alloc_check
+
+// Independent verifier for register allocation results (`AllocatedLir`).
+// Checks:
+// 1. Forbidden registers (x8, x16, x17, x18, x19, x20, x21, x29, x30, d31) are
+//    never assigned as a vreg home or instruction operand register; only
+//    x16/x17/d31 may appear as parallel-copy scratch.
+// 2. All spill slots are within [0, alloc.spill_count).
+// 3. All Fixed(r) operand constraints match op_locs, and AnyReg operands are in Regs.
+// 4. Callee-saved masks record every callee-saved home register used.
+// 5. Recomputes CFG liveness independently and verifies:
+//    - No two simultaneously live vregs in the same class share a PhysLoc.
+//    - No value surviving across a call (including LirExit recovery values!)
+//      sits in a caller-saved register clobbered by that call.
+// 6. Every NodeVal ResolvedRec at every LirExit has a valid assigned PhysLoc.
+
+@overflow(wrap)
+priv fn reg_bit(r: u8) -> u32 {
+    if r >= 32u8 { return 0u32 }
+    1u32 << r.to_u32()
+}
+
+@overflow(wrap)
+priv fn bitset_get(words: [u64], base: u64, bit_idx: u32) -> bool {
+    let w = (bit_idx / 64u32).to_u64()
+    let b = (bit_idx & 63u32).to_u64()
+    (words[base + w] & (1u64 << b)) != 0u64
+}
+
+@overflow(wrap)
+priv fn bitset_set(mut words: Vec<u64>, base: u64, bit_idx: u32) {
+    let w = (bit_idx / 64u32).to_u64()
+    let b = (bit_idx & 63u32).to_u64()
+    words[base + w] = words[base + w] | (1u64 << b)
+}
+
+@overflow(wrap)
+priv fn bitset_clear(mut words: Vec<u64>, base: u64, bit_idx: u32) {
+    let w = (bit_idx / 64u32).to_u64()
+    let b = (bit_idx & 63u32).to_u64()
+    words[base + w] = words[base + w] & ~(1u64 << b)
+}
+
+priv fn is_valid_alloc_reg(class: jolt.opt.lir.RegClass, r: u8) -> bool {
+    if r >= 32u8 { return false }
+    if class is .Gp {
+        (jolt.opt.abi.ALLOC_GP_MASK & reg_bit(r)) != 0u32
+    } else {
+        (jolt.opt.abi.ALLOC_FP_MASK & reg_bit(r)) != 0u32
+    }
+}
+
+priv fn is_valid_copy_reg(class: jolt.opt.lir.RegClass, r: u8) -> bool {
+    if is_valid_alloc_reg(class, r) { return true }
+    if class is .Gp {
+        r == jolt.opt.abi.REG_SCRATCH0 || r == jolt.opt.abi.REG_SCRATCH1
+    } else {
+        r == jolt.opt.abi.REG_FP_SCRATCH
+    }
+}
+
+priv fn check_copy(label: str, c: jolt.opt.regalloc.EdgeCopy, spill_count: u32) -> Result<(), str> {
+    if (c.src is .Unassigned) || (c.dst is .Unassigned) {
+        return .Err("alloc_check: $label has Unassigned copy operand")
+    }
+    if c.src == c.dst {
+        return .Err("alloc_check: $label has redundant self-copy")
+    }
+    if (c.src is .Spill(_)) && (c.dst is .Spill(_)) {
+        return .Err("alloc_check: $label has direct Spill->Spill copy")
+    }
+    match c.src {
+        .Reg(r) => {
+            if !is_valid_copy_reg(c.class, r) {
+                return .Err("alloc_check: $label copy src uses forbidden reg $r")
+            }
+        }
+        .Spill(s) => {
+            if s >= spill_count {
+                return .Err("alloc_check: $label copy src spill slot $s >= $spill_count")
+            }
+        }
+        .Unassigned => ()
+    }
+    match c.dst {
+        .Reg(r) => {
+            if !is_valid_copy_reg(c.class, r) {
+                return .Err("alloc_check: $label copy dst uses forbidden reg $r")
+            }
+        }
+        .Spill(s) => {
+            if s >= spill_count {
+                return .Err("alloc_check: $label copy dst spill slot $s >= $spill_count")
+            }
+        }
+        .Unassigned => ()
+    }
+    .Ok(())
+}
+
+priv fn check_live_interference(
+    lir: jolt.opt.lir.LirGraph,
+    vreg_home: [jolt.opt.regalloc.PhysLoc],
+    live: [u64],
+    words: u64,
+    ctx: str
+) -> Result<(), str> {
+    let nv = lir.vreg_class.len()
+    let live_vs: Vec<u32> = []
+    for w in 0..words {
+        let bits = live[w]
+        if bits == 0u64 { continue }
+        for b in 0..64u64 {
+            if (bits & (1u64 << b)) != 0u64 {
+                let v = (w * 64u64 + b).to_u32()
+                if v.to_u64() < nv {
+                    live_vs.push(v)
+                }
+            }
+        }
+    }
+    for i in 0..live_vs.len() {
+        let u = live_vs[i].to_u64()
+        let lu = vreg_home[u]
+        if lu is .Unassigned {
+            return .Err("alloc_check: live v$u is Unassigned at $ctx")
+        }
+        let cu = lir.vreg_class[u]
+        for j in (i + 1u64)..live_vs.len() {
+            let v = live_vs[j].to_u64()
+            let lv = vreg_home[v]
+            if lu == lv {
+                // Distinct Spill slots never collide; Regs only collide within the same class.
+                if (lu is .Spill(_)) || cu == lir.vreg_class[v] {
+                    return .Err("alloc_check: interference between v$u and v$v at $ctx")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_recompute_liveness(
+    lir: jolt.opt.lir.LirGraph,
+    words: u64
+) -> (Vec<u64>, Vec<u64>) {
+    let nb = lir.blocks.len()
+    let total = nb * words
+    let gen: Vec<u64> = Vec.filled(total, 0u64)
+    let kill: Vec<u64> = Vec.filled(total, 0u64)
+    let def_params: Vec<u64> = Vec.filled(total, 0u64)
+    let live_in: Vec<u64> = Vec.filled(total, 0u64)
+    let live_out: Vec<u64> = Vec.filled(total, 0u64)
+
+    for bi in 0..nb {
+        let blk = lir.blocks[bi]
+        let base = bi * words
+        for pi in 0..blk.param_count.to_u64() {
+            let pv = lir.block_params[blk.param_start.to_u64() + pi]
+            bitset_set(mut def_params, base, pv)
+            bitset_set(mut kill, base, pv)
+        }
+        for k in 0..blk.inst_count.to_u64() {
+            let inst = lir.insts[blk.inst_start.to_u64() + k]
+            for oi in 0..inst.op_count.to_u64() {
+                let op = lir.operands[inst.op_start.to_u64() + oi]
+                if (op.kind is .Use) && !bitset_get(kill, base, op.vreg) {
+                    bitset_set(mut gen, base, op.vreg)
+                }
+            }
+            if inst.exit_id != jolt.opt.lir.NO_ID && inst.exit_id.to_u64() < lir.exits.len() {
+                let ex = lir.exits[inst.exit_id.to_u64()]
+                for ri in 0..ex.rec_count.to_u64() {
+                    let rec = lir.exit_recs[ex.rec_start.to_u64() + ri]
+                    if (rec.kind is .NodeVal) && rec.vreg != jolt.opt.lir.NO_ID && !bitset_get(kill, base, rec.vreg) {
+                        bitset_set(mut gen, base, rec.vreg)
+                    }
+                }
+            }
+            for oi in 0..inst.op_count.to_u64() {
+                let op = lir.operands[inst.op_start.to_u64() + oi]
+                if op.kind is .Def {
+                    bitset_set(mut kill, base, op.vreg)
+                }
+            }
+        }
+    }
+
+    for ei in 0..lir.edge_args.len() {
+        let ea = lir.edge_args[ei]
+        let fb = ea.from_blk.to_u64()
+        if fb < nb {
+            bitset_set(mut live_out, fb * words, ea.src_vreg)
+        }
+    }
+
+    let iter: u64 = 0u64
+    while iter < 64u64 {
+        let changed = false
+        let bi = nb
+        while bi > 0u64 {
+            bi -= 1u64
+            let blk = lir.blocks[bi]
+            let base = bi * words
+            for s in 0..blk.succ_count.to_u64() {
+                let tgt = if s == 0u64 { blk.succ0 } else { blk.succ1 }
+                if tgt == jolt.opt.lir.NO_ID || tgt.to_u64() >= nb { continue }
+                let sbase = tgt.to_u64() * words
+                for w in 0..words {
+                    let add = live_in[sbase + w] & ~def_params[sbase + w]
+                    let old = live_out[base + w]
+                    let nxt = old | add
+                    if nxt != old {
+                        live_out[base + w] = nxt
+                        changed = true
+                    }
+                }
+            }
+            for w in 0..words {
+                let nw = gen[base + w] | (live_out[base + w] & ~kill[base + w])
+                if nw != live_in[base + w] {
+                    live_in[base + w] = nw
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+        iter += 1u64
+    }
+
+    (live_in, live_out)
+}
+
+pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), str> {
+    let lir = alloc.lir
+    let nv = lir.vreg_class.len()
+    let nb = lir.blocks.len()
+    let ni = lir.insts.len()
+    let no = lir.operands.len()
+
+    if alloc.vreg_home.len() != nv {
+        return .Err("alloc_check: vreg_home length mismatch")
+    }
+    if alloc.op_locs.len() != no {
+        return .Err("alloc_check: op_locs length mismatch")
+    }
+    if alloc.exit_recs_resolved.len() != lir.exit_recs.len() {
+        return .Err("alloc_check: exit_recs_resolved length mismatch")
+    }
+    if alloc.inst_move_start.len() != ni || alloc.inst_move_count.len() != ni {
+        return .Err("alloc_check: inst_move table length mismatch")
+    }
+    if alloc.inst_after_start.len() != ni || alloc.inst_after_count.len() != ni {
+        return .Err("alloc_check: inst_after table length mismatch")
+    }
+
+    // 1. Validate every vreg_home location, reserved regs, spill bounds, and callee masks.
+    for v in 0..nv {
+        let cls = lir.vreg_class[v]
+        match alloc.vreg_home[v] {
+            .Unassigned => return .Err("alloc_check: v$v has Unassigned home")
+            .Reg(r) => {
+                if !is_valid_alloc_reg(cls, r) {
+                    return .Err("alloc_check: v$v home uses forbidden reg $r")
+                }
+                if cls is .Gp {
+                    if (jolt.opt.abi.CALLEE_SAVED_GP_MASK & reg_bit(r)) != 0u32 {
+                        if (alloc.used_callee_gp_mask & reg_bit(r)) == 0u32 {
+                            return .Err("alloc_check: used_callee_gp_mask missing x$r")
+                        }
+                    }
+                } else {
+                    if (jolt.opt.abi.CALLEE_SAVED_FP_MASK & reg_bit(r)) != 0u32 {
+                        if (alloc.used_callee_fp_mask & reg_bit(r)) == 0u32 {
+                            return .Err("alloc_check: used_callee_fp_mask missing d$r")
+                        }
+                    }
+                }
+            }
+            .Spill(s) => {
+                if s >= alloc.spill_count {
+                    return .Err("alloc_check: v$v spill slot $s >= ${alloc.spill_count}")
+                }
+            }
+        }
+    }
+
+    // 2. Validate every operand location and constraint.
+    for oi in 0..no {
+        let op = lir.operands[oi]
+        let loc = alloc.op_locs[oi]
+        if loc is .Unassigned {
+            return .Err("alloc_check: operand $oi (v${op.vreg}) is Unassigned")
+        }
+        match loc {
+            .Reg(r) => {
+                if !is_valid_alloc_reg(op.class, r) {
+                    return .Err("alloc_check: operand $oi (v${op.vreg}) uses forbidden reg $r")
+                }
+            }
+            .Spill(s) => {
+                if s >= alloc.spill_count {
+                    return .Err("alloc_check: operand $oi spill slot $s >= ${alloc.spill_count}")
+                }
+                if op.constraint is .AnyReg {
+                    return .Err("alloc_check: AnyReg operand $oi assigned Spill($s)")
+                }
+            }
+            .Unassigned => ()
+        }
+        if op.constraint is .Fixed(fr) {
+            if loc != .Reg(fr) {
+                return .Err("alloc_check: operand $oi violated Fixed($fr) constraint")
+            }
+        }
+    }
+
+    // 3. Validate all edge copies and per-instruction split/reload moves.
+    for i in 0..alloc.edge_copies.len() {
+        check_copy("edge_copy[$i]", alloc.edge_copies[i], alloc.spill_count)?
+    }
+    for i in 0..alloc.inst_moves.len() {
+        check_copy("inst_move[$i]", alloc.inst_moves[i], alloc.spill_count)?
+    }
+    for i in 0..alloc.inst_after_moves.len() {
+        check_copy("inst_after_move[$i]", alloc.inst_after_moves[i], alloc.spill_count)?
+    }
+
+    // 4. Validate all exit recovery records.
+    for ri in 0..alloc.exit_recs_resolved.len() {
+        let rec = alloc.exit_recs_resolved[ri]
+        if rec.kind is .NodeVal {
+            let orig = lir.exit_recs[ri]
+            let cls = lir.vreg_class[orig.vreg.to_u64()]
+            match rec.loc {
+                .Unassigned => return .Err("alloc_check: exit rec $ri (vm r${rec.vm_reg}) is Unassigned")
+                .Reg(r) => {
+                    if !is_valid_alloc_reg(cls, r) {
+                        return .Err("alloc_check: exit rec $ri uses forbidden reg $r")
+                    }
+                }
+                .Spill(s) => {
+                    if s >= alloc.spill_count {
+                        return .Err("alloc_check: exit rec $ri spill slot $s >= ${alloc.spill_count}")
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Independent CFG liveness interference & call-clobber verification.
+    if nb > 0u64 && nv > 0u64 {
+        let words = (nv + 63u64) / 64u64
+        let (_live_in, live_out) = check_recompute_liveness(lir, words)
+        for bi in 0..nb {
+            let blk = lir.blocks[bi]
+            let live: Vec<u64> = Vec.filled(words, 0u64)
+            let base = bi * words
+            for w in 0..words {
+                live[w] = live_out[base + w]
+            }
+            check_live_interference(lir, alloc.vreg_home, live, words, "b$bi live_out")?
+
+            let k = blk.inst_count.to_u64()
+            while k > 0u64 {
+                k -= 1u64
+                let ii = blk.inst_start.to_u64() + k
+                let inst = lir.insts[ii]
+
+                // Exit recovery values are read after the instruction condition check (Late).
+                if inst.exit_id != jolt.opt.lir.NO_ID && inst.exit_id.to_u64() < lir.exits.len() {
+                    let ex = lir.exits[inst.exit_id.to_u64()]
+                    for ri in 0..ex.rec_count.to_u64() {
+                        let rec = lir.exit_recs[ex.rec_start.to_u64() + ri]
+                        if (rec.kind is .NodeVal) && rec.vreg != jolt.opt.lir.NO_ID {
+                            bitset_set(mut live, 0u64, rec.vreg)
+                        }
+                    }
+                }
+
+                // Check Late Defs do not collide with live values (including exit recs) or each other.
+                for opi in 0..inst.op_count.to_u64() {
+                    let oidx = inst.op_start.to_u64() + opi
+                    let op = lir.operands[oidx]
+                    if (op.kind is .Def) && (op.pos is .Late) {
+                        bitset_set(mut live, 0u64, op.vreg)
+                    }
+                }
+                check_live_interference(lir, alloc.vreg_home, live, words, "i$ii late")?
+
+                // Check distinct Late Def operands do not share an op_loc within the same class.
+                for a in 0..inst.op_count.to_u64() {
+                    let oa = inst.op_start.to_u64() + a
+                    let opa = lir.operands[oa]
+                    if !((opa.kind is .Def) && (opa.pos is .Late)) { continue }
+                    for b in (a + 1u64)..inst.op_count.to_u64() {
+                        let ob = inst.op_start.to_u64() + b
+                        let opb = lir.operands[ob]
+                        if !((opb.kind is .Def) && (opb.pos is .Late)) { continue }
+                        if opa.vreg != opb.vreg && opa.class == opb.class && alloc.op_locs[oa] == alloc.op_locs[ob] {
+                            return .Err("alloc_check: i$ii Late Def op_loc collision")
+                        }
+                    }
+                }
+
+                // Remove Late Defs to obtain the exact set surviving across the instruction.
+                for opi in 0..inst.op_count.to_u64() {
+                    let op = lir.operands[inst.op_start.to_u64() + opi]
+                    if (op.kind is .Def) && (op.pos is .Late) {
+                        bitset_clear(mut live, 0u64, op.vreg)
+                    }
+                }
+
+                // Call-clobber check: no vreg surviving across a call may reside in a clobbered reg.
+                if inst.clobber_gp != 0u32 || inst.clobber_fp != 0u32 {
+                    for w in 0..words {
+                        let bits = live[w]
+                        if bits == 0u64 { continue }
+                        for b in 0..64u64 {
+                            if (bits & (1u64 << b)) != 0u64 {
+                                let v = w * 64u64 + b
+                                if v >= nv { continue }
+                                if alloc.vreg_home[v] is .Reg(r) {
+                                    let cls = lir.vreg_class[v]
+                                    if cls is .Gp && (inst.clobber_gp & reg_bit(r)) != 0u32 {
+                                        return .Err("alloc_check: v$v in caller-saved x$r survives call at i$ii")
+                                    }
+                                    if cls is .Fp && (inst.clobber_fp & reg_bit(r)) != 0u32 {
+                                        return .Err("alloc_check: v$v in caller-saved d$r survives call at i$ii")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Check Early Uses do not collide with other live vregs or each other.
+                for opi in 0..inst.op_count.to_u64() {
+                    let oidx = inst.op_start.to_u64() + opi
+                    let op = lir.operands[oidx]
+                    if op.kind is .Use {
+                        bitset_set(mut live, 0u64, op.vreg)
+                    }
+                }
+                check_live_interference(lir, alloc.vreg_home, live, words, "i$ii early")?
+
+                for a in 0..inst.op_count.to_u64() {
+                    let oa = inst.op_start.to_u64() + a
+                    let opa = lir.operands[oa]
+                    if !(opa.kind is .Use) { continue }
+                    for b in (a + 1u64)..inst.op_count.to_u64() {
+                        let ob = inst.op_start.to_u64() + b
+                        let opb = lir.operands[ob]
+                        if !(opb.kind is .Use) { continue }
+                        if opa.vreg != opb.vreg && opa.class == opb.class && alloc.op_locs[oa] == alloc.op_locs[ob] {
+                            return .Err("alloc_check: i$ii Use op_loc collision")
+                        }
+                    }
+                }
+
+                // Remove Early Defs.
+                for opi in 0..inst.op_count.to_u64() {
+                    let op = lir.operands[inst.op_start.to_u64() + opi]
+                    if (op.kind is .Def) && (op.pos is .Early) {
+                        bitset_clear(mut live, 0u64, op.vreg)
+                    }
+                }
+            }
+
+            // Check block header: all block params must be mutually distinct from each other and live-throughs.
+            for pi in 0..blk.param_count.to_u64() {
+                let pv = lir.block_params[blk.param_start.to_u64() + pi]
+                bitset_set(mut live, 0u64, pv)
+            }
+            check_live_interference(lir, alloc.vreg_home, live, words, "b$bi header")?
+        }
+
+        // Function entry params must not share a PhysLoc.
+        if (lir.kind is .Function) && lir.blocks[0].pred_count == 0u16 {
+            for i in 0..lir.param_vregs.len() {
+                let u = lir.param_vregs[i].to_u64()
+                for j in (i + 1u64)..lir.param_vregs.len() {
+                    let v = lir.param_vregs[j].to_u64()
+                    if alloc.vreg_home[u] == alloc.vreg_home[v] {
+                        if alloc.vreg_home[u] is .Spill(_) || lir.vreg_class[u] == lir.vreg_class[v] {
+                            return .Err("alloc_check: entry param collision between v$u and v$v")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(())
+}

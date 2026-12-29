@@ -1,0 +1,1561 @@
+namespace jolt.opt.regalloc
+
+// Bounded Wimmer & Franz (2010) SSA Linear Scan register allocator.
+// Features:
+// - RPO block ordering with loop bodies kept contiguous.
+// - Separate Early (2*ord) / Late (2*ord + 1) instruction numbering, with a
+//   2-slot header at the start of each block for block-parameter definitions.
+// - Hole-aware live intervals with ordered use positions, loop-depth weights,
+//   register preference hints (Copy, EdgeArg, Fixed, entry params), and
+//   exact call-clobber avoidance (callee-saved x22..x28 / d8..d15 across calls,
+//   else spill).
+// - Dedicated reload registers (x13..x15 for GP, d28..d30 for FP) excluded
+//   from the home pool so spilled AnyReg operands always materialize cleanly
+//   without colliding with any live home register.
+// - Cycle-safe parallel-copy resolution (`resolve_edge_copies`) using
+//   REG_SCRATCH0 (x16) / REG_SCRATCH1 (x17) / REG_FP_SCRATCH (d31).
+// - LirExit recovery vregs kept live at Late position of every exiting inst
+//   and resolved into `exit_recs_resolved`.
+
+priv const INF_POS: u32 = 0xFFFF_FFFFu32
+
+// Home pools: ALLOC_*_MASK minus 3 per-instruction reload registers so spilled
+// AnyReg operands (max 3 per inst) always have conflict-free scratch regs.
+priv const HOME_GP_MASK: u32 = 0x1FC0_1EFFu32
+priv const HOME_FP_MASK: u32 = 0x0FFF_FFFFu32
+
+priv const RELOAD_GP0: u8 = 13u8
+priv const RELOAD_GP1: u8 = 14u8
+priv const RELOAD_GP2: u8 = 15u8
+priv const RELOAD_FP0: u8 = 28u8
+priv const RELOAD_FP1: u8 = 29u8
+priv const RELOAD_FP2: u8 = 30u8
+
+@derive(Copy, Eq, Show)
+pub enum PhysLoc {
+    Unassigned
+    Reg(u8)
+    Spill(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EdgeCopy {
+    pub from_blk: u32
+    pub to_blk: u32
+    pub class: jolt.opt.lir.RegClass
+    pub src: PhysLoc
+    pub dst: PhysLoc
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResolvedRec {
+    pub vm_reg: u16
+    pub kind: jolt.opt.ir.RecoveryKind
+    pub loc: PhysLoc
+    pub rep: jolt.opt.ir.Rep
+    pub const_bits: u64
+    pub aux: u32
+}
+
+pub struct AllocatedLir {
+    pub lir: jolt.opt.lir.LirGraph
+    pub op_locs: Vec<PhysLoc>
+    pub vreg_home: Vec<PhysLoc>
+    pub spill_count: u32
+    pub edge_copies: Vec<EdgeCopy>
+    pub exit_recs_resolved: Vec<ResolvedRec>
+    pub used_callee_gp_mask: u32
+    pub used_callee_fp_mask: u32
+    pub inst_moves: Vec<EdgeCopy>
+    pub inst_move_start: Vec<u32>
+    pub inst_move_count: Vec<u16>
+    pub inst_after_moves: Vec<EdgeCopy>
+    pub inst_after_start: Vec<u32>
+    pub inst_after_count: Vec<u16>
+}
+
+@derive(Copy, Eq, Show)
+priv struct LiveRange {
+    pub from: u32
+    pub to: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct UsePos {
+    pub pos: u32
+    pub fixed_reg: u8
+    pub has_fixed: bool
+    pub weight: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CallSite {
+    pub late_pos: u32
+    pub clobber_gp: u32
+    pub clobber_fp: u32
+}
+
+priv struct LiveInterval {
+    pub vreg: u32
+    pub class: jolt.opt.lir.RegClass
+    pub ranges: Vec<LiveRange>
+    pub uses: Vec<UsePos>
+    pub hint_reg: u8
+    pub has_hint: bool
+    pub hint_partners: Vec<u32>
+    pub spill_weight: u64
+    pub assigned: PhysLoc
+}
+
+@overflow(wrap)
+priv fn reg_bit(r: u8) -> u32 {
+    if r >= 32u8 { return 0u32 }
+    1u32 << r.to_u32()
+}
+
+@overflow(wrap)
+priv fn bitset_get(words: [u64], base: u64, bit_idx: u32) -> bool {
+    let w = (bit_idx / 64u32).to_u64()
+    let b = (bit_idx & 63u32).to_u64()
+    (words[base + w] & (1u64 << b)) != 0u64
+}
+
+@overflow(wrap)
+priv fn bitset_set(mut words: Vec<u64>, base: u64, bit_idx: u32) -> bool {
+    let w = (bit_idx / 64u32).to_u64()
+    let b = (bit_idx & 63u32).to_u64()
+    let mask = 1u64 << b
+    let old = words[base + w]
+    if (old & mask) != 0u64 { return false }
+    words[base + w] = old | mask
+    true
+}
+
+@overflow(wrap)
+priv fn bitset_clear(mut words: Vec<u64>, base: u64, bit_idx: u32) {
+    let w = (bit_idx / 64u32).to_u64()
+    let b = (bit_idx & 63u32).to_u64()
+    words[base + w] = words[base + w] & ~(1u64 << b)
+}
+
+priv fn loop_weight(depth: u16) -> u64 {
+    let w: u64 = 1u64
+    let d = if depth > 6u16 { 6u16 } else { depth }
+    for _ in 0..d.to_u64() {
+        w = w * 10u64
+    }
+    w
+}
+
+priv fn home_mask(class: jolt.opt.lir.RegClass) -> u32 {
+    if class is .Gp { HOME_GP_MASK } else { HOME_FP_MASK }
+}
+
+priv fn callee_mask(class: jolt.opt.lir.RegClass) -> u32 {
+    if class is .Gp { jolt.opt.abi.CALLEE_SAVED_GP_MASK } else { jolt.opt.abi.CALLEE_SAVED_FP_MASK }
+}
+
+priv fn reload_reg(class: jolt.opt.lir.RegClass, slot: u8) -> u8 {
+    if class is .Gp {
+        match slot {
+            0u8 => RELOAD_GP0
+            1u8 => RELOAD_GP1
+            _ => RELOAD_GP2
+        }
+    } else {
+        match slot {
+            0u8 => RELOAD_FP0
+            1u8 => RELOAD_FP1
+            _ => RELOAD_FP2
+        }
+    }
+}
+
+priv fn loc_name(loc: PhysLoc) -> str {
+    match loc {
+        .Unassigned => "?"
+        .Reg(r) => "$r"
+        .Spill(s) => "s$s"
+    }
+}
+
+priv fn loc_name_class(class: jolt.opt.lir.RegClass, loc: PhysLoc) -> str {
+    match loc {
+        .Unassigned => "?"
+        .Reg(r) => if class is .Gp { "x$r" } else { "d$r" }
+        .Spill(s) => "spill[$s]"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RPO ordering with contiguous loop bodies
+// ---------------------------------------------------------------------------
+
+priv fn compute_block_order(lir: jolt.opt.lir.LirGraph) -> Vec<u32> {
+    let n = lir.blocks.len()
+    if n == 0u64 { return [] }
+
+    // First compute plain RPO from block 0 (or start from lir.block_order if complete).
+    let base_rpo: Vec<u32> = if lir.block_order.len() == n {
+        lir.block_order.clone()
+    } else {
+        let vis: Vec<bool> = Vec.filled(n, false)
+        let post: Vec<u32> = Vec.with_capacity(n)
+        let sb: Vec<u32> = [0u32]
+        let se: Vec<u32> = [0u32]
+        vis[0] = true
+        while !sb.is_empty() {
+            let top = sb.len() - 1u64
+            let bi = sb[top].to_u64()
+            let ei = se[top].to_u64()
+            let blk = lir.blocks[bi]
+            if ei < blk.succ_count.to_u64() {
+                se[top] = (ei + 1u64).to_u32()
+                let tgt = if ei == 0u64 { blk.succ0 } else { blk.succ1 }
+                if tgt != jolt.opt.lir.NO_ID && tgt.to_u64() < n && !vis[tgt.to_u64()] {
+                    vis[tgt.to_u64()] = true
+                    sb.push(tgt)
+                    se.push(0u32)
+                }
+            } else {
+                let _ = sb.pop() ?? 0u32
+                let _ = se.pop() ?? 0u32
+                post.push(bi.to_u32())
+            }
+        }
+        let out: Vec<u32> = Vec.with_capacity(post.len())
+        let k = post.len()
+        while k > 0u64 {
+            k -= 1u64
+            out.push(post[k])
+        }
+        out
+    }
+
+    // Group loop bodies contiguously using loop_depth and backedges in base_rpo.
+    let rpo_pos: Vec<u32> = Vec.filled(n, INF_POS)
+    for i in 0..base_rpo.len() {
+        rpo_pos[base_rpo[i].to_u64()] = i.to_u32()
+    }
+    let is_loop_hdr: Vec<bool> = Vec.filled(n, false)
+    for bi in 0..n {
+        let blk = lir.blocks[bi]
+        for s in 0..blk.succ_count.to_u64() {
+            let tgt = if s == 0u64 { blk.succ0 } else { blk.succ1 }
+            if tgt != jolt.opt.lir.NO_ID && tgt.to_u64() < n {
+                if rpo_pos[bi] != INF_POS && rpo_pos[tgt.to_u64()] <= rpo_pos[bi] {
+                    is_loop_hdr[tgt.to_u64()] = true
+                }
+            }
+        }
+    }
+
+    // Emit blocks in RPO, deferring lower-depth exits until higher-depth blocks drain.
+    let placed: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < base_rpo.len() {
+        let b = base_rpo[i]
+        let bu = b.to_u64()
+        if !placed[bu] {
+            placed[bu] = true
+            order.push(b)
+            if is_loop_hdr[bu] {
+                let hdr_depth = lir.blocks[bu].loop_depth
+                // Pull subsequent higher-or-equal-depth blocks that appear before exiting the loop.
+                for j in (i + 1u64)..base_rpo.len() {
+                    let cand = base_rpo[j]
+                    let cu = cand.to_u64()
+                    if !placed[cu] && lir.blocks[cu].loop_depth >= hdr_depth && hdr_depth > 0u16 {
+                        placed[cu] = true
+                        order.push(cand)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    order
+}
+
+// ---------------------------------------------------------------------------
+// Backward block-parameter CFG liveness
+// ---------------------------------------------------------------------------
+
+priv struct Liveness {
+    pub words: u64
+    pub live_in: Vec<u64>
+    pub live_out: Vec<u64>
+}
+
+priv fn compute_liveness(lir: jolt.opt.lir.LirGraph, order: [u32]) -> Liveness {
+    let nb = lir.blocks.len()
+    let nv = lir.vreg_class.len()
+    let words = if nv == 0u64 { 1u64 } else { (nv + 63u64) / 64u64 }
+    let total = nb * words
+    let gen: Vec<u64> = Vec.filled(total, 0u64)
+    let kill: Vec<u64> = Vec.filled(total, 0u64)
+    let def_params: Vec<u64> = Vec.filled(total, 0u64)
+    let live_in: Vec<u64> = Vec.filled(total, 0u64)
+    let live_out: Vec<u64> = Vec.filled(total, 0u64)
+
+    for bi in 0..nb {
+        let blk = lir.blocks[bi]
+        let base = bi * words
+        for pi in 0..blk.param_count.to_u64() {
+            let pv = lir.block_params[blk.param_start.to_u64() + pi]
+            let _ = bitset_set(mut def_params, base, pv)
+            let _ = bitset_set(mut kill, base, pv)
+        }
+        for k in 0..blk.inst_count.to_u64() {
+            let inst = lir.insts[blk.inst_start.to_u64() + k]
+            for oi in 0..inst.op_count.to_u64() {
+                let op = lir.operands[inst.op_start.to_u64() + oi]
+                if op.kind is .Use {
+                    if !bitset_get(kill, base, op.vreg) {
+                        let _ = bitset_set(mut gen, base, op.vreg)
+                    }
+                }
+            }
+            if inst.exit_id != jolt.opt.lir.NO_ID && inst.exit_id.to_u64() < lir.exits.len() {
+                let ex = lir.exits[inst.exit_id.to_u64()]
+                for ri in 0..ex.rec_count.to_u64() {
+                    let rec = lir.exit_recs[ex.rec_start.to_u64() + ri]
+                    if (rec.kind is .NodeVal) && rec.vreg != jolt.opt.lir.NO_ID {
+                        if !bitset_get(kill, base, rec.vreg) {
+                            let _ = bitset_set(mut gen, base, rec.vreg)
+                        }
+                    }
+                }
+            }
+            for oi in 0..inst.op_count.to_u64() {
+                let op = lir.operands[inst.op_start.to_u64() + oi]
+                if op.kind is .Def {
+                    let _ = bitset_set(mut kill, base, op.vreg)
+                }
+            }
+        }
+    }
+
+    // Seed live_out[from_blk] with outgoing edge arguments.
+    for ei in 0..lir.edge_args.len() {
+        let ea = lir.edge_args[ei]
+        let fb = ea.from_blk.to_u64()
+        if fb < nb {
+            let _ = bitset_set(mut live_out, fb * words, ea.src_vreg)
+        }
+    }
+
+    // Fixed-point backward iteration over reverse block order.
+    let iter: u64 = 0u64
+    while iter < 64u64 {
+        let changed = false
+        let oi = order.len()
+        while oi > 0u64 {
+            oi -= 1u64
+            let bi = order[oi].to_u64()
+            let blk = lir.blocks[bi]
+            let base = bi * words
+
+            // live_out[b] |= live_in[s] \ def_params[s]
+            for s in 0..blk.succ_count.to_u64() {
+                let tgt = if s == 0u64 { blk.succ0 } else { blk.succ1 }
+                if tgt == jolt.opt.lir.NO_ID || tgt.to_u64() >= nb { continue }
+                let sbase = tgt.to_u64() * words
+                for w in 0..words {
+                    let add = live_in[sbase + w] & ~def_params[sbase + w]
+                    let old = live_out[base + w]
+                    let nxt = old | add
+                    if nxt != old {
+                        live_out[base + w] = nxt
+                        changed = true
+                    }
+                }
+            }
+
+            // live_in[b] = gen[b] | (live_out[b] \ kill[b])
+            for w in 0..words {
+                let nw = gen[base + w] | (live_out[base + w] & ~kill[base + w])
+                if nw != live_in[base + w] {
+                    live_in[base + w] = nw
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+        iter += 1u64
+    }
+
+    Liveness { words, live_in, live_out }
+}
+
+// ---------------------------------------------------------------------------
+// Live interval manipulation
+// ---------------------------------------------------------------------------
+
+priv fn iv_add_range(mut iv: LiveInterval, from: u32, to: u32) {
+    if from >= to { return }
+    let n = iv.ranges.len()
+    if n == 0u64 {
+        iv.ranges.push(LiveRange { from, to })
+        return
+    }
+    let out: Vec<LiveRange> = Vec.with_capacity(n + 1u64)
+    let cur_from = from
+    let cur_to = to
+    let inserted = false
+    for i in 0..n {
+        let r = iv.ranges[i]
+        if r.to < cur_from {
+            out.push(r)
+        } else if cur_to < r.from {
+            if !inserted {
+                out.push(LiveRange { from: cur_from, to: cur_to })
+                inserted = true
+            }
+            out.push(r)
+        } else {
+            if r.from < cur_from { cur_from = r.from }
+            if r.to > cur_to { cur_to = r.to }
+        }
+    }
+    if !inserted {
+        out.push(LiveRange { from: cur_from, to: cur_to })
+    }
+    iv.ranges = out
+}
+
+priv fn iv_shorten_from(mut iv: LiveInterval, blk_from: u32, new_from: u32) {
+    for i in 0..iv.ranges.len() {
+        let r = iv.ranges[i]
+        if r.from == blk_from && r.to > new_from {
+            iv.ranges[i] = LiveRange { from: new_from, to: r.to }
+            return
+        }
+    }
+    iv_add_range(mut iv, new_from, new_from + 1u32)
+}
+
+priv fn iv_add_use(mut iv: LiveInterval, pos: u32, fixed_reg: u8, has_fixed: bool, weight: u64) {
+    iv.spill_weight = iv.spill_weight + weight
+    if has_fixed && !iv.has_hint {
+        iv.hint_reg = fixed_reg
+        iv.has_hint = true
+    }
+    let inserted = false
+    let out: Vec<UsePos> = Vec.with_capacity(iv.uses.len() + 1u64)
+    for i in 0..iv.uses.len() {
+        let u = iv.uses[i]
+        if !inserted && pos < u.pos {
+            out.push(UsePos { pos, fixed_reg, has_fixed, weight })
+            inserted = true
+        }
+        out.push(u)
+    }
+    if !inserted {
+        out.push(UsePos { pos, fixed_reg, has_fixed, weight })
+    }
+    iv.uses = out
+}
+
+priv fn iv_start(iv: LiveInterval) -> u32 {
+    if iv.ranges.is_empty() { return INF_POS }
+    iv.ranges[0].from
+}
+
+priv fn iv_end(iv: LiveInterval) -> u32 {
+    if iv.ranges.is_empty() { return 0u32 }
+    iv.ranges[iv.ranges.len() - 1u64].to
+}
+
+priv fn iv_covers(iv: LiveInterval, pos: u32) -> bool {
+    for i in 0..iv.ranges.len() {
+        let r = iv.ranges[i]
+        if pos >= r.from && pos < r.to { return true }
+        if r.from > pos { return false }
+    }
+    false
+}
+
+priv fn iv_next_intersection(a: LiveInterval, b: LiveInterval, after_pos: u32) -> u32 {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.ranges.len() && j < b.ranges.len() {
+        let ra = a.ranges[i]
+        let rb = b.ranges[j]
+        if ra.to <= after_pos {
+            i += 1u64
+            continue
+        }
+        if rb.to <= after_pos {
+            j += 1u64
+            continue
+        }
+        let lo = if ra.from > rb.from { ra.from } else { rb.from }
+        if lo < after_pos { lo = after_pos }
+        let hi = if ra.to < rb.to { ra.to } else { rb.to }
+        if lo < hi { return lo }
+        if ra.to < rb.to {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    INF_POS
+}
+
+priv fn iv_first_use_after(iv: LiveInterval, pos: u32) -> u32 {
+    for i in 0..iv.uses.len() {
+        let up = iv.uses[i].pos
+        if up >= pos { return up }
+    }
+    INF_POS
+}
+
+priv fn iv_clobber_mask(iv: LiveInterval, calls: [CallSite]) -> u32 {
+    let mask: u32 = 0u32
+    for ci in 0..calls.len() {
+        let cs = calls[ci]
+        let crosses = false
+        for ri in 0..iv.ranges.len() {
+            let r = iv.ranges[ri]
+            if r.from < cs.late_pos && cs.late_pos < r.to {
+                crosses = true
+                break
+            }
+            if r.from >= cs.late_pos { break }
+        }
+        if crosses {
+            mask = mask | (if iv.class is .Gp { cs.clobber_gp } else { cs.clobber_fp })
+        }
+    }
+    mask
+}
+
+// ---------------------------------------------------------------------------
+// Parallel-copy resolution with arbitrary cycle breaking
+// ---------------------------------------------------------------------------
+
+priv fn scratch_loc(class: jolt.opt.lir.RegClass, secondary: bool) -> PhysLoc {
+    if class is .Gp {
+        if secondary { .Reg(jolt.opt.abi.REG_SCRATCH1) } else { .Reg(jolt.opt.abi.REG_SCRATCH0) }
+    } else {
+        .Reg(jolt.opt.abi.REG_FP_SCRATCH)
+    }
+}
+
+priv fn emit_resolved_move(
+    mut out: Vec<EdgeCopy>,
+    from_blk: u32,
+    to_blk: u32,
+    class: jolt.opt.lir.RegClass,
+    src: PhysLoc,
+    dst: PhysLoc,
+    fp_scratch_busy: bool
+) {
+    if src == dst { return }
+    if (src is .Spill(_)) && (dst is .Spill(_)) {
+        if class is .Gp {
+            let sc = scratch_loc(.Gp, true)
+            out.push(EdgeCopy { from_blk, to_blk, class: .Gp, src, dst: sc })
+            out.push(EdgeCopy { from_blk, to_blk, class: .Gp, src: sc, dst })
+        } else if !fp_scratch_busy {
+            let sc = scratch_loc(.Fp, false)
+            out.push(EdgeCopy { from_blk, to_blk, class: .Fp, src, dst: sc })
+            out.push(EdgeCopy { from_blk, to_blk, class: .Fp, src: sc, dst })
+        } else {
+            // 64-bit stack slot copy carried via GP scratch when d31 holds an active cycle value.
+            let sc = scratch_loc(.Gp, false)
+            out.push(EdgeCopy { from_blk, to_blk, class: .Gp, src, dst: sc })
+            out.push(EdgeCopy { from_blk, to_blk, class: .Gp, src: sc, dst })
+        }
+        return
+    }
+    out.push(EdgeCopy { from_blk, to_blk, class, src, dst })
+}
+
+priv fn resolve_parallel_class(
+    mut out: Vec<EdgeCopy>,
+    from_blk: u32,
+    to_blk: u32,
+    class: jolt.opt.lir.RegClass,
+    copies: [EdgeCopy]
+) {
+    let pending: Vec<EdgeCopy> = []
+    for i in 0..copies.len() {
+        let c = copies[i]
+        if c.class == class && c.src != c.dst {
+            // Deduplicate by dst (keep latest).
+            for j in 0..pending.len() {
+                if pending[j].dst == c.dst {
+                    pending[j] = c
+                    break
+                }
+            } else {
+                pending.push(c)
+            }
+        }
+    }
+    let sc = scratch_loc(class, false)
+    let sc_busy = false
+    while !pending.is_empty() {
+        // Find a move whose dst is not read as src by any other pending move.
+        let ready: u64 = pending.len()
+        for i in 0..pending.len() {
+            let d = pending[i].dst
+            for j in 0..pending.len() {
+                if j != i && pending[j].src == d {
+                    break
+                }
+            } else {
+                ready = i
+                break
+            }
+        }
+        if ready < pending.len() {
+            let mv = pending[ready]
+            emit_resolved_move(mut out, from_blk, to_blk, class, mv.src, mv.dst, sc_busy)
+            if mv.src == sc {
+                // Check if scratch is still referenced by any remaining pending move.
+                for k in 0..pending.len() {
+                    if k != ready && pending[k].src == sc {
+                        break
+                    }
+                } else {
+                    sc_busy = false
+                }
+            }
+            // Shift-remove to preserve deterministic order.
+            let rem: Vec<EdgeCopy> = Vec.with_capacity(pending.len() - 1u64)
+            for k in 0..pending.len() {
+                if k != ready { rem.push(pending[k]) }
+            }
+            pending = rem
+        } else {
+            // Pure cycle(s): save pending[0].src into scratch and rewrite all reads of it.
+            let victim = pending[0].src
+            out.push(EdgeCopy { from_blk, to_blk, class, src: victim, dst: sc })
+            sc_busy = true
+            for k in 0..pending.len() {
+                if pending[k].src == victim {
+                    pending[k].src = sc
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_edge_copies(
+    mut out: Vec<EdgeCopy>,
+    from_blk: u32,
+    to_blk: u32,
+    copies: [EdgeCopy]
+) {
+    resolve_parallel_class(mut out, from_blk, to_blk, .Gp, copies)
+    resolve_parallel_class(mut out, from_blk, to_blk, .Fp, copies)
+}
+
+// ---------------------------------------------------------------------------
+// Linear scan allocation engine
+// ---------------------------------------------------------------------------
+
+priv fn sort_intervals_by_start(ivs: [LiveInterval]) -> Vec<u32> {
+    let n = ivs.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if !ivs[i].ranges.is_empty() {
+            order.push(i.to_u32())
+        }
+    }
+    // Insertion sort is deterministic and fast for compiler-sized regions.
+    let i: u64 = 1u64
+    while i < order.len() {
+        let key = order[i]
+        let ks = iv_start(ivs[key.to_u64()])
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let ps = iv_start(ivs[prev.to_u64()])
+            if ps > ks || (ps == ks && prev > key) {
+                order[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = key
+        i += 1u64
+    }
+    order
+}
+
+priv fn preferred_hint_reg(iv: LiveInterval, ivs: [LiveInterval], allowed: u32) -> Option<u8> {
+    if iv.has_hint && iv.hint_reg < 32u8 && (allowed & reg_bit(iv.hint_reg)) != 0u32 {
+        return .Some(iv.hint_reg)
+    }
+    for i in 0..iv.hint_partners.len() {
+        let p = iv.hint_partners[i].to_u64()
+        if p < ivs.len() {
+            if ivs[p].assigned is .Reg(r) {
+                if r < 32u8 && (allowed & reg_bit(r)) != 0u32 {
+                    return .Some(r)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn scan_class(
+    mut ivs: Vec<LiveInterval>,
+    class: jolt.opt.lir.RegClass,
+    calls: [CallSite],
+    mut spill_count: u32
+) -> u32 {
+    let order = sort_intervals_by_start(ivs)
+    let active: Vec<u32> = []
+    let inactive: Vec<u32> = []
+    let hmask = home_mask(class)
+    let cmask = callee_mask(class)
+
+    for oi in 0..order.len() {
+        let cur_idx = order[oi]
+        let cur_u = cur_idx.to_u64()
+        let pos = iv_start(ivs[cur_u])
+        let cur_end = iv_end(ivs[cur_u])
+
+        // Update active -> inactive / handled.
+        let next_active: Vec<u32> = []
+        for ai in 0..active.len() {
+            let id = active[ai]
+            let iu = id.to_u64()
+            if iv_end(ivs[iu]) <= pos {
+                // Expired (handled).
+            } else if !iv_covers(ivs[iu], pos) {
+                inactive.push(id)
+            } else {
+                next_active.push(id)
+            }
+        }
+        active = next_active
+
+        // Update inactive -> active / handled.
+        let next_inactive: Vec<u32> = []
+        for ii in 0..inactive.len() {
+            let id = inactive[ii]
+            let iu = id.to_u64()
+            if iv_end(ivs[iu]) <= pos {
+                // Expired (handled).
+            } else if iv_covers(ivs[iu], pos) {
+                active.push(id)
+            } else {
+                next_inactive.push(id)
+            }
+        }
+        inactive = next_inactive
+
+        if !(ivs[cur_u].class == class) { continue }
+
+        let forbidden = iv_clobber_mask(ivs[cur_u], calls)
+        let allowed = hmask & ~forbidden
+
+        // Compute free_until_pos[r] for r in 0..32.
+        let free_until: Vec<u32> = Vec.filled(32u64, INF_POS)
+        for r in 0..32u64 {
+            if (allowed & reg_bit(r.to_u8())) == 0u32 {
+                free_until[r] = 0u32
+            }
+        }
+        for ai in 0..active.len() {
+            if ivs[active[ai].to_u64()].assigned is .Reg(r) {
+                free_until[r.to_u64()] = 0u32
+            }
+        }
+        for ii in 0..inactive.len() {
+            let iu = inactive[ii].to_u64()
+            if ivs[iu].assigned is .Reg(r) {
+                let hit = iv_next_intersection(ivs[iu], ivs[cur_u], pos)
+                if hit < free_until[r.to_u64()] {
+                    free_until[r.to_u64()] = hit
+                }
+            }
+        }
+
+        // Try a completely free register, honoring hint and caller/callee-saved preference.
+        let chosen: u8 = 255u8
+        if preferred_hint_reg(ivs[cur_u], ivs, allowed) is .Some(hr) {
+            if free_until[hr.to_u64()] >= cur_end {
+                chosen = hr
+            }
+        }
+        if chosen == 255u8 {
+            let crosses_call = forbidden != 0u32
+            if crosses_call {
+                // Prefer callee-saved regs when surviving a call.
+                for r in 0..32u64 {
+                    if (cmask & reg_bit(r.to_u8())) != 0u32 && free_until[r] >= cur_end {
+                        chosen = r.to_u8()
+                        break
+                    }
+                }
+            } else {
+                // Prefer caller-saved first so callee-saved regs stay open for call-crossing values.
+                for r in 0..32u64 {
+                    let rb = reg_bit(r.to_u8())
+                    if (allowed & rb) != 0u32 && (cmask & rb) == 0u32 && free_until[r] >= cur_end {
+                        chosen = r.to_u8()
+                        break
+                    }
+                }
+                if chosen == 255u8 {
+                    for r in 0..32u64 {
+                        if (cmask & reg_bit(r.to_u8())) != 0u32 && free_until[r] >= cur_end {
+                            chosen = r.to_u8()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        if chosen != 255u8 {
+            ivs[cur_u].assigned = .Reg(chosen)
+            active.push(cur_idx)
+            continue
+        }
+
+        // allocate_blocked_reg: pick register whose overlapping occupants have the farthest next use.
+        let next_use: Vec<u32> = Vec.filled(32u64, INF_POS)
+        let occ_weight: Vec<u64> = Vec.filled(32u64, 0u64)
+        for r in 0..32u64 {
+            if (allowed & reg_bit(r.to_u8())) == 0u32 {
+                next_use[r] = 0u32
+            }
+        }
+        for ai in 0..active.len() {
+            let iu = active[ai].to_u64()
+            if ivs[iu].assigned is .Reg(r) {
+                let ru = r.to_u64()
+                let u = iv_first_use_after(ivs[iu], pos)
+                if u < next_use[ru] { next_use[ru] = u }
+                occ_weight[ru] = occ_weight[ru] + ivs[iu].spill_weight
+            }
+        }
+        for ii in 0..inactive.len() {
+            let iu = inactive[ii].to_u64()
+            if ivs[iu].assigned is .Reg(r) {
+                let hit = iv_next_intersection(ivs[iu], ivs[cur_u], pos)
+                if hit != INF_POS {
+                    let ru = r.to_u64()
+                    let u = iv_first_use_after(ivs[iu], pos)
+                    if u < next_use[ru] { next_use[ru] = u }
+                    occ_weight[ru] = occ_weight[ru] + ivs[iu].spill_weight
+                }
+            }
+        }
+
+        let best_r: u8 = 255u8
+        let best_next: u32 = 0u32
+        let best_w: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        for r in 0..32u64 {
+            if (allowed & reg_bit(r.to_u8())) == 0u32 { continue }
+            let nu = next_use[r]
+            let w = occ_weight[r]
+            if best_r == 255u8 || nu > best_next || (nu == best_next && w < best_w) {
+                best_r = r.to_u8()
+                best_next = nu
+                best_w = w
+            }
+        }
+
+        let cur_first_use = iv_first_use_after(ivs[cur_u], pos)
+        if best_r == 255u8 || best_next == 0u32 || cur_first_use > best_next
+            || (cur_first_use == best_next && ivs[cur_u].spill_weight <= best_w) {
+            // Spill current interval.
+            let slot = spill_count
+            spill_count = spill_count + 1u32
+            ivs[cur_u].assigned = .Spill(slot)
+        } else {
+            // Evict all active / intersecting-inactive occupants of best_r to spill slots.
+            let keep_active: Vec<u32> = []
+            for ai in 0..active.len() {
+                let id = active[ai]
+                let iu = id.to_u64()
+                if ivs[iu].assigned == .Reg(best_r) {
+                    let slot = spill_count
+                    spill_count = spill_count + 1u32
+                    ivs[iu].assigned = .Spill(slot)
+                } else {
+                    keep_active.push(id)
+                }
+            }
+            active = keep_active
+
+            let keep_inactive: Vec<u32> = []
+            for ii in 0..inactive.len() {
+                let id = inactive[ii]
+                let iu = id.to_u64()
+                if ivs[iu].assigned == .Reg(best_r) && iv_next_intersection(ivs[iu], ivs[cur_u], pos) != INF_POS {
+                    let slot = spill_count
+                    spill_count = spill_count + 1u32
+                    ivs[iu].assigned = .Spill(slot)
+                } else {
+                    keep_inactive.push(id)
+                }
+            }
+            inactive = keep_inactive
+
+            ivs[cur_u].assigned = .Reg(best_r)
+            active.push(cur_idx)
+        }
+    }
+
+    spill_count
+}
+
+priv fn add_hint_partner(mut ivs: Vec<LiveInterval>, a: u32, b: u32) {
+    if a == b { return }
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    if au >= ivs.len() || bu >= ivs.len() { return }
+    if !(ivs[au].class == ivs[bu].class) { return }
+    if !ivs[au].hint_partners.contains(b) {
+        ivs[au].hint_partners.push(b)
+    }
+    if !ivs[bu].hint_partners.contains(a) {
+        ivs[bu].hint_partners.push(a)
+    }
+}
+
+priv fn find_reload_slot(pairs: [(u32, u8)], vreg: u32) -> Option<u8> {
+    for i in 0..pairs.len() {
+        let (v, r) = pairs[i]
+        if v == vreg { return .Some(r) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Entry point: allocate_registers
+// ---------------------------------------------------------------------------
+
+pub fn allocate_registers(lir_in: jolt.opt.lir.LirGraph) -> Result<AllocatedLir, str> {
+    let lir = jolt.opt.lir.LirGraph.duplicate(lir_in)
+    let nb = lir.blocks.len()
+    let nv = lir.vreg_class.len()
+    let ni = lir.insts.len()
+    let no = lir.operands.len()
+
+    if nb == 0u64 {
+        return .Ok(AllocatedLir {
+            lir
+            op_locs: Vec.filled(no, .Unassigned)
+            vreg_home: Vec.filled(nv, .Unassigned)
+            spill_count: 0u32
+            edge_copies: []
+            exit_recs_resolved: []
+            used_callee_gp_mask: 0u32
+            used_callee_fp_mask: 0u32
+            inst_moves: []
+            inst_move_start: Vec.filled(ni, 0u32)
+            inst_move_count: Vec.filled(ni, 0u16)
+            inst_after_moves: []
+            inst_after_start: Vec.filled(ni, 0u32)
+            inst_after_count: Vec.filled(ni, 0u16)
+        })
+    }
+
+    let order = compute_block_order(lir)
+    lir.block_order = order.clone()
+
+    // Number block headers and instructions (2 slots per header, 2 slots per inst).
+    let blk_from: Vec<u32> = Vec.filled(nb, 0u32)
+    let blk_to: Vec<u32> = Vec.filled(nb, 0u32)
+    let inst_pos: Vec<u32> = Vec.filled(ni, 0u32)
+    let calls: Vec<CallSite> = []
+    let cur_pos: u32 = 0u32
+    for oi in 0..order.len() {
+        let bi = order[oi].to_u64()
+        let blk = lir.blocks[bi]
+        blk_from[bi] = cur_pos
+        cur_pos = cur_pos + 2u32
+        for k in 0..blk.inst_count.to_u64() {
+            let idx = blk.inst_start.to_u64() + k
+            inst_pos[idx] = cur_pos
+            let inst = lir.insts[idx]
+            if inst.clobber_gp != 0u32 || inst.clobber_fp != 0u32 {
+                calls.push(CallSite {
+                    late_pos: cur_pos + 1u32
+                    clobber_gp: inst.clobber_gp
+                    clobber_fp: inst.clobber_fp
+                })
+            }
+            cur_pos = cur_pos + 2u32
+        }
+        blk_to[bi] = cur_pos
+    }
+
+    let lv = compute_liveness(lir, order)
+
+    // Create intervals for all vregs.
+    let ivs: Vec<LiveInterval> = Vec.with_capacity(nv)
+    for v in 0..nv {
+        ivs.push(LiveInterval {
+            vreg: v.to_u32()
+            class: lir.vreg_class[v]
+            ranges: []
+            uses: []
+            hint_reg: 0u8
+            has_hint: false
+            hint_partners: []
+            spill_weight: 0u64
+            assigned: .Unassigned
+        })
+    }
+
+    // Seed entry ABI reg hints for Function regions whose entry block has no preds.
+    if (lir.kind is .Function) && lir.blocks[0].pred_count == 0u16 {
+        let gp_idx: u8 = 0u8
+        let fp_idx: u8 = 0u8
+        for pi in 0..lir.param_vregs.len() {
+            let pv = lir.param_vregs[pi]
+            let pu = pv.to_u64()
+            if pu < nv {
+                if ivs[pu].class is .Gp {
+                    if gp_idx < 8u8 {
+                        ivs[pu].hint_reg = gp_idx
+                        ivs[pu].has_hint = true
+                        gp_idx = gp_idx + 1u8
+                    }
+                } else {
+                    if fp_idx < 8u8 {
+                        ivs[pu].hint_reg = fp_idx
+                        ivs[pu].has_hint = true
+                        fp_idx = fp_idx + 1u8
+                    }
+                }
+            }
+        }
+    }
+
+    // Build live intervals walking each block backwards.
+    for oi in 0..order.len() {
+        let bi = order[oi].to_u64()
+        let blk = lir.blocks[bi]
+        let bf = blk_from[bi]
+        let bt = blk_to[bi]
+        let lw = loop_weight(blk.loop_depth)
+        let base = bi * lv.words
+
+        for w in 0..lv.words {
+            let bits = lv.live_out[base + w]
+            if bits == 0u64 { continue }
+            for b in 0..64u64 {
+                if (bits & (1u64 << b)) != 0u64 {
+                    let v = (w * 64u64 + b).to_u32()
+                    if v.to_u64() < nv {
+                        iv_add_range(mut ivs[v.to_u64()], bf, bt)
+                    }
+                }
+            }
+        }
+
+        let k = blk.inst_count.to_u64()
+        while k > 0u64 {
+            k -= 1u64
+            let idx = blk.inst_start.to_u64() + k
+            let inst = lir.insts[idx]
+            let p = inst_pos[idx]
+
+            // 1. Defs trim range start to their definition position.
+            for oi2 in 0..inst.op_count.to_u64() {
+                let op = lir.operands[inst.op_start.to_u64() + oi2]
+                if op.kind is .Def {
+                    let dpos = if op.pos is .Early { p } else { p + 1u32 }
+                    let vu = op.vreg.to_u64()
+                    if vu < nv {
+                        iv_shorten_from(mut ivs[vu], bf, dpos)
+                        if op.constraint is .Fixed(fr) {
+                            iv_add_use(mut ivs[vu], dpos, fr, true, lw)
+                        }
+                    }
+                }
+            }
+
+            // 2. Temps span both Early and Late slots.
+            for oi2 in 0..inst.op_count.to_u64() {
+                let op = lir.operands[inst.op_start.to_u64() + oi2]
+                if op.kind is .Temp {
+                    let vu = op.vreg.to_u64()
+                    if vu < nv {
+                        iv_add_range(mut ivs[vu], p, p + 2u32)
+                        if op.constraint is .Fixed(fr) {
+                            iv_add_use(mut ivs[vu], p, fr, true, lw)
+                        }
+                    }
+                }
+            }
+
+            // 3. LirExit recovery values must stay live at Late (p + 1) -> range ends at p + 2.
+            if inst.exit_id != jolt.opt.lir.NO_ID && inst.exit_id.to_u64() < lir.exits.len() {
+                let ex = lir.exits[inst.exit_id.to_u64()]
+                for ri in 0..ex.rec_count.to_u64() {
+                    let rec = lir.exit_recs[ex.rec_start.to_u64() + ri]
+                    if (rec.kind is .NodeVal) && rec.vreg != jolt.opt.lir.NO_ID {
+                        let vu = rec.vreg.to_u64()
+                        if vu < nv {
+                            iv_add_range(mut ivs[vu], bf, p + 2u32)
+                            iv_add_use(mut ivs[vu], p + 1u32, 0u8, false, lw)
+                        }
+                    }
+                }
+            }
+
+            // 4. Uses keep value alive from block start through their use slot.
+            for oi2 in 0..inst.op_count.to_u64() {
+                let op = lir.operands[inst.op_start.to_u64() + oi2]
+                if op.kind is .Use {
+                    let use_end = if op.pos is .Early { p + 1u32 } else { p + 2u32 }
+                    let vu = op.vreg.to_u64()
+                    if vu < nv {
+                        iv_add_range(mut ivs[vu], bf, use_end)
+                        if op.constraint is .Fixed(fr) {
+                            iv_add_use(mut ivs[vu], p, fr, true, lw)
+                        } else {
+                            iv_add_use(mut ivs[vu], p, 0u8, false, lw)
+                        }
+                    }
+                }
+            }
+
+            // 5. Register preference hints for Copy instructions.
+            if (inst.op is .Copy) && inst.op_count >= 2u16 {
+                let d_op = lir.operands[inst.op_start.to_u64()]
+                let s_op = lir.operands[inst.op_start.to_u64() + 1u64]
+                add_hint_partner(mut ivs, d_op.vreg, s_op.vreg)
+            }
+        }
+
+        // Ensure even unused block parameters receive a range at block header.
+        for pi in 0..blk.param_count.to_u64() {
+            let pv = lir.block_params[blk.param_start.to_u64() + pi]
+            if pv.to_u64() < nv {
+                iv_add_range(mut ivs[pv.to_u64()], bf, bf + 1u32)
+            }
+        }
+    }
+
+    // Ensure unused Function entry params also receive a range at entry header.
+    if (lir.kind is .Function) && lir.blocks[0].pred_count == 0u16 {
+        for pi in 0..lir.param_vregs.len() {
+            let pv = lir.param_vregs[pi]
+            if pv.to_u64() < nv {
+                iv_add_range(mut ivs[pv.to_u64()], blk_from[0], blk_from[0] + 1u32)
+            }
+        }
+    }
+
+    // Register preference hints for block-parameter edge copies.
+    for ei in 0..lir.edge_args.len() {
+        let ea = lir.edge_args[ei]
+        let tb = ea.to_blk.to_u64()
+        if tb < nb {
+            let tblk = lir.blocks[tb]
+            if ea.param_idx < tblk.param_count {
+                let pv = lir.block_params[tblk.param_start.to_u64() + ea.param_idx.to_u64()]
+                add_hint_partner(mut ivs, pv, ea.src_vreg)
+            }
+        }
+    }
+
+    // Run independent linear scans for GP and FP pools.
+    let spill_count: u32 = 0u32
+    spill_count = scan_class(mut ivs, .Gp, calls, mut spill_count)
+    spill_count = scan_class(mut ivs, .Fp, calls, mut spill_count)
+
+    // Assign any completely unreferenced vregs a valid spill slot so nothing is left Unassigned.
+    let vreg_home: Vec<PhysLoc> = Vec.filled(nv, .Unassigned)
+    let used_callee_gp_mask: u32 = 0u32
+    let used_callee_fp_mask: u32 = 0u32
+    for v in 0..nv {
+        let loc = ivs[v].assigned
+        if loc is .Unassigned {
+            let slot = spill_count
+            spill_count = spill_count + 1u32
+            vreg_home[v] = .Spill(slot)
+        } else {
+            vreg_home[v] = loc
+            if loc is .Reg(r) {
+                if ivs[v].class is .Gp {
+                    used_callee_gp_mask = used_callee_gp_mask | (reg_bit(r) & jolt.opt.abi.CALLEE_SAVED_GP_MASK)
+                } else {
+                    used_callee_fp_mask = used_callee_fp_mask | (reg_bit(r) & jolt.opt.abi.CALLEE_SAVED_FP_MASK)
+                }
+            }
+        }
+    }
+
+    // Resolve Function entry param ABI moves (prepended to block 0's first instruction).
+    let entry_moves: Vec<EdgeCopy> = []
+    if (lir.kind is .Function) && lir.blocks[0].pred_count == 0u16 && lir.blocks[0].inst_count > 0u32 {
+        let raw_entry: Vec<EdgeCopy> = []
+        let gp_idx: u8 = 0u8
+        let fp_idx: u8 = 0u8
+        for pi in 0..lir.param_vregs.len() {
+            let pv = lir.param_vregs[pi]
+            let pu = pv.to_u64()
+            if pu >= nv { continue }
+            let cls = lir.vreg_class[pu]
+            let src_r: u8 = if cls is .Gp {
+                let rr = gp_idx
+                gp_idx = gp_idx + 1u8
+                rr
+            } else {
+                let rr = fp_idx
+                fp_idx = fp_idx + 1u8
+                rr
+            }
+            let dst = vreg_home[pu]
+            if dst != .Reg(src_r) {
+                raw_entry.push(EdgeCopy {
+                    from_blk: jolt.opt.lir.NO_ID
+                    to_blk: 0u32
+                    class: cls
+                    src: .Reg(src_r)
+                    dst
+                })
+            }
+        }
+        resolve_edge_copies(mut entry_moves, jolt.opt.lir.NO_ID, 0u32, raw_entry)
+    }
+    let first_b0_inst = if lir.blocks[0].inst_count > 0u32 { lir.blocks[0].inst_start.to_u64() } else { ni }
+
+    // Materialize op_locs, pre-inst moves, and post-inst moves.
+    let op_locs: Vec<PhysLoc> = Vec.filled(no, .Unassigned)
+    let inst_moves: Vec<EdgeCopy> = []
+    let inst_move_start: Vec<u32> = Vec.filled(ni, 0u32)
+    let inst_move_count: Vec<u16> = Vec.filled(ni, 0u16)
+    let inst_after_moves: Vec<EdgeCopy> = []
+    let inst_after_start: Vec<u32> = Vec.filled(ni, 0u32)
+    let inst_after_count: Vec<u16> = Vec.filled(ni, 0u16)
+
+    for ii in 0..ni {
+        let inst = lir.insts[ii]
+        let pre_raw: Vec<EdgeCopy> = []
+        let post_raw: Vec<EdgeCopy> = []
+        let gp_reloads: Vec<(u32, u8)> = []
+        let fp_reloads: Vec<(u32, u8)> = []
+        let gp_next: u8 = 0u8
+        let fp_next: u8 = 0u8
+
+        // Early Uses & Temps first.
+        for oi2 in 0..inst.op_count.to_u64() {
+            let op_idx = inst.op_start.to_u64() + oi2
+            let op = lir.operands[op_idx]
+            if op.kind is .Def { continue }
+            let home = vreg_home[op.vreg.to_u64()]
+            match op.constraint {
+                .Fixed(r) => {
+                    op_locs[op_idx] = .Reg(r)
+                    if op.kind is .Use && home != .Reg(r) {
+                        pre_raw.push(EdgeCopy {
+                            from_blk: jolt.opt.lir.NO_ID
+                            to_blk: jolt.opt.lir.NO_ID
+                            class: op.class
+                            src: home
+                            dst: .Reg(r)
+                        })
+                    }
+                }
+                .RegOrSpill => {
+                    op_locs[op_idx] = home
+                }
+                .AnyReg => {
+                    if home is .Reg(_) {
+                        op_locs[op_idx] = home
+                    } else if op.class is .Gp {
+                        let rr: u8 = if find_reload_slot(gp_reloads, op.vreg) is .Some(existing) {
+                            existing
+                        } else {
+                            let s = reload_reg(.Gp, gp_next)
+                            gp_next = gp_next + 1u8
+                            gp_reloads.push((op.vreg, s))
+                            if op.kind is .Use {
+                                pre_raw.push(EdgeCopy {
+                                    from_blk: jolt.opt.lir.NO_ID
+                                    to_blk: jolt.opt.lir.NO_ID
+                                    class: .Gp
+                                    src: home
+                                    dst: .Reg(s)
+                                })
+                            }
+                            s
+                        }
+                        op_locs[op_idx] = .Reg(rr)
+                    } else {
+                        let rr: u8 = if find_reload_slot(fp_reloads, op.vreg) is .Some(existing) {
+                            existing
+                        } else {
+                            let s = reload_reg(.Fp, fp_next)
+                            fp_next = fp_next + 1u8
+                            fp_reloads.push((op.vreg, s))
+                            if op.kind is .Use {
+                                pre_raw.push(EdgeCopy {
+                                    from_blk: jolt.opt.lir.NO_ID
+                                    to_blk: jolt.opt.lir.NO_ID
+                                    class: .Fp
+                                    src: home
+                                    dst: .Reg(s)
+                                })
+                            }
+                            s
+                        }
+                        op_locs[op_idx] = .Reg(rr)
+                    }
+                }
+            }
+        }
+
+        // Defs (Late or Early).
+        let def_gp_next: u8 = 0u8
+        let def_fp_next: u8 = 0u8
+        for oi2 in 0..inst.op_count.to_u64() {
+            let op_idx = inst.op_start.to_u64() + oi2
+            let op = lir.operands[op_idx]
+            if !(op.kind is .Def) { continue }
+            let home = vreg_home[op.vreg.to_u64()]
+            match op.constraint {
+                .Fixed(r) => {
+                    op_locs[op_idx] = .Reg(r)
+                    if home != .Reg(r) {
+                        post_raw.push(EdgeCopy {
+                            from_blk: jolt.opt.lir.NO_ID
+                            to_blk: jolt.opt.lir.NO_ID
+                            class: op.class
+                            src: .Reg(r)
+                            dst: home
+                        })
+                    }
+                }
+                .RegOrSpill => {
+                    op_locs[op_idx] = home
+                }
+                .AnyReg => {
+                    if home is .Reg(_) {
+                        op_locs[op_idx] = home
+                    } else if op.class is .Gp {
+                        let rr = reload_reg(.Gp, def_gp_next)
+                        def_gp_next = def_gp_next + 1u8
+                        op_locs[op_idx] = .Reg(rr)
+                        post_raw.push(EdgeCopy {
+                            from_blk: jolt.opt.lir.NO_ID
+                            to_blk: jolt.opt.lir.NO_ID
+                            class: .Gp
+                            src: .Reg(rr)
+                            dst: home
+                        })
+                    } else {
+                        let rr = reload_reg(.Fp, def_fp_next)
+                        def_fp_next = def_fp_next + 1u8
+                        op_locs[op_idx] = .Reg(rr)
+                        post_raw.push(EdgeCopy {
+                            from_blk: jolt.opt.lir.NO_ID
+                            to_blk: jolt.opt.lir.NO_ID
+                            class: .Fp
+                            src: .Reg(rr)
+                            dst: home
+                        })
+                    }
+                }
+            }
+        }
+
+        let mstart = inst_moves.len().to_u32()
+        if ii == first_b0_inst && !entry_moves.is_empty() {
+            for em in 0..entry_moves.len() {
+                inst_moves.push(entry_moves[em])
+            }
+        }
+        resolve_edge_copies(mut inst_moves, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID, pre_raw)
+        inst_move_start[ii] = mstart
+        inst_move_count[ii] = (inst_moves.len().to_u32() - mstart).to_u16()
+
+        let astart = inst_after_moves.len().to_u32()
+        resolve_edge_copies(mut inst_after_moves, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID, post_raw)
+        inst_after_start[ii] = astart
+        inst_after_count[ii] = (inst_after_moves.len().to_u32() - astart).to_u16()
+    }
+
+    // Resolve parallel edge copies grouped by (from_blk, to_blk).
+    let edge_copies: Vec<EdgeCopy> = []
+    let seen_edges: Vec<(u32, u32)> = []
+    for ei in 0..lir.edge_args.len() {
+        let ea = lir.edge_args[ei]
+        for si in 0..seen_edges.len() {
+            let (fb, tb) = seen_edges[si]
+            if fb == ea.from_blk && tb == ea.to_blk {
+                break
+            }
+        } else {
+            seen_edges.push((ea.from_blk, ea.to_blk))
+            let raw_edge: Vec<EdgeCopy> = []
+            for ej in 0..lir.edge_args.len() {
+                let e2 = lir.edge_args[ej]
+                if e2.from_blk == ea.from_blk && e2.to_blk == ea.to_blk {
+                    let tb = e2.to_blk.to_u64()
+                    if tb >= nb {
+                        return .Err("regalloc: edge target block $tb out of bounds")
+                    }
+                    let tblk = lir.blocks[tb]
+                    if e2.param_idx >= tblk.param_count {
+                        return .Err("regalloc: edge param_idx out of bounds")
+                    }
+                    let pv = lir.block_params[tblk.param_start.to_u64() + e2.param_idx.to_u64()]
+                    let src = vreg_home[e2.src_vreg.to_u64()]
+                    let dst = vreg_home[pv.to_u64()]
+                    let cls = lir.vreg_class[pv.to_u64()]
+                    raw_edge.push(EdgeCopy {
+                        from_blk: e2.from_blk
+                        to_blk: e2.to_blk
+                        class: cls
+                        src
+                        dst
+                    })
+                }
+            }
+            resolve_edge_copies(mut edge_copies, ea.from_blk, ea.to_blk, raw_edge)
+        }
+    }
+
+    // Resolve all LirExit recovery records to their final PhysLoc.
+    for ei in 0..lir.exits.len() {
+        let ex = lir.exits[ei]
+        if ex.rec_start.to_u64() + ex.rec_count.to_u64() > lir.exit_recs.len() {
+            return .Err("regalloc: exit $ei recovery slice out of bounds")
+        }
+    }
+    let exit_recs_resolved: Vec<ResolvedRec> = Vec.with_capacity(lir.exit_recs.len())
+    for ri in 0..lir.exit_recs.len() {
+        let rec = lir.exit_recs[ri]
+        let loc: PhysLoc = if rec.kind is .NodeVal {
+            if rec.vreg == jolt.opt.lir.NO_ID || rec.vreg.to_u64() >= nv {
+                return .Err("regalloc: exit recovery NodeVal has invalid vreg")
+            }
+            vreg_home[rec.vreg.to_u64()]
+        } else {
+            .Unassigned
+        }
+        exit_recs_resolved.push(ResolvedRec {
+            vm_reg: rec.vm_reg
+            kind: rec.kind
+            loc
+            rep: rec.rep
+            const_bits: rec.const_bits
+            aux: rec.aux
+        })
+    }
+
+    .Ok(AllocatedLir {
+        lir
+        op_locs
+        vreg_home
+        spill_count
+        edge_copies
+        exit_recs_resolved
+        used_callee_gp_mask
+        used_callee_fp_mask
+        inst_moves
+        inst_move_start
+        inst_move_count
+        inst_after_moves
+        inst_after_start
+        inst_after_count
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable LIR dumper (--dump-ir=lir)
+// ---------------------------------------------------------------------------
+
+pub fn dump_lir(alloc: AllocatedLir) -> str {
+    let lir = alloc.lir
+    let kind_s = if lir.kind is .Function { "fn" } else { "loop" }
+    let out = "lir $kind_s proto=${lir.proto_id} entry_pc=${lir.entry_pc} exit_pc=${lir.exit_pc} spills=${alloc.spill_count} callee_gp=${alloc.used_callee_gp_mask} callee_fp=${alloc.used_callee_fp_mask}\n"
+
+    for oi in 0..lir.block_order.len() {
+        let bi = lir.block_order[oi].to_u64()
+        let blk = lir.blocks[bi]
+        out.push("  b$bi(pc=${blk.bc_pc}, depth=${blk.loop_depth}")
+        if blk.param_count > 0u16 {
+            out.push("; ")
+            for pi in 0..blk.param_count.to_u64() {
+                if pi > 0u64 { out.push(", ") }
+                let pv = lir.block_params[blk.param_start.to_u64() + pi]
+                let cls = lir.vreg_class[pv.to_u64()]
+                out.push("v$pv@${loc_name_class(cls, alloc.vreg_home[pv.to_u64()])}")
+            }
+        }
+        out.push("):\n")
+
+        for k in 0..blk.inst_count.to_u64() {
+            let ii = blk.inst_start.to_u64() + k
+            let inst = lir.insts[ii]
+            let ms = alloc.inst_move_start[ii].to_u64()
+            let mc = alloc.inst_move_count[ii].to_u64()
+            for mi in 0..mc {
+                let mv = alloc.inst_moves[ms + mi]
+                out.push("      [move] ${loc_name_class(mv.class, mv.src)} -> ${loc_name_class(mv.class, mv.dst)}\n")
+            }
+            out.push("    i$ii: ${jolt.opt.lir.lir_op_name(inst.op)}")
+            if (inst.op is .BranchI64Cmp) || (inst.op is .BranchF64Cmp) || (inst.op is .I64SetCond) || (inst.op is .F64SetCond) || (inst.op is .I64Cmp) || (inst.op is .F64Cmp) {
+                out.push(".${jolt.opt.lir.cond_name(inst.imm)}")
+            }
+            for opi in 0..inst.op_count.to_u64() {
+                let oidx = inst.op_start.to_u64() + opi
+                let op = lir.operands[oidx]
+                let sep = if opi == 0u64 { " " } else { ", " }
+                let tag = match op.kind {
+                    .Def => "="
+                    .Use => ""
+                    .Temp => "~"
+                }
+                out.push("$sep${tag}v${op.vreg}@${loc_name_class(op.class, alloc.op_locs[oidx])}")
+            }
+            if inst.aux_u64 != 0u64 { out.push(" aux=${inst.aux_u64}") }
+            if inst.imm != 0u32 && !(inst.op is .BranchI64Cmp) && !(inst.op is .BranchF64Cmp) && !(inst.op is .I64SetCond) && !(inst.op is .F64SetCond) {
+                out.push(" #${inst.imm}")
+            }
+            if inst.target0 != jolt.opt.lir.NO_ID { out.push(" -> b${inst.target0}") }
+            if inst.target1 != jolt.opt.lir.NO_ID { out.push(", b${inst.target1}") }
+            if inst.exit_id != jolt.opt.lir.NO_ID { out.push(" [exit ${inst.exit_id}]") }
+            out.push("\n")
+            let ams = alloc.inst_after_start[ii].to_u64()
+            let amc = alloc.inst_after_count[ii].to_u64()
+            for mi in 0..amc {
+                let mv = alloc.inst_after_moves[ams + mi]
+                out.push("      [after] ${loc_name_class(mv.class, mv.src)} -> ${loc_name_class(mv.class, mv.dst)}\n")
+            }
+        }
+
+        for ei in 0..alloc.edge_copies.len() {
+            let ec = alloc.edge_copies[ei]
+            if ec.from_blk == bi.to_u32() {
+                out.push("    edge b${ec.from_blk} -> b${ec.to_blk}: ${loc_name_class(ec.class, ec.src)} -> ${loc_name_class(ec.class, ec.dst)}\n")
+            }
+        }
+    }
+
+    if !lir.exits.is_empty() {
+        out.push("  exits:\n")
+        for ei in 0..lir.exits.len() {
+            let ex = lir.exits[ei]
+            out.push("    exit $ei pc=${ex.exit_pc} status=${ex.exit_status} recs=${ex.rec_count}")
+            for ri in 0..ex.rec_count.to_u64() {
+                let rec = alloc.exit_recs_resolved[ex.rec_start.to_u64() + ri]
+                out.push(" [r${rec.vm_reg}:${loc_name(rec.loc)}]")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}

@@ -1,0 +1,809 @@
+namespace jolt.opt.frontend_tests
+
+// Tests for decode, natural/irreducible loop detection, Braun SSA lifting,
+// IR verifier, and IR dumping on realistic Blood Jolt bytecode prototypes.
+
+priv fn mk_proto(
+    id: u32,
+    name: str,
+    arities: Vec<jolt.vm.bytecode.FnArity>,
+    max_regs: u16,
+    code: Vec<u32>,
+    consts: Vec<jolt.vm.value.JVal>,
+    handlers: Vec<jolt.vm.bytecode.HandlerSpec>
+) -> jolt.vm.bytecode.FnProto {
+    jolt.vm.bytecode.FnProto {
+        id
+        name: name.clone()
+        ns_name: "user"
+        arities: arities.clone()
+        max_regs
+        code: code.clone()
+        consts: consts.clone()
+        upvalues: []
+        switches: []
+        handlers: handlers.clone()
+        line_table: []
+        call_count: 0u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    }
+}
+
+priv fn count_op(g: jolt.opt.ir.Graph, want: jolt.opt.ir.Opcode) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0u64..g.nodes.len() {
+        let n = g.nodes[i]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && n.op == want {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn find_first_op(g: jolt.opt.ir.Graph, want: jolt.opt.ir.Opcode) -> Option<u64> {
+    for i in 0u64..g.nodes.len() {
+        let n = g.nodes[i]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && n.op == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "opt_frontend_sum_squares_loop_lift_and_verify" {
+    // (fn [n acc] (if (= n 0) acc (recur (dec n) (+ acc (* n n)))))
+    // Uses non-zero src_base=4 on OP_RECUR to exercise parallel-copy semantics.
+    let code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 0i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 2u8, 5u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 5u8, 1u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 4u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RECUR, 4u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let arities: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 6u16 }
+    ]
+    let proto = mk_proto(1u32, "sum-squares", arities, 6u16, code, [], [])
+
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        assert false
+        return
+    }
+    assert insns.len() == 8u64
+    assert jolt.opt.decode.is_branch_op(insns[1u64].op)
+    assert jolt.opt.decode.branch_target_pc(insns[1u64]) == .Some(7u32)
+    assert jolt.opt.decode.is_fallthrough_terminator(insns[5u64].op)
+
+    let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+    assert loops.len() == 1u64
+    assert loops[0u64].header_pc == 0u32
+    assert loops[0u64].is_reducible
+    assert !loops[0u64].has_handler
+    assert loops[0u64].backedge_pcs.len() == 1u64
+    assert loops[0u64].backedge_pcs[0u64] == 5u32
+    assert loops[0u64].exit_pcs.len() == 1u64
+    assert loops[0u64].exit_pcs[0u64] == 7u32
+
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(fg) else {
+        assert false
+        return
+    }
+    assert fg.kind is .Function
+    assert fg.param_count == 2u16
+    assert count_op(fg, .EntryReg) == 2u64
+    assert count_op(fg, .BlockParam) == 2u64
+    assert count_op(fg, .DynMul) == 1u64
+    assert count_op(fg, .DynAdd) == 1u64
+    assert count_op(fg, .DynDec) == 1u64
+    assert count_op(fg, .StepPoll) == 1u64
+    assert count_op(fg, .Return) == 1u64
+    let fdumped = jolt.opt.ir.dump_graph(fg)
+    assert fdumped.contains("step_poll")
+    assert fdumped.contains("dyn.mul")
+
+    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 0u32) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(lg) else {
+        assert false
+        return
+    }
+    assert lg.kind is .NaturalLoop
+    assert lg.entry_pc == 0u32
+    assert lg.exit_pc == 7u32
+    assert lg.loop_header_regs.len() == 2u64
+    assert lg.loop_header_regs[0u64] == 0u16
+    assert lg.loop_header_regs[1u64] == 1u16
+    assert count_op(lg, .BlockParam) == 2u64
+    assert count_op(lg, .StepPoll) == 1u64
+    assert count_op(lg, .Deopt) == 1u64
+    let ldumped = jolt.opt.ir.dump_graph(lg)
+    assert ldumped.contains("deopt")
+    // Verify StepPoll carries a valid Origin and Snapshot.
+    let .Some(pi) = find_first_op(lg, .StepPoll) else {
+        assert false
+        return
+    }
+    assert lg.node_origin[pi] != jolt.opt.ir.NO_ID
+    assert lg.node_snapshot[pi] != jolt.opt.ir.NO_ID
+    let snap = lg.snapshots[lg.node_snapshot[pi].to_u64()]
+    assert snap.entry_count == 2u16
+}
+
+test "opt_frontend_fib_and_arithmetic_distinctions" {
+    // Recursive fib(n) using OP_CALL_DIRECT_IC and distinct arithmetic ops.
+    let code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 0u8, 1u8, 10u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 3u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 2u8, 7u8, 1u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB, 5u8, 0u8, 5u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 4u8, 7u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD_PROMOTE, 6u8, 2u8, 4u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_UNCHECKED_ADD, 7u8, 6u8, 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_QUOT, 8u8, 7u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_REM, 9u8, 8u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOD, 10u8, 9u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 10u8, 0u8, 0u8)
+    ]
+    // Fix pc 1 offset: (1 + 1) + 10 = 12 -> OP_RETURN (note: returns r10 if n<2 in synthetic test; keep distinct)
+    let arities: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 12u16 }
+    ]
+    let proto = mk_proto(2u32, "fib-arith", arities, 12u16, code, [], [])
+    let .Ok(g) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(g) else {
+        assert false
+        return
+    }
+    assert count_op(g, .CallDirectIc) == 2u64
+    assert count_op(g, .DynAddPromote) == 1u64
+    assert count_op(g, .DynUncheckedAdd) == 1u64
+    assert count_op(g, .DynSub) == 1u64
+    assert count_op(g, .DynQuot) == 1u64
+    assert count_op(g, .DynRem) == 1u64
+    assert count_op(g, .DynMod) == 1u64
+    let .Some(ci) = find_first_op(g, .CallDirectIc) else {
+        assert false
+        return
+    }
+    assert g.nodes[ci].aux == 7u32
+
+    // Also verify all remaining Add/Sub/Mul/Div variants stay distinct.
+    let code2: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SUB_PROMOTE, 3u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_UNCHECKED_SUB, 4u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL, 5u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL_PROMOTE, 6u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_UNCHECKED_MUL, 7u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DIV, 8u8, 2u8, 3u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 8u8, 0u8, 0u8)
+    ]
+    let ar2: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 9u16 }
+    ]
+    let p2 = mk_proto(3u32, "arith-all", ar2, 9u16, code2, [], [])
+    let .Ok(g2) = jolt.opt.ssa.lift_function(p2, 0u16) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(g2) else {
+        assert false
+        return
+    }
+    assert count_op(g2, .DynAdd) == 1u64
+    assert count_op(g2, .DynSubPromote) == 1u64
+    assert count_op(g2, .DynUncheckedSub) == 1u64
+    assert count_op(g2, .DynMul) == 1u64
+    assert count_op(g2, .DynMulPromote) == 1u64
+    assert count_op(g2, .DynUncheckedMul) == 1u64
+    assert count_op(g2, .DynDiv) == 1u64
+}
+
+test "opt_frontend_double_array_ic_call_invoke_static" {
+    // Loop with OP_GET_VAR_IC, OP_CALL, OP_INVOKE_STATIC, OP_NTH_DEFAULT,
+    // OP_GET_DEFAULT, OP_ASSOC, OP_MAKE_VEC, and backward OP_JUMP.
+    let code_fixed: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 1u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, 10i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 2u8, 5u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 4u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INVOKE_STATIC, 5u8, 11u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH_DEFAULT, 7u8, 0u8, 5u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_DEFAULT, 8u8, 0u8, 5u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ASSOC, 9u8, 0u8, 5u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 10u8, 7u8, 2u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -12i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 10u8, 0u8, 0u8)
+    ]
+    // Check branch offsets:
+    //   pc 1: (1 + 1) + 1 = 3 (loop body); fallthrough pc 2 is loop exit (jumps to 13)
+    //   pc 2: (2 + 1) + 10 = 13 (OP_RETURN)
+    //   pc 12: (12 + 1) - 12 = 1 (loop header)
+    let arities: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 12u16 }
+    ]
+    let proto = mk_proto(4u32, "double-array", arities, 12u16, code_fixed, [], [])
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        assert false
+        return
+    }
+    let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+    assert loops.len() == 1u64
+    assert loops[0u64].header_pc == 1u32
+    assert loops[0u64].is_reducible
+    assert loops[0u64].exit_pcs.len() == 1u64
+    assert loops[0u64].exit_pcs[0u64] == 2u32
+
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(fg) else {
+        assert false
+        return
+    }
+    assert count_op(fg, .GetVarIc) == 1u64
+    assert count_op(fg, .Call) == 1u64
+    assert count_op(fg, .InvokeStatic) == 1u64
+    assert count_op(fg, .NthDefault) == 1u64
+    assert count_op(fg, .GetDefault) == 1u64
+    assert count_op(fg, .Assoc) == 1u64
+    assert count_op(fg, .MakeVec) == 1u64
+    assert count_op(fg, .StepPoll) == 1u64
+
+    let .Some(gvi) = find_first_op(fg, .GetVarIc) else {
+        assert false
+        return
+    }
+    assert fg.nodes[gvi].aux == 5u32
+
+    let .Some(isi) = find_first_op(fg, .InvokeStatic) else {
+        assert false
+        return
+    }
+    assert fg.nodes[isi].aux == 11u32
+    assert fg.nodes[isi].b == 1u32
+    assert (fg.nodes[isi].flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8
+    let isnap = fg.snapshots[fg.node_snapshot[isi].to_u64()]
+    assert isnap.dst_reg == 5u16
+
+    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 1u32) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(lg) else {
+        assert false
+        return
+    }
+    assert lg.kind is .NaturalLoop
+    assert lg.exit_pc == 2u32
+    assert count_op(lg, .InvokeStatic) == 1u64
+    assert count_op(lg, .Deopt) == 1u64
+}
+
+test "opt_frontend_wide_const_jump_reg_and_large_bitset" {
+    // Tests OP_WIDE_CONST, OP_WIDE_REG, OP_WIDE_JUMP, OP_WIDE_ARG(WIDE_ARG_RECUR),
+    // and >64-register liveness bitsets (max_regs = 320, dst_reg = 300).
+    let code: Vec<u32> = []
+    // pc 0..2: WIDE_CONST r300 = consts[0] (42)
+    jolt.vm.bytecode.push_wide_const(mut code, 300u16, 0u32)
+    // pc 2..5: WIDE_REG ADD r301 = r0 + r300
+    jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_ADD, 0u8, 301u16, 0u16, 300u32)
+    // pc 5..7: WIDE_JUMP_IF_FALSY r301 -> pc 9 (return)
+    jolt.vm.bytecode.push_wide_jump(mut code, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, 301u16, 9u32)
+    // pc 7..9: WIDE_ARG RECUR arity=0, base=0, argc=1
+    jolt.vm.bytecode.push_wide_arg(mut code, jolt.vm.bytecode.WIDE_ARG_RECUR, 0u16, 0u16, 1u16)
+    // pc 9: RETURN r301
+    code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8))
+    // Use WIDE_REG RETURN since r301 > 255.
+    code[9u64] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, 0i16)
+    jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_RETURN, 0u8, 301u16, 0u16, 0u32)
+
+    let arities: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 320u16 }
+    ]
+    let consts: Vec<jolt.vm.value.JVal> = [jolt.vm.value.JVal.fixnum(42i64)]
+    let proto = mk_proto(5u32, "wide-loop", arities, 320u16, code, consts, [])
+
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        assert false
+        return
+    }
+    assert insns.len() == 6u64
+    assert insns[0u64].is_wide && insns[0u64].word_len == 2u32 && insns[0u64].a == 300u16
+    assert insns[1u64].is_wide && insns[1u64].word_len == 3u32 && insns[1u64].op == jolt.vm.bytecode.OP_ADD
+    assert insns[1u64].a == 301u16 && insns[1u64].c == 300u16
+    assert insns[2u64].is_wide && insns[2u64].word_len == 2u32
+    assert jolt.opt.decode.branch_target_pc(insns[2u64]) == .Some(9u32)
+    assert insns[3u64].is_wide_arg && insns[3u64].wide_arg_kind == jolt.vm.bytecode.WIDE_ARG_RECUR
+
+    let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+    assert loops.len() == 1u64
+    assert loops[0u64].header_pc == 0u32
+    assert loops[0u64].is_reducible
+
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(fg) else {
+        assert false
+        return
+    }
+    assert count_op(fg, .DynAdd) == 1u64
+    assert count_op(fg, .StepPoll) == 1u64
+
+    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 0u32) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(lg) else {
+        assert false
+        return
+    }
+    assert lg.kind is .NaturalLoop
+    assert lg.exit_pc == 9u32
+}
+
+test "opt_frontend_irreducible_loop_rejected" {
+    // Classic 2-entry irreducible CFG:
+    //   0: IF_FALSY r0 -> 3 (B), else -> 1 (A)
+    //   1 (A): INC r0, r0
+    //   2 (A): IF_FALSY r0 -> 5 (exit), else -> 3 (B)
+    //   3 (B): DEC r0, r0
+    //   4 (B): IF_TRUTHY r0 -> 1 (A), else -> 5 (exit)
+    //   5: RETURN r0
+    let code: Vec<u32> = [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 0u8, -4i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let arities: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }
+    ]
+    let proto = mk_proto(6u32, "irreducible", arities, 2u16, code, [], [])
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        assert false
+        return
+    }
+    let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+    assert !loops.is_empty()
+    let saw_irred = false
+    let irred_hdr = 0u32
+    for i in 0u64..loops.len() {
+        if !loops[i].is_reducible {
+            saw_irred = true
+            irred_hdr = loops[i].header_pc
+        }
+    }
+    assert saw_irred
+    assert jolt.opt.ssa.lift_loop(proto, irred_hdr).is_err()
+    // lift_function still handles irreducible CFGs cleanly via Braun et al.
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(fg) else {
+        assert false
+        return
+    }
+}
+
+test "opt_frontend_handler_overlap_detected" {
+    // pc 0: PUSH_HANDLER 0
+    // pc 1 (loop header): ADD r0, r0, r0
+    // pc 2: JUMP_IF_TRUTHY r0 -> 1
+    // pc 3: POP_HANDLER
+    // pc 4: RETURN r0
+    // pc 5 (catch): RETURN r1
+    let code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 0u8, -2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let handlers: Vec<jolt.vm.bytecode.HandlerSpec> = [
+        jolt.vm.bytecode.HandlerSpec {
+            catch_class: jolt.vm.value.JVal.nil()
+            catch_pc: 5u32
+            finally_pc: 0u32
+            exc_reg: 1u16
+            has_catch: true
+            has_finally: false
+        }
+    ]
+    let arities: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }
+    ]
+    let proto = mk_proto(7u32, "with-handler", arities, 2u16, code, [], handlers)
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        assert false
+        return
+    }
+    let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+    assert loops.len() == 1u64
+    assert loops[0u64].header_pc == 1u32
+    assert loops[0u64].has_handler
+    assert jolt.opt.ssa.lift_loop(proto, 1u32).is_err()
+
+    // lift_function bails cleanly on OP_PUSH_HANDLER and stays valid.
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.verify.verify_graph(fg) else {
+        assert false
+        return
+    }
+    assert count_op(fg, .BailUnsupported) == 1u64
+}
+
+test "opt_frontend_verifier_rejects_raw_ptr_across_call_and_bad_arity" {
+    let no_id = jolt.opt.ir.NO_ID
+    // Graph 1: ArrayPtr live across a Call -> must fail verify_graph.
+    let g1 = jolt.opt.ir.Graph.empty(.Function, 99u32, 0u32, 2u16)
+    let p0 = g1.add_node(jolt.opt.ir.Node.mk(.EntryArrayPtr, .ArrayPtr, no_id, no_id, 0u32), jolt.opt.ir.Fact.top(), no_id, no_id)
+    let op_s = g1.operands.len().to_u32()
+    let c0 = g1.add_node(
+        jolt.opt.ir.Node { op: .Call, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: op_s, b: 0u32, aux: 0u32 },
+        jolt.opt.ir.Fact.top(),
+        no_id,
+        no_id
+    )
+    let _ = c0
+    let ld = g1.add_node(jolt.opt.ir.Node.mk(.ArrayLoadF64, .F64, p0, no_id, no_id), jolt.opt.ir.Fact.top(), no_id, no_id)
+    let _ = g1.add_node(jolt.opt.ir.Node.mk(.Return, .Void, ld, no_id, no_id), jolt.opt.ir.Fact.top(), no_id, no_id)
+    g1.block_order.push(0u32)
+    g1.blocks.push(jolt.opt.ir.Block {
+        first_node: 0u32, node_count: 4u32, first_param: 0u32, param_count: 0u16,
+        loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16,
+        flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32
+    })
+    assert jolt.opt.verify.verify_graph(g1).is_err()
+
+    // Graph 2: Edge arg count mismatch -> must fail verify_graph.
+    let g2 = jolt.opt.ir.Graph.empty(.Function, 100u32, 0u32, 1u16)
+    let _ = g2.add_node(jolt.opt.ir.Node.mk(.Jump, .Void, no_id, no_id, no_id), jolt.opt.ir.Fact.top(), no_id, no_id)
+    let bp = g2.add_node(jolt.opt.ir.Node.mk(.BlockParam, .JVal, no_id, no_id, 0u32), jolt.opt.ir.Fact.top(), no_id, no_id)
+    let _ = g2.add_node(jolt.opt.ir.Node.mk(.Return, .Void, bp, no_id, no_id), jolt.opt.ir.Fact.top(), no_id, no_id)
+    g2.params.push(bp)
+    let _ = g2.add_edge(1u32, [], 0u16)
+    g2.block_order.push(0u32)
+    g2.block_order.push(1u32)
+    g2.blocks.push(jolt.opt.ir.Block {
+        first_node: 0u32, node_count: 1u32, first_param: 0u32, param_count: 0u16,
+        loop_depth: 0u16, first_edge: 0u32, edge_count: 1u16,
+        flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32
+    })
+    g2.blocks.push(jolt.opt.ir.Block {
+        first_node: 1u32, node_count: 2u32, first_param: 0u32, param_count: 1u16,
+        loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16,
+        flags: 0u16, idom: 0u32, bc_pc: 1u32
+    })
+    assert jolt.opt.verify.verify_graph(g2).is_err()
+}
+
+test "opt_frontend_multi_arity_natural_loop_no_bounds_trap" {
+    // Regression test for build_loop_record using body_blks.len() when
+    // find_natural_loops appends a virtual super-entry block for multi-arity protos.
+    let code: Vec<u32> = [
+        // arity 0 (entry_pc = 0): r0 = 0; jump -> 2
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, 0i16),
+        // arity 1 (entry_pc = 2): loop header at pc 2
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEC, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -3i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let arities: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 },
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 2u32, max_regs: 2u16 }
+    ]
+    let consts: Vec<jolt.vm.value.JVal> = [jolt.vm.value.JVal.fixnum(3i64)]
+    let proto = mk_proto(7u32, "multi-arity-loop", arities, 2u16, code, consts, [])
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        assert false
+        return
+    }
+    let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+    assert loops.len() == 1u64
+    assert loops[0u64].header_pc == 2u32
+    assert loops[0u64].is_reducible
+}
+
+test "opt_frontend_proto_has_possible_loop" {
+    let ar1: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }
+    ]
+
+    // Linear non-loop.
+    let p_linear = mk_proto(20u32, "linear", ar1, 2u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.proto_has_possible_loop(p_linear)
+
+    // 8-bit JUMP_IF_LT forward (c = +1) vs backward (c = -2 = 0xFE).
+    let p_lt_fwd = mk_proto(21u32, "lt-fwd", ar1, 2u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 0u8, 1u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.proto_has_possible_loop(p_lt_fwd)
+
+    let p_lt_bwd = mk_proto(22u32, "lt-bwd", ar1, 2u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 0u8, 1u8, 0xFEu8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.proto_has_possible_loop(p_lt_bwd)
+
+    // 8-bit JUMP_IF_EQ forward (c = +1) vs backward (c = -2 = 0xFE).
+    let p_eq_fwd = mk_proto(23u32, "eq-fwd", ar1, 2u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 1u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.proto_has_possible_loop(p_eq_fwd)
+
+    let p_eq_bwd = mk_proto(24u32, "eq-bwd", ar1, 2u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_EQ, 0u8, 1u8, 0xFEu8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.proto_has_possible_loop(p_eq_bwd)
+
+    // WIDE_JUMP forward vs backward.
+    let wj_fwd: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_jump(mut wj_fwd, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16, 3u32)
+    wj_fwd.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8))
+    wj_fwd.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+    let p_wj_fwd = mk_proto(25u32, "wj-fwd", ar1, 2u16, wj_fwd, [], [])
+    assert !jolt.opt.decode.proto_has_possible_loop(p_wj_fwd)
+
+    let wj_bwd: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_jump(mut wj_bwd, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, 0u16, 0u32)
+    wj_bwd.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+    let p_wj_bwd = mk_proto(26u32, "wj-bwd", ar1, 2u16, wj_bwd, [], [])
+    assert jolt.opt.decode.proto_has_possible_loop(p_wj_bwd)
+
+    // WIDE_REG inner backward jump.
+    let wr_bwd: Vec<u32> = [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8)]
+    jolt.vm.bytecode.push_wide_reg(mut wr_bwd, jolt.vm.bytecode.OP_JUMP, 0u8, 0u16, 0u16, 0xFFFF_FFFEu32)
+    wr_bwd.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
+    let p_wr_bwd = mk_proto(27u32, "wr-bwd", ar1, 2u16, wr_bwd, [], [])
+    assert jolt.opt.decode.proto_has_possible_loop(p_wr_bwd)
+
+    // OP_RECUR, OP_WIDE_ARG(WIDE_ARG_RECUR), and OP_SWITCH_TABLE.
+    let p_recur = mk_proto(28u32, "recur", ar1, 2u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RECUR, 0u8, 1u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.proto_has_possible_loop(p_recur)
+
+    let wa_recur: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_arg(mut wa_recur, jolt.vm.bytecode.WIDE_ARG_RECUR, 0u16, 0u16, 1u16)
+    let p_wa_recur = mk_proto(29u32, "wa-recur", ar1, 2u16, wa_recur, [], [])
+    assert jolt.opt.decode.proto_has_possible_loop(p_wa_recur)
+
+    let p_switch = mk_proto(30u32, "switch", ar1, 2u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 0u16)
+    ], [], [])
+    assert jolt.opt.decode.proto_has_possible_loop(p_switch)
+
+    // Truncated WIDE_JUMP safely returns false.
+    let p_trunc = mk_proto(31u32, "trunc", ar1, 2u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_WIDE_JUMP, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.proto_has_possible_loop(p_trunc)
+}
+
+test "opt_frontend_prescreen_arity_reachable_and_loop_body" {
+    let ar1: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 4u16 }
+    ]
+
+    // Child protos: 0 = zero-upvalue, 1 = capturing (1 upvalue).
+    let child_pure = mk_proto(0u32, "child-pure", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    let child_cap = mk_proto(1u32, "child-cap", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    child_cap.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 })
+    let protos: Vec<jolt.vm.bytecode.FnProto> = [move child_pure, move child_cap]
+
+    // Multi-arity isolation: arity 0 pure, arity 1 has DEF_VAR.
+    let multi_ar: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 4u16 },
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 2u32, max_regs: 4u16 }
+    ]
+    let p_multi = mk_proto(40u32, "multi", multi_ar, 4u16, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 7i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_multi, 0u16, protos, false)
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_multi, 1u16, protos, false)
+
+    // .BailUnsupported stop: OP_THROW stops exploration before OP_DEF_VAR.
+    let p_bail = mk_proto(41u32, "bail-stop", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_THROW, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_bail, 0u16, protos, false)
+
+    // Zero-upvalue vs capturing vs out-of-bounds OP_MAKE_CLOSURE.
+    let p_cl_pure = mk_proto(42u32, "cl-pure", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_cl_pure, 0u16, protos, false)
+
+    let p_cl_cap = mk_proto(43u32, "cl-cap", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_cl_cap, 0u16, protos, false)
+
+    let p_cl_oob = mk_proto(44u32, "cl-oob", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, 99u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_cl_oob, 0u16, protos, false)
+
+    let wr_cl_cap: Vec<u32> = []
+    jolt.vm.bytecode.push_wide_reg(mut wr_cl_cap, jolt.vm.bytecode.OP_MAKE_CLOSURE, 0u8, 1u16, 0u16, 1u32)
+    wr_cl_cap.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8))
+    let p_wr_cl_cap = mk_proto(45u32, "wr-cl-cap", ar1, 4u16, wr_cl_cap, [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_wr_cl_cap, 0u16, protos, false)
+
+    // prescreen_loop_body: accepts pure loop even if DEF_VAR is outside body_pcs;
+    // rejects SET_VAR, APPLY, and even zero-upvalue MAKE_CLOSURE inside body_pcs.
+    let p_loop_ok = mk_proto(46u32, "loop-ok", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, -2i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    let .Ok(insns_ok) = jolt.opt.decode.decode_proto(p_loop_ok) else {
+        assert false
+        return
+    }
+    assert jolt.opt.decode.prescreen_loop_body(insns_ok, [0u32, 1u32], protos)
+    assert !jolt.opt.decode.prescreen_loop_body(insns_ok, [0u32, 1u32, 2u32], protos)
+
+    let p_loop_cl = mk_proto(47u32, "loop-cl", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, 0u16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, -2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    let .Ok(insns_cl) = jolt.opt.decode.decode_proto(p_loop_cl) else {
+        assert false
+        return
+    }
+    assert !jolt.opt.decode.prescreen_loop_body(insns_cl, [0u32, 1u32], protos)
+}
+
+test "opt_frontend_prescreen_profitability_precheck" {
+    let ar1: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 4u16 }
+    ]
+    let protos: Vec<jolt.vm.bytecode.FnProto> = []
+
+    // Trivial 1-op leaf and 5-arith leaf: rejected when require_profitable=true, kept when false.
+    let p_inc = mk_proto(50u32, "inc", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_inc, 0u16, protos, false)
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_inc, 0u16, protos, true)
+
+    let p_5arith = mk_proto(51u32, "arith5", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_5arith, 0u16, protos, false)
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_5arith, 0u16, protos, true)
+
+    // 6-arith leaf: accepted when require_profitable=true.
+    let p_6arith = mk_proto(52u32, "arith6", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_6arith, 0u16, protos, true)
+
+    // Backward branch and OP_RECUR: accepted.
+    let p_bwd = mk_proto(53u32, "bwd", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, -2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_bwd, 0u16, protos, true)
+
+    let p_rec = mk_proto(54u32, "rec", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RECUR, 0u8, 1u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_rec, 0u16, protos, true)
+
+    // All 6 profitable call ops: accepted.
+    let p_call = mk_proto(55u32, "call", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_call, 0u16, protos, true)
+
+    let p_tcall = mk_proto(56u32, "tcall", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_tcall, 0u16, protos, true)
+
+    let p_dic = mk_proto(57u32, "dic", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_dic, 0u16, protos, true)
+
+    let p_pic = mk_proto(58u32, "pic", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PROTOCOL_CALL_IC, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_pic, 0u16, protos, true)
+
+    let p_inv = mk_proto(59u32, "inv", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_INVOKE_STATIC, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_inv, 0u16, protos, true)
+
+    let p_host = mk_proto(60u32, "host", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_CALL_HOST, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_host, 0u16, protos, true)
+
+    // Immediate bail (OP_PUSH_HANDLER) before a loop: rejected when require_profitable=true.
+    let p_imm_bail = mk_proto(61u32, "imm-bail", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, -2i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_imm_bail, 0u16, protos, true)
+    assert jolt.opt.decode.prescreen_arity_reachable(p_imm_bail, 0u16, protos, false)
+}

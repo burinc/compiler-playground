@@ -1,0 +1,212 @@
+namespace jolt.opt.abi_proof_tests
+
+// Wave-0 mandatory gate: proves ARM64 new encodings, scoped mutable Vec<u64>/Vec<u32>
+// raw pointers via BbpHostSys.ptr_of_*_mut, direct BLR into @c_fn math wrappers
+// (preserving Blood std.f64.pow / std.f64.sin bitwise parity), and cold exit stub.
+
+test "opt_abi_proof_arrays_math_and_deopt" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) {
+            return
+        }
+        let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+        defer pool.destroy()
+        let stub = pool.ensure_ptr_stub()
+        assert stub != 0u64
+
+        let .Some(math_tbl) = jolt.opt.math.OptMathTable.init() else {
+            assert false
+            return
+        }
+        defer math_tbl.destroy()
+
+        let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else {
+            assert false
+            return
+        }
+        defer ctx.destroy()
+
+        let .Some(descs) = jolt.jit.host.RawU64Buf.alloc(2u64 * jolt.opt.abi.ARRAY_DESC_WORDS) else {
+            assert false
+            return
+        }
+        defer descs.destroy()
+
+        let .Some(exit_buf) = jolt.jit.host.RawU64Buf.alloc(8u64) else {
+            assert false
+            return
+        }
+        defer exit_buf.destroy()
+
+        let darr: Vec<u64> = [4.0f64.to_bits(), (-1.0f64).to_bits(), std.f64.NAN.to_bits(), 1.5f64.to_bits()]
+        let farr: Vec<u32> = [0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits()]
+        let d_ptr = bbp.host.sys.BbpHostSys.ptr_of_u64_mut(stub, mut darr.items.slice_mut(0u64, darr.len()))
+        let f_ptr = bbp.host.sys.BbpHostSys.ptr_of_u32_mut(stub, mut farr.items.slice_mut(0u64, farr.len()))
+        assert d_ptr != 0u64 && f_ptr != 0u64
+
+        let dp = std.ffi.MutPtr.from_raw<u64>(descs.addr)
+        dp.write_at(0u64, d_ptr)
+        dp.write_at(1u64, 4u64)
+        dp.write_at(2u64, jolt.opt.abi.ARR_KIND_DOUBLE)
+        dp.write_at(3u64, f_ptr)
+        dp.write_at(4u64, 4u64)
+        dp.write_at(5u64, jolt.opt.abi.ARR_KIND_FLOAT)
+
+        let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+        cp.write_at(jolt.opt.abi.CTX_ARRAY_DESCS_PTR, descs.addr)
+        cp.write_at(jolt.opt.abi.CTX_MATH_TABLE_PTR, math_tbl.buf.addr)
+        cp.write_at(jolt.opt.abi.CTX_EXIT_BUF_PTR, exit_buf.addr)
+        cp.write_at(jolt.opt.abi.CTX_EXIT_STATUS, 0u64)
+        cp.write_at(jolt.opt.abi.CTX_RESULT_WORD, 0u64)
+
+        // Emit ARM64 kernel:
+        //   d0 = sqrt(darr[0]) -> 2.0
+        //   farr[0] = (float)(d0 / 4.0) -> 0.5f32
+        //   d1 = pow(darr[1], +Inf) -> 1.0 (Blood std.f64.pow parity!)
+        //   d2 = pow(darr[2], 0.0) -> 1.0 (Blood std.f64.pow parity!)
+        //   d3 = sin(darr[3])
+        //   darr[0] = d1 + d2 + d3
+        //   darr[1] = fcvt_d_s(farr[0])
+        //   darr[2] = d0
+        //   x0 = fcvtzs_x_d(d0 * 21.0) -> 42
+        //   store x0 in exit_buf[0] and d3 bits in exit_buf[1], return EXIT_DEOPT via cold stub
+        let a = jolt.jit.arm64_asm.AsmBuf.new()
+        let x9 = jolt.jit.arm64_asm.X9
+        let x10 = jolt.jit.arm64_asm.X10
+        let x11 = jolt.jit.arm64_asm.X11
+        let x12 = jolt.jit.arm64_asm.X12
+        let x16 = jolt.jit.arm64_asm.X16
+        let x19 = jolt.jit.arm64_asm.X19
+        let x22 = jolt.jit.arm64_asm.X22
+        let x23 = jolt.jit.arm64_asm.X23
+        let x24 = jolt.jit.arm64_asm.X24
+        let d0 = jolt.jit.arm64_asm.D0
+        let d1 = jolt.jit.arm64_asm.D1
+        let d8 = jolt.jit.arm64_asm.D8
+        let d9 = jolt.jit.arm64_asm.D9
+        let d10 = jolt.jit.arm64_asm.D10
+        let d11 = jolt.jit.arm64_asm.D11
+        let s0 = jolt.jit.arm64_asm.S0
+
+        // Prologue: save x29, x30, x19..x24, d8..d11 (96 bytes total, 16B aligned)
+        a.stp_x_pre(jolt.jit.arm64_asm.X29, jolt.jit.arm64_asm.X30, jolt.jit.arm64_asm.SP, -96)
+        a.add_imm(jolt.jit.arm64_asm.X29, jolt.jit.arm64_asm.SP, 0)
+        a.stp_x_off(x19, jolt.jit.arm64_asm.X20, jolt.jit.arm64_asm.SP, 16)
+        a.stp_x_off(x22, x23, jolt.jit.arm64_asm.SP, 32)
+        a.stp_x_off(x24, jolt.jit.arm64_asm.X21, jolt.jit.arm64_asm.SP, 48)
+        a.stp_d_off(d8, d9, jolt.jit.arm64_asm.SP, 64)
+        a.stp_d_off(d10, d11, jolt.jit.arm64_asm.SP, 80)
+
+        a.mov_reg(x19, jolt.jit.arm64_asm.X0)
+        a.ldr_x_imm(x10, x19, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR))
+        a.ldr_x_imm(x22, x10, 0u64)
+        a.ldr_x_imm(x23, x10, 24u64)
+        a.ldr_x_imm(x24, x19, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_MATH_TABLE_PTR))
+
+        // d8 = sqrt(darr[0])
+        a.movz(x11, 0u16, 0u8)
+        a.ldr_d_reg_scaled(d0, x22, x11)
+        a.fsqrt_d(d8, d0)
+
+        // farr[0] = (f32)(d8 / 4.0)
+        a.mov_imm64(x12, 4.0f64.to_bits())
+        a.fmov_d_x(d1, x12)
+        a.fdiv_d(d0, d8, d1)
+        a.fcvt_s_d(s0, d0)
+        a.str_s_reg_scaled(s0, x23, x11)
+        // darr[1] = (f64)farr[0]
+        a.ldr_s_reg_scaled(s0, x23, x11)
+        a.fcvt_d_s(d0, s0)
+        a.movz(x12, 1u16, 0u8)
+        a.str_d_reg_scaled(d0, x22, x12)
+        // darr[2] = d8
+        a.movz(x12, 2u16, 0u8)
+        a.str_d_reg_scaled(d8, x22, x12)
+
+        // d9 = jolt_opt_pow(-1.0, +Inf)
+        a.mov_imm64(x11, (-1.0f64).to_bits())
+        a.fmov_d_x(d0, x11)
+        a.mov_imm64(x11, std.f64.INFINITY.to_bits())
+        a.fmov_d_x(d1, x11)
+        a.ldr_x_imm(x16, x24, jolt.opt.math.MATH_POW * 8u64)
+        a.blr_reg(x16)
+        a.fmov_d_d(d9, d0)
+
+        // d10 = jolt_opt_pow(NaN, 0.0)
+        a.mov_imm64(x11, std.f64.NAN.to_bits())
+        a.fmov_d_x(d0, x11)
+        a.movz(x11, 0u16, 0u8)
+        a.fmov_d_x(d1, x11)
+        a.ldr_x_imm(x16, x24, jolt.opt.math.MATH_POW * 8u64)
+        a.blr_reg(x16)
+        a.fmov_d_d(d10, d0)
+
+        // d11 = jolt_opt_sin(darr[3])
+        a.movz(x11, 3u16, 0u8)
+        a.ldr_d_reg_scaled(d0, x22, x11)
+        a.ldr_x_imm(x16, x24, jolt.opt.math.MATH_SIN * 8u64)
+        a.blr_reg(x16)
+        a.fmov_d_d(d11, d0)
+
+        // darr[0] = d9 + d10 + d11
+        a.fadd_d(d0, d9, d10)
+        a.fadd_d(d0, d0, d11)
+        a.movz(x11, 0u16, 0u8)
+        a.str_d_reg_scaled(d0, x22, x11)
+
+        // x9 = fcvtzs_x_d(d8 * 21.0) -> 42
+        a.mov_imm64(x11, 21.0f64.to_bits())
+        a.fmov_d_x(d0, x11)
+        a.fmul_d(d0, d8, d0)
+        a.fcvtzs_x_d(x9, d0)
+
+        // Branch to cold exit stub
+        let cold_exit = a.new_label()
+        let _ = a.b_label(cold_exit)
+
+        a.bind_label(cold_exit)
+        a.ldr_x_imm(x10, x19, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_BUF_PTR))
+        a.str_x_imm(x9, x10, 0u64)
+        a.str_d_imm(d11, x10, 8u64)
+        a.str_d_imm(d9, x10, 16u64)
+        a.str_d_imm(d10, x10, 24u64)
+        a.mov_imm64(jolt.jit.arm64_asm.X0, jolt.opt.abi.EXIT_DEOPT.to_u64())
+        a.str_x_imm(jolt.jit.arm64_asm.X0, x19, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_STATUS))
+
+        // Epilogue
+        a.ldp_d_off(d10, d11, jolt.jit.arm64_asm.SP, 80)
+        a.ldp_d_off(d8, d9, jolt.jit.arm64_asm.SP, 64)
+        a.ldp_x_off(x24, jolt.jit.arm64_asm.X21, jolt.jit.arm64_asm.SP, 48)
+        a.ldp_x_off(x22, x23, jolt.jit.arm64_asm.SP, 32)
+        a.ldp_x_off(x19, jolt.jit.arm64_asm.X20, jolt.jit.arm64_asm.SP, 16)
+        a.ldp_x_post(jolt.jit.arm64_asm.X29, jolt.jit.arm64_asm.X30, jolt.jit.arm64_asm.SP, 96)
+        a.ret()
+
+        let .Ok(code) = a.try_finish() else {
+            assert false
+            return
+        }
+        let (entry_addr, _cid) = pool.publish_code_with_chunk(code.view_of())
+        assert entry_addr != 0u64
+
+        let rc = jolt.jit.host.call_native(entry_addr, ctx.addr)
+        assert rc == jolt.opt.abi.EXIT_DEOPT
+
+        let ep = std.ffi.Ptr.from_raw<u64>(exit_buf.addr)
+        assert ep.read_at(0u64) == 42u64
+        let want_sin = std.f64.sin(1.5f64).to_bits()
+        let want_p1 = std.f64.pow(-1.0f64, std.f64.INFINITY).to_bits()
+        let want_p2 = std.f64.pow(std.f64.NAN, 0.0f64).to_bits()
+        assert ep.read_at(1u64) == want_sin
+        assert ep.read_at(2u64) == want_p1
+        assert ep.read_at(3u64) == want_p2
+        assert farr[0] == 0.5f32.to_bits()
+        assert darr[1] == 0.5f64.to_bits()
+        assert darr[2] == 2.0f64.to_bits()
+        let want_sum = (std.f64.from_bits(want_p1) + std.f64.from_bits(want_p2) + std.f64.from_bits(want_sin)).to_bits()
+        assert darr[0] == want_sum
+        }
+    }
+}

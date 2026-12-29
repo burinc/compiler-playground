@@ -1,0 +1,775 @@
+namespace jolt.opt.verify
+
+// Structural, SSA-dominance, block-parameter, snapshot, and raw-pointer-liveness
+// verifier for Blood Jolt's flat-array IR (`jolt.opt.ir.Graph`).
+
+priv fn make_u32_filled(n: u64, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(v)
+    }
+    out
+}
+
+priv fn make_bool_filled(n: u64, v: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(v)
+    }
+    out
+}
+
+priv fn is_const_op(op: jolt.opt.ir.Opcode) -> bool {
+    match op {
+        .ConstJVal | .ConstI64 | .ConstF64 | .ConstF32 | .ConstBool => true
+        _ => false
+    }
+}
+
+priv fn has_non_node_operands(op: jolt.opt.ir.Opcode) -> bool {
+    match op {
+        .BlockParam
+        | .ConstJVal | .ConstI64 | .ConstF64 | .ConstF32 | .ConstBool
+        | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen
+        | .GetVar | .GetVarIc | .GetUpval
+        | .StepPoll | .Jump | .Deopt | .BailUnsupported => true
+        _ => false
+    }
+}
+
+priv fn is_raw_ptr_rep(r: jolt.opt.ir.Rep) -> bool {
+    (r is .Address) || (r is .ArrayPtr)
+}
+
+priv fn is_call_or_safepoint(op: jolt.opt.ir.Opcode) -> bool {
+    match op {
+        .Call
+        | .CallDirectIc
+        | .CallDirectNative
+        | .TailCall
+        | .Apply
+        | .ProtocolCallIc
+        | .InvokeStatic
+        | .InvokeMethodIc
+        | .NewInstance
+        | .CallHost
+        | .Deopt
+        | .BailUnsupported => true
+        _ => false
+    }
+}
+
+priv fn dom_intersect(a_in: u32, b_in: u32, idom: [u32], rpo_pos: [u32]) -> u32 {
+    let f1 = a_in
+    let f2 = b_in
+    while f1 != f2 {
+        while rpo_pos[f1.to_u64()] > rpo_pos[f2.to_u64()] {
+            f1 = idom[f1.to_u64()]
+        }
+        while rpo_pos[f2.to_u64()] > rpo_pos[f1.to_u64()] {
+            f2 = idom[f2.to_u64()]
+        }
+    }
+    f1
+}
+
+priv fn block_dominates(a: u32, b: u32, idom: [u32]) -> bool {
+    let cur = b
+    let no_id = jolt.opt.ir.NO_ID
+    let steps: u64 = 0u64
+    let limit = idom.len()
+    while cur != no_id && steps <= limit {
+        if cur == a {
+            return true
+        }
+        let next = idom[cur.to_u64()]
+        if next == cur {
+            return false
+        }
+        cur = next
+        steps += 1u64
+    }
+    false
+}
+
+priv fn def_dominates_use(
+    def_id: u32,
+    use_blk: u32,
+    use_pos: u32,
+    node_block: [u32],
+    node_pos: [u32],
+    idom: [u32]
+) -> bool {
+    let def_blk = node_block[def_id.to_u64()]
+    if def_blk == jolt.opt.ir.NO_ID {
+        return false
+    }
+    if def_blk == use_blk {
+        return node_pos[def_id.to_u64()] < use_pos
+    }
+    block_dominates(def_blk, use_blk, idom)
+}
+
+priv fn compute_graph_doms(g: jolt.opt.ir.Graph, entry: u32) -> (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) {
+    let nb = g.blocks.len()
+    let preds: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        preds.push([])
+    }
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        for ei in 0u64..blk.edge_count.to_u64() {
+            let eidx = blk.first_edge.to_u64() + ei
+            if eidx < g.edges.len() {
+                let tgt = g.edges[eidx].target
+                if tgt.to_u64() < nb {
+                    for pi in 0u64..preds[tgt.to_u64()].len() {
+                        if preds[tgt.to_u64()][pi] == bi.to_u32() {
+                            break
+                        }
+                    } else {
+                        preds[tgt.to_u64()].push(bi.to_u32())
+                    }
+                }
+            }
+        }
+    }
+
+    // Iterative DFS for RPO.
+    let visited = make_bool_filled(nb, false)
+    visited[entry.to_u64()] = true
+    let sb: Vec<u32> = [entry]
+    let si: Vec<u32> = [0u32]
+    let post: Vec<u32> = []
+    while !sb.is_empty() {
+        let top = sb.len() - 1u64
+        let u = sb[top]
+        let idx = si[top].to_u64()
+        let ec = g.blocks[u.to_u64()].edge_count.to_u64()
+        if idx < ec {
+            si[top] = (idx + 1u64).to_u32()
+            let eidx = g.blocks[u.to_u64()].first_edge.to_u64() + idx
+            if eidx < g.edges.len() {
+                let t = g.edges[eidx].target
+                if t.to_u64() < nb && !visited[t.to_u64()] {
+                    visited[t.to_u64()] = true
+                    sb.push(t)
+                    si.push(0u32)
+                }
+            }
+        } else {
+            let _ = sb.pop() ?? 0u32
+            let _ = si.pop() ?? 0u32
+            post.push(u)
+        }
+    }
+
+    let rpo: Vec<u32> = Vec.with_capacity(post.len())
+    let rpo_pos = make_u32_filled(nb, jolt.opt.ir.NO_ID)
+    let k = post.len()
+    while k > 0u64 {
+        k -= 1u64
+        let b = post[k]
+        rpo_pos[b.to_u64()] = rpo.len().to_u32()
+        rpo.push(b)
+    }
+
+    let no_id = jolt.opt.ir.NO_ID
+    let idom = make_u32_filled(nb, no_id)
+    idom[entry.to_u64()] = entry
+    let changed = true
+    while changed {
+        changed = false
+        for ri in 1u64..rpo.len() {
+            let b = rpo[ri]
+            let bu = b.to_u64()
+            let new_idom = no_id
+            for pi in 0u64..preds[bu].len() {
+                let p = preds[bu][pi]
+                if idom[p.to_u64()] != no_id {
+                    if new_idom == no_id {
+                        new_idom = p
+                    } else {
+                        new_idom = dom_intersect(new_idom, p, idom, rpo_pos)
+                    }
+                }
+            }
+            if new_idom != no_id && idom[bu] != new_idom {
+                idom[bu] = new_idom
+                changed = true
+            }
+        }
+    }
+    (move idom, move rpo_pos, move preds)
+}
+
+@overflow(wrap)
+priv fn bs_set(mut words: Vec<u64>, bit: u64) -> bool {
+    let wi = bit >> 6u64
+    let mask = 1u64 << (bit & 63u64)
+    let old = words[wi]
+    if (old & mask) != 0u64 {
+        return false
+    }
+    words[wi] = old | mask
+    true
+}
+
+@overflow(wrap)
+priv fn bs_clear(mut words: Vec<u64>, bit: u64) {
+    let wi = bit >> 6u64
+    let mask = 1u64 << (bit & 63u64)
+    words[wi] = words[wi] & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+priv fn bs_any(words: [u64]) -> bool {
+    for i in 0u64..words.len() {
+        if words[i] != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn bs_first_set(words: [u64]) -> u64 {
+    for wi in 0u64..words.len() {
+        let w = words[wi]
+        if w != 0u64 {
+            for bi in 0u64..64u64 {
+                if (w & (1u64 << bi)) != 0u64 {
+                    return wi * 64u64 + bi
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn bs_or_into(mut dst: Vec<u64>, src: [u64]) -> bool {
+    let changed = false
+    for i in 0u64..dst.len() {
+        let nw = dst[i] | src[i]
+        if nw != dst[i] {
+            dst[i] = nw
+            changed = true
+        }
+    }
+    changed
+}
+
+@overflow(wrap)
+priv fn make_zero_u64s(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(0u64)
+    }
+    out
+}
+
+priv fn note_ptr_use(val_id: u32, node_to_ptr: [u32], mut use_acc: Vec<u64>) {
+    if val_id.to_u64() < node_to_ptr.len() {
+        let pidx = node_to_ptr[val_id.to_u64()]
+        if pidx != jolt.opt.ir.NO_ID {
+            let _ = bs_set(mut use_acc, pidx.to_u64())
+        }
+    }
+}
+
+priv fn note_recovery_ptr_uses(
+    g: jolt.opt.ir.Graph,
+    re: jolt.opt.ir.RecoveryEntry,
+    node_to_ptr: [u32],
+    mut use_acc: Vec<u64>
+) {
+    if re.kind is .NodeVal {
+        note_ptr_use(re.value_id, node_to_ptr, mut use_acc)
+    } else if re.kind is .VirtualVec3 {
+        let start = re.value_id.to_u64()
+        for k in 0u64..re.aux.to_u64() {
+            if start + k < g.operands.len() {
+                note_ptr_use(g.operands[start + k], node_to_ptr, mut use_acc)
+            }
+        }
+    } else if re.kind is .VirtualRecord {
+        let start = re.value_id.to_u64()
+        for k in 0u64..re.aux.to_u64() {
+            if start + 1u64 + k < g.operands.len() {
+                note_ptr_use(g.operands[start + 1u64 + k], node_to_ptr, mut use_acc)
+            }
+        }
+    }
+}
+
+priv fn verify_no_ptr_across_safepoints(g: jolt.opt.ir.Graph) -> Result<(), str> {
+    let nn = g.nodes.len()
+    let nb = g.blocks.len()
+    let no_id = jolt.opt.ir.NO_ID
+    let node_to_ptr = make_u32_filled(nn, no_id)
+    let ptr_nodes: Vec<u32> = []
+    for i in 0u64..nn {
+        let n = g.nodes[i]
+        if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 && is_raw_ptr_rep(n.rep) {
+            node_to_ptr[i] = ptr_nodes.len().to_u32()
+            ptr_nodes.push(i.to_u32())
+        }
+    }
+    if ptr_nodes.is_empty() {
+        return .Ok(())
+    }
+    let words = (ptr_nodes.len() + 63u64) / 64u64
+
+    // Compute per-block use and def bitsets over ptr_nodes.
+    let blk_use: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    let blk_def: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    let live_in: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    let live_out: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        blk_use.push(make_zero_u64s(words))
+        blk_def.push(make_zero_u64s(words))
+        live_in.push(make_zero_u64s(words))
+        live_out.push(make_zero_u64s(words))
+    }
+
+    for oi in 0u64..g.block_order.len() {
+        let bi = g.block_order[oi].to_u64()
+        let blk = g.blocks[bi]
+        let use_acc = make_zero_u64s(words)
+        let def_acc = make_zero_u64s(words)
+
+        // Uses from outgoing edge arguments.
+        for ei in 0u64..blk.edge_count.to_u64() {
+            let e = g.edges[blk.first_edge.to_u64() + ei]
+            for ai in 0u64..e.arg_count.to_u64() {
+                note_ptr_use(g.edge_args[e.arg_start.to_u64() + ai], node_to_ptr, mut use_acc)
+            }
+        }
+
+        // Walk nodes in reverse order.
+        let ni = blk.node_count.to_u64()
+        while ni > 0u64 {
+            ni -= 1u64
+            let id = blk.first_node + ni.to_u32()
+            let idu = id.to_u64()
+            let n = g.nodes[idu]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                continue
+            }
+            if node_to_ptr[idu] != no_id {
+                let pbit = node_to_ptr[idu].to_u64()
+                bs_clear(mut use_acc, pbit)
+                let _ = bs_set(mut def_acc, pbit)
+            }
+            let sidx = g.node_snapshot[idu]
+            if sidx != no_id {
+                let snap = g.snapshots[sidx.to_u64()]
+                for ri in 0u64..snap.entry_count.to_u64() {
+                    let re = g.recovery[snap.entry_start.to_u64() + ri]
+                    note_recovery_ptr_uses(g, re, node_to_ptr, mut use_acc)
+                }
+            }
+            if !has_non_node_operands(n.op) {
+                if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+                    for k in 0u64..n.b.to_u64() {
+                        note_ptr_use(g.operands[n.a.to_u64() + k], node_to_ptr, mut use_acc)
+                    }
+                } else {
+                    if n.a != no_id {
+                        note_ptr_use(n.a, node_to_ptr, mut use_acc)
+                    }
+                    if n.b != no_id {
+                        note_ptr_use(n.b, node_to_ptr, mut use_acc)
+                    }
+                }
+            }
+        }
+        blk_use[bi] = move use_acc
+        blk_def[bi] = move def_acc
+    }
+
+    // Iterative backward liveness in reverse block_order.
+    let changed = true
+    while changed {
+        changed = false
+        let oi = g.block_order.len()
+        while oi > 0u64 {
+            oi -= 1u64
+            let bi = g.block_order[oi].to_u64()
+            let blk = g.blocks[bi]
+            let new_out = make_zero_u64s(words)
+            for ei in 0u64..blk.edge_count.to_u64() {
+                let tgt = g.edges[blk.first_edge.to_u64() + ei].target.to_u64()
+                if tgt < nb {
+                    let _ = bs_or_into(mut new_out, live_in[tgt])
+                }
+            }
+            let new_in = make_zero_u64s(words)
+            for w in 0u64..words {
+                let inv_def = blk_def[bi][w] ^ 0xFFFF_FFFF_FFFF_FFFFu64
+                new_in[w] = blk_use[bi][w] | (new_out[w] & inv_def)
+            }
+            if bs_or_into(mut live_out[bi], new_out) {
+                changed = true
+            }
+            if bs_or_into(mut live_in[bi], new_in) {
+                changed = true
+            }
+        }
+    }
+
+    // Check every call/safepoint: no Address/ArrayPtr may be live strictly after it.
+    for oi in 0u64..g.block_order.len() {
+        let bi = g.block_order[oi].to_u64()
+        let blk = g.blocks[bi]
+        let live = make_zero_u64s(words)
+        let _ = bs_or_into(mut live, live_out[bi])
+        for ei in 0u64..blk.edge_count.to_u64() {
+            let e = g.edges[blk.first_edge.to_u64() + ei]
+            for ai in 0u64..e.arg_count.to_u64() {
+                note_ptr_use(g.edge_args[e.arg_start.to_u64() + ai], node_to_ptr, mut live)
+            }
+        }
+
+        let ni = blk.node_count.to_u64()
+        while ni > 0u64 {
+            ni -= 1u64
+            let id = blk.first_node + ni.to_u32()
+            let idu = id.to_u64()
+            let n = g.nodes[idu]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                continue
+            }
+            if is_call_or_safepoint(n.op) && bs_any(live) {
+                let pbit = bs_first_set(live)
+                let pnode = ptr_nodes[pbit]
+                return .Err("verify_graph: Address/ArrayPtr v$pnode live across call/safepoint v$id in b$bi")
+            }
+            if node_to_ptr[idu] != no_id {
+                bs_clear(mut live, node_to_ptr[idu].to_u64())
+            }
+            let sidx = g.node_snapshot[idu]
+            if sidx != no_id {
+                let snap = g.snapshots[sidx.to_u64()]
+                for ri in 0u64..snap.entry_count.to_u64() {
+                    let re = g.recovery[snap.entry_start.to_u64() + ri]
+                    note_recovery_ptr_uses(g, re, node_to_ptr, mut live)
+                }
+            }
+            if !has_non_node_operands(n.op) {
+                if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+                    for k in 0u64..n.b.to_u64() {
+                        note_ptr_use(g.operands[n.a.to_u64() + k], node_to_ptr, mut live)
+                    }
+                } else {
+                    if n.a != no_id {
+                        note_ptr_use(n.a, node_to_ptr, mut live)
+                    }
+                    if n.b != no_id {
+                        note_ptr_use(n.b, node_to_ptr, mut live)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Public graph verifier
+// ---------------------------------------------------------------------------
+
+pub fn verify_graph(g: jolt.opt.ir.Graph) -> Result<(), str> {
+    let nb = g.blocks.len()
+    let nn = g.nodes.len()
+    let no_id = jolt.opt.ir.NO_ID
+
+    if nn != g.facts.len() || nn != g.node_origin.len() || nn != g.node_snapshot.len() {
+        return .Err("verify_graph: parallel node table length mismatch")
+    }
+    if nb == 0u64 {
+        return .Err("verify_graph: graph has no blocks")
+    }
+    if g.block_order.is_empty() {
+        return .Err("verify_graph: block_order is empty")
+    }
+
+    // Validate block_order entries and uniqueness.
+    let in_order = make_bool_filled(nb, false)
+    for oi in 0u64..g.block_order.len() {
+        let b = g.block_order[oi]
+        if b.to_u64() >= nb {
+            return .Err("verify_graph: block_order[$oi] = $b out of bounds ($nb)")
+        }
+        if in_order[b.to_u64()] {
+            return .Err("verify_graph: duplicate block $b in block_order")
+        }
+        in_order[b.to_u64()] = true
+    }
+
+    // Validate all block slice bounds and build node -> (block, pos) map.
+    let node_block = make_u32_filled(nn, no_id)
+    let node_pos = make_u32_filled(nn, no_id)
+    for bi in 0u64..nb {
+        let blk = g.blocks[bi]
+        if blk.first_node.to_u64() + blk.node_count.to_u64() > nn {
+            return .Err("verify_graph: block b$bi node span [${blk.first_node}..+${blk.node_count}] out of bounds ($nn)")
+        }
+        if blk.first_param.to_u64() + blk.param_count.to_u64() > g.params.len() {
+            return .Err("verify_graph: block b$bi param span out of bounds")
+        }
+        if blk.first_edge.to_u64() + blk.edge_count.to_u64() > g.edges.len() {
+            return .Err("verify_graph: block b$bi edge span out of bounds")
+        }
+        for ni in 0u64..blk.node_count.to_u64() {
+            let id = blk.first_node + ni.to_u32()
+            let idu = id.to_u64()
+            if node_block[idu] != no_id {
+                return .Err("verify_graph: node v$id belongs to multiple blocks")
+            }
+            node_block[idu] = bi.to_u32()
+            node_pos[idu] = ni.to_u32()
+        }
+        for pi in 0u64..blk.param_count.to_u64() {
+            let pid = g.params[blk.first_param.to_u64() + pi]
+            if pid.to_u64() >= nn {
+                return .Err("verify_graph: block b$bi param v$pid out of bounds ($nn)")
+            }
+            let pn = g.nodes[pid.to_u64()]
+            if (pn.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                return .Err("verify_graph: block b$bi param v$pid is dead")
+            }
+            if !(pn.op is .BlockParam) {
+                return .Err("verify_graph: block b$bi param v$pid is not BlockParam")
+            }
+            if node_block[pid.to_u64()] != bi.to_u32() {
+                return .Err("verify_graph: block b$bi param v$pid is not contained in b$bi")
+            }
+        }
+    }
+
+    // Compute fresh dominance from entry block.
+    let entry = g.block_order[0u64]
+    let (idom, rpo_pos, _preds) = compute_graph_doms(g, entry)
+    for oi in 0u64..g.block_order.len() {
+        let b = g.block_order[oi]
+        if rpo_pos[b.to_u64()] == no_id {
+            return .Err("verify_graph: block b$b in block_order is unreachable from entry b$entry")
+        }
+    }
+
+    // Check terminators, edges, block-param arity, operands, origins, and snapshots.
+    for oi in 0u64..g.block_order.len() {
+        let bi = g.block_order[oi]
+        let bu = bi.to_u64()
+        let blk = g.blocks[bu]
+
+        let last_live_pos = no_id
+        let term_count: u32 = 0u32
+        let term_op: jolt.opt.ir.Opcode = .Nop
+
+        for ni in 0u64..blk.node_count.to_u64() {
+            let id = blk.first_node + ni.to_u32()
+            let idu = id.to_u64()
+            let n = g.nodes[idu]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                continue
+            }
+            if term_count > 0u32 {
+                return .Err("verify_graph: live node v$id appears after terminator in b$bi")
+            }
+            last_live_pos = ni.to_u32()
+            if n.op.is_terminator() {
+                term_count += 1u32
+                term_op = n.op
+            }
+
+            // Check ConstJVal constant-pool index bounds.
+            if is_const_op(n.op) {
+                if (n.op is .ConstJVal) && n.aux != no_id && n.aux.to_u64() >= g.constants.len() {
+                    return .Err("verify_graph: const.jval v$id constant index ${n.aux} out of bounds")
+                }
+            } else if !has_non_node_operands(n.op) {
+                if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+                    if n.a.to_u64() + n.b.to_u64() > g.operands.len() {
+                        return .Err("verify_graph: varargs node v$id operand span out of bounds")
+                    }
+                    for k in 0u64..n.b.to_u64() {
+                        let opnd = g.operands[n.a.to_u64() + k]
+                        if opnd.to_u64() >= nn {
+                            return .Err("verify_graph: node v$id operand v$opnd out of bounds")
+                        }
+                        if (g.nodes[opnd.to_u64()].flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                            return .Err("verify_graph: node v$id uses dead operand v$opnd")
+                        }
+                        if !def_dominates_use(opnd, bi, ni.to_u32(), node_block, node_pos, idom) {
+                            return .Err("verify_graph: operand v$opnd does not dominate use v$id in b$bi")
+                        }
+                    }
+                } else {
+                    if n.a != no_id {
+                        if n.a.to_u64() >= nn {
+                            return .Err("verify_graph: node v$id operand a=v${n.a} out of bounds")
+                        }
+                        if (g.nodes[n.a.to_u64()].flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                            return .Err("verify_graph: node v$id uses dead operand v${n.a}")
+                        }
+                        if !def_dominates_use(n.a, bi, ni.to_u32(), node_block, node_pos, idom) {
+                            return .Err("verify_graph: operand v${n.a} does not dominate use v$id in b$bi")
+                        }
+                    }
+                    if n.b != no_id {
+                        if n.b.to_u64() >= nn {
+                            return .Err("verify_graph: node v$id operand b=v${n.b} out of bounds")
+                        }
+                        if (g.nodes[n.b.to_u64()].flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                            return .Err("verify_graph: node v$id uses dead operand v${n.b}")
+                        }
+                        if !def_dominates_use(n.b, bi, ni.to_u32(), node_block, node_pos, idom) {
+                            return .Err("verify_graph: operand v${n.b} does not dominate use v$id in b$bi")
+                        }
+                    }
+                }
+            }
+
+            // Validate origin and snapshot references.
+            let oidx = g.node_origin[idu]
+            if oidx != no_id && oidx.to_u64() >= g.origins.len() {
+                return .Err("verify_graph: node v$id origin index $oidx out of bounds")
+            }
+            let sidx = g.node_snapshot[idu]
+            if sidx != no_id {
+                if sidx.to_u64() >= g.snapshots.len() {
+                    return .Err("verify_graph: node v$id snapshot index $sidx out of bounds")
+                }
+                let snap = g.snapshots[sidx.to_u64()]
+                if snap.origin_idx.to_u64() >= g.origins.len() {
+                    return .Err("verify_graph: snapshot $sidx origin index ${snap.origin_idx} out of bounds")
+                }
+                if snap.entry_start.to_u64() + snap.entry_count.to_u64() > g.recovery.len() {
+                    return .Err("verify_graph: snapshot $sidx recovery span out of bounds")
+                }
+                for ri in 0u64..snap.entry_count.to_u64() {
+                    let re = g.recovery[snap.entry_start.to_u64() + ri]
+                    if re.kind is .NodeVal {
+                        let vid = re.value_id
+                        if vid.to_u64() >= nn {
+                            return .Err("verify_graph: snapshot $sidx recovery value v$vid out of bounds")
+                        }
+                        if (g.nodes[vid.to_u64()].flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                            return .Err("verify_graph: snapshot $sidx references dead value v$vid")
+                        }
+                        if !def_dominates_use(vid, bi, ni.to_u32(), node_block, node_pos, idom) {
+                            return .Err("verify_graph: snapshot $sidx value v$vid does not dominate v$id in b$bi")
+                        }
+                    } else if re.kind is .VirtualVec3 {
+                        let start = re.value_id.to_u64()
+                        let cnt = re.aux.to_u64()
+                        if start + cnt > g.operands.len() {
+                            return .Err("verify_graph: snapshot $sidx VirtualVec3 operand span [$start..+$cnt] out of bounds (${g.operands.len()})")
+                        }
+                        for k in 0u64..cnt {
+                            let vid = g.operands[start + k]
+                            if vid.to_u64() >= nn {
+                                return .Err("verify_graph: snapshot $sidx VirtualVec3 elem v$vid out of bounds")
+                            }
+                            let vn = g.nodes[vid.to_u64()]
+                            if (vn.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                                return .Err("verify_graph: snapshot $sidx VirtualVec3 references dead value v$vid")
+                            }
+                            if is_raw_ptr_rep(vn.rep) {
+                                return .Err("verify_graph: snapshot $sidx VirtualVec3 references raw ptr v$vid")
+                            }
+                            if !def_dominates_use(vid, bi, ni.to_u32(), node_block, node_pos, idom) {
+                                return .Err("verify_graph: snapshot $sidx VirtualVec3 elem v$vid does not dominate v$id in b$bi")
+                            }
+                        }
+                    } else if re.kind is .VirtualRecord {
+                        let start = re.value_id.to_u64()
+                        let cnt = re.aux.to_u64()
+                        if start + 1u64 + cnt > g.operands.len() {
+                            return .Err("verify_graph: snapshot $sidx VirtualRecord operand span [$start..+1+$cnt] out of bounds (${g.operands.len()})")
+                        }
+                        for k in 0u64..cnt {
+                            let vid = g.operands[start + 1u64 + k]
+                            if vid.to_u64() >= nn {
+                                return .Err("verify_graph: snapshot $sidx VirtualRecord field v$vid out of bounds")
+                            }
+                            let vn = g.nodes[vid.to_u64()]
+                            if (vn.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                                return .Err("verify_graph: snapshot $sidx VirtualRecord references dead value v$vid")
+                            }
+                            if is_raw_ptr_rep(vn.rep) {
+                                return .Err("verify_graph: snapshot $sidx VirtualRecord references raw ptr v$vid")
+                            }
+                            if !def_dominates_use(vid, bi, ni.to_u32(), node_block, node_pos, idom) {
+                                return .Err("verify_graph: snapshot $sidx VirtualRecord field v$vid does not dominate v$id in b$bi")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if term_count == 0u32 {
+            return .Err("verify_graph: block b$bi does not end with a terminator")
+        }
+
+        let ec = blk.edge_count.to_u64()
+        match term_op {
+            .Jump => {
+                if ec != 1u64 {
+                    return .Err("verify_graph: Jump block b$bi must have 1 edge, got $ec")
+                }
+            }
+            .Branch | .BranchFalsy | .BranchNil => {
+                if ec != 2u64 {
+                    return .Err("verify_graph: Branch block b$bi must have 2 edges, got $ec")
+                }
+            }
+            .Switch => {
+                if ec < 1u64 {
+                    return .Err("verify_graph: Switch block b$bi must have >= 1 edge")
+                }
+            }
+            .Return | .Deopt | .BailUnsupported => {
+                if ec != 0u64 {
+                    return .Err("verify_graph: exiting block b$bi must have 0 edges, got $ec")
+                }
+            }
+            _ => ()
+        }
+
+        // Validate outgoing edges and block-parameter arity + dominance.
+        for ei in 0u64..ec {
+            let e = g.edges[blk.first_edge.to_u64() + ei]
+            if e.target.to_u64() >= nb {
+                return .Err("verify_graph: edge from b$bi targets invalid block b${e.target}")
+            }
+            if !in_order[e.target.to_u64()] {
+                return .Err("verify_graph: edge from b$bi targets block b${e.target} missing from block_order")
+            }
+            if e.arg_start.to_u64() + e.arg_count.to_u64() > g.edge_args.len() {
+                return .Err("verify_graph: edge from b$bi arg span out of bounds")
+            }
+            let want_params = g.blocks[e.target.to_u64()].param_count
+            if e.arg_count != want_params {
+                return .Err("verify_graph: edge b$bi -> b${e.target} arg count ${e.arg_count} != param count $want_params")
+            }
+            for ai in 0u64..e.arg_count.to_u64() {
+                let arg_id = g.edge_args[e.arg_start.to_u64() + ai]
+                if arg_id.to_u64() >= nn {
+                    return .Err("verify_graph: edge b$bi -> b${e.target} arg v$arg_id out of bounds")
+                }
+                if (g.nodes[arg_id.to_u64()].flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                    return .Err("verify_graph: edge b$bi -> b${e.target} passes dead arg v$arg_id")
+                }
+                if !def_dominates_use(arg_id, bi, last_live_pos, node_block, node_pos, idom) {
+                    return .Err("verify_graph: edge b$bi -> b${e.target} arg v$arg_id does not dominate edge")
+                }
+            }
+        }
+    }
+
+    // Verify no Address/ArrayPtr node is live across any call/safepoint.
+    verify_no_ptr_across_safepoints(g)
+}
