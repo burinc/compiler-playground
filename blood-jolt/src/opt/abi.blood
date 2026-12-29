@@ -1,0 +1,139 @@
+namespace jolt.opt.abi
+
+// Single source of truth for Blood Jolt optimizing compiler ABI,
+// OptCtx layout, ARM64 register reservations, array descriptors, and exit codes.
+
+// ---------------------------------------------------------------------------
+// OptCtx flat u64 slot layout (addressed via x19 = ctx_ptr)
+// ---------------------------------------------------------------------------
+
+pub const CTX_ENTRY_REGS_PTR: u64 = 0
+pub const CTX_ENTRY_REGS_LEN: u64 = 1
+pub const CTX_ARRAY_DESCS_PTR: u64 = 2
+pub const CTX_ARRAY_DESCS_LEN: u64 = 3
+pub const CTX_MATH_TABLE_PTR: u64 = 4
+pub const CTX_EXIT_BUF_PTR: u64 = 5
+pub const CTX_EXIT_BUF_LEN: u64 = 6
+pub const CTX_EXIT_STATUS: u64 = 7
+pub const CTX_EXIT_ID: u64 = 8
+pub const CTX_STEPS_REMAINING: u64 = 9
+pub const CTX_BACKEDGES: u64 = 10
+pub const CTX_RESULT_WORD: u64 = 11
+pub const CTX_RESULT_REP: u64 = 12
+pub const CTX_DEPTH_LIMIT: u64 = 13
+pub const CTX_CALL_TABLE_PTR: u64 = 14
+pub const CTX_CALL_TABLE_LEN: u64 = 15
+pub const CTX_CONST_POOL_PTR: u64 = 16
+pub const CTX_SLOT_COUNT: u64 = 17
+
+pub fn ctx_off(slot: u64) -> u64 {
+    slot * 8u64
+}
+
+// ---------------------------------------------------------------------------
+// ArrayDesc flat layout (3 x u64 = 24 bytes per descriptor)
+// ---------------------------------------------------------------------------
+
+pub const ARRAY_DESC_DATA_PTR: u64 = 0
+pub const ARRAY_DESC_LEN: u64 = 1
+pub const ARRAY_DESC_KIND: u64 = 2
+pub const ARRAY_DESC_WORDS: u64 = 3
+pub const ARRAY_DESC_BYTES: u64 = 24
+
+pub const ARR_KIND_DOUBLE: u64 = 21
+pub const ARR_KIND_FLOAT: u64 = 22
+pub const ARR_KIND_LONG: u64 = 17
+pub const ARR_KIND_INT: u64 = 18
+pub const ARR_KIND_SHORT: u64 = 19
+pub const ARR_KIND_BYTE: u64 = 20
+
+// ---------------------------------------------------------------------------
+// Internal & outer exit status codes (returned in x0 / internal x8)
+// ---------------------------------------------------------------------------
+
+pub const EXIT_OK: i64 = 0
+pub const EXIT_DEOPT: i64 = 1
+pub const EXIT_PREEMPT: i64 = 2
+pub const EXIT_OVERFLOW: i64 = 3
+pub const EXIT_BOUNDS: i64 = 4
+pub const EXIT_TYPE_GUARD: i64 = 5
+pub const EXIT_DIV_ZERO: i64 = 6
+pub const EXIT_NAN_BOX: i64 = 7
+pub const EXIT_DEPTH_LIMIT: i64 = 8
+pub const EXIT_DEP_INVALID: i64 = 9
+
+pub const EXIT_ID_NESTED_RESTART: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+pub const DEFAULT_NATIVE_DEPTH_LIMIT: u64 = 256u64
+
+// ---------------------------------------------------------------------------
+// Private internal ARM64 native ABI register reservations
+// ---------------------------------------------------------------------------
+//
+// x0..x7   : GP args & return value (x0)
+// d0..d7   : FP args & return value (d0)
+// x8       : internal exit/completion status (0 = OK, nonzero = exit code)
+// x9..x15  : allocatable caller-saved GP
+// x16..x17 : call & parallel-copy scratch (never allocated)
+// x18      : PERMANENTLY FORBIDDEN (macOS platform register)
+// x19      : OptCtx pointer (callee-saved)
+// x20      : remaining step budget (callee-saved across calls)
+// x21      : remaining native recursion depth (callee-saved across calls)
+// x22..x28 : allocatable callee-saved GP
+// x29..x30 : FP / LR (16-byte SP alignment at every BL/BLR)
+// d8..d15  : allocatable callee-saved FP (lower 64 bits preserved by AAPCS64)
+// d16..d30 : allocatable caller-saved FP
+// d31      : FP parallel-copy / emission scratch (never allocated)
+
+pub const REG_STATUS: u8 = 8
+pub const REG_SCRATCH0: u8 = 16
+pub const REG_SCRATCH1: u8 = 17
+pub const REG_CTX: u8 = 19
+pub const REG_BUDGET: u8 = 20
+pub const REG_DEPTH: u8 = 21
+pub const REG_FP_SCRATCH: u8 = 31
+
+// Bitmask of freely allocatable GP registers (excludes x8, x16, x17, x18, x19, x20, x21, x29, x30, sp)
+pub const ALLOC_GP_MASK: u32 = 0x1FC0_FEFFu32
+// Bitmask of caller-saved GP regs clobbered by AAPCS64 BL/BLR (x0..x18)
+pub const CALL_CLOBBER_GP_MASK: u32 = 0x0007_FFFFu32
+// Bitmask of callee-saved allocatable GP regs (x22..x28)
+pub const CALLEE_SAVED_GP_MASK: u32 = 0x1FC0_0000u32
+
+// Bitmask of freely allocatable FP registers (d0..d30, excludes d31 scratch)
+pub const ALLOC_FP_MASK: u32 = 0x7FFF_FFFFu32
+// Bitmask of caller-saved FP regs clobbered by AAPCS64 BL/BLR (d0..d7, d16..d31)
+pub const CALL_CLOBBER_FP_MASK: u32 = 0xFFFF_00FFu32
+// Bitmask of callee-saved FP regs (d8..d15)
+pub const CALLEE_SAVED_FP_MASK: u32 = 0x0000_FF00u32
+
+// Bitmask of fixed argument registers (x0..x7, d0..d7)
+pub const MAX_GP_ARGS: u32 = 8u32
+pub const MAX_FP_ARGS: u32 = 8u32
+
+// Outer adapter saves 12 GP regs (x19..x30 = 96 bytes) + 8 FP regs (d8..d15 = 64 bytes) = 160 bytes (16B aligned).
+pub const OUTER_FRAME_BYTES: i64 = 160
+
+// ---------------------------------------------------------------------------
+// Result representation tag stored in CTX_RESULT_REP
+// ---------------------------------------------------------------------------
+
+pub const REP_TAG_JVAL: u64 = 0
+pub const REP_TAG_I64: u64 = 1
+pub const REP_TAG_F64: u64 = 2
+pub const REP_TAG_F32: u64 = 3
+pub const REP_TAG_BOOL: u64 = 4
+pub const REP_TAG_VOID: u64 = 5
+
+// ---------------------------------------------------------------------------
+// JVal encoding constants (matching jolt.vm.value)
+// ---------------------------------------------------------------------------
+
+pub const JVAL_INLINE_F64_LIMIT: u64 = 0xFFF8_0000_0000_0000u64
+pub const JVAL_FIXNUM_TAG: u64 = 0xFFF8_0000_0000_0000u64
+pub const JVAL_NIL: u64 = 0xFFF9_0000_0000_0000u64
+pub const JVAL_FALSE: u64 = 0xFFF9_0000_0000_0001u64
+pub const JVAL_TRUE: u64 = 0xFFF9_0000_0000_0002u64
+pub const JVAL_FLOAT32_TAG32: u64 = 0xFFF9_0003u64
+pub const JVAL_FIXNUM_MIN: i64 = -140_737_488_355_328i64
+pub const JVAL_FIXNUM_MAX: i64 = 140_737_488_355_327i64

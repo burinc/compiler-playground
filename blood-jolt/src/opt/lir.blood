@@ -1,0 +1,1726 @@
+namespace jolt.opt.lir
+
+// Low-level machine-friendly IR (LIR) for Blood Jolt's optimizing compiler.
+// Sits between semantic SSA HIR (jolt.opt.ir.Graph) and register allocation /
+// native machine-code emission.
+//
+// Target lowering notes:
+// - ARM64 (implemented below via `lower_to_lir_arm64`):
+//     * GP args/ret in x0..x7 (ret x0); FP args/ret in d0..d7 (ret d0).
+//     * Internal exit status returned in x8 (0 = OK, nonzero = exit code).
+//     * Scaled typed-array indexing maps directly to [base, idx, lsl #scale].
+//     * 3-address integer/FP ops (sdiv/msub have no fixed register constraints).
+//     * x18 is forbidden (macOS platform reg); x16/x17/d31 are scratch only;
+//       x19 = OptCtx, x20 = step budget, x21 = native recursion depth.
+// - x86-64 (future `lower_to_lir_x64` notes):
+//     * SysV AMD64 ABI arg regs: rdi, rsi, rdx, rcx, r8, r9 (ret rax);
+//       xmm0..xmm7 (ret xmm0).
+//     * 2-address ALU constraints require tied (dst == src0) operand pairing.
+//     * `idiv` / `cqo` require fixed `rax` (quotient/dividend) and `rdx` (rem).
+//     * Variable shifts require fixed `rcx` (`cl`) shift count operand.
+//     * Callee-saved pool: rbx, r12..r15; scratch: r10, r11, xmm15.
+//     * Scaled indexing maps to [base + idx*scale] (scale in {1, 2, 4, 8}).
+//
+// Explicit LirOp operand layout (snapshot recovery vregs are NOT appended to
+// `MachineInst.operands`; they live in `LirExit`/`LirExitRec` indexed by
+// `MachineInst.exit_id` and are kept live at Late position by regalloc):
+// - Nop, StepPoll, Jump, ExitStub: []
+// - ConstImm64, ConstF64Bits, ConstF32Bits, LoadEntryReg, LoadArrayPtr,
+//   LoadArrayLen, LoadSpill: [Def dst]
+// - StoreSpill: [Use src]
+// - Copy, I64Neg, I64NegChecked, I64IncChecked, I64DecChecked, I64Not,
+//   F64Neg, F64Abs, F64Sqrt, F64Floor, F64Ceil, F64Trunc, F64Rint,
+//   F32Neg, F32Abs, F32Sqrt, I64ToF64, I64ToF32, F64ToI64, F32ToF64, F64ToF32,
+//   UnboxI64, UnboxF64, UnboxF32, UnboxBool, BoxI64Checked, BoxI64Infallible,
+//   BoxF64Checked, BoxF32, BoxBool, ToF64Checked: [Def dst, Use src]
+// - GuardFixnum, GuardF64, GuardF32, GuardBool: [Use src] (void) or [Def dst, Use src]
+// - Binary ALU & F64/I64SetCond: [Def dst, Use lhs, Use rhs]
+// - I64Cmp, F64Cmp, BoundsCheck(idx, len), BranchI64Cmp, BranchF64Cmp: [Use lhs, Use rhs]
+// - Load*Scaled: [Def dst, Use base, Use idx]
+// - Store*Scaled: [Use base, Use idx, Use val]
+// - MathCall1: [Def dst(d0), Use arg0(d0)]
+// - MathCall2: [Def dst(d0), Use arg0(d0), Use arg1(d1)]
+// - CallDirectNative: [optional Def dst(x0/d0), Use args(x0..x7 / d0..d7)...]
+// - BranchCond, BranchZero, BranchJValFalsy, BranchJValNil: [Use cond]
+// - Return: [] (void) or [Use val(x0/d0)]
+
+pub const NO_ID: u32 = jolt.opt.ir.NO_ID
+
+pub const COND_EQ: u32 = 0
+pub const COND_NE: u32 = 1
+pub const COND_LT: u32 = 2
+pub const COND_LE: u32 = 3
+pub const COND_GT: u32 = 4
+pub const COND_GE: u32 = 5
+
+pub const COND_ZERO: u32 = 0
+pub const COND_NONZERO: u32 = 1
+
+@derive(Copy, Eq, Show)
+pub enum RegClass {
+    Gp
+    Fp
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpKind {
+    Use
+    Def
+    Temp
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpPos {
+    Early
+    Late
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpConstraint {
+    AnyReg
+    Fixed(u8)
+    RegOrSpill
+}
+
+@derive(Copy, Eq, Show)
+pub struct Operand {
+    pub vreg: u32
+    pub class: RegClass
+    pub kind: OpKind
+    pub pos: OpPos
+    pub constraint: OpConstraint
+}
+
+@derive(Copy, Eq, Show)
+pub enum LirOp {
+    // Structural
+    Nop
+    Copy
+    ConstImm64
+    ConstF64Bits
+    ConstF32Bits
+    LoadEntryReg
+    LoadArrayPtr
+    LoadArrayLen
+    LoadSpill
+    StoreSpill
+
+    // Integer ALU / cmp
+    I64Add
+    I64AddChecked
+    I64Sub
+    I64SubChecked
+    I64Mul
+    I64MulChecked
+    I64Quot
+    I64Rem
+    I64Mod
+    I64IncChecked
+    I64DecChecked
+    I64Neg
+    I64NegChecked
+    I64And
+    I64Or
+    I64Xor
+    I64Not
+    I64Shl
+    I64Shr
+    I64UShr
+    I64Cmp
+    I64SetCond
+
+    // FP ALU / cmp / conv
+    F64Add
+    F64Sub
+    F64Mul
+    F64Div
+    F64Neg
+    F64Abs
+    F64Sqrt
+    F64Floor
+    F64Ceil
+    F64Trunc
+    F64Rint
+    F64Cmp
+    F64SetCond
+    F32Add
+    F32Sub
+    F32Mul
+    F32Div
+    F32Neg
+    F32Abs
+    F32Sqrt
+    I64ToF64
+    I64ToF32
+    F64ToI64
+    F32ToF64
+    F64ToF32
+
+    // JVal box / unbox / guards
+    GuardFixnum
+    GuardF64
+    GuardF32
+    GuardBool
+    UnboxI64
+    UnboxF64
+    UnboxF32
+    UnboxBool
+    BoxI64Checked
+    BoxI64Infallible
+    BoxF64Checked
+    BoxF32
+    BoxBool
+    ToF64Checked
+
+    // Scaled typed-array memory ops (ARM64 [base, idx, lsl #scale])
+    BoundsCheck
+    LoadF64Scaled
+    StoreF64Scaled
+    LoadF32Scaled
+    StoreF32Scaled
+    LoadI64Scaled
+    StoreI64Scaled
+    LoadI32Scaled
+    StoreI32Scaled
+    LoadI16Scaled
+    StoreI16Scaled
+    LoadU8Scaled
+    StoreU8Scaled
+
+    // Calls
+    MathCall1
+    MathCall2
+    CallDirectNative
+
+    // Control & budget
+    StepPoll
+    Jump
+    BranchCond
+    BranchI64Cmp
+    BranchF64Cmp
+    BranchZero
+    BranchJValFalsy
+    BranchJValNil
+    Return
+    ExitStub
+}
+
+@derive(Copy, Eq, Show)
+pub struct MachineInst {
+    pub op: LirOp
+    pub op_start: u32
+    pub op_count: u16
+    pub clobber_gp: u32
+    pub clobber_fp: u32
+    pub exit_id: u32
+    pub aux_u64: u64
+    pub imm: u32
+    pub target0: u32
+    pub target1: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LirBlock {
+    pub inst_start: u32
+    pub inst_count: u32
+    pub param_start: u32
+    pub param_count: u16
+    pub loop_depth: u16
+    pub pred_start: u32
+    pub pred_count: u16
+    pub succ0: u32
+    pub succ1: u32
+    pub succ_count: u16
+    pub bc_pc: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct EdgeArg {
+    pub from_blk: u32
+    pub to_blk: u32
+    pub param_idx: u16
+    pub src_vreg: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LirExitRec {
+    pub vm_reg: u16
+    pub kind: jolt.opt.ir.RecoveryKind
+    pub vreg: u32
+    pub rep: jolt.opt.ir.Rep
+    pub const_bits: u64
+    pub aux: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LirExit {
+    pub origin: jolt.opt.ir.Origin
+    pub exit_status: i64
+    pub rec_start: u32
+    pub rec_count: u16
+    pub dst_reg: u16
+    pub exit_pc: u32
+    pub is_normal_loop_exit: bool
+}
+
+pub struct LirGraph {
+    pub kind: jolt.opt.ir.OptRegionKind
+    pub proto_id: u32
+    pub entry_pc: u32
+    pub exit_pc: u32
+    pub param_count: u16
+    pub param_reps: Vec<jolt.opt.ir.Rep>
+    pub param_vregs: Vec<u32>
+    pub return_rep: jolt.opt.ir.Rep
+    pub vreg_class: Vec<RegClass>
+    pub vreg_rep: Vec<jolt.opt.ir.Rep>
+    pub blocks: Vec<LirBlock>
+    pub block_order: Vec<u32>
+    pub insts: Vec<MachineInst>
+    pub operands: Vec<Operand>
+    pub block_params: Vec<u32>
+    pub edge_args: Vec<EdgeArg>
+    pub preds: Vec<u32>
+    pub exits: Vec<LirExit>
+    pub exit_recs: Vec<LirExitRec>
+    pub call_args: Vec<u32>
+    pub call_target_protos: Vec<u32>
+    pub call_target_argcs: Vec<u16>
+    pub has_side_effects: bool
+    pub entry_binds: Vec<jolt.opt.ir.EntryBind>
+    pub deps: Vec<jolt.opt.ir.Dep>
+    pub loop_header_regs: Vec<u16>
+}
+
+pub fn LirGraph.empty(
+    kind: jolt.opt.ir.OptRegionKind,
+    proto_id: u32,
+    entry_pc: u32,
+    exit_pc: u32,
+    return_rep: jolt.opt.ir.Rep
+) -> LirGraph {
+    LirGraph {
+        kind
+        proto_id
+        entry_pc
+        exit_pc
+        param_count: 0u16
+        param_reps: []
+        param_vregs: []
+        return_rep
+        vreg_class: []
+        vreg_rep: []
+        blocks: []
+        block_order: []
+        insts: []
+        operands: []
+        block_params: []
+        edge_args: []
+        preds: []
+        exits: []
+        exit_recs: []
+        call_args: []
+        call_target_protos: []
+        call_target_argcs: []
+        has_side_effects: false
+        entry_binds: []
+        deps: []
+        loop_header_regs: []
+    }
+}
+
+pub fn LirGraph.duplicate(lir: LirGraph) -> LirGraph {
+    LirGraph {
+        kind: lir.kind
+        proto_id: lir.proto_id
+        entry_pc: lir.entry_pc
+        exit_pc: lir.exit_pc
+        param_count: lir.param_count
+        param_reps: lir.param_reps.clone()
+        param_vregs: lir.param_vregs.clone()
+        return_rep: lir.return_rep
+        vreg_class: lir.vreg_class.clone()
+        vreg_rep: lir.vreg_rep.clone()
+        blocks: lir.blocks.clone()
+        block_order: lir.block_order.clone()
+        insts: lir.insts.clone()
+        operands: lir.operands.clone()
+        block_params: lir.block_params.clone()
+        edge_args: lir.edge_args.clone()
+        preds: lir.preds.clone()
+        exits: lir.exits.clone()
+        exit_recs: lir.exit_recs.clone()
+        call_args: lir.call_args.clone()
+        call_target_protos: lir.call_target_protos.clone()
+        call_target_argcs: lir.call_target_argcs.clone()
+        has_side_effects: lir.has_side_effects
+        entry_binds: lir.entry_binds.clone()
+        deps: lir.deps.clone()
+        loop_header_regs: lir.loop_header_regs.clone()
+    }
+}
+
+pub fn class_of_rep(r: jolt.opt.ir.Rep) -> RegClass {
+    if jolt.opt.ir.Rep.is_fp(r) { .Fp } else { .Gp }
+}
+
+pub fn LirGraph.new_vreg(mut lir: LirGraph, rep: jolt.opt.ir.Rep) -> u32 {
+    let id = lir.vreg_class.len().to_u32()
+    lir.vreg_class.push(class_of_rep(rep))
+    lir.vreg_rep.push(rep)
+    id
+}
+
+pub fn LirOp.is_call(op: LirOp) -> bool {
+    match op {
+        .MathCall1 | .MathCall2 | .CallDirectNative => true
+        _ => false
+    }
+}
+
+pub fn LirOp.is_terminator(op: LirOp) -> bool {
+    match op {
+        .Jump | .BranchCond | .BranchI64Cmp | .BranchF64Cmp | .BranchZero | .BranchJValFalsy | .BranchJValNil | .Return | .ExitStub => true
+        _ => false
+    }
+}
+
+pub fn cond_name(cond: u32) -> str {
+    match cond {
+        0u32 => "eq"
+        1u32 => "ne"
+        2u32 => "lt"
+        3u32 => "le"
+        4u32 => "gt"
+        5u32 => "ge"
+        _ => "?"
+    }
+}
+
+pub fn lir_op_name(op: LirOp) -> str {
+    match op {
+        .Nop => "nop"
+        .Copy => "copy"
+        .ConstImm64 => "const.imm64"
+        .ConstF64Bits => "const.f64"
+        .ConstF32Bits => "const.f32"
+        .LoadEntryReg => "ld.entry"
+        .LoadArrayPtr => "ld.arr_ptr"
+        .LoadArrayLen => "ld.arr_len"
+        .LoadSpill => "ld.spill"
+        .StoreSpill => "st.spill"
+        .I64Add => "i64.add"
+        .I64AddChecked => "i64.add.chk"
+        .I64Sub => "i64.sub"
+        .I64SubChecked => "i64.sub.chk"
+        .I64Mul => "i64.mul"
+        .I64MulChecked => "i64.mul.chk"
+        .I64Quot => "i64.quot"
+        .I64Rem => "i64.rem"
+        .I64Mod => "i64.mod"
+        .I64IncChecked => "i64.inc.chk"
+        .I64DecChecked => "i64.dec.chk"
+        .I64Neg => "i64.neg"
+        .I64NegChecked => "i64.neg.chk"
+        .I64And => "i64.and"
+        .I64Or => "i64.or"
+        .I64Xor => "i64.xor"
+        .I64Not => "i64.not"
+        .I64Shl => "i64.shl"
+        .I64Shr => "i64.shr"
+        .I64UShr => "i64.ushr"
+        .I64Cmp => "i64.cmp"
+        .I64SetCond => "i64.set"
+        .F64Add => "f64.add"
+        .F64Sub => "f64.sub"
+        .F64Mul => "f64.mul"
+        .F64Div => "f64.div"
+        .F64Neg => "f64.neg"
+        .F64Abs => "f64.abs"
+        .F64Sqrt => "f64.sqrt"
+        .F64Floor => "f64.floor"
+        .F64Ceil => "f64.ceil"
+        .F64Trunc => "f64.trunc"
+        .F64Rint => "f64.rint"
+        .F64Cmp => "f64.cmp"
+        .F64SetCond => "f64.set"
+        .F32Add => "f32.add"
+        .F32Sub => "f32.sub"
+        .F32Mul => "f32.mul"
+        .F32Div => "f32.div"
+        .F32Neg => "f32.neg"
+        .F32Abs => "f32.abs"
+        .F32Sqrt => "f32.sqrt"
+        .I64ToF64 => "i64->f64"
+        .I64ToF32 => "i64->f32"
+        .F64ToI64 => "f64->i64"
+        .F32ToF64 => "f32->f64"
+        .F64ToF32 => "f64->f32"
+        .GuardFixnum => "guard.fixnum"
+        .GuardF64 => "guard.f64"
+        .GuardF32 => "guard.f32"
+        .GuardBool => "guard.bool"
+        .UnboxI64 => "unbox.i64"
+        .UnboxF64 => "unbox.f64"
+        .UnboxF32 => "unbox.f32"
+        .UnboxBool => "unbox.bool"
+        .BoxI64Checked => "box.i64.chk"
+        .BoxI64Infallible => "box.i64"
+        .BoxF64Checked => "box.f64.chk"
+        .BoxF32 => "box.f32"
+        .BoxBool => "box.bool"
+        .ToF64Checked => "to_f64.chk"
+        .BoundsCheck => "bounds"
+        .LoadF64Scaled => "ld.f64.sc"
+        .StoreF64Scaled => "st.f64.sc"
+        .LoadF32Scaled => "ld.f32.sc"
+        .StoreF32Scaled => "st.f32.sc"
+        .LoadI64Scaled => "ld.i64.sc"
+        .StoreI64Scaled => "st.i64.sc"
+        .LoadI32Scaled => "ld.i32.sc"
+        .StoreI32Scaled => "st.i32.sc"
+        .LoadI16Scaled => "ld.i16.sc"
+        .StoreI16Scaled => "st.i16.sc"
+        .LoadU8Scaled => "ld.u8.sc"
+        .StoreU8Scaled => "st.u8.sc"
+        .MathCall1 => "math.call1"
+        .MathCall2 => "math.call2"
+        .CallDirectNative => "call.native"
+        .StepPoll => "step_poll"
+        .Jump => "jmp"
+        .BranchCond => "br.cond"
+        .BranchI64Cmp => "br.i64"
+        .BranchF64Cmp => "br.f64"
+        .BranchZero => "br.zero"
+        .BranchJValFalsy => "br.jval.falsy"
+        .BranchJValNil => "br.jval.nil"
+        .Return => "ret"
+        .ExitStub => "exit_stub"
+    }
+}
+
+priv fn push_op(mut lir: LirGraph, vreg: u32, class: RegClass, kind: OpKind, pos: OpPos, constraint: OpConstraint) {
+    lir.operands.push(Operand { vreg, class, kind, pos, constraint })
+}
+
+priv fn emit_inst(
+    mut lir: LirGraph,
+    op: LirOp,
+    op_start: u32,
+    op_count: u16,
+    clobber_gp: u32,
+    clobber_fp: u32,
+    exit_id: u32,
+    aux_u64: u64,
+    imm: u32,
+    target0: u32,
+    target1: u32
+) -> u32 {
+    let idx = lir.insts.len().to_u32()
+    lir.insts.push(MachineInst {
+        op
+        op_start
+        op_count
+        clobber_gp
+        clobber_fp
+        exit_id
+        aux_u64
+        imm
+        target0
+        target1
+    })
+    idx
+}
+
+priv fn node_vreg(node_to_vreg: [u32], nid: u32) -> Result<u32, str> {
+    let idx = nid.to_u64()
+    if idx >= node_to_vreg.len() {
+        return .Err("lir: node id $nid out of bounds")
+    }
+    let vr = node_to_vreg[idx]
+    if vr == NO_ID {
+        return .Err("lir: node $nid has no assigned vreg")
+    }
+    .Ok(vr)
+}
+
+priv fn default_origin(g: jolt.opt.ir.Graph, orig_idx: u32) -> jolt.opt.ir.Origin {
+    if orig_idx != NO_ID && orig_idx.to_u64() < g.origins.len() {
+        return g.origins[orig_idx.to_u64()]
+    }
+    jolt.opt.ir.Origin {
+        proto_id: g.proto_id
+        pc: g.entry_pc
+        completed_steps: 0u32
+        phase: .BeforeInstruction
+        inline_parent: NO_ID
+    }
+}
+
+priv fn default_exit_status(op: jolt.opt.ir.Opcode) -> i64 {
+    match op {
+        .StepPoll => jolt.opt.abi.EXIT_PREEMPT
+        .ArrayBoundsCheck => jolt.opt.abi.EXIT_BOUNDS
+        .I64AddChecked | .I64SubChecked | .I64MulChecked
+        | .I64IncChecked | .I64DecChecked | .I64NegChecked | .BoxI64Checked => jolt.opt.abi.EXIT_OVERFLOW
+        .I64Quot | .I64Rem | .I64Mod | .F64Div => jolt.opt.abi.EXIT_DIV_ZERO
+        .GuardFixnum | .GuardF64 | .GuardF32 | .GuardBool
+        | .GuardRecordType | .GuardArrayKind | .ToF64Checked => jolt.opt.abi.EXIT_TYPE_GUARD
+        .BoxF64Checked => jolt.opt.abi.EXIT_NAN_BOX
+        _ => jolt.opt.abi.EXIT_DEOPT
+    }
+}
+
+@overflow(wrap)
+priv fn pack_virtual_record_const(span_start: u32, tid: u32) -> u64 {
+    (span_start.to_u64() << 32u64) | tid.to_u64()
+}
+
+priv fn lower_exit(
+    mut lir: LirGraph,
+    g: jolt.opt.ir.Graph,
+    node_to_vreg: [u32],
+    nid: u32,
+    op: jolt.opt.ir.Opcode,
+    blk_flags: u16
+) -> Result<u32, str> {
+    let orig_idx = if nid.to_u64() < g.node_origin.len() { g.node_origin[nid.to_u64()] } else { NO_ID }
+    let snap_idx = if nid.to_u64() < g.node_snapshot.len() { g.node_snapshot[nid.to_u64()] } else { NO_ID }
+    let fallback_status = default_exit_status(op)
+    let is_normal_loop_exit = (g.kind is .NaturalLoop)
+        && (op is .Deopt)
+        && ((blk_flags & jolt.opt.ir.BLOCK_FLAG_EXIT) != 0u16)
+    if snap_idx == NO_ID {
+        let origin = default_origin(g, orig_idx)
+        let exit_id = lir.exits.len().to_u32()
+        lir.exits.push(LirExit {
+            origin
+            exit_status: fallback_status
+            rec_start: lir.exit_recs.len().to_u32()
+            rec_count: 0u16
+            dst_reg: 0u16
+            exit_pc: origin.pc
+            is_normal_loop_exit
+        })
+        return .Ok(exit_id)
+    }
+    if snap_idx.to_u64() >= g.snapshots.len() {
+        return .Err("lir: snapshot index $snap_idx out of bounds")
+    }
+    let snap = g.snapshots[snap_idx.to_u64()]
+    let origin = if snap.origin_idx != NO_ID { default_origin(g, snap.origin_idx) } else { default_origin(g, orig_idx) }
+    let status = if snap.exit_reason != 0u8 && (snap.exit_reason.to_i64() != jolt.opt.abi.EXIT_DEOPT || fallback_status == jolt.opt.abi.EXIT_DEOPT) {
+        snap.exit_reason.to_i64()
+    } else {
+        fallback_status
+    }
+    let rec_start = lir.exit_recs.len().to_u32()
+    let rec_count = snap.entry_count
+    for k in 0..rec_count.to_u64() {
+        let ridx = snap.entry_start.to_u64() + k
+        if ridx >= g.recovery.len() {
+            return .Err("lir: recovery entry index out of bounds")
+        }
+        let rec = g.recovery[ridx]
+        match rec.kind {
+            .NodeVal => {
+                let vr = node_vreg(node_to_vreg, rec.value_id)?
+                let rep = lir.vreg_rep[vr.to_u64()]
+                lir.exit_recs.push(LirExitRec {
+                    vm_reg: rec.vm_reg
+                    kind: rec.kind
+                    vreg: vr
+                    rep
+                    const_bits: 0u64
+                    aux: rec.aux
+                })
+            }
+            .ConstWord => {
+                if rec.value_id.to_u64() >= g.constants.len() {
+                    return .Err("lir: ConstWord recovery constant index out of bounds")
+                }
+                let bits = g.constants[rec.value_id.to_u64()]
+                lir.exit_recs.push(LirExitRec {
+                    vm_reg: rec.vm_reg
+                    kind: rec.kind
+                    vreg: NO_ID
+                    rep: .JVal
+                    const_bits: bits
+                    aux: rec.aux
+                })
+            }
+            .EntryReg => {
+                let slot_aux = if rec.aux != 0u32 { rec.aux } else { rec.value_id }
+                lir.exit_recs.push(LirExitRec {
+                    vm_reg: rec.vm_reg
+                    kind: rec.kind
+                    vreg: NO_ID
+                    rep: .JVal
+                    const_bits: rec.value_id.to_u64()
+                    aux: slot_aux
+                })
+            }
+            .VirtualVec3 => {
+                let cnt = rec.aux.to_u64()
+                let span_start = rec.value_id.to_u64()
+                if span_start + cnt > g.operands.len() {
+                    return .Err("lir: VirtualVec3 operand span out of bounds")
+                }
+                lir.exit_recs.push(LirExitRec {
+                    vm_reg: rec.vm_reg
+                    kind: .VirtualVec3
+                    vreg: NO_ID
+                    rep: .JVal
+                    const_bits: rec.value_id.to_u64()
+                    aux: rec.aux
+                })
+                for j in 0..cnt {
+                    let vr = node_vreg(node_to_vreg, g.operands[span_start + j])?
+                    let rep = lir.vreg_rep[vr.to_u64()]
+                    lir.exit_recs.push(LirExitRec {
+                        vm_reg: 0xFFFFu16
+                        kind: .NodeVal
+                        vreg: vr
+                        rep
+                        const_bits: 0u64
+                        aux: 0u32
+                    })
+                }
+            }
+            .VirtualRecord => {
+                let cnt = rec.aux.to_u64()
+                let span_start = rec.value_id.to_u64()
+                if span_start + 1u64 + cnt > g.operands.len() {
+                    return .Err("lir: VirtualRecord operand span out of bounds")
+                }
+                let tid = g.operands[span_start]
+                lir.exit_recs.push(LirExitRec {
+                    vm_reg: rec.vm_reg
+                    kind: .VirtualRecord
+                    vreg: NO_ID
+                    rep: .JVal
+                    const_bits: pack_virtual_record_const(rec.value_id, tid)
+                    aux: rec.aux
+                })
+                for j in 0..cnt {
+                    let vr = node_vreg(node_to_vreg, g.operands[span_start + 1u64 + j])?
+                    let rep = lir.vreg_rep[vr.to_u64()]
+                    lir.exit_recs.push(LirExitRec {
+                        vm_reg: 0xFFFFu16
+                        kind: .NodeVal
+                        vreg: vr
+                        rep
+                        const_bits: 0u64
+                        aux: 0u32
+                    })
+                }
+            }
+            .VirtualClosure => {
+                lir.exit_recs.push(LirExitRec {
+                    vm_reg: rec.vm_reg
+                    kind: .VirtualClosure
+                    vreg: NO_ID
+                    rep: .JVal
+                    const_bits: rec.value_id.to_u64()
+                    aux: 0u32
+                })
+            }
+        }
+    }
+    let expanded_count = lir.exit_recs.len() - rec_start.to_u64()
+    if expanded_count > 65_535u64 {
+        return .Err("lir: expanded recovery record count $expanded_count exceeds u16 limit")
+    }
+    let final_rec_count = expanded_count.to_u16()
+    let exit_id = lir.exits.len().to_u32()
+    lir.exits.push(LirExit {
+        origin
+        exit_status: status
+        rec_start
+        rec_count: final_rec_count
+        dst_reg: snap.dst_reg
+        exit_pc: origin.pc
+        is_normal_loop_exit
+    })
+    .Ok(exit_id)
+}
+
+priv fn cmp_cond_i64(op: jolt.opt.ir.Opcode) -> Option<u32> {
+    match op {
+        .I64Eq => .Some(COND_EQ)
+        .I64Lt => .Some(COND_LT)
+        .I64Le => .Some(COND_LE)
+        .I64Gt => .Some(COND_GT)
+        .I64Ge => .Some(COND_GE)
+        _ => .None
+    }
+}
+
+priv fn cmp_cond_f64(op: jolt.opt.ir.Opcode) -> Option<u32> {
+    match op {
+        .F64Eq => .Some(COND_EQ)
+        .F64Lt => .Some(COND_LT)
+        .F64Le => .Some(COND_LE)
+        .F64Gt => .Some(COND_GT)
+        .F64Ge => .Some(COND_GE)
+        _ => .None
+    }
+}
+
+priv fn count_node_uses(g: jolt.opt.ir.Graph) -> Vec<u32> {
+    let uses: Vec<u32> = Vec.filled(g.nodes.len(), 0u32)
+    for bi in 0..g.blocks.len() {
+        let blk = g.blocks[bi]
+        for ni in 0..blk.node_count.to_u64() {
+            let nid = blk.first_node.to_u64() + ni
+            if nid >= g.nodes.len() { continue }
+            let n = g.nodes[nid]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+            if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+                for k in 0..n.b.to_u64() {
+                    let oi = n.a.to_u64() + k
+                    if oi < g.operands.len() {
+                        let u = g.operands[oi].to_u64()
+                        if u < uses.len() { uses[u] = uses[u] + 1u32 }
+                    }
+                }
+            } else {
+                match n.op {
+                    .Nop | .BlockParam | .ConstJVal | .ConstI64 | .ConstF64 | .ConstF32 | .ConstBool
+                    | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen
+                    | .StepPoll | .Jump | .Deopt | .BailUnsupported => ()
+                    _ => {
+                        if n.a != NO_ID && n.a.to_u64() < uses.len() {
+                            uses[n.a.to_u64()] = uses[n.a.to_u64()] + 1u32
+                        }
+                        if n.b != NO_ID && n.b.to_u64() < uses.len() {
+                            uses[n.b.to_u64()] = uses[n.b.to_u64()] + 1u32
+                        }
+                    }
+                }
+            }
+        }
+        for ei in 0..blk.edge_count.to_u64() {
+            let e = g.edges[blk.first_edge.to_u64() + ei]
+            for ai in 0..e.arg_count.to_u64() {
+                let u = g.edge_args[e.arg_start.to_u64() + ai].to_u64()
+                if u < uses.len() { uses[u] = uses[u] + 1u32 }
+            }
+        }
+    }
+    for si in 0..g.snapshots.len() {
+        let s = g.snapshots[si]
+        for k in 0..s.entry_count.to_u64() {
+            let ri = s.entry_start.to_u64() + k
+            if ri < g.recovery.len() {
+                let rec = g.recovery[ri]
+                if rec.kind is .NodeVal && rec.value_id.to_u64() < uses.len() {
+                    uses[rec.value_id.to_u64()] = uses[rec.value_id.to_u64()] + 1u32
+                } else if rec.kind is .VirtualVec3 {
+                    let start = rec.value_id.to_u64()
+                    for j in 0..rec.aux.to_u64() {
+                        if start + j < g.operands.len() {
+                            let u = g.operands[start + j].to_u64()
+                            if u < uses.len() { uses[u] = uses[u] + 1u32 }
+                        }
+                    }
+                } else if rec.kind is .VirtualRecord {
+                    let start = rec.value_id.to_u64()
+                    for j in 0..rec.aux.to_u64() {
+                        if start + 1u64 + j < g.operands.len() {
+                            let u = g.operands[start + 1u64 + j].to_u64()
+                            if u < uses.len() { uses[u] = uses[u] + 1u32 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    uses
+}
+
+priv fn compute_rpo(g: jolt.opt.ir.Graph) -> Vec<u32> {
+    let n = g.blocks.len()
+    if n == 0u64 { return [] }
+    if g.block_order.len() == n {
+        return g.block_order.clone()
+    }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let post: Vec<u32> = Vec.with_capacity(n)
+    let stack_b: Vec<u32> = [0u32]
+    let stack_e: Vec<u32> = [0u32]
+    visited[0] = true
+    while !stack_b.is_empty() {
+        let top = stack_b.len() - 1u64
+        let bi = stack_b[top].to_u64()
+        let ei = stack_e[top].to_u64()
+        let blk = g.blocks[bi]
+        if ei < blk.edge_count.to_u64() {
+            stack_e[top] = (ei + 1u64).to_u32()
+            let tgt = g.edges[blk.first_edge.to_u64() + ei].target.to_u64()
+            if tgt < n && !visited[tgt] {
+                visited[tgt] = true
+                stack_b.push(tgt.to_u32())
+                stack_e.push(0u32)
+            }
+        } else {
+            let _ = stack_b.pop() ?? 0u32
+            let _ = stack_e.pop() ?? 0u32
+            post.push(bi.to_u32())
+        }
+    }
+    let rpo: Vec<u32> = Vec.with_capacity(post.len())
+    let i = post.len()
+    while i > 0u64 {
+        i -= 1u64
+        rpo.push(post[i])
+    }
+    rpo
+}
+
+priv fn read_const(g: jolt.opt.ir.Graph, idx: u32) -> Result<u64, str> {
+    if idx.to_u64() >= g.constants.len() {
+        return .Err("lir: constant index $idx out of bounds")
+    }
+    .Ok(g.constants[idx.to_u64()])
+}
+
+priv fn emit_unary(
+    mut lir: LirGraph,
+    node_to_vreg: [u32],
+    op: LirOp,
+    nid: u32,
+    src_nid: u32,
+    exit_id: u32,
+    imm: u32
+) -> Result<(), str> {
+    let dst = node_vreg(node_to_vreg, nid)?
+    let src = node_vreg(node_to_vreg, src_nid)?
+    let dst_c = lir.vreg_class[dst.to_u64()]
+    let src_c = lir.vreg_class[src.to_u64()]
+    let start = lir.operands.len().to_u32()
+    push_op(mut lir, dst, dst_c, .Def, .Late, .AnyReg)
+    push_op(mut lir, src, src_c, .Use, .Early, .AnyReg)
+    let _ = emit_inst(mut lir, op, start, 2u16, 0u32, 0u32, exit_id, 0u64, imm, NO_ID, NO_ID)
+    .Ok(())
+}
+
+priv fn emit_binary(
+    mut lir: LirGraph,
+    node_to_vreg: [u32],
+    op: LirOp,
+    nid: u32,
+    lhs_nid: u32,
+    rhs_nid: u32,
+    exit_id: u32,
+    imm: u32
+) -> Result<(), str> {
+    let dst = node_vreg(node_to_vreg, nid)?
+    let lhs = node_vreg(node_to_vreg, lhs_nid)?
+    let rhs = node_vreg(node_to_vreg, rhs_nid)?
+    let dst_c = lir.vreg_class[dst.to_u64()]
+    let lhs_c = lir.vreg_class[lhs.to_u64()]
+    let rhs_c = lir.vreg_class[rhs.to_u64()]
+    let start = lir.operands.len().to_u32()
+    push_op(mut lir, dst, dst_c, .Def, .Late, .AnyReg)
+    push_op(mut lir, lhs, lhs_c, .Use, .Early, .AnyReg)
+    push_op(mut lir, rhs, rhs_c, .Use, .Early, .AnyReg)
+    let _ = emit_inst(mut lir, op, start, 3u16, 0u32, 0u32, exit_id, 0u64, imm, NO_ID, NO_ID)
+    .Ok(())
+}
+
+priv fn emit_load_scaled(
+    mut lir: LirGraph,
+    node_to_vreg: [u32],
+    op: LirOp,
+    nid: u32,
+    base_nid: u32,
+    idx_nid: u32,
+    desc_idx: u32
+) -> Result<(), str> {
+    let dst = node_vreg(node_to_vreg, nid)?
+    let base = node_vreg(node_to_vreg, base_nid)?
+    let idx = node_vreg(node_to_vreg, idx_nid)?
+    let dst_c = lir.vreg_class[dst.to_u64()]
+    let start = lir.operands.len().to_u32()
+    push_op(mut lir, dst, dst_c, .Def, .Late, .AnyReg)
+    push_op(mut lir, base, .Gp, .Use, .Early, .AnyReg)
+    push_op(mut lir, idx, .Gp, .Use, .Early, .AnyReg)
+    let _ = emit_inst(mut lir, op, start, 3u16, 0u32, 0u32, NO_ID, 0u64, desc_idx, NO_ID, NO_ID)
+    .Ok(())
+}
+
+priv fn emit_store_scaled(
+    mut lir: LirGraph,
+    g: jolt.opt.ir.Graph,
+    node_to_vreg: [u32],
+    op: LirOp,
+    n: jolt.opt.ir.Node
+) -> Result<(), str> {
+    if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) == 0u8 || n.b < 3u32 {
+        return .Err("lir: ArrayStore expects 3 varargs operands [base, idx, val]")
+    }
+    let oa = n.a.to_u64()
+    if oa + 3u64 > g.operands.len() {
+        return .Err("lir: ArrayStore operand span out of bounds")
+    }
+    let base = node_vreg(node_to_vreg, g.operands[oa])?
+    let idx = node_vreg(node_to_vreg, g.operands[oa + 1u64])?
+    let val = node_vreg(node_to_vreg, g.operands[oa + 2u64])?
+    let val_c = lir.vreg_class[val.to_u64()]
+    let start = lir.operands.len().to_u32()
+    push_op(mut lir, base, .Gp, .Use, .Early, .AnyReg)
+    push_op(mut lir, idx, .Gp, .Use, .Early, .AnyReg)
+    push_op(mut lir, val, val_c, .Use, .Early, .AnyReg)
+    let _ = emit_inst(mut lir, op, start, 3u16, 0u32, 0u32, NO_ID, 0u64, n.aux, NO_ID, NO_ID)
+    .Ok(())
+}
+
+priv fn emit_guard(
+    mut lir: LirGraph,
+    g: jolt.opt.ir.Graph,
+    node_to_vreg: [u32],
+    op: LirOp,
+    nid: u32,
+    n: jolt.opt.ir.Node,
+    blk_flags: u16
+) -> Result<(), str> {
+    let exit_id = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk_flags)?
+    let src = node_vreg(node_to_vreg, n.a)?
+    let src_c = lir.vreg_class[src.to_u64()]
+    let start = lir.operands.len().to_u32()
+    let count: u16 = if n.rep is .Void {
+        push_op(mut lir, src, src_c, .Use, .Early, .AnyReg)
+        1u16
+    } else {
+        let dst = node_vreg(node_to_vreg, nid)?
+        let dst_c = lir.vreg_class[dst.to_u64()]
+        push_op(mut lir, dst, dst_c, .Def, .Late, .AnyReg)
+        push_op(mut lir, src, src_c, .Use, .Early, .AnyReg)
+        2u16
+    }
+    let _ = emit_inst(mut lir, op, start, count, 0u32, 0u32, exit_id, 0u64, n.aux, NO_ID, NO_ID)
+    .Ok(())
+}
+
+pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
+    let lir = LirGraph.empty(g.kind, g.proto_id, g.entry_pc, g.exit_pc, g.return_rep)
+    lir.param_count = if g.kind is .Function { g.param_reps.len().to_u16() } else { 0u16 }
+    lir.param_reps = g.param_reps.clone()
+    lir.entry_binds = g.entry_binds.clone()
+    lir.deps = g.deps.clone()
+    lir.loop_header_regs = g.loop_header_regs.clone()
+
+    let num_nodes = g.nodes.len()
+    let num_blocks = g.blocks.len()
+    if num_blocks == 0u64 {
+        return .Ok(lir)
+    }
+
+    let node_to_vreg: Vec<u32> = Vec.filled(num_nodes, NO_ID)
+    let block_param_start: Vec<u32> = Vec.filled(num_blocks, 0u32)
+    let entry_param_vregs: Vec<u32> = []
+    let use_entry_abi_params = (g.kind is .Function)
+        && g.param_count > 0u16
+        && g.blocks[0].param_count == 0u16
+        && g.param_reps.len() == g.param_count.to_u64()
+        && g.param_count.to_u64() <= jolt.opt.abi.MAX_GP_ARGS
+
+    // Pass 1: allocate vregs for all block parameters and record entry param_vregs.
+    for bi in 0..num_blocks {
+        let blk = g.blocks[bi]
+        block_param_start[bi] = lir.block_params.len().to_u32()
+        if bi == 0u64 && use_entry_abi_params {
+            for pi in 0..g.param_count.to_u64() {
+                let rep = g.param_reps[pi]
+                let vr = lir.new_vreg(rep)
+                lir.block_params.push(vr)
+                lir.param_vregs.push(vr)
+                entry_param_vregs.push(vr)
+            }
+            continue
+        }
+        for pi in 0..blk.param_count.to_u64() {
+            let pidx = blk.first_param.to_u64() + pi
+            if pidx >= g.params.len() {
+                return .Err("lir: block param index out of bounds")
+            }
+            let nid = g.params[pidx]
+            if nid.to_u64() >= num_nodes {
+                return .Err("lir: block param node id out of bounds")
+            }
+            let rep = g.nodes[nid.to_u64()].rep
+            let vr = lir.new_vreg(rep)
+            node_to_vreg[nid.to_u64()] = vr
+            lir.block_params.push(vr)
+            if bi == 0u64 {
+                lir.param_vregs.push(vr)
+            }
+        }
+    }
+
+    // Pass 2: pre-allocate vregs for every non-dead value-producing node.
+    for bi in 0..num_blocks {
+        let blk = g.blocks[bi]
+        for ni in 0..blk.node_count.to_u64() {
+            let nid = blk.first_node.to_u64() + ni
+            if nid >= num_nodes {
+                return .Err("lir: block node index out of bounds")
+            }
+            let n = g.nodes[nid]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+            if node_to_vreg[nid] != NO_ID { continue }
+            if (n.op is .Nop) || (n.op is .BlockParam) || (n.op is .StepPoll) { continue }
+            if jolt.opt.ir.Opcode.is_terminator(n.op) { continue }
+            if n.rep is .Void { continue }
+            if (n.op is .EntryReg) && use_entry_abi_params && n.aux.to_u64() < entry_param_vregs.len() {
+                let pvr = entry_param_vregs[n.aux.to_u64()]
+                if lir.vreg_rep[pvr.to_u64()] == n.rep {
+                    node_to_vreg[nid] = pvr
+                    continue
+                }
+            }
+            let vr = lir.new_vreg(n.rep)
+            node_to_vreg[nid] = vr
+        }
+    }
+
+    let use_counts = count_node_uses(g)
+    let fused_cmp: Vec<bool> = Vec.filled(num_nodes, false)
+
+    // Pre-mark single-use same-block comparisons directly consumed by a Branch.
+    for bi in 0..num_blocks {
+        let blk = g.blocks[bi]
+        let bstart = blk.first_node.to_u64()
+        let bend = bstart + blk.node_count.to_u64()
+        for ni in 0..blk.node_count.to_u64() {
+            let nid = bstart + ni
+            let n = g.nodes[nid]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+            if (n.op is .Branch) && n.a != NO_ID {
+                let cn = n.a.to_u64()
+                if cn >= bstart && cn < bend && cn < num_nodes && use_counts[cn] == 1u32 {
+                    let cop = g.nodes[cn].op
+                    if (cmp_cond_i64(cop) is .Some(_)) || (cmp_cond_f64(cop) is .Some(_)) {
+                        fused_cmp[cn] = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Build predecessors lists per block.
+    let pred_counts: Vec<u32> = Vec.filled(num_blocks, 0u32)
+    for bi in 0..num_blocks {
+        let blk = g.blocks[bi]
+        for ei in 0..blk.edge_count.to_u64() {
+            let e = g.edges[blk.first_edge.to_u64() + ei]
+            let tgt = e.target.to_u64()
+            if tgt >= num_blocks {
+                return .Err("lir: edge target block $tgt out of bounds")
+            }
+            pred_counts[tgt] = pred_counts[tgt] + 1u32
+        }
+    }
+    let pred_start: Vec<u32> = Vec.filled(num_blocks, 0u32)
+    let pred_cursor: Vec<u32> = Vec.filled(num_blocks, 0u32)
+    let total_preds: u32 = 0u32
+    for bi in 0..num_blocks {
+        pred_start[bi] = total_preds
+        pred_cursor[bi] = total_preds
+        total_preds = total_preds + pred_counts[bi]
+    }
+    lir.preds = Vec.filled(total_preds.to_u64(), 0u32)
+    for bi in 0..num_blocks {
+        let blk = g.blocks[bi]
+        for ei in 0..blk.edge_count.to_u64() {
+            let e = g.edges[blk.first_edge.to_u64() + ei]
+            let tgt = e.target.to_u64()
+            let slot = pred_cursor[tgt].to_u64()
+            lir.preds[slot] = bi.to_u32()
+            pred_cursor[tgt] = pred_cursor[tgt] + 1u32
+        }
+    }
+
+    // Pass 3: lower blocks and instructions.
+    for bi in 0..num_blocks {
+        let blk = g.blocks[bi]
+        let inst_start = lir.insts.len().to_u32()
+        let bstart = blk.first_node.to_u64()
+        let has_terminator = false
+
+        for ni in 0..blk.node_count.to_u64() {
+            let nid_u64 = bstart + ni
+            let nid = nid_u64.to_u32()
+            let n = g.nodes[nid_u64]
+            if (n.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 { continue }
+            if !jolt.opt.ir.Opcode.is_terminator(n.op)
+                && !(n.op is .StepPoll)
+                && !(n.op is .CallDirectNative)
+                && jolt.opt.ir.Opcode.has_side_effect(n.op) {
+                lir.has_side_effects = true
+            }
+            if fused_cmp[nid_u64] { continue }
+
+            match n.op {
+                .Nop | .BlockParam => ()
+                .Copy | .PiRefine => {
+                    emit_unary(mut lir, node_to_vreg, .Copy, nid, n.a, NO_ID, 0u32)?
+                }
+                .ConstI64 | .ConstJVal => {
+                    let bits = read_const(g, n.aux)?
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let dst_c = lir.vreg_class[dst.to_u64()]
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, dst_c, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .ConstImm64, start, 1u16, 0u32, 0u32, NO_ID, bits, 0u32, NO_ID, NO_ID)
+                }
+                .ConstF64 => {
+                    let bits = read_const(g, n.aux)?
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Fp, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .ConstF64Bits, start, 1u16, 0u32, 0u32, NO_ID, bits, 0u32, NO_ID, NO_ID)
+                }
+                .ConstF32 => {
+                    let bits = read_const(g, n.aux)?
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Fp, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .ConstF32Bits, start, 1u16, 0u32, 0u32, NO_ID, bits, 0u32, NO_ID, NO_ID)
+                }
+                .ConstBool => {
+                    let bits: u64 = if n.aux != 0u32 { 1u64 } else { 0u64 }
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .ConstImm64, start, 1u16, 0u32, 0u32, NO_ID, bits, 0u32, NO_ID, NO_ID)
+                }
+                .EntryReg => {
+                    let is_abi_param = use_entry_abi_params
+                        && n.aux.to_u64() < entry_param_vregs.len()
+                        && node_to_vreg[nid_u64] == entry_param_vregs[n.aux.to_u64()]
+                    if !is_abi_param {
+                        let dst = node_vreg(node_to_vreg, nid)?
+                        let dst_c = lir.vreg_class[dst.to_u64()]
+                        let start = lir.operands.len().to_u32()
+                        push_op(mut lir, dst, dst_c, .Def, .Late, .AnyReg)
+                        let _ = emit_inst(mut lir, .LoadEntryReg, start, 1u16, 0u32, 0u32, NO_ID, 0u64, n.aux, NO_ID, NO_ID)
+                    }
+                }
+                .EntryArrayPtr | .EntryRecordField | .EntryVarRoot => {
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .LoadArrayPtr, start, 1u16, 0u32, 0u32, NO_ID, 0u64, n.aux, NO_ID, NO_ID)
+                }
+                .EntryArrayLen => {
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .LoadArrayLen, start, 1u16, 0u32, 0u32, NO_ID, 0u64, n.aux, NO_ID, NO_ID)
+                }
+                .ArrayLen => {
+                    if n.aux == NO_ID {
+                        return .Err("lir: ArrayLen without desc_idx")
+                    }
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .LoadArrayLen, start, 1u16, 0u32, 0u32, NO_ID, 0u64, n.aux, NO_ID, NO_ID)
+                }
+
+                // Guards & conversions
+                .GuardFixnum => emit_guard(mut lir, g, node_to_vreg, .GuardFixnum, nid, n, blk.flags)?
+                .GuardF64 => emit_guard(mut lir, g, node_to_vreg, .GuardF64, nid, n, blk.flags)?
+                .GuardF32 => emit_guard(mut lir, g, node_to_vreg, .GuardF32, nid, n, blk.flags)?
+                .GuardBool => emit_guard(mut lir, g, node_to_vreg, .GuardBool, nid, n, blk.flags)?
+                .UnboxI64 => emit_unary(mut lir, node_to_vreg, .UnboxI64, nid, n.a, NO_ID, 0u32)?
+                .UnboxF64 => emit_unary(mut lir, node_to_vreg, .UnboxF64, nid, n.a, NO_ID, 0u32)?
+                .UnboxF32 => emit_unary(mut lir, node_to_vreg, .UnboxF32, nid, n.a, NO_ID, 0u32)?
+                .UnboxBool => emit_unary(mut lir, node_to_vreg, .UnboxBool, nid, n.a, NO_ID, 0u32)?
+                .BoxI64Checked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_unary(mut lir, node_to_vreg, .BoxI64Checked, nid, n.a, ex, 0u32)?
+                }
+                .BoxI64Infallible => emit_unary(mut lir, node_to_vreg, .BoxI64Infallible, nid, n.a, NO_ID, 0u32)?
+                .BoxF64Checked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_unary(mut lir, node_to_vreg, .BoxF64Checked, nid, n.a, ex, 0u32)?
+                }
+                .BoxF32 => emit_unary(mut lir, node_to_vreg, .BoxF32, nid, n.a, NO_ID, 0u32)?
+                .BoxBool => emit_unary(mut lir, node_to_vreg, .BoxBool, nid, n.a, NO_ID, 0u32)?
+                .I64ToF64 => emit_unary(mut lir, node_to_vreg, .I64ToF64, nid, n.a, NO_ID, 0u32)?
+                .I64ToF32 => emit_unary(mut lir, node_to_vreg, .I64ToF32, nid, n.a, NO_ID, 0u32)?
+                .F64ToI64 => emit_unary(mut lir, node_to_vreg, .F64ToI64, nid, n.a, NO_ID, 0u32)?
+                .F32ToF64 => emit_unary(mut lir, node_to_vreg, .F32ToF64, nid, n.a, NO_ID, 0u32)?
+                .F64ToF32 => emit_unary(mut lir, node_to_vreg, .F64ToF32, nid, n.a, NO_ID, 0u32)?
+                .ToF64Checked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_unary(mut lir, node_to_vreg, .ToF64Checked, nid, n.a, ex, 0u32)?
+                }
+
+                // Integer ALU
+                .I64Add => emit_binary(mut lir, node_to_vreg, .I64Add, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64AddChecked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_binary(mut lir, node_to_vreg, .I64AddChecked, nid, n.a, n.b, ex, 0u32)?
+                }
+                .I64Sub => emit_binary(mut lir, node_to_vreg, .I64Sub, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64SubChecked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_binary(mut lir, node_to_vreg, .I64SubChecked, nid, n.a, n.b, ex, 0u32)?
+                }
+                .I64Mul => emit_binary(mut lir, node_to_vreg, .I64Mul, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64MulChecked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_binary(mut lir, node_to_vreg, .I64MulChecked, nid, n.a, n.b, ex, 0u32)?
+                }
+                .I64Quot => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_binary(mut lir, node_to_vreg, .I64Quot, nid, n.a, n.b, ex, 0u32)?
+                }
+                .I64Rem => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_binary(mut lir, node_to_vreg, .I64Rem, nid, n.a, n.b, ex, 0u32)?
+                }
+                .I64Mod => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_binary(mut lir, node_to_vreg, .I64Mod, nid, n.a, n.b, ex, 0u32)?
+                }
+                .I64Inc => {
+                    let one = lir.new_vreg(.I64)
+                    let cstart = lir.operands.len().to_u32()
+                    push_op(mut lir, one, .Gp, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .ConstImm64, cstart, 1u16, 0u32, 0u32, NO_ID, 1u64, 0u32, NO_ID, NO_ID)
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let src = node_vreg(node_to_vreg, n.a)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    push_op(mut lir, src, .Gp, .Use, .Early, .AnyReg)
+                    push_op(mut lir, one, .Gp, .Use, .Early, .AnyReg)
+                    let _ = emit_inst(mut lir, .I64Add, start, 3u16, 0u32, 0u32, NO_ID, 0u64, 0u32, NO_ID, NO_ID)
+                }
+                .I64IncChecked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_unary(mut lir, node_to_vreg, .I64IncChecked, nid, n.a, ex, 0u32)?
+                }
+                .I64Dec => {
+                    let one = lir.new_vreg(.I64)
+                    let cstart = lir.operands.len().to_u32()
+                    push_op(mut lir, one, .Gp, .Def, .Late, .AnyReg)
+                    let _ = emit_inst(mut lir, .ConstImm64, cstart, 1u16, 0u32, 0u32, NO_ID, 1u64, 0u32, NO_ID, NO_ID)
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let src = node_vreg(node_to_vreg, n.a)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    push_op(mut lir, src, .Gp, .Use, .Early, .AnyReg)
+                    push_op(mut lir, one, .Gp, .Use, .Early, .AnyReg)
+                    let _ = emit_inst(mut lir, .I64Sub, start, 3u16, 0u32, 0u32, NO_ID, 0u64, 0u32, NO_ID, NO_ID)
+                }
+                .I64DecChecked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_unary(mut lir, node_to_vreg, .I64DecChecked, nid, n.a, ex, 0u32)?
+                }
+                .I64Neg => emit_unary(mut lir, node_to_vreg, .I64Neg, nid, n.a, NO_ID, 0u32)?
+                .I64NegChecked => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_unary(mut lir, node_to_vreg, .I64NegChecked, nid, n.a, ex, 0u32)?
+                }
+                .I64And => emit_binary(mut lir, node_to_vreg, .I64And, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64Or => emit_binary(mut lir, node_to_vreg, .I64Or, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64Xor => emit_binary(mut lir, node_to_vreg, .I64Xor, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64Not => emit_unary(mut lir, node_to_vreg, .I64Not, nid, n.a, NO_ID, 0u32)?
+                .I64Shl => emit_binary(mut lir, node_to_vreg, .I64Shl, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64Shr => emit_binary(mut lir, node_to_vreg, .I64Shr, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64UShr => emit_binary(mut lir, node_to_vreg, .I64UShr, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64Eq => emit_binary(mut lir, node_to_vreg, .I64SetCond, nid, n.a, n.b, NO_ID, COND_EQ)?
+                .I64Lt => emit_binary(mut lir, node_to_vreg, .I64SetCond, nid, n.a, n.b, NO_ID, COND_LT)?
+                .I64Le => emit_binary(mut lir, node_to_vreg, .I64SetCond, nid, n.a, n.b, NO_ID, COND_LE)?
+                .I64Gt => emit_binary(mut lir, node_to_vreg, .I64SetCond, nid, n.a, n.b, NO_ID, COND_GT)?
+                .I64Ge => emit_binary(mut lir, node_to_vreg, .I64SetCond, nid, n.a, n.b, NO_ID, COND_GE)?
+
+                // FP ALU / cmp
+                .F64Add => emit_binary(mut lir, node_to_vreg, .F64Add, nid, n.a, n.b, NO_ID, 0u32)?
+                .F64Sub => emit_binary(mut lir, node_to_vreg, .F64Sub, nid, n.a, n.b, NO_ID, 0u32)?
+                .F64Mul => emit_binary(mut lir, node_to_vreg, .F64Mul, nid, n.a, n.b, NO_ID, 0u32)?
+                .F64Div => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    emit_binary(mut lir, node_to_vreg, .F64Div, nid, n.a, n.b, ex, 0u32)?
+                }
+                .F64Neg => emit_unary(mut lir, node_to_vreg, .F64Neg, nid, n.a, NO_ID, 0u32)?
+                .F64Abs => emit_unary(mut lir, node_to_vreg, .F64Abs, nid, n.a, NO_ID, 0u32)?
+                .F64Sqrt => emit_unary(mut lir, node_to_vreg, .F64Sqrt, nid, n.a, NO_ID, 0u32)?
+                .F64Floor => emit_unary(mut lir, node_to_vreg, .F64Floor, nid, n.a, NO_ID, 0u32)?
+                .F64Ceil => emit_unary(mut lir, node_to_vreg, .F64Ceil, nid, n.a, NO_ID, 0u32)?
+                .F64Trunc => emit_unary(mut lir, node_to_vreg, .F64Trunc, nid, n.a, NO_ID, 0u32)?
+                .F64Rint => emit_unary(mut lir, node_to_vreg, .F64Rint, nid, n.a, NO_ID, 0u32)?
+                .F64Eq => emit_binary(mut lir, node_to_vreg, .F64SetCond, nid, n.a, n.b, NO_ID, COND_EQ)?
+                .F64Lt => emit_binary(mut lir, node_to_vreg, .F64SetCond, nid, n.a, n.b, NO_ID, COND_LT)?
+                .F64Le => emit_binary(mut lir, node_to_vreg, .F64SetCond, nid, n.a, n.b, NO_ID, COND_LE)?
+                .F64Gt => emit_binary(mut lir, node_to_vreg, .F64SetCond, nid, n.a, n.b, NO_ID, COND_GT)?
+                .F64Ge => emit_binary(mut lir, node_to_vreg, .F64SetCond, nid, n.a, n.b, NO_ID, COND_GE)?
+                .F32Add => emit_binary(mut lir, node_to_vreg, .F32Add, nid, n.a, n.b, NO_ID, 0u32)?
+                .F32Sub => emit_binary(mut lir, node_to_vreg, .F32Sub, nid, n.a, n.b, NO_ID, 0u32)?
+                .F32Mul => emit_binary(mut lir, node_to_vreg, .F32Mul, nid, n.a, n.b, NO_ID, 0u32)?
+                .F32Div => emit_binary(mut lir, node_to_vreg, .F32Div, nid, n.a, n.b, NO_ID, 0u32)?
+                .F32Neg => emit_unary(mut lir, node_to_vreg, .F32Neg, nid, n.a, NO_ID, 0u32)?
+                .F32Abs => emit_unary(mut lir, node_to_vreg, .F32Abs, nid, n.a, NO_ID, 0u32)?
+                .F32Sqrt => emit_unary(mut lir, node_to_vreg, .F32Sqrt, nid, n.a, NO_ID, 0u32)?
+
+                // Native math calls (fixed d0 / d1, caller-saved clobbers)
+                .MathCall1 => {
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let arg0 = node_vreg(node_to_vreg, n.a)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Fp, .Def, .Late, .Fixed(0u8))
+                    push_op(mut lir, arg0, .Fp, .Use, .Early, .Fixed(0u8))
+                    lir.call_args.push(arg0)
+                    let _ = emit_inst(
+                        mut lir
+                        .MathCall1
+                        start
+                        2u16
+                        jolt.opt.abi.CALL_CLOBBER_GP_MASK
+                        jolt.opt.abi.CALL_CLOBBER_FP_MASK
+                        NO_ID
+                        0u64
+                        n.aux
+                        NO_ID
+                        NO_ID
+                    )
+                }
+                .MathCall2 => {
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let arg0 = node_vreg(node_to_vreg, n.a)?
+                    let arg1 = node_vreg(node_to_vreg, n.b)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Fp, .Def, .Late, .Fixed(0u8))
+                    push_op(mut lir, arg0, .Fp, .Use, .Early, .Fixed(0u8))
+                    push_op(mut lir, arg1, .Fp, .Use, .Early, .Fixed(1u8))
+                    lir.call_args.push(arg0)
+                    lir.call_args.push(arg1)
+                    let _ = emit_inst(
+                        mut lir
+                        .MathCall2
+                        start
+                        3u16
+                        jolt.opt.abi.CALL_CLOBBER_GP_MASK
+                        jolt.opt.abi.CALL_CLOBBER_FP_MASK
+                        NO_ID
+                        0u64
+                        n.aux
+                        NO_ID
+                        NO_ID
+                    )
+                }
+
+                // Direct native calls (AAPCS64-inspired internal regs, checks x8 != 0)
+                .CallDirectNative => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    let start = lir.operands.len().to_u32()
+                    let op_count: u16 = 0u16
+                    if !(n.rep is .Void) {
+                        let dst = node_vreg(node_to_vreg, nid)?
+                        let dst_c = lir.vreg_class[dst.to_u64()]
+                        push_op(mut lir, dst, dst_c, .Def, .Late, .Fixed(0u8))
+                        op_count = op_count + 1u16
+                    }
+                    let gp_idx: u32 = 0u32
+                    let fp_idx: u32 = 0u32
+                    let target_argc: u16 = 0u16
+                    if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+                        for k in 0..n.b.to_u64() {
+                            let oi = n.a.to_u64() + k
+                            if oi >= g.operands.len() {
+                                return .Err("lir: CallDirectNative arg span out of bounds")
+                            }
+                            let av = node_vreg(node_to_vreg, g.operands[oi])?
+                            let ac = lir.vreg_class[av.to_u64()]
+                            let r: u8 = if ac is .Gp {
+                                if gp_idx >= jolt.opt.abi.MAX_GP_ARGS {
+                                    return .Err("lir: CallDirectNative exceeds MAX_GP_ARGS")
+                                }
+                                let rr = gp_idx.to_u8()
+                                gp_idx = gp_idx + 1u32
+                                rr
+                            } else {
+                                if fp_idx >= jolt.opt.abi.MAX_FP_ARGS {
+                                    return .Err("lir: CallDirectNative exceeds MAX_FP_ARGS")
+                                }
+                                let rr = fp_idx.to_u8()
+                                fp_idx = fp_idx + 1u32
+                                rr
+                            }
+                            push_op(mut lir, av, ac, .Use, .Early, .Fixed(r))
+                            lir.call_args.push(av)
+                            op_count = op_count + 1u16
+                            target_argc = target_argc + 1u16
+                        }
+                    } else {
+                        if n.a != NO_ID {
+                            let av = node_vreg(node_to_vreg, n.a)?
+                            let ac = lir.vreg_class[av.to_u64()]
+                            let r: u8 = 0u8
+                            if ac is .Gp {
+                                gp_idx = 1u32
+                            } else {
+                                fp_idx = 1u32
+                            }
+                            push_op(mut lir, av, ac, .Use, .Early, .Fixed(r))
+                            lir.call_args.push(av)
+                            op_count = op_count + 1u16
+                            target_argc = target_argc + 1u16
+                        }
+                        if n.b != NO_ID {
+                            let av = node_vreg(node_to_vreg, n.b)?
+                            let ac = lir.vreg_class[av.to_u64()]
+                            let r: u8 = if ac is .Gp {
+                                let rr = gp_idx.to_u8()
+                                gp_idx = gp_idx + 1u32
+                                rr
+                            } else {
+                                let rr = fp_idx.to_u8()
+                                fp_idx = fp_idx + 1u32
+                                rr
+                            }
+                            push_op(mut lir, av, ac, .Use, .Early, .Fixed(r))
+                            lir.call_args.push(av)
+                            op_count = op_count + 1u16
+                            target_argc = target_argc + 1u16
+                        }
+                    }
+                    let target_proto = n.aux
+                    let call_slot: u64 = lir.call_target_protos.len()
+                    for ci in 0..lir.call_target_protos.len() {
+                        if lir.call_target_protos[ci] == target_proto && lir.call_target_argcs[ci] == target_argc {
+                            call_slot = ci
+                            break
+                        }
+                    }
+                    if call_slot == lir.call_target_protos.len() {
+                        lir.call_target_protos.push(target_proto)
+                        lir.call_target_argcs.push(target_argc)
+                    }
+                    let packed_aux = (target_argc.to_u64() << 32u64) | call_slot
+                    let _ = emit_inst(
+                        mut lir
+                        .CallDirectNative
+                        start
+                        op_count
+                        jolt.opt.abi.CALL_CLOBBER_GP_MASK
+                        jolt.opt.abi.CALL_CLOBBER_FP_MASK
+                        ex
+                        packed_aux
+                        target_proto
+                        NO_ID
+                        NO_ID
+                    )
+                }
+
+                // Scaled typed-array ops
+                .ArrayBoundsCheck => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    let idx_v = node_vreg(node_to_vreg, n.a)?
+                    let len_v = if n.b != NO_ID {
+                        node_vreg(node_to_vreg, n.b)?
+                    } else {
+                        if n.aux == NO_ID {
+                            return .Err("lir: ArrayBoundsCheck missing length and desc_idx")
+                        }
+                        let lv = lir.new_vreg(.I64)
+                        let ls = lir.operands.len().to_u32()
+                        push_op(mut lir, lv, .Gp, .Def, .Late, .AnyReg)
+                        let _ = emit_inst(mut lir, .LoadArrayLen, ls, 1u16, 0u32, 0u32, NO_ID, 0u64, n.aux, NO_ID, NO_ID)
+                        lv
+                    }
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, idx_v, .Gp, .Use, .Early, .AnyReg)
+                    push_op(mut lir, len_v, .Gp, .Use, .Early, .AnyReg)
+                    let _ = emit_inst(mut lir, .BoundsCheck, start, 2u16, 0u32, 0u32, ex, 0u64, n.aux, NO_ID, NO_ID)
+                }
+                .ArrayLoadF64 => emit_load_scaled(mut lir, node_to_vreg, .LoadF64Scaled, nid, n.a, n.b, n.aux)?
+                .ArrayStoreF64 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreF64Scaled, n)?
+                .ArrayLoadF32 => emit_load_scaled(mut lir, node_to_vreg, .LoadF32Scaled, nid, n.a, n.b, n.aux)?
+                .ArrayStoreF32 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreF32Scaled, n)?
+                .ArrayLoadI64 => emit_load_scaled(mut lir, node_to_vreg, .LoadI64Scaled, nid, n.a, n.b, n.aux)?
+                .ArrayStoreI64 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreI64Scaled, n)?
+                .ArrayLoadI32 => emit_load_scaled(mut lir, node_to_vreg, .LoadI32Scaled, nid, n.a, n.b, n.aux)?
+                .ArrayStoreI32 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreI32Scaled, n)?
+                .ArrayLoadI16 => emit_load_scaled(mut lir, node_to_vreg, .LoadI16Scaled, nid, n.a, n.b, n.aux)?
+                .ArrayStoreI16 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreI16Scaled, n)?
+                .ArrayLoadU8 => emit_load_scaled(mut lir, node_to_vreg, .LoadU8Scaled, nid, n.a, n.b, n.aux)?
+                .ArrayStoreU8 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreU8Scaled, n)?
+
+                // Step budget & control
+                .StepPoll => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    let _ = emit_inst(mut lir, .StepPoll, 0u32, 0u16, 0u32, 0u32, ex, 0u64, n.aux, NO_ID, NO_ID)
+                }
+                .Jump => {
+                    if blk.edge_count < 1u16 {
+                        return .Err("lir: Jump block has no outgoing edge")
+                    }
+                    let tgt = g.edges[blk.first_edge.to_u64()].target
+                    let _ = emit_inst(mut lir, .Jump, 0u32, 0u16, 0u32, 0u32, NO_ID, 0u64, 0u32, tgt, NO_ID)
+                    has_terminator = true
+                }
+                .Branch => {
+                    if blk.edge_count < 2u16 {
+                        return .Err("lir: Branch block requires 2 outgoing edges")
+                    }
+                    let t0 = g.edges[blk.first_edge.to_u64()].target
+                    let t1 = g.edges[blk.first_edge.to_u64() + 1u64].target
+                    if n.a != NO_ID && n.a.to_u64() < num_nodes && fused_cmp[n.a.to_u64()] {
+                        let cn = g.nodes[n.a.to_u64()]
+                        if cmp_cond_i64(cn.op) is .Some(cond) {
+                            let lhs = node_vreg(node_to_vreg, cn.a)?
+                            let rhs = node_vreg(node_to_vreg, cn.b)?
+                            let start = lir.operands.len().to_u32()
+                            push_op(mut lir, lhs, .Gp, .Use, .Early, .AnyReg)
+                            push_op(mut lir, rhs, .Gp, .Use, .Early, .AnyReg)
+                            let _ = emit_inst(mut lir, .BranchI64Cmp, start, 2u16, 0u32, 0u32, NO_ID, 0u64, cond, t0, t1)
+                        } else if cmp_cond_f64(cn.op) is .Some(cond) {
+                            let lhs = node_vreg(node_to_vreg, cn.a)?
+                            let rhs = node_vreg(node_to_vreg, cn.b)?
+                            let start = lir.operands.len().to_u32()
+                            push_op(mut lir, lhs, .Fp, .Use, .Early, .AnyReg)
+                            push_op(mut lir, rhs, .Fp, .Use, .Early, .AnyReg)
+                            let _ = emit_inst(mut lir, .BranchF64Cmp, start, 2u16, 0u32, 0u32, NO_ID, 0u64, cond, t0, t1)
+                        } else {
+                            return .Err("lir: invalid fused comparison op")
+                        }
+                    } else {
+                        let cond_v = node_vreg(node_to_vreg, n.a)?
+                        let start = lir.operands.len().to_u32()
+                        push_op(mut lir, cond_v, .Gp, .Use, .Early, .AnyReg)
+                        let _ = emit_inst(mut lir, .BranchZero, start, 1u16, 0u32, 0u32, NO_ID, 0u64, COND_NONZERO, t0, t1)
+                    }
+                    has_terminator = true
+                }
+                .BranchFalsy => {
+                    if blk.edge_count < 2u16 {
+                        return .Err("lir: BranchFalsy block requires 2 outgoing edges")
+                    }
+                    let cond_v = node_vreg(node_to_vreg, n.a)?
+                    let t0 = g.edges[blk.first_edge.to_u64()].target
+                    let t1 = g.edges[blk.first_edge.to_u64() + 1u64].target
+                    match lir.vreg_rep[cond_v.to_u64()] {
+                        .Bool => {
+                            let start = lir.operands.len().to_u32()
+                            push_op(mut lir, cond_v, .Gp, .Use, .Early, .AnyReg)
+                            let _ = emit_inst(mut lir, .BranchZero, start, 1u16, 0u32, 0u32, NO_ID, 0u64, COND_ZERO, t0, t1)
+                        }
+                        .JVal => {
+                            let start = lir.operands.len().to_u32()
+                            push_op(mut lir, cond_v, .Gp, .Use, .Early, .AnyReg)
+                            let _ = emit_inst(mut lir, .BranchJValFalsy, start, 1u16, 0u32, 0u32, NO_ID, 0u64, 0u32, t0, t1)
+                        }
+                        .I64 | .F64 | .F32 => {
+                            let _ = emit_inst(mut lir, .Jump, 0u32, 0u16, 0u32, 0u32, NO_ID, 0u64, 0u32, t1, NO_ID)
+                        }
+                        other => {
+                            return .Err("lir: BranchFalsy unsupported condition rep ${jolt.opt.ir.rep_name(other)}")
+                        }
+                    }
+                    has_terminator = true
+                }
+                .BranchNil => {
+                    if blk.edge_count < 2u16 {
+                        return .Err("lir: BranchNil block requires 2 outgoing edges")
+                    }
+                    let cond_v = node_vreg(node_to_vreg, n.a)?
+                    let t0 = g.edges[blk.first_edge.to_u64()].target
+                    let t1 = g.edges[blk.first_edge.to_u64() + 1u64].target
+                    match lir.vreg_rep[cond_v.to_u64()] {
+                        .JVal => {
+                            let start = lir.operands.len().to_u32()
+                            push_op(mut lir, cond_v, .Gp, .Use, .Early, .AnyReg)
+                            let _ = emit_inst(mut lir, .BranchJValNil, start, 1u16, 0u32, 0u32, NO_ID, 0u64, 0u32, t0, t1)
+                        }
+                        .I64 | .F64 | .F32 | .Bool => {
+                            let _ = emit_inst(mut lir, .Jump, 0u32, 0u16, 0u32, 0u32, NO_ID, 0u64, 0u32, t1, NO_ID)
+                        }
+                        other => {
+                            return .Err("lir: BranchNil unsupported condition rep ${jolt.opt.ir.rep_name(other)}")
+                        }
+                    }
+                    has_terminator = true
+                }
+                .Return => {
+                    let start = lir.operands.len().to_u32()
+                    let op_count: u16 = 0u16
+                    let ret_tag = jolt.opt.ir.Rep.to_abi_tag(g.return_rep).to_u32()
+                    if n.a != NO_ID {
+                        let rv = node_vreg(node_to_vreg, n.a)?
+                        let rc = lir.vreg_class[rv.to_u64()]
+                        push_op(mut lir, rv, rc, .Use, .Early, .Fixed(0u8))
+                        op_count = 1u16
+                    }
+                    let _ = emit_inst(mut lir, .Return, start, op_count, 0u32, 0u32, NO_ID, 0u64, ret_tag, NO_ID, NO_ID)
+                    has_terminator = true
+                }
+                .Deopt | .BailUnsupported => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    let st = lir.exits[ex.to_u64()].exit_status.to_u64()
+                    let _ = emit_inst(mut lir, .ExitStub, 0u32, 0u16, 0u32, 0u32, ex, st, ex, NO_ID, NO_ID)
+                    has_terminator = true
+                }
+                _ => {
+                    return .Err("lir: unsupported op ${jolt.opt.ir.opcode_name(n.op)}")
+                }
+            }
+        }
+
+        // If a block had an implicit fallthrough edge without a Jump node, emit Jump.
+        if !has_terminator && blk.edge_count == 1u16 {
+            let tgt = g.edges[blk.first_edge.to_u64()].target
+            let _ = emit_inst(mut lir, .Jump, 0u32, 0u16, 0u32, 0u32, NO_ID, 0u64, 0u32, tgt, NO_ID)
+        }
+
+        // Copy edge arguments for all outgoing edges of this block.
+        let succ0 = if blk.edge_count >= 1u16 { g.edges[blk.first_edge.to_u64()].target } else { NO_ID }
+        let succ1 = if blk.edge_count >= 2u16 { g.edges[blk.first_edge.to_u64() + 1u64].target } else { NO_ID }
+        let succ_count: u16 = if blk.edge_count >= 2u16 { 2u16 } else { blk.edge_count }
+        for ei in 0..blk.edge_count.to_u64() {
+            let e = g.edges[blk.first_edge.to_u64() + ei]
+            let tgt = e.target.to_u64()
+            if e.arg_count != g.blocks[tgt].param_count {
+                return .Err("lir: edge arg count mismatch for edge b$bi -> b$tgt")
+            }
+            for ai in 0..e.arg_count.to_u64() {
+                let src_nid = g.edge_args[e.arg_start.to_u64() + ai]
+                let src_v = node_vreg(node_to_vreg, src_nid)?
+                lir.edge_args.push(EdgeArg {
+                    from_blk: bi.to_u32()
+                    to_blk: e.target
+                    param_idx: ai.to_u16()
+                    src_vreg: src_v
+                })
+            }
+        }
+
+        let inst_count = lir.insts.len().to_u32() - inst_start
+        let out_param_count: u16 = if bi == 0u64 && use_entry_abi_params {
+            entry_param_vregs.len().to_u16()
+        } else {
+            blk.param_count
+        }
+        lir.blocks.push(LirBlock {
+            inst_start
+            inst_count
+            param_start: block_param_start[bi]
+            param_count: out_param_count
+            loop_depth: blk.loop_depth
+            pred_start: pred_start[bi]
+            pred_count: pred_counts[bi].to_u16()
+            succ0
+            succ1
+            succ_count
+            bc_pc: blk.bc_pc
+        })
+    }
+
+    lir.block_order = compute_rpo(g)
+    .Ok(lir)
+}

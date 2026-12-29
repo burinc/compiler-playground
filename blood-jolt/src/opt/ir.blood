@@ -1,0 +1,943 @@
+namespace jolt.opt.ir
+
+// Frozen shared IR data structures for Blood Jolt's optimizing compiler.
+// Flat-array RPO CFG + SSA with block parameters (Turboshaft/Maglev/ZJIT/Cranelift style).
+// All IDs are compact u32 indices with NO_ID = 0xFFFF_FFFF.
+
+pub const NO_ID: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// Region kind & physical representation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum OptRegionKind {
+    Function
+    NaturalLoop
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rep {
+    JVal
+    I64
+    F64
+    F32
+    Bool
+    ObjId
+    ArrayPtr
+    Address
+    Void
+}
+
+pub fn Rep.is_fp(r: Rep) -> bool {
+    (r is .F64) || (r is .F32)
+}
+
+pub fn Rep.is_unboxed_numeric(r: Rep) -> bool {
+    (r is .I64) || (r is .F64) || (r is .F32)
+}
+
+pub fn Rep.to_abi_tag(r: Rep) -> u64 {
+    match r {
+        .JVal => jolt.opt.abi.REP_TAG_JVAL
+        .I64 => jolt.opt.abi.REP_TAG_I64
+        .F64 => jolt.opt.abi.REP_TAG_F64
+        .F32 => jolt.opt.abi.REP_TAG_F32
+        .Bool => jolt.opt.abi.REP_TAG_BOOL
+        _ => jolt.opt.abi.REP_TAG_VOID
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic type lattice & orthogonal facts
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum TypeTag {
+    Bottom
+    Nil
+    Bool
+    Int
+    F64
+    F32
+    Char
+    Keyword
+    Symbol
+    String
+    Record
+    Deftype
+    ArrayDouble
+    ArrayFloat
+    ArrayLong
+    ArrayInt
+    ArrayShort
+    ArrayByte
+    Closure
+    Vector
+    Map
+    OtherObj
+    Number
+    Any
+}
+
+pub fn TypeTag.is_array(t: TypeTag) -> bool {
+    match t {
+        .ArrayDouble | .ArrayFloat | .ArrayLong | .ArrayInt | .ArrayShort | .ArrayByte => true
+        _ => false
+    }
+}
+
+pub fn TypeTag.array_kind_code(t: TypeTag) -> u64 {
+    match t {
+        .ArrayDouble => jolt.opt.abi.ARR_KIND_DOUBLE
+        .ArrayFloat => jolt.opt.abi.ARR_KIND_FLOAT
+        .ArrayLong => jolt.opt.abi.ARR_KIND_LONG
+        .ArrayInt => jolt.opt.abi.ARR_KIND_INT
+        .ArrayShort => jolt.opt.abi.ARR_KIND_SHORT
+        .ArrayByte => jolt.opt.abi.ARR_KIND_BYTE
+        _ => 0u64
+    }
+}
+
+pub fn TypeTag.is_numeric(t: TypeTag) -> bool {
+    match t {
+        .Int | .F64 | .F32 | .Number => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct IntRange {
+    pub known: bool
+    pub lo: i64
+    pub hi: i64
+}
+
+pub fn IntRange.unknown() -> IntRange {
+    IntRange { known: false, lo: std.i64.MIN, hi: std.i64.MAX }
+}
+
+pub fn IntRange.exact(v: i64) -> IntRange {
+    IntRange { known: true, lo: v, hi: v }
+}
+
+pub fn IntRange.from_bounds(lo: i64, hi: i64) -> IntRange {
+    IntRange { known: true, lo, hi }
+}
+
+pub fn IntRange.fits_fixnum(r: IntRange) -> bool {
+    r.known && r.lo >= jolt.opt.abi.JVAL_FIXNUM_MIN && r.hi <= jolt.opt.abi.JVAL_FIXNUM_MAX
+}
+
+@derive(Copy, Eq, Show)
+pub struct Fact {
+    pub tag: TypeTag
+    pub shape_id: u32
+    pub range: IntRange
+    pub known_const: bool
+    pub const_bits: u64
+    pub non_nil: bool
+}
+
+pub fn Fact.top() -> Fact {
+    Fact {
+        tag: .Any
+        shape_id: NO_ID
+        range: IntRange.unknown()
+        known_const: false
+        const_bits: 0u64
+        non_nil: false
+    }
+}
+
+pub fn Fact.bottom() -> Fact {
+    Fact {
+        tag: .Bottom
+        shape_id: NO_ID
+        range: IntRange.unknown()
+        known_const: false
+        const_bits: 0u64
+        non_nil: false
+    }
+}
+
+pub fn Fact.exact_int(v: i64) -> Fact {
+    Fact {
+        tag: .Int
+        shape_id: NO_ID
+        range: IntRange.exact(v)
+        known_const: true
+        const_bits: v.to_u64()
+        non_nil: true
+    }
+}
+
+pub fn Fact.exact_f64(bits: u64) -> Fact {
+    Fact {
+        tag: .F64
+        shape_id: NO_ID
+        range: IntRange.unknown()
+        known_const: true
+        const_bits: bits
+        non_nil: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic & lowered SSA opcodes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Opcode {
+    // Structural / values
+    Nop
+    BlockParam
+    ConstJVal
+    ConstI64
+    ConstF64
+    ConstF32
+    ConstBool
+    Copy
+    PiRefine
+
+    // Region entry & bindings
+    EntryReg
+    EntryVarRoot
+    EntryRecordField
+    EntryArrayPtr
+    EntryArrayLen
+
+    // Vars, globals, closures, upvalues
+    GetVar
+    GetVarIc
+    GetUpval
+    GuardVarRoot
+    SetVar
+    DefVar
+    DefOnce
+    MakeClosure
+
+    // Representation conversions & guards
+    GuardFixnum
+    GuardF64
+    GuardF32
+    GuardBool
+    GuardRecordType
+    GuardArrayKind
+    UnboxI64
+    UnboxF64
+    UnboxF32
+    UnboxBool
+    BoxI64Checked
+    BoxI64Infallible
+    BoxF64Checked
+    BoxF32
+    BoxBool
+    I64ToF64
+    I64ToF32
+    F64ToI64
+    F32ToF64
+    F64ToF32
+    ToF64Checked
+
+    // Dynamic arithmetic (lifted verbatim from bytecode)
+    DynAdd
+    DynSub
+    DynMul
+    DynDiv
+    DynQuot
+    DynRem
+    DynMod
+    DynAddPromote
+    DynSubPromote
+    DynMulPromote
+    DynUncheckedAdd
+    DynUncheckedSub
+    DynUncheckedMul
+    DynInc
+    DynDec
+    DynNeg
+    DynBitAnd
+    DynBitOr
+    DynBitXor
+    DynBitNot
+    DynBitShl
+    DynBitShr
+    DynBitUShr
+    DynEq
+    DynIdentical
+    DynNumEq
+    DynLt
+    DynLe
+    DynGt
+    DynGe
+
+    // Specialized unboxed integer arithmetic & comparisons
+    I64Add
+    I64AddChecked
+    I64AddPromote
+    I64Sub
+    I64SubChecked
+    I64SubPromote
+    I64Mul
+    I64MulChecked
+    I64MulPromote
+    I64Quot
+    I64Rem
+    I64Mod
+    I64Inc
+    I64IncChecked
+    I64Dec
+    I64DecChecked
+    I64Neg
+    I64NegChecked
+    I64And
+    I64Or
+    I64Xor
+    I64Not
+    I64Shl
+    I64Shr
+    I64UShr
+    I64Eq
+    I64Lt
+    I64Le
+    I64Gt
+    I64Ge
+
+    // Specialized unboxed floating-point arithmetic & comparisons
+    F64Add
+    F64Sub
+    F64Mul
+    F64Div
+    F64Neg
+    F64Abs
+    F64Sqrt
+    F64Floor
+    F64Ceil
+    F64Trunc
+    F64Rint
+    F64Eq
+    F64Lt
+    F64Le
+    F64Gt
+    F64Ge
+    F32Add
+    F32Sub
+    F32Mul
+    F32Div
+    F32Neg
+    F32Abs
+    F32Sqrt
+
+    // Native math calls (slot index in aux, from jolt.opt.math)
+    MathCall1
+    MathCall2
+
+    // Arrays
+    ArrayLen
+    ArrayBoundsCheck
+    ArrayLoadF64
+    ArrayStoreF64
+    ArrayLoadF32
+    ArrayStoreF32
+    ArrayLoadI64
+    ArrayStoreI64
+    ArrayLoadI32
+    ArrayStoreI32
+    ArrayLoadI16
+    ArrayStoreI16
+    ArrayLoadU8
+    ArrayStoreU8
+
+    // Records, fields, collections, protocols
+    GetFieldIc
+    SetFieldIc
+    GetKeywordIc
+    LoadRecordField
+    ProtocolCallIc
+    MakeVec
+    MakeMap
+    MakeSet
+    MakeList
+    Nth
+    NthDefault
+    Get
+    GetDefault
+    Assoc
+    Conj
+    Count
+    First
+    Next
+    Rest
+    Seq
+    NewRecord
+    NewDeftype
+    InstanceOf
+    Deref
+    MakeMutCell
+    LoadMutCell
+    StoreMutCell
+
+    // Calls & interop
+    Call
+    CallDirectIc
+    CallDirectNative
+    TailCall
+    Apply
+    InvokeStatic
+    InvokeMethodIc
+    NewInstance
+    CallHost
+
+    // Control & scheduler
+    StepPoll
+    Jump
+    Branch
+    BranchFalsy
+    BranchNil
+    Switch
+    Return
+    Deopt
+    BailUnsupported
+}
+
+pub fn Opcode.is_terminator(op: Opcode) -> bool {
+    match op {
+        .Jump | .Branch | .BranchFalsy | .BranchNil | .Switch | .Return | .Deopt | .BailUnsupported => true
+        _ => false
+    }
+}
+
+pub fn Opcode.has_side_effect(op: Opcode) -> bool {
+    match op {
+        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8
+        | .SetVar | .DefVar | .DefOnce | .SetFieldIc | .StoreMutCell
+        | .Call | .CallDirectIc | .CallDirectNative | .TailCall | .Apply
+        | .ProtocolCallIc | .InvokeStatic | .InvokeMethodIc | .NewInstance | .CallHost
+        | .StepPoll | .Deopt | .BailUnsupported | .Return | .Jump | .Branch | .BranchFalsy | .BranchNil | .Switch => true
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core flat-array IR structs
+// ---------------------------------------------------------------------------
+
+// Packed node record (logical IR instruction).
+// For binary/unary/nullary ops: a = op0, b = op1, aux = imm/table index (or op_start when flag set).
+// Flag bits:
+//   NODE_FLAG_VARARGS     = 1 : operands live in graph.operands[a .. a + b]
+//   NODE_FLAG_DEAD        = 2 : logically dead / replaced
+//   NODE_FLAG_MAY_FAIL    = 4 : has a recovery snapshot in graph.origins/snapshots
+//   NODE_FLAG_LOOP_INV    = 8 : marked loop-invariant
+//   NODE_FLAG_PURE        = 16
+pub const NODE_FLAG_VARARGS: u8 = 1
+pub const NODE_FLAG_DEAD: u8 = 2
+pub const NODE_FLAG_MAY_FAIL: u8 = 4
+pub const NODE_FLAG_LOOP_INV: u8 = 8
+pub const NODE_FLAG_PURE: u8 = 16
+
+@derive(Copy, Eq, Show)
+pub struct Node {
+    pub op: Opcode
+    pub rep: Rep
+    pub flags: u8
+    pub a: u32
+    pub b: u32
+    pub aux: u32
+}
+
+pub fn Node.mk(op: Opcode, rep: Rep, a: u32, b: u32, aux: u32) -> Node {
+    Node { op, rep, flags: 0u8, a, b, aux }
+}
+
+pub fn Node.dead() -> Node {
+    Node { op: .Nop, rep: .Void, flags: NODE_FLAG_DEAD, a: NO_ID, b: NO_ID, aux: NO_ID }
+}
+
+// Block flag bits
+pub const BLOCK_FLAG_LOOP_HEADER: u16 = 1
+pub const BLOCK_FLAG_ENTRY: u16 = 2
+pub const BLOCK_FLAG_COLD: u16 = 4
+pub const BLOCK_FLAG_EXIT: u16 = 8
+
+@derive(Copy, Eq, Show)
+pub struct Block {
+    pub first_node: u32
+    pub node_count: u32
+    pub first_param: u32
+    pub param_count: u16
+    pub loop_depth: u16
+    pub first_edge: u32
+    pub edge_count: u16
+    pub flags: u16
+    pub idom: u32
+    pub bc_pc: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub target: u32
+    pub arg_start: u32
+    pub arg_count: u16
+    pub flags: u16
+}
+
+// ---------------------------------------------------------------------------
+// Origin, recovery snapshots, dependencies, and entry binding plans
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ExitPhase {
+    BeforeInstruction
+    AfterInstruction
+    Return
+    Preempt
+    Safepoint
+}
+
+@derive(Copy, Eq, Show)
+pub struct Origin {
+    pub proto_id: u32
+    pub pc: u32
+    pub completed_steps: u32
+    pub phase: ExitPhase
+    pub inline_parent: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecoveryKind {
+    NodeVal
+    ConstWord
+    EntryReg
+    VirtualRecord
+    VirtualVec3
+    VirtualClosure
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecoveryEntry {
+    pub vm_reg: u16
+    pub kind: RecoveryKind
+    pub value_id: u32
+    pub aux: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Snapshot {
+    pub origin_idx: u32
+    pub entry_start: u32
+    pub entry_count: u16
+    pub exit_reason: u8
+    pub flags: u8
+    pub dst_reg: u16
+    pub pad: u16
+}
+
+@derive(Copy, Eq, Show)
+pub enum DepKind {
+    VarDep
+    ProtocolDep
+    BuiltinDep
+    ShapeDep
+    ProtoDep
+}
+
+@derive(Copy, Eq, Show)
+pub struct Dep {
+    pub kind: DepKind
+    pub id0: u32
+    pub id1: u32
+    pub version: u64
+    pub expected: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum EntryBindKind {
+    VarRoot
+    VmReg
+    RecordField
+    ArrayView
+}
+
+pub const BIND_ACCESS_READ: u8 = 0
+pub const BIND_ACCESS_READ_WRITE: u8 = 1
+
+@derive(Copy, Eq, Show)
+pub struct EntryBind {
+    pub kind: EntryBindKind
+    pub access: u8
+    pub array_kind: u8
+    pub owner_bind: u32
+    pub id0: u32
+    pub id1: u32
+    pub expected_type_id: u32
+}
+
+// ---------------------------------------------------------------------------
+// Whole region SSA Graph
+// ---------------------------------------------------------------------------
+
+pub struct Graph {
+    pub kind: OptRegionKind
+    pub proto_id: u32
+    pub entry_pc: u32
+    pub exit_pc: u32
+    pub arity_idx: u16
+    pub param_count: u16
+    pub max_regs: u16
+    pub blocks: Vec<Block>
+    pub nodes: Vec<Node>
+    pub block_order: Vec<u32>
+    pub operands: Vec<u32>
+    pub edges: Vec<Edge>
+    pub edge_args: Vec<u32>
+    pub params: Vec<u32>
+    pub constants: Vec<u64>
+    pub origins: Vec<Origin>
+    pub node_origin: Vec<u32>
+    pub node_snapshot: Vec<u32>
+    pub snapshots: Vec<Snapshot>
+    pub recovery: Vec<RecoveryEntry>
+    pub facts: Vec<Fact>
+    pub deps: Vec<Dep>
+    pub entry_binds: Vec<EntryBind>
+    pub loop_header_regs: Vec<u16>
+    pub preds_start: Vec<u32>
+    pub preds_len: Vec<u32>
+    pub preds: Vec<u32>
+    pub uses_start: Vec<u32>
+    pub uses: Vec<u32>
+    pub return_rep: Rep
+    pub param_reps: Vec<Rep>
+}
+
+pub fn Graph.empty(kind: OptRegionKind, proto_id: u32, entry_pc: u32, max_regs: u16) -> Graph {
+    Graph {
+        kind
+        proto_id
+        entry_pc
+        exit_pc: NO_ID
+        arity_idx: 0u16
+        param_count: 0u16
+        max_regs
+        blocks: []
+        nodes: []
+        block_order: []
+        operands: []
+        edges: []
+        edge_args: []
+        params: []
+        constants: []
+        origins: []
+        node_origin: []
+        node_snapshot: []
+        snapshots: []
+        recovery: []
+        facts: []
+        deps: []
+        entry_binds: []
+        loop_header_regs: []
+        preds_start: []
+        preds_len: []
+        preds: []
+        uses_start: []
+        uses: []
+        return_rep: .JVal
+        param_reps: []
+    }
+}
+
+pub fn Graph.add_node(mut g: Graph, n: Node, fact: Fact, origin_idx: u32, snap_idx: u32) -> u32 {
+    let id = g.nodes.len().to_u32()
+    g.nodes.push(n)
+    g.facts.push(fact)
+    g.node_origin.push(origin_idx)
+    g.node_snapshot.push(snap_idx)
+    id
+}
+
+pub fn Graph.add_edge(mut g: Graph, target: u32, args: [u32], flags: u16) -> u32 {
+    let idx = g.edges.len().to_u32()
+    let arg_start = g.edge_args.len().to_u32()
+    for a in args {
+        g.edge_args.push(a)
+    }
+    g.edges.push(Edge { target, arg_start, arg_count: args.len().to_u16(), flags })
+    idx
+}
+
+pub fn Graph.add_dep(mut g: Graph, d: Dep) -> u32 {
+    let idx = g.deps.len().to_u32()
+    g.deps.push(d)
+    idx
+}
+
+pub fn Graph.add_entry_bind(mut g: Graph, b: EntryBind) -> u32 {
+    let idx = g.entry_binds.len().to_u32()
+    g.entry_binds.push(b)
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable IR dumper (--dump-ir=hir)
+// ---------------------------------------------------------------------------
+
+pub fn opcode_name(op: Opcode) -> str {
+    match op {
+        .Nop => "nop"
+        .BlockParam => "param"
+        .ConstJVal => "const.jval"
+        .ConstI64 => "const.i64"
+        .ConstF64 => "const.f64"
+        .ConstF32 => "const.f32"
+        .ConstBool => "const.bool"
+        .Copy => "copy"
+        .PiRefine => "pi"
+        .EntryReg => "entry.reg"
+        .EntryVarRoot => "entry.var"
+        .EntryRecordField => "entry.rec_field"
+        .EntryArrayPtr => "entry.arr_ptr"
+        .EntryArrayLen => "entry.arr_len"
+        .GetVar => "get_var"
+        .GetVarIc => "get_var_ic"
+        .GetUpval => "get_upval"
+        .GuardVarRoot => "guard.var"
+        .SetVar => "set_var"
+        .DefVar => "def_var"
+        .DefOnce => "def_once"
+        .MakeClosure => "make_closure"
+        .GuardFixnum => "guard.fixnum"
+        .GuardF64 => "guard.f64"
+        .GuardF32 => "guard.f32"
+        .GuardBool => "guard.bool"
+        .GuardRecordType => "guard.record"
+        .GuardArrayKind => "guard.array"
+        .UnboxI64 => "unbox.i64"
+        .UnboxF64 => "unbox.f64"
+        .UnboxF32 => "unbox.f32"
+        .UnboxBool => "unbox.bool"
+        .BoxI64Checked => "box.i64.chk"
+        .BoxI64Infallible => "box.i64"
+        .BoxF64Checked => "box.f64.chk"
+        .BoxF32 => "box.f32"
+        .BoxBool => "box.bool"
+        .I64ToF64 => "i64->f64"
+        .I64ToF32 => "i64->f32"
+        .F64ToI64 => "f64->i64"
+        .F32ToF64 => "f32->f64"
+        .F64ToF32 => "f64->f32"
+        .ToF64Checked => "to_f64.chk"
+        .DynAdd => "dyn.add"
+        .DynSub => "dyn.sub"
+        .DynMul => "dyn.mul"
+        .DynDiv => "dyn.div"
+        .DynQuot => "dyn.quot"
+        .DynRem => "dyn.rem"
+        .DynMod => "dyn.mod"
+        .DynAddPromote => "dyn.add'"
+        .DynSubPromote => "dyn.sub'"
+        .DynMulPromote => "dyn.mul'"
+        .DynUncheckedAdd => "dyn.add.u"
+        .DynUncheckedSub => "dyn.sub.u"
+        .DynUncheckedMul => "dyn.mul.u"
+        .DynInc => "dyn.inc"
+        .DynDec => "dyn.dec"
+        .DynNeg => "dyn.neg"
+        .DynBitAnd => "dyn.and"
+        .DynBitOr => "dyn.or"
+        .DynBitXor => "dyn.xor"
+        .DynBitNot => "dyn.not"
+        .DynBitShl => "dyn.shl"
+        .DynBitShr => "dyn.shr"
+        .DynBitUShr => "dyn.ushr"
+        .DynEq => "dyn.eq"
+        .DynIdentical => "dyn.identical"
+        .DynNumEq => "dyn.num_eq"
+        .DynLt => "dyn.lt"
+        .DynLe => "dyn.le"
+        .DynGt => "dyn.gt"
+        .DynGe => "dyn.ge"
+        .I64Add => "i64.add"
+        .I64AddChecked => "i64.add.chk"
+        .I64AddPromote => "i64.add'"
+        .I64Sub => "i64.sub"
+        .I64SubChecked => "i64.sub.chk"
+        .I64SubPromote => "i64.sub'"
+        .I64Mul => "i64.mul"
+        .I64MulChecked => "i64.mul.chk"
+        .I64MulPromote => "i64.mul'"
+        .I64Quot => "i64.quot"
+        .I64Rem => "i64.rem"
+        .I64Mod => "i64.mod"
+        .I64Inc => "i64.inc"
+        .I64IncChecked => "i64.inc.chk"
+        .I64Dec => "i64.dec"
+        .I64DecChecked => "i64.dec.chk"
+        .I64Neg => "i64.neg"
+        .I64NegChecked => "i64.neg.chk"
+        .I64And => "i64.and"
+        .I64Or => "i64.or"
+        .I64Xor => "i64.xor"
+        .I64Not => "i64.not"
+        .I64Shl => "i64.shl"
+        .I64Shr => "i64.shr"
+        .I64UShr => "i64.ushr"
+        .I64Eq => "i64.eq"
+        .I64Lt => "i64.lt"
+        .I64Le => "i64.le"
+        .I64Gt => "i64.gt"
+        .I64Ge => "i64.ge"
+        .F64Add => "f64.add"
+        .F64Sub => "f64.sub"
+        .F64Mul => "f64.mul"
+        .F64Div => "f64.div"
+        .F64Neg => "f64.neg"
+        .F64Abs => "f64.abs"
+        .F64Sqrt => "f64.sqrt"
+        .F64Floor => "f64.floor"
+        .F64Ceil => "f64.ceil"
+        .F64Trunc => "f64.trunc"
+        .F64Rint => "f64.rint"
+        .F64Eq => "f64.eq"
+        .F64Lt => "f64.lt"
+        .F64Le => "f64.le"
+        .F64Gt => "f64.gt"
+        .F64Ge => "f64.ge"
+        .F32Add => "f32.add"
+        .F32Sub => "f32.sub"
+        .F32Mul => "f32.mul"
+        .F32Div => "f32.div"
+        .F32Neg => "f32.neg"
+        .F32Abs => "f32.abs"
+        .F32Sqrt => "f32.sqrt"
+        .MathCall1 => "math.call1"
+        .MathCall2 => "math.call2"
+        .ArrayLen => "arr.len"
+        .ArrayBoundsCheck => "arr.bounds"
+        .ArrayLoadF64 => "arr.ld.f64"
+        .ArrayStoreF64 => "arr.st.f64"
+        .ArrayLoadF32 => "arr.ld.f32"
+        .ArrayStoreF32 => "arr.st.f32"
+        .ArrayLoadI64 => "arr.ld.i64"
+        .ArrayStoreI64 => "arr.st.i64"
+        .ArrayLoadI32 => "arr.ld.i32"
+        .ArrayStoreI32 => "arr.st.i32"
+        .ArrayLoadI16 => "arr.ld.i16"
+        .ArrayStoreI16 => "arr.st.i16"
+        .ArrayLoadU8 => "arr.ld.u8"
+        .ArrayStoreU8 => "arr.st.u8"
+        .GetFieldIc => "get_field_ic"
+        .SetFieldIc => "set_field_ic"
+        .GetKeywordIc => "get_kw_ic"
+        .LoadRecordField => "rec.ld"
+        .ProtocolCallIc => "proto_call_ic"
+        .MakeVec => "make_vec"
+        .MakeMap => "make_map"
+        .MakeSet => "make_set"
+        .MakeList => "make_list"
+        .Nth => "nth"
+        .NthDefault => "nth_def"
+        .Get => "get"
+        .GetDefault => "get_def"
+        .Assoc => "assoc"
+        .Conj => "conj"
+        .Count => "count"
+        .First => "first"
+        .Next => "next"
+        .Rest => "rest"
+        .Seq => "seq"
+        .NewRecord => "new_rec"
+        .NewDeftype => "new_dt"
+        .InstanceOf => "instance_of"
+        .Deref => "deref"
+        .MakeMutCell => "mk_cell"
+        .LoadMutCell => "ld_cell"
+        .StoreMutCell => "st_cell"
+        .Call => "call"
+        .CallDirectIc => "call_direct_ic"
+        .CallDirectNative => "call_native"
+        .TailCall => "tail_call"
+        .Apply => "apply"
+        .InvokeStatic => "invoke_static"
+        .InvokeMethodIc => "invoke_method_ic"
+        .NewInstance => "new_inst"
+        .CallHost => "call_host"
+        .StepPoll => "step_poll"
+        .Jump => "jmp"
+        .Branch => "br"
+        .BranchFalsy => "br_falsy"
+        .BranchNil => "br_nil"
+        .Switch => "switch"
+        .Return => "ret"
+        .Deopt => "deopt"
+        .BailUnsupported => "bail"
+    }
+}
+
+pub fn rep_name(r: Rep) -> str {
+    match r {
+        .JVal => "jval"
+        .I64 => "i64"
+        .F64 => "f64"
+        .F32 => "f32"
+        .Bool => "bool"
+        .ObjId => "oid"
+        .ArrayPtr => "ptr"
+        .Address => "addr"
+        .Void => "void"
+    }
+}
+
+pub fn dump_graph(g: Graph) -> str {
+    let kind_s = if g.kind is .Function { "fn" } else { "loop" }
+    let out = "jir $kind_s proto=${g.proto_id} entry_pc=${g.entry_pc} exit_pc=${g.exit_pc} deps=${g.deps.len()} binds=${g.entry_binds.len()}\n"
+    for bi in 0..g.blocks.len() {
+        let blk = g.blocks[bi]
+        out.push("  b$bi(pc=${blk.bc_pc}, depth=${blk.loop_depth}")
+        if blk.param_count > 0u16 {
+            out.push("; ")
+            for pi in 0..blk.param_count.to_u64() {
+                if pi > 0u64 { out.push(", ") }
+                let nid = g.params[blk.first_param.to_u64() + pi]
+                let rn = if nid.to_u64() < g.nodes.len() { rep_name(g.nodes[nid.to_u64()].rep) } else { "?" }
+                out.push("v$nid:$rn")
+            }
+        }
+        out.push("):\n")
+        for ni in 0..blk.node_count.to_u64() {
+            let id = blk.first_node + ni.to_u32()
+            let n = g.nodes[id.to_u64()]
+            if (n.flags & NODE_FLAG_DEAD) != 0u8 { continue }
+            out.push("    v$id:${rep_name(n.rep)} = ${opcode_name(n.op)}")
+            if (n.flags & NODE_FLAG_VARARGS) != 0u8 {
+                out.push(" [")
+                for k in 0..n.b.to_u64() {
+                    if k > 0u64 { out.push(", ") }
+                    let opnd = g.operands[n.a.to_u64() + k]
+                    out.push("v$opnd")
+                }
+                out.push("]")
+            } else {
+                if n.a != NO_ID { out.push(" v${n.a}") }
+                if n.b != NO_ID { out.push(" v${n.b}") }
+            }
+            if n.aux != NO_ID { out.push(" #${n.aux}") }
+            out.push("\n")
+        }
+        for ei in 0..blk.edge_count.to_u64() {
+            let e = g.edges[blk.first_edge.to_u64() + ei]
+            out.push("    -> b${e.target}")
+            if e.arg_count > 0u16 {
+                out.push("(")
+                for ai in 0..e.arg_count.to_u64() {
+                    if ai > 0u64 { out.push(", ") }
+                    out.push("v${g.edge_args[e.arg_start.to_u64() + ai]}")
+                }
+                out.push(")")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}

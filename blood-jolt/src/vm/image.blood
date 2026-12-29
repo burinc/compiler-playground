@@ -3020,6 +3020,8 @@ priv fn decode_vm_env(sec: [u8]) -> Result<(jolt.vm.var_ns.VmEnv, u64), str> {
         protocols: move protocols
         multimethods: move multimethods
         protocol_version
+        var_epoch: 2u64
+        protocol_epoch: 2u64
         recent_protocol_ids: [jolt.vm.value.NO_ID; 8]
         multimethod_version
         core_ns_id
@@ -4231,6 +4233,7 @@ priv fn thaw_vm_inner(
         env.vars[i].validator = validate_and_remap_val(env.vars[i].validator, heap.intern.strings.entries, heap.objs, bounds, host_remap, "VarCell.validator")?
         env.vars[i].watches = validate_and_remap_val(env.vars[i].watches, heap.intern.strings.entries, heap.objs, bounds, host_remap, "VarCell.watches")?
     }
+    env.var_epoch += 1u64
 
     for i in 0..env.namespaces.len() {
         for vid in env.namespaces[i].mappings.values_view() {
@@ -4291,6 +4294,7 @@ priv fn thaw_vm_inner(
         proto_roots: jolt.vm.gc.ProtoRoots.new()
         numeric_reducer: jolt.vm.chunk_math.Program.new()
         macro_call_protos: Map.new()
+        proto_cache_epoch: 1u64
         ics: move ics
         fibers: []
         fiber_alive_bits: []
@@ -4351,6 +4355,7 @@ priv fn thaw_vm_inner(
         lazy_in_flight: Map.new()
         multicore_active: false
         active_txn_count: 0u32
+        opt_sync_entries: []
     }
     .Ok(move vm)
 }

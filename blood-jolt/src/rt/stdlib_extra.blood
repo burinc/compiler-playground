@@ -42,6 +42,7 @@ priv fn bind_macro(mut vm: jolt.vm.eval.Vm, ns_name: str, name: str) -> u32 {
     if jolt.vm.var_ns.find_var(vm.env, ns_name, name) is .Some(vid) {
         vm.env.vars[vid.to_u64()].is_macro = true
         vm.env.dirty_vars.push(vid)
+        vm.env.var_epoch += 1u64
     }
     hid
 }
@@ -5997,6 +5998,7 @@ pub fn install_stdlib_extra(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_native
                 (k_macro, jolt.vm.value.JVal.true_val()),
                 (k_name, sym)
             ])
+            vm.env.var_epoch += 1u64
         }
     }
 
@@ -6059,6 +6061,7 @@ pub fn install_stdlib_extra(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_native
     let rep_vid = jolt.vm.var_ns.intern_dyn_var(mut vm.env, "clojure.test", "report", rep_cl)
     let dyn_meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(mk_kw(mut vm.heap, .None, "dynamic"), jolt.vm.value.JVal.true_val())])
     vm.env.vars[rep_vid.to_u64()].meta = dyn_meta
+    vm.env.var_epoch += 1u64
     // Multimethod `clojure.test/assert-expr`
     let h_ae_disp = jolt.vm.eval.register_host_fn(mut vm, "__se/assert-expr-dispatch")
     let h_ae_def = jolt.vm.eval.register_host_fn(mut vm, "__se/assert-expr-default")
@@ -6111,6 +6114,7 @@ pub fn install_stdlib_extra(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_native
     vm.env.vars[pd_vid.to_u64()].meta = dyn_meta
     vm.env.vars[pp_vid.to_u64()].meta = dyn_meta
     vm.env.vars[psn_vid.to_u64()].meta = dyn_meta
+    vm.env.var_epoch += 1u64
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.pprint", "simple-dispatch", sd_cl)
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.pprint", "code-dispatch", cd_cl)
     let _ = bind_macro(mut vm, "clojure.pprint", "pp")
@@ -6127,6 +6131,7 @@ pub fn install_stdlib_extra(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_native
     for op_nm in io_openers {
         if jolt.vm.var_ns.find_var(vm.env, "clojure.java.io", op_nm) is .Some(ovid) {
             vm.env.vars[ovid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k_arglists, io_opener_arglist)])
+            vm.env.var_epoch += 1u64
         }
     }
     let h_slurp = jolt.vm.eval.register_host_fn(mut vm, "clojure.java.io/__slurp")

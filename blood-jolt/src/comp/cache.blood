@@ -3070,6 +3070,9 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
         let _ = vm.env.ns_by_name.remove(vm.env.namespaces[i].name)
     }
     vm.env.namespaces.truncate(tx.orig_ns_len)
+    if vm.env.vars.len() > tx.orig_vars_len {
+        vm.env.var_epoch += 1u64
+    }
     vm.env.vars.truncate(tx.orig_vars_len)
     let ni: u64 = 0
     while ni < tx.ns_snaps.len() {
@@ -3108,6 +3111,7 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
         }
     }
     vm.env.var_mirror_gen += 1u64
+    vm.env.var_epoch += 1u64
     vm.env.dirty_vars.clear()
 
     // Roll back interned keywords and symbol spellings.
@@ -3615,18 +3619,26 @@ priv fn install_cached_ns_body(
     for i in 0..entry.def_vars.len() {
         let d = entry.def_vars[i]
         let vu = def_var_ids[i].to_u64()
+        let var_changed = false
         if d.is_dynamic {
             vm.env.vars[vu].is_dynamic = true
+            var_changed = true
         }
         if d.is_macro {
             vm.env.vars[vu].is_macro = true
+            var_changed = true
         }
         if d.is_private {
             vm.env.vars[vu].is_private = true
+            var_changed = true
         }
         let rm = relocate_jval_install(d.meta_val, kw_ids, sym_ids, str_vals, resolved_var_ids, host_ids, class_ids, obj_vals)?
         if !rm.is_nil() {
             vm.env.vars[vu].meta = rm
+            var_changed = true
+        }
+        if var_changed {
+            vm.env.var_epoch += 1u64
         }
     }
 

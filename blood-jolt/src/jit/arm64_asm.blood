@@ -66,6 +66,64 @@ pub const D4: u8 = 4
 pub const D5: u8 = 5
 pub const D6: u8 = 6
 pub const D7: u8 = 7
+pub const D8: u8 = 8
+pub const D9: u8 = 9
+pub const D10: u8 = 10
+pub const D11: u8 = 11
+pub const D12: u8 = 12
+pub const D13: u8 = 13
+pub const D14: u8 = 14
+pub const D15: u8 = 15
+pub const D16: u8 = 16
+pub const D17: u8 = 17
+pub const D18: u8 = 18
+pub const D19: u8 = 19
+pub const D20: u8 = 20
+pub const D21: u8 = 21
+pub const D22: u8 = 22
+pub const D23: u8 = 23
+pub const D24: u8 = 24
+pub const D25: u8 = 25
+pub const D26: u8 = 26
+pub const D27: u8 = 27
+pub const D28: u8 = 28
+pub const D29: u8 = 29
+pub const D30: u8 = 30
+pub const D31: u8 = 31
+
+// Floating-point single registers (S0..S31)
+pub const S0: u8 = 0
+pub const S1: u8 = 1
+pub const S2: u8 = 2
+pub const S3: u8 = 3
+pub const S4: u8 = 4
+pub const S5: u8 = 5
+pub const S6: u8 = 6
+pub const S7: u8 = 7
+pub const S8: u8 = 8
+pub const S9: u8 = 9
+pub const S10: u8 = 10
+pub const S11: u8 = 11
+pub const S12: u8 = 12
+pub const S13: u8 = 13
+pub const S14: u8 = 14
+pub const S15: u8 = 15
+pub const S16: u8 = 16
+pub const S17: u8 = 17
+pub const S18: u8 = 18
+pub const S19: u8 = 19
+pub const S20: u8 = 20
+pub const S21: u8 = 21
+pub const S22: u8 = 22
+pub const S23: u8 = 23
+pub const S24: u8 = 24
+pub const S25: u8 = 25
+pub const S26: u8 = 26
+pub const S27: u8 = 27
+pub const S28: u8 = 28
+pub const S29: u8 = 29
+pub const S30: u8 = 30
+pub const S31: u8 = 31
 
 // AArch64 condition codes
 pub const COND_EQ: u8 = 0x0
@@ -89,6 +147,7 @@ pub const COND_AL: u8 = 0xE
 @derive(Copy, Eq, Show)
 priv enum BranchKind {
     B
+    Bl
     BCond
     Cbz
     Cbnz
@@ -175,6 +234,12 @@ priv fn encode_branch_word(kind: BranchKind, cond_or_rt: u8, delta_bytes: i64) -
                 return .None
             }
             .Some(0x1400_0000u32 | (imm_words.to_u32() & 0x03FF_FFFFu32))
+        }
+        .Bl => {
+            if imm_words < -33_554_432 || imm_words > 33_554_431 {
+                return .None
+            }
+            .Some(0x9400_0000u32 | (imm_words.to_u32() & 0x03FF_FFFFu32))
         }
         .BCond => {
             if imm_words < -262_144 || imm_words > 262_143 {
@@ -516,6 +581,182 @@ pub fn AsmBuf.stp_x_off(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes:
     stp_off(mut a, rt1, rt2, base, offset_bytes)
 }
 
+pub fn AsmBuf.ldp_x_off(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
+    ldp_off(mut a, rt1, rt2, base, offset_bytes)
+}
+
+pub fn AsmBuf.stp_x_pre(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
+    stp_pre(mut a, rt1, rt2, base, offset_bytes)
+}
+
+pub fn AsmBuf.ldp_x_post(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
+    ldp_post(mut a, rt1, rt2, base, offset_bytes)
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldrb_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0x3860_6800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.strb_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
+    assert_valid_gp(src)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0x3820_6800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldrsh_x_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0x78A0_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.strh_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
+    assert_valid_gp(src)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0x7820_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldrsw_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0xB8A0_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldr_w_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0xB860_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.str_w_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
+    assert_valid_gp(src)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0xB820_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldr_d_imm(mut a: AsmBuf, dst: u8, base: u8, byte_offset: u64) {
+    assert_valid_fp(dst)
+    assert_valid_gp(base)
+    assert (byte_offset & 7) == 0 && byte_offset <= 32_760
+    let imm12 = (byte_offset >> 3).to_u32()
+    a.emit_u32(0xFD40_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.str_d_imm(mut a: AsmBuf, src: u8, base: u8, byte_offset: u64) {
+    assert_valid_fp(src)
+    assert_valid_gp(base)
+    assert (byte_offset & 7) == 0 && byte_offset <= 32_760
+    let imm12 = (byte_offset >> 3).to_u32()
+    a.emit_u32(0xFD00_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldr_d_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
+    assert_valid_fp(dst)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0xFC60_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.str_d_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
+    assert_valid_fp(src)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0xFC20_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldr_s_imm(mut a: AsmBuf, dst: u8, base: u8, byte_offset: u64) {
+    assert_valid_fp(dst)
+    assert_valid_gp(base)
+    assert (byte_offset & 3) == 0 && byte_offset <= 16_380
+    let imm12 = (byte_offset >> 2).to_u32()
+    a.emit_u32(0xBD40_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.str_s_imm(mut a: AsmBuf, src: u8, base: u8, byte_offset: u64) {
+    assert_valid_fp(src)
+    assert_valid_gp(base)
+    assert (byte_offset & 3) == 0 && byte_offset <= 16_380
+    let imm12 = (byte_offset >> 2).to_u32()
+    a.emit_u32(0xBD00_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldr_s_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
+    assert_valid_fp(dst)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0xBC60_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.str_s_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
+    assert_valid_fp(src)
+    assert_valid_gp(base)
+    assert_valid_gp(idx)
+    a.emit_u32(0xBC20_7800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | src.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.stp_d_off(mut a: AsmBuf, dt1: u8, dt2: u8, base: u8, offset_bytes: i64) {
+    assert_valid_fp(dt1)
+    assert_valid_fp(dt2)
+    assert_valid_gp(base)
+    assert (offset_bytes & 7) == 0 && offset_bytes >= -512 && offset_bytes <= 504
+    let imm7 = ((offset_bytes >> 3).to_u32()) & 0x7Fu32
+    a.emit_u32(0x6D00_0000u32 | (imm7 << 15) | (dt2.to_u32() << 10) | (base.to_u32() << 5) | dt1.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldp_d_off(mut a: AsmBuf, dt1: u8, dt2: u8, base: u8, offset_bytes: i64) {
+    assert_valid_fp(dt1)
+    assert_valid_fp(dt2)
+    assert_valid_gp(base)
+    assert (offset_bytes & 7) == 0 && offset_bytes >= -512 && offset_bytes <= 504
+    let imm7 = ((offset_bytes >> 3).to_u32()) & 0x7Fu32
+    a.emit_u32(0x6D40_0000u32 | (imm7 << 15) | (dt2.to_u32() << 10) | (base.to_u32() << 5) | dt1.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.stp_d_pre(mut a: AsmBuf, dt1: u8, dt2: u8, base: u8, offset_bytes: i64) {
+    assert_valid_fp(dt1)
+    assert_valid_fp(dt2)
+    assert_valid_gp(base)
+    assert (offset_bytes & 7) == 0 && offset_bytes >= -512 && offset_bytes <= 504
+    let imm7 = ((offset_bytes >> 3).to_u32()) & 0x7Fu32
+    a.emit_u32(0x6D80_0000u32 | (imm7 << 15) | (dt2.to_u32() << 10) | (base.to_u32() << 5) | dt1.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.ldp_d_post(mut a: AsmBuf, dt1: u8, dt2: u8, base: u8, offset_bytes: i64) {
+    assert_valid_fp(dt1)
+    assert_valid_fp(dt2)
+    assert_valid_gp(base)
+    assert (offset_bytes & 7) == 0 && offset_bytes >= -512 && offset_bytes <= 504
+    let imm7 = ((offset_bytes >> 3).to_u32()) & 0x7Fu32
+    a.emit_u32(0x6CC0_0000u32 | (imm7 << 15) | (dt2.to_u32() << 10) | (base.to_u32() << 5) | dt1.to_u32())
+}
+
 @overflow(wrap)
 pub fn AsmBuf.add_reg_lsl(mut a: AsmBuf, dst: u8, rn: u8, rm: u8, shift: u8) {
     assert_valid_gp(dst)
@@ -752,6 +993,54 @@ pub fn AsmBuf.orr_imm_1(mut a: AsmBuf, dst: u8, rn: u8) {
     a.emit_u32(0xB240_0000u32 | (rn.to_u32() << 5) | dst.to_u32())
 }
 
+@overflow(wrap)
+pub fn AsmBuf.mvn_reg(mut a: AsmBuf, dst: u8, src: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(src)
+    a.emit_u32(0xAA20_03E0u32 | (src.to_u32() << 16) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.cneg_reg(mut a: AsmBuf, dst: u8, rn: u8, cond: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(rn)
+    assert cond <= 15
+    let inv_cond = (cond ^ 1u8) & 0xFu8
+    a.emit_u32(0xDA80_0400u32 | (rn.to_u32() << 16) | (inv_cond.to_u32() << 12) | (rn.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.lslv_reg(mut a: AsmBuf, dst: u8, rn: u8, rm: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(rn)
+    assert_valid_gp(rm)
+    a.emit_u32(0x9AC0_2000u32 | (rm.to_u32() << 16) | (rn.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.lsrv_reg(mut a: AsmBuf, dst: u8, rn: u8, rm: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(rn)
+    assert_valid_gp(rm)
+    a.emit_u32(0x9AC0_2400u32 | (rm.to_u32() << 16) | (rn.to_u32() << 5) | dst.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.asrv_reg(mut a: AsmBuf, dst: u8, rn: u8, rm: u8) {
+    assert_valid_gp(dst)
+    assert_valid_gp(rn)
+    assert_valid_gp(rm)
+    a.emit_u32(0x9AC0_2800u32 | (rm.to_u32() << 16) | (rn.to_u32() << 5) | dst.to_u32())
+}
+
+pub fn AsmBuf.sub_sp_imm(mut a: AsmBuf, imm12: u16) {
+    a.sub_imm(SP, SP, imm12)
+}
+
+pub fn AsmBuf.add_sp_imm(mut a: AsmBuf, imm12: u16) {
+    a.add_imm(SP, SP, imm12)
+}
+
 // ---------------------------------------------------------------------------
 // Floating-point (scalar f64)
 // ---------------------------------------------------------------------------
@@ -815,6 +1104,210 @@ pub fn AsmBuf.scvtf_d_x(mut a: AsmBuf, dd: u8, xn: u8) {
     a.emit_u32(0x9E62_0000u32 | (xn.to_u32() << 5) | dd.to_u32())
 }
 
+@overflow(wrap)
+pub fn AsmBuf.fmov_d_d(mut a: AsmBuf, dd: u8, dn: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x1E60_4000u32 | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fdiv_d(mut a: AsmBuf, dd: u8, dn: u8, dm: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    assert_valid_fp(dm)
+    a.emit_u32(0x1E60_1800u32 | (dm.to_u32() << 16) | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fsqrt_d(mut a: AsmBuf, dd: u8, dn: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x1E61_C000u32 | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fabs_d(mut a: AsmBuf, dd: u8, dn: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x1E60_C000u32 | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fmadd_d(mut a: AsmBuf, dd: u8, dn: u8, dm: u8, da: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    assert_valid_fp(dm)
+    assert_valid_fp(da)
+    a.emit_u32(0x1F40_0000u32 | (dm.to_u32() << 16) | (da.to_u32() << 10) | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fmsub_d(mut a: AsmBuf, dd: u8, dn: u8, dm: u8, da: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    assert_valid_fp(dm)
+    assert_valid_fp(da)
+    a.emit_u32(0x1F40_8000u32 | (dm.to_u32() << 16) | (da.to_u32() << 10) | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.frintn_d(mut a: AsmBuf, dd: u8, dn: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x1E64_4000u32 | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.frintp_d(mut a: AsmBuf, dd: u8, dn: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x1E64_C000u32 | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.frintm_d(mut a: AsmBuf, dd: u8, dn: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x1E65_4000u32 | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.frintz_d(mut a: AsmBuf, dd: u8, dn: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x1E65_C000u32 | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fcvtzs_x_d(mut a: AsmBuf, xd: u8, dn: u8) {
+    assert_valid_gp(xd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x9E78_0000u32 | (dn.to_u32() << 5) | xd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fcsel_d(mut a: AsmBuf, dd: u8, dn: u8, dm: u8, cond: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    assert_valid_fp(dm)
+    assert cond <= 15
+    a.emit_u32(0x1E60_0C00u32 | (dm.to_u32() << 16) | ((cond.to_u32() & 0xFu32) << 12) | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Floating-point (scalar f32 & conversions)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn AsmBuf.fmov_s_w(mut a: AsmBuf, sd: u8, wn: u8) {
+    assert_valid_fp(sd)
+    assert_valid_gp(wn)
+    a.emit_u32(0x1E27_0000u32 | (wn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fmov_w_s(mut a: AsmBuf, wd: u8, sn: u8) {
+    assert_valid_gp(wd)
+    assert_valid_fp(sn)
+    a.emit_u32(0x1E26_0000u32 | (sn.to_u32() << 5) | wd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fmov_s_s(mut a: AsmBuf, sd: u8, sn: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(sn)
+    a.emit_u32(0x1E20_4000u32 | (sn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fadd_s(mut a: AsmBuf, sd: u8, sn: u8, sm: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(sn)
+    assert_valid_fp(sm)
+    a.emit_u32(0x1E20_2800u32 | (sm.to_u32() << 16) | (sn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fsub_s(mut a: AsmBuf, sd: u8, sn: u8, sm: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(sn)
+    assert_valid_fp(sm)
+    a.emit_u32(0x1E20_3800u32 | (sm.to_u32() << 16) | (sn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fmul_s(mut a: AsmBuf, sd: u8, sn: u8, sm: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(sn)
+    assert_valid_fp(sm)
+    a.emit_u32(0x1E20_0800u32 | (sm.to_u32() << 16) | (sn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fdiv_s(mut a: AsmBuf, sd: u8, sn: u8, sm: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(sn)
+    assert_valid_fp(sm)
+    a.emit_u32(0x1E20_1800u32 | (sm.to_u32() << 16) | (sn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fsqrt_s(mut a: AsmBuf, sd: u8, sn: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(sn)
+    a.emit_u32(0x1E21_C000u32 | (sn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fneg_s(mut a: AsmBuf, sd: u8, sn: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(sn)
+    a.emit_u32(0x1E21_4000u32 | (sn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fabs_s(mut a: AsmBuf, sd: u8, sn: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(sn)
+    a.emit_u32(0x1E20_C000u32 | (sn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fcmp_s(mut a: AsmBuf, sn: u8, sm: u8) {
+    assert_valid_fp(sn)
+    assert_valid_fp(sm)
+    a.emit_u32(0x1E20_2000u32 | (sm.to_u32() << 16) | (sn.to_u32() << 5))
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fcvt_d_s(mut a: AsmBuf, dd: u8, sn: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(sn)
+    a.emit_u32(0x1E22_C000u32 | (sn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fcvt_s_d(mut a: AsmBuf, sd: u8, dn: u8) {
+    assert_valid_fp(sd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x1E62_4000u32 | (dn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.scvtf_s_x(mut a: AsmBuf, sd: u8, xn: u8) {
+    assert_valid_fp(sd)
+    assert_valid_gp(xn)
+    a.emit_u32(0x9E22_0000u32 | (xn.to_u32() << 5) | sd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fcvtzs_x_s(mut a: AsmBuf, xd: u8, sn: u8) {
+    assert_valid_gp(xd)
+    assert_valid_fp(sn)
+    a.emit_u32(0x9E38_0000u32 | (sn.to_u32() << 5) | xd.to_u32())
+}
+
 // ---------------------------------------------------------------------------
 // Branches & Calls
 // ---------------------------------------------------------------------------
@@ -854,6 +1347,10 @@ priv fn emit_branch_to_label(mut a: AsmBuf, kind: BranchKind, cond_or_rt: u8, la
 
 pub fn AsmBuf.b_label(mut a: AsmBuf, label: u64) -> u64 {
     emit_branch_to_label(mut a, .B, 0, label)
+}
+
+pub fn AsmBuf.bl_label(mut a: AsmBuf, label: u64) -> u64 {
+    emit_branch_to_label(mut a, .Bl, 0, label)
 }
 
 pub fn AsmBuf.b_cond_label(mut a: AsmBuf, cond: u8, label: u64) -> u64 {

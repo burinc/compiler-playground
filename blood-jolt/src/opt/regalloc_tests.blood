@@ -1,0 +1,648 @@
+namespace jolt.opt.regalloc_tests
+
+// Unit tests for LIR lowering, Wimmer-Franz SSA linear scan register allocation,
+// cycle-safe parallel-copy resolution, spill pressure, call-clobber avoidance,
+// and independent allocation verification.
+
+priv fn add_const(mut g: jolt.opt.ir.Graph, bits: u64) -> u32 {
+    let idx = g.constants.len().to_u32()
+    g.constants.push(bits)
+    idx
+}
+
+priv fn add_origin(mut g: jolt.opt.ir.Graph, o: jolt.opt.ir.Origin) -> u32 {
+    let idx = g.origins.len().to_u32()
+    g.origins.push(o)
+    idx
+}
+
+priv fn add_snapshot(mut g: jolt.opt.ir.Graph, s: jolt.opt.ir.Snapshot) -> u32 {
+    let idx = g.snapshots.len().to_u32()
+    g.snapshots.push(s)
+    idx
+}
+
+priv fn add_op(
+    mut lir: jolt.opt.lir.LirGraph,
+    vreg: u32,
+    class: jolt.opt.lir.RegClass,
+    kind: jolt.opt.lir.OpKind,
+    pos: jolt.opt.lir.OpPos,
+    constraint: jolt.opt.lir.OpConstraint
+) {
+    lir.operands.push(jolt.opt.lir.Operand { vreg, class, kind, pos, constraint })
+}
+
+priv fn add_inst(
+    mut lir: jolt.opt.lir.LirGraph,
+    op: jolt.opt.lir.LirOp,
+    op_start: u32,
+    op_count: u16,
+    clobber_gp: u32,
+    clobber_fp: u32,
+    exit_id: u32,
+    aux_u64: u64,
+    imm: u32,
+    target0: u32,
+    target1: u32
+) {
+    lir.insts.push(jolt.opt.lir.MachineInst {
+        op
+        op_start
+        op_count
+        clobber_gp
+        clobber_fp
+        exit_id
+        aux_u64
+        imm
+        target0
+        target1
+    })
+}
+
+priv fn sim_read(loc: jolt.opt.regalloc.PhysLoc, regs: [i64], spills: [i64]) -> i64 {
+    match loc {
+        .Reg(r) => regs[r.to_u64()]
+        .Spill(s) => spills[s.to_u64()]
+        .Unassigned => -999999i64
+    }
+}
+
+priv fn sim_write(loc: jolt.opt.regalloc.PhysLoc, val: i64, mut regs: Vec<i64>, mut spills: Vec<i64>) {
+    match loc {
+        .Reg(r) => regs[r.to_u64()] = val
+        .Spill(s) => spills[s.to_u64()] = val
+        .Unassigned => assert false
+    }
+}
+
+test "opt_regalloc_swap_cycle" {
+    // Loop swapping (a, b) = (b, a) on every backedge b1 -> b1.
+    let lir = jolt.opt.lir.LirGraph.empty(.NaturalLoop, 1u32, 0u32, 10u32, .I64)
+    let a0 = lir.new_vreg(.I64)
+    let b0 = lir.new_vreg(.I64)
+    let n0 = lir.new_vreg(.I64)
+    let a_p = lir.new_vreg(.I64)
+    let b_p = lir.new_vreg(.I64)
+    let i_p = lir.new_vreg(.I64)
+    let one = lir.new_vreg(.I64)
+    let i_next = lir.new_vreg(.I64)
+    let zero = lir.new_vreg(.I64)
+
+    // b0: init constants and jump to b1(a0, b0, n0)
+    let b0_start = lir.insts.len().to_u32()
+    let s = lir.operands.len().to_u32()
+    add_op(mut lir, a0, .Gp, .Def, .Late, .AnyReg)
+    add_inst(mut lir, .ConstImm64, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 10u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    s = lir.operands.len().to_u32()
+    add_op(mut lir, b0, .Gp, .Def, .Late, .AnyReg)
+    add_inst(mut lir, .ConstImm64, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 20u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    s = lir.operands.len().to_u32()
+    add_op(mut lir, n0, .Gp, .Def, .Late, .AnyReg)
+    add_inst(mut lir, .ConstImm64, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 5u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    add_inst(mut lir, .Jump, 0u32, 0u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, 1u32, jolt.opt.lir.NO_ID)
+    let b0_count = lir.insts.len().to_u32() - b0_start
+
+    // b1(a_p, b_p, i_p): i_next = i_p - 1; if i_next > 0 -> b1(b_p, a_p, i_next) else b2
+    let p_start = lir.block_params.len().to_u32()
+    lir.block_params.push(a_p)
+    lir.block_params.push(b_p)
+    lir.block_params.push(i_p)
+    let b1_start = lir.insts.len().to_u32()
+    s = lir.operands.len().to_u32()
+    add_op(mut lir, one, .Gp, .Def, .Late, .AnyReg)
+    add_inst(mut lir, .ConstImm64, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 1u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    s = lir.operands.len().to_u32()
+    add_op(mut lir, i_next, .Gp, .Def, .Late, .AnyReg)
+    add_op(mut lir, i_p, .Gp, .Use, .Early, .AnyReg)
+    add_op(mut lir, one, .Gp, .Use, .Early, .AnyReg)
+    add_inst(mut lir, .I64Sub, s, 3u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    s = lir.operands.len().to_u32()
+    add_op(mut lir, zero, .Gp, .Def, .Late, .AnyReg)
+    add_inst(mut lir, .ConstImm64, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    s = lir.operands.len().to_u32()
+    add_op(mut lir, i_next, .Gp, .Use, .Early, .AnyReg)
+    add_op(mut lir, zero, .Gp, .Use, .Early, .AnyReg)
+    add_inst(mut lir, .BranchI64Cmp, s, 2u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, jolt.opt.lir.COND_GT, 1u32, 2u32)
+    let b1_count = lir.insts.len().to_u32() - b1_start
+
+    // b2: return a_p
+    let b2_start = lir.insts.len().to_u32()
+    s = lir.operands.len().to_u32()
+    add_op(mut lir, a_p, .Gp, .Use, .Early, .Fixed(0u8))
+    add_inst(mut lir, .Return, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 1u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    let b2_count = lir.insts.len().to_u32() - b2_start
+
+    lir.preds = [0u32, 1u32, 1u32]
+    lir.blocks.push(jolt.opt.lir.LirBlock { inst_start: b0_start, inst_count: b0_count, param_start: 0u32, param_count: 0u16, loop_depth: 0u16, pred_start: 0u32, pred_count: 0u16, succ0: 1u32, succ1: jolt.opt.lir.NO_ID, succ_count: 1u16, bc_pc: 0u32 })
+    lir.blocks.push(jolt.opt.lir.LirBlock { inst_start: b1_start, inst_count: b1_count, param_start: p_start, param_count: 3u16, loop_depth: 1u16, pred_start: 0u32, pred_count: 2u16, succ0: 1u32, succ1: 2u32, succ_count: 2u16, bc_pc: 2u32 })
+    lir.blocks.push(jolt.opt.lir.LirBlock { inst_start: b2_start, inst_count: b2_count, param_start: 0u32, param_count: 0u16, loop_depth: 0u16, pred_start: 2u32, pred_count: 1u16, succ0: jolt.opt.lir.NO_ID, succ1: jolt.opt.lir.NO_ID, succ_count: 0u16, bc_pc: 8u32 })
+    lir.block_order = [0u32, 1u32, 2u32]
+
+    // Entry edge b0 -> b1: (a0, b0, n0)
+    lir.edge_args.push(jolt.opt.lir.EdgeArg { from_blk: 0u32, to_blk: 1u32, param_idx: 0u16, src_vreg: a0 })
+    lir.edge_args.push(jolt.opt.lir.EdgeArg { from_blk: 0u32, to_blk: 1u32, param_idx: 1u16, src_vreg: b0 })
+    lir.edge_args.push(jolt.opt.lir.EdgeArg { from_blk: 0u32, to_blk: 1u32, param_idx: 2u16, src_vreg: n0 })
+    // Swap backedge b1 -> b1: (b_p, a_p, i_next)
+    lir.edge_args.push(jolt.opt.lir.EdgeArg { from_blk: 1u32, to_blk: 1u32, param_idx: 0u16, src_vreg: b_p })
+    lir.edge_args.push(jolt.opt.lir.EdgeArg { from_blk: 1u32, to_blk: 1u32, param_idx: 1u16, src_vreg: a_p })
+    lir.edge_args.push(jolt.opt.lir.EdgeArg { from_blk: 1u32, to_blk: 1u32, param_idx: 2u16, src_vreg: i_next })
+
+    let .Ok(alloc) = jolt.opt.regalloc.allocate_registers(lir) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.alloc_check.verify_allocation(alloc) else {
+        assert false
+        return
+    }
+
+    // Confirm a scratch move broke the (a, b) = (b, a) swap cycle on edge b1 -> b1.
+    let saw_scratch = false
+    let regs: Vec<i64> = Vec.filled(32u64, 0i64)
+    let spills: Vec<i64> = Vec.filled(alloc.spill_count.to_u64() + 1u64, 0i64)
+    let a_loc = alloc.vreg_home[a_p.to_u64()]
+    let b_loc = alloc.vreg_home[b_p.to_u64()]
+    let i_next_loc = alloc.vreg_home[i_next.to_u64()]
+    sim_write(a_loc, 10i64, mut regs, mut spills)
+    sim_write(b_loc, 20i64, mut regs, mut spills)
+    sim_write(i_next_loc, 4i64, mut regs, mut spills)
+    for ei in 0..alloc.edge_copies.len() {
+        let ec = alloc.edge_copies[ei]
+        if ec.from_blk == 1u32 && ec.to_blk == 1u32 {
+            if ec.dst == .Reg(jolt.opt.abi.REG_SCRATCH0) || ec.dst == .Reg(jolt.opt.abi.REG_SCRATCH1) {
+                saw_scratch = true
+            }
+            let val = sim_read(ec.src, regs, spills)
+            sim_write(ec.dst, val, mut regs, mut spills)
+        }
+    }
+    assert saw_scratch
+    assert sim_read(a_loc, regs, spills) == 20i64
+    assert sim_read(b_loc, regs, spills) == 10i64
+    assert sim_read(alloc.vreg_home[i_p.to_u64()], regs, spills) == 4i64
+}
+
+test "opt_regalloc_high_pressure_spills" {
+    // 22 simultaneously live i64 values and 32 simultaneously live f64 values.
+    let lir = jolt.opt.lir.LirGraph.empty(.Function, 2u32, 0u32, 0u32, .I64)
+    let gp_vs: Vec<u32> = []
+    let fp_vs: Vec<u32> = []
+
+    for i in 0..22u64 {
+        let v = lir.new_vreg(.I64)
+        gp_vs.push(v)
+        let s = lir.operands.len().to_u32()
+        add_op(mut lir, v, .Gp, .Def, .Late, .AnyReg)
+        add_inst(mut lir, .ConstImm64, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, i + 1u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    }
+    for i in 0..32u64 {
+        let v = lir.new_vreg(.F64)
+        fp_vs.push(v)
+        let s = lir.operands.len().to_u32()
+        add_op(mut lir, v, .Fp, .Def, .Late, .AnyReg)
+        add_inst(mut lir, .ConstF64Bits, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, (i + 1u64).to_f64().to_bits(), 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    }
+
+    // Reduce all GP values together so all 22 stay live simultaneously.
+    let gacc = gp_vs[0]
+    for i in 1..gp_vs.len() {
+        let nxt = lir.new_vreg(.I64)
+        let s = lir.operands.len().to_u32()
+        add_op(mut lir, nxt, .Gp, .Def, .Late, .AnyReg)
+        add_op(mut lir, gacc, .Gp, .Use, .Early, .AnyReg)
+        add_op(mut lir, gp_vs[i], .Gp, .Use, .Early, .AnyReg)
+        add_inst(mut lir, .I64Add, s, 3u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+        gacc = nxt
+    }
+    // Reduce all FP values together so all 32 stay live simultaneously.
+    let facc = fp_vs[0]
+    for i in 1..fp_vs.len() {
+        let nxt = lir.new_vreg(.F64)
+        let s = lir.operands.len().to_u32()
+        add_op(mut lir, nxt, .Fp, .Def, .Late, .AnyReg)
+        add_op(mut lir, facc, .Fp, .Use, .Early, .AnyReg)
+        add_op(mut lir, fp_vs[i], .Fp, .Use, .Early, .AnyReg)
+        add_inst(mut lir, .F64Add, s, 3u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+        facc = nxt
+    }
+    let fi = lir.new_vreg(.I64)
+    let fs = lir.operands.len().to_u32()
+    add_op(mut lir, fi, .Gp, .Def, .Late, .AnyReg)
+    add_op(mut lir, facc, .Fp, .Use, .Early, .AnyReg)
+    add_inst(mut lir, .F64ToI64, fs, 2u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    let total = lir.new_vreg(.I64)
+    let ts = lir.operands.len().to_u32()
+    add_op(mut lir, total, .Gp, .Def, .Late, .AnyReg)
+    add_op(mut lir, gacc, .Gp, .Use, .Early, .AnyReg)
+    add_op(mut lir, fi, .Gp, .Use, .Early, .AnyReg)
+    add_inst(mut lir, .I64Add, ts, 3u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    let rs = lir.operands.len().to_u32()
+    add_op(mut lir, total, .Gp, .Use, .Early, .Fixed(0u8))
+    add_inst(mut lir, .Return, rs, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 1u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+
+    lir.blocks.push(jolt.opt.lir.LirBlock { inst_start: 0u32, inst_count: lir.insts.len().to_u32(), param_start: 0u32, param_count: 0u16, loop_depth: 0u16, pred_start: 0u32, pred_count: 0u16, succ0: jolt.opt.lir.NO_ID, succ1: jolt.opt.lir.NO_ID, succ_count: 0u16, bc_pc: 0u32 })
+    lir.block_order = [0u32]
+
+    let .Ok(alloc) = jolt.opt.regalloc.allocate_registers(lir) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.alloc_check.verify_allocation(alloc) else {
+        assert false
+        return
+    }
+    assert alloc.spill_count > 0u32
+    let gp_spilled = 0u32
+    let fp_spilled = 0u32
+    for i in 0..gp_vs.len() {
+        if alloc.vreg_home[gp_vs[i].to_u64()] is .Spill(_) { gp_spilled += 1u32 }
+    }
+    for i in 0..fp_vs.len() {
+        if alloc.vreg_home[fp_vs[i].to_u64()] is .Spill(_) { fp_spilled += 1u32 }
+    }
+    assert gp_spilled > 0u32
+    assert fp_spilled > 0u32
+    let dumped = jolt.opt.regalloc.dump_lir(alloc)
+    assert dumped.contains("spill")
+}
+
+test "opt_regalloc_call_clobber_math_call2" {
+    // 10 live GP and 10 live FP values surviving across MathCall2(pow).
+    let lir = jolt.opt.lir.LirGraph.empty(.Function, 3u32, 0u32, 0u32, .F64)
+    let gp_vs: Vec<u32> = []
+    let fp_vs: Vec<u32> = []
+    for i in 0..10u64 {
+        let v = lir.new_vreg(.I64)
+        gp_vs.push(v)
+        let s = lir.operands.len().to_u32()
+        add_op(mut lir, v, .Gp, .Def, .Late, .AnyReg)
+        add_inst(mut lir, .ConstImm64, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, i + 1u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    }
+    for i in 0..10u64 {
+        let v = lir.new_vreg(.F64)
+        fp_vs.push(v)
+        let s = lir.operands.len().to_u32()
+        add_op(mut lir, v, .Fp, .Def, .Late, .AnyReg)
+        add_inst(mut lir, .ConstF64Bits, s, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, (i + 1u64).to_f64().to_bits(), 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    }
+
+    let pow_res = lir.new_vreg(.F64)
+    let cs = lir.operands.len().to_u32()
+    add_op(mut lir, pow_res, .Fp, .Def, .Late, .Fixed(0u8))
+    add_op(mut lir, fp_vs[0], .Fp, .Use, .Early, .Fixed(0u8))
+    add_op(mut lir, fp_vs[1], .Fp, .Use, .Early, .Fixed(1u8))
+    add_inst(
+        mut lir
+        .MathCall2
+        cs
+        3u16
+        jolt.opt.abi.CALL_CLOBBER_GP_MASK
+        jolt.opt.abi.CALL_CLOBBER_FP_MASK
+        jolt.opt.lir.NO_ID
+        0u64
+        jolt.opt.math.MATH_POW.to_u32()
+        jolt.opt.lir.NO_ID
+        jolt.opt.lir.NO_ID
+    )
+
+    let gacc = gp_vs[0]
+    for i in 1..gp_vs.len() {
+        let nxt = lir.new_vreg(.I64)
+        let s = lir.operands.len().to_u32()
+        add_op(mut lir, nxt, .Gp, .Def, .Late, .AnyReg)
+        add_op(mut lir, gacc, .Gp, .Use, .Early, .AnyReg)
+        add_op(mut lir, gp_vs[i], .Gp, .Use, .Early, .AnyReg)
+        add_inst(mut lir, .I64Add, s, 3u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+        gacc = nxt
+    }
+    let gf = lir.new_vreg(.F64)
+    let gfs = lir.operands.len().to_u32()
+    add_op(mut lir, gf, .Fp, .Def, .Late, .AnyReg)
+    add_op(mut lir, gacc, .Gp, .Use, .Early, .AnyReg)
+    add_inst(mut lir, .I64ToF64, gfs, 2u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+
+    let facc = pow_res
+    for i in 0..fp_vs.len() {
+        let nxt = lir.new_vreg(.F64)
+        let s = lir.operands.len().to_u32()
+        add_op(mut lir, nxt, .Fp, .Def, .Late, .AnyReg)
+        add_op(mut lir, facc, .Fp, .Use, .Early, .AnyReg)
+        add_op(mut lir, fp_vs[i], .Fp, .Use, .Early, .AnyReg)
+        add_inst(mut lir, .F64Add, s, 3u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+        facc = nxt
+    }
+    let final_v = lir.new_vreg(.F64)
+    let fs = lir.operands.len().to_u32()
+    add_op(mut lir, final_v, .Fp, .Def, .Late, .AnyReg)
+    add_op(mut lir, facc, .Fp, .Use, .Early, .AnyReg)
+    add_op(mut lir, gf, .Fp, .Use, .Early, .AnyReg)
+    add_inst(mut lir, .F64Add, fs, 3u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+    let rs = lir.operands.len().to_u32()
+    add_op(mut lir, final_v, .Fp, .Use, .Early, .Fixed(0u8))
+    add_inst(mut lir, .Return, rs, 1u16, 0u32, 0u32, jolt.opt.lir.NO_ID, 0u64, 2u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+
+    lir.blocks.push(jolt.opt.lir.LirBlock { inst_start: 0u32, inst_count: lir.insts.len().to_u32(), param_start: 0u32, param_count: 0u16, loop_depth: 0u16, pred_start: 0u32, pred_count: 0u16, succ0: jolt.opt.lir.NO_ID, succ1: jolt.opt.lir.NO_ID, succ_count: 0u16, bc_pc: 0u32 })
+    lir.block_order = [0u32]
+
+    let .Ok(alloc) = jolt.opt.regalloc.allocate_registers(lir) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.alloc_check.verify_allocation(alloc) else {
+        assert false
+        return
+    }
+    assert alloc.used_callee_gp_mask != 0u32
+    assert alloc.used_callee_fp_mask != 0u32
+    assert alloc.spill_count > 0u32
+    for i in 0..gp_vs.len() {
+        match alloc.vreg_home[gp_vs[i].to_u64()] {
+            .Reg(r) => assert (jolt.opt.abi.CALLEE_SAVED_GP_MASK & (1u32 << r.to_u32())) != 0u32
+            .Spill(_) => ()
+            .Unassigned => assert false
+        }
+    }
+    for i in 0..fp_vs.len() {
+        match alloc.vreg_home[fp_vs[i].to_u64()] {
+            .Reg(r) => assert (jolt.opt.abi.CALLEE_SAVED_FP_MASK & (1u32 << r.to_u32())) != 0u32
+            .Spill(_) => ()
+            .Unassigned => assert false
+        }
+    }
+}
+
+test "opt_regalloc_lower_alloc_verify_dump_pipeline" {
+    // Hand-built HIR Graph: loop summing pow(arr[i], 2.0) with StepPoll + BoundsCheck + snapshots.
+    let g = jolt.opt.ir.Graph.empty(.NaturalLoop, 4u32, 0u32, 4u16)
+    g.return_rep = .F64
+    let no = jolt.opt.ir.NO_ID
+    let orig = add_origin(mut g, jolt.opt.ir.Origin { proto_id: 4u32, pc: 12u32, completed_steps: 1u32, phase: .BeforeInstruction, inline_parent: no })
+    let c0 = add_const(mut g, 0u64)
+    let c_zero_f = add_const(mut g, 0.0f64.to_bits())
+    let c_two_f = add_const(mut g, 2.0f64.to_bits())
+
+    // Block 0 nodes (0..5): arr_ptr, arr_len, i0, sum0, jump
+    let b0_first = g.nodes.len().to_u32()
+    let arr_ptr = g.add_node(jolt.opt.ir.Node.mk(.EntryArrayPtr, .ArrayPtr, no, no, 0u32), jolt.opt.ir.Fact.top(), orig, no)
+    let arr_len = g.add_node(jolt.opt.ir.Node.mk(.EntryArrayLen, .I64, no, no, 0u32), jolt.opt.ir.Fact.top(), orig, no)
+    let i0 = g.add_node(jolt.opt.ir.Node.mk(.ConstI64, .I64, no, no, c0), jolt.opt.ir.Fact.exact_int(0i64), orig, no)
+    let sum0 = g.add_node(jolt.opt.ir.Node.mk(.ConstF64, .F64, no, no, c_zero_f), jolt.opt.ir.Fact.exact_f64(0.0f64.to_bits()), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.Jump, .Void, no, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let b0_count = g.nodes.len().to_u32() - b0_first
+    let e0 = g.add_edge(1u32, [i0, sum0], 0u16)
+    g.blocks.push(jolt.opt.ir.Block { first_node: b0_first, node_count: b0_count, first_param: 0u32, param_count: 0u16, loop_depth: 0u16, first_edge: e0, edge_count: 1u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32 })
+
+    // Block 1 nodes: BlockParams (i_p, sum_p), StepPoll, BoundsCheck, LoadF64, Const 2.0, MathCall2(pow), F64Add, I64IncChecked, I64Lt, Branch
+    let b1_first = g.nodes.len().to_u32()
+    let p_start = g.params.len().to_u32()
+    let i_p = g.add_node(jolt.opt.ir.Node.mk(.BlockParam, .I64, no, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let sum_p = g.add_node(jolt.opt.ir.Node.mk(.BlockParam, .F64, no, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    g.params.push(i_p)
+    g.params.push(sum_p)
+
+    let r_start = g.recovery.len().to_u32()
+    g.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 0u16, kind: .NodeVal, value_id: i_p, aux: 0u32 })
+    g.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 1u16, kind: .NodeVal, value_id: sum_p, aux: 0u32 })
+    let snap = add_snapshot(mut g, jolt.opt.ir.Snapshot { origin_idx: orig, entry_start: r_start, entry_count: 2u16, exit_reason: 0u8, flags: 0u8, dst_reg: 0u16, pad: 0u16 })
+
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.StepPoll, .Void, no, no, 1u32), jolt.opt.ir.Fact.top(), orig, snap)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.ArrayBoundsCheck, .Void, i_p, arr_len, 0u32), jolt.opt.ir.Fact.top(), orig, snap)
+    let elem = g.add_node(jolt.opt.ir.Node.mk(.ArrayLoadF64, .F64, arr_ptr, i_p, 0u32), jolt.opt.ir.Fact.top(), orig, no)
+    let two_f = g.add_node(jolt.opt.ir.Node.mk(.ConstF64, .F64, no, no, c_two_f), jolt.opt.ir.Fact.exact_f64(2.0f64.to_bits()), orig, no)
+    let pval = g.add_node(jolt.opt.ir.Node.mk(.MathCall2, .F64, elem, two_f, jolt.opt.math.MATH_POW.to_u32()), jolt.opt.ir.Fact.top(), orig, no)
+    let sum_next = g.add_node(jolt.opt.ir.Node.mk(.F64Add, .F64, sum_p, pval, no), jolt.opt.ir.Fact.top(), orig, no)
+    let i_next = g.add_node(jolt.opt.ir.Node.mk(.I64IncChecked, .I64, i_p, no, no), jolt.opt.ir.Fact.top(), orig, snap)
+    let cond = g.add_node(jolt.opt.ir.Node.mk(.I64Lt, .Bool, i_next, arr_len, no), jolt.opt.ir.Fact.top(), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.Branch, .Void, cond, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let b1_count = g.nodes.len().to_u32() - b1_first
+    let e1_t = g.add_edge(1u32, [i_next, sum_next], 0u16)
+    let _ = g.add_edge(2u32, [sum_next], 0u16)
+    g.blocks.push(jolt.opt.ir.Block { first_node: b1_first, node_count: b1_count, first_param: p_start, param_count: 2u16, loop_depth: 1u16, first_edge: e1_t, edge_count: 2u16, flags: jolt.opt.ir.BLOCK_FLAG_LOOP_HEADER, idom: 0u32, bc_pc: 4u32 })
+
+    // Block 2: exit returning sum_exit
+    let b2_first = g.nodes.len().to_u32()
+    let p2_start = g.params.len().to_u32()
+    let sum_exit = g.add_node(jolt.opt.ir.Node.mk(.BlockParam, .F64, no, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    g.params.push(sum_exit)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.Return, .Void, sum_exit, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let b2_count = g.nodes.len().to_u32() - b2_first
+    g.blocks.push(jolt.opt.ir.Block { first_node: b2_first, node_count: b2_count, first_param: p2_start, param_count: 1u16, loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_EXIT, idom: 1u32, bc_pc: 24u32 })
+
+    let .Ok(lir) = jolt.opt.lir.lower_to_lir_arm64(g) else {
+        assert false
+        return
+    }
+    let saw_fused = false
+    let saw_poll_exit = false
+    let saw_bounds_exit = false
+    let saw_inc_exit = false
+    for i in 0..lir.insts.len() {
+        let inst = lir.insts[i]
+        if inst.op is .BranchI64Cmp { saw_fused = true }
+        if inst.op is .StepPoll && inst.exit_id != no { saw_poll_exit = true }
+        if inst.op is .BoundsCheck && inst.exit_id != no { saw_bounds_exit = true }
+        if inst.op is .I64IncChecked && inst.exit_id != no { saw_inc_exit = true }
+    }
+    assert saw_fused
+    assert saw_poll_exit
+    assert saw_bounds_exit
+    assert saw_inc_exit
+
+    let .Ok(alloc) = jolt.opt.regalloc.allocate_registers(lir) else {
+        assert false
+        return
+    }
+    let .Ok(()) = jolt.opt.alloc_check.verify_allocation(alloc) else {
+        assert false
+        return
+    }
+    let dumped = jolt.opt.regalloc.dump_lir(alloc)
+    assert dumped.contains("math.call2")
+    assert dumped.contains("br.i64.lt")
+    assert dumped.contains("step_poll")
+    assert dumped.contains("bounds")
+}
+
+test "opt_regalloc_unsupported_op_returns_err" {
+    let g = jolt.opt.ir.Graph.empty(.Function, 5u32, 0u32, 2u16)
+    let no = jolt.opt.ir.NO_ID
+    let orig = add_origin(mut g, jolt.opt.ir.Origin { proto_id: 5u32, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: no })
+    let a = g.add_node(jolt.opt.ir.Node.mk(.EntryReg, .JVal, no, no, 0u32), jolt.opt.ir.Fact.top(), orig, no)
+    let b = g.add_node(jolt.opt.ir.Node.mk(.EntryReg, .JVal, no, no, 1u32), jolt.opt.ir.Fact.top(), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.DynAdd, .JVal, a, b, no), jolt.opt.ir.Fact.top(), orig, no)
+    g.blocks.push(jolt.opt.ir.Block { first_node: 0u32, node_count: 3u32, first_param: 0u32, param_count: 0u16, loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32 })
+    assert jolt.opt.lir.lower_to_lir_arm64(g).is_err()
+}
+
+priv fn mk_branch_graph(op: jolt.opt.ir.Opcode, rep: jolt.opt.ir.Rep) -> jolt.opt.ir.Graph {
+    let g = jolt.opt.ir.Graph.empty(.Function, 6u32, 0u32, 2u16)
+    g.param_count = 1u16
+    g.param_reps = [rep]
+    g.return_rep = .I64
+    let no = jolt.opt.ir.NO_ID
+    let orig = add_origin(mut g, jolt.opt.ir.Origin { proto_id: 6u32, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: no })
+    let c1 = add_const(mut g, 1u64)
+    let c2 = add_const(mut g, 2u64)
+
+    let b0_first = g.nodes.len().to_u32()
+    let cond = g.add_node(jolt.opt.ir.Node.mk(.EntryReg, rep, no, no, 0u32), jolt.opt.ir.Fact.top(), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(op, .Void, cond, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let b0_count = g.nodes.len().to_u32() - b0_first
+    let e0 = g.add_edge(1u32, [], 0u16)
+    let _ = g.add_edge(2u32, [], 0u16)
+    g.blocks.push(jolt.opt.ir.Block { first_node: b0_first, node_count: b0_count, first_param: 0u32, param_count: 0u16, loop_depth: 0u16, first_edge: e0, edge_count: 2u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32 })
+
+    let b1_first = g.nodes.len().to_u32()
+    let r1 = g.add_node(jolt.opt.ir.Node.mk(.ConstI64, .I64, no, no, c1), jolt.opt.ir.Fact.exact_int(1i64), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.Return, .Void, r1, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let b1_count = g.nodes.len().to_u32() - b1_first
+    g.blocks.push(jolt.opt.ir.Block { first_node: b1_first, node_count: b1_count, first_param: 0u32, param_count: 0u16, loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_EXIT, idom: 0u32, bc_pc: 4u32 })
+
+    let b2_first = g.nodes.len().to_u32()
+    let r2 = g.add_node(jolt.opt.ir.Node.mk(.ConstI64, .I64, no, no, c2), jolt.opt.ir.Fact.exact_int(2i64), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.Return, .Void, r2, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let b2_count = g.nodes.len().to_u32() - b2_first
+    g.blocks.push(jolt.opt.ir.Block { first_node: b2_first, node_count: b2_count, first_param: 0u32, param_count: 0u16, loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_EXIT, idom: 0u32, bc_pc: 8u32 })
+    g
+}
+
+test "opt_regalloc_branch_jval_falsy_and_nil_lowering" {
+    let .Ok(lir_f_jval) = jolt.opt.lir.lower_to_lir_arm64(mk_branch_graph(.BranchFalsy, .JVal)) else {
+        assert false
+        return
+    }
+    assert lir_f_jval.param_count == 1u16
+    assert !lir_f_jval.has_side_effects
+    assert lir_f_jval.insts[0].op is .BranchJValFalsy
+    assert lir_f_jval.insts[0].target0 == 1u32 && lir_f_jval.insts[0].target1 == 2u32
+    let .Ok(alloc_fj) = jolt.opt.regalloc.allocate_registers(lir_f_jval) else {
+        assert false
+        return
+    }
+    assert jolt.opt.alloc_check.verify_allocation(alloc_fj).is_ok()
+    assert jolt.opt.regalloc.dump_lir(alloc_fj).contains("br.jval.falsy")
+
+    let .Ok(lir_f_bool) = jolt.opt.lir.lower_to_lir_arm64(mk_branch_graph(.BranchFalsy, .Bool)) else {
+        assert false
+        return
+    }
+    assert lir_f_bool.insts[0].op is .BranchZero
+    assert lir_f_bool.insts[0].imm == jolt.opt.lir.COND_ZERO
+
+    let .Ok(lir_f_i64) = jolt.opt.lir.lower_to_lir_arm64(mk_branch_graph(.BranchFalsy, .I64)) else {
+        assert false
+        return
+    }
+    assert lir_f_i64.insts[0].op is .Jump && lir_f_i64.insts[0].target0 == 2u32
+
+    let .Ok(lir_f_f64) = jolt.opt.lir.lower_to_lir_arm64(mk_branch_graph(.BranchFalsy, .F64)) else {
+        assert false
+        return
+    }
+    assert lir_f_f64.insts[0].op is .Jump && lir_f_f64.insts[0].target0 == 2u32
+
+    let .Ok(lir_f_f32) = jolt.opt.lir.lower_to_lir_arm64(mk_branch_graph(.BranchFalsy, .F32)) else {
+        assert false
+        return
+    }
+    assert lir_f_f32.insts[0].op is .Jump && lir_f_f32.insts[0].target0 == 2u32
+
+    let .Ok(lir_n_jval) = jolt.opt.lir.lower_to_lir_arm64(mk_branch_graph(.BranchNil, .JVal)) else {
+        assert false
+        return
+    }
+    assert lir_n_jval.insts[0].op is .BranchJValNil
+    assert lir_n_jval.insts[0].target0 == 1u32 && lir_n_jval.insts[0].target1 == 2u32
+    let .Ok(alloc_nj) = jolt.opt.regalloc.allocate_registers(lir_n_jval) else {
+        assert false
+        return
+    }
+    assert jolt.opt.alloc_check.verify_allocation(alloc_nj).is_ok()
+    assert jolt.opt.regalloc.dump_lir(alloc_nj).contains("br.jval.nil")
+
+    let .Ok(lir_n_i64) = jolt.opt.lir.lower_to_lir_arm64(mk_branch_graph(.BranchNil, .I64)) else {
+        assert false
+        return
+    }
+    assert lir_n_i64.insts[0].op is .Jump && lir_n_i64.insts[0].target0 == 2u32
+
+    let .Ok(lir_n_bool) = jolt.opt.lir.lower_to_lir_arm64(mk_branch_graph(.BranchNil, .Bool)) else {
+        assert false
+        return
+    }
+    assert lir_n_bool.insts[0].op is .Jump && lir_n_bool.insts[0].target0 == 2u32
+}
+
+test "opt_regalloc_call_dedup_side_effects_and_exit_metadata" {
+    let g = jolt.opt.ir.Graph.empty(.NaturalLoop, 7u32, 0u32, 4u16)
+    g.param_reps = [.I64, .I64]
+    g.return_rep = .I64
+    let no = jolt.opt.ir.NO_ID
+    let orig = add_origin(mut g, jolt.opt.ir.Origin { proto_id: 7u32, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: no })
+    let c0 = add_const(mut g, 5u64)
+
+    let b0_first = g.nodes.len().to_u32()
+    let a = g.add_node(jolt.opt.ir.Node.mk(.ConstI64, .I64, no, no, c0), jolt.opt.ir.Fact.exact_int(5i64), orig, no)
+    let r_start = g.recovery.len().to_u32()
+    // VirtualVec3 span starts at g.operands index 0 (non-zero via dummy prefix).
+    g.operands.push(999u32)
+    let span_start = g.operands.len().to_u32()
+    g.operands.push(a)
+    g.operands.push(a)
+    g.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 0u16, kind: .VirtualVec3, value_id: span_start, aux: 2u32 })
+    let snap_v = add_snapshot(mut g, jolt.opt.ir.Snapshot { origin_idx: orig, entry_start: r_start, entry_count: 1u16, exit_reason: 0u8, flags: 0u8, dst_reg: 0u16, pad: 0u16 })
+
+    // Call (proto=9, argc=1)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.CallDirectNative, .I64, a, no, 9u32), jolt.opt.ir.Fact.top(), orig, snap_v)
+    // Duplicate call (proto=9, argc=1) -> must reuse slot 0
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.CallDirectNative, .I64, a, no, 9u32), jolt.opt.ir.Fact.top(), orig, no)
+    // Different arity call (proto=9, argc=2) -> must allocate slot 1
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.CallDirectNative, .I64, a, a, 9u32), jolt.opt.ir.Fact.top(), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.StepPoll, .Void, no, no, 1u32), jolt.opt.ir.Fact.top(), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.Jump, .Void, no, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let b0_count = g.nodes.len().to_u32() - b0_first
+    let e0 = g.add_edge(1u32, [], 0u16)
+    g.blocks.push(jolt.opt.ir.Block { first_node: b0_first, node_count: b0_count, first_param: 0u32, param_count: 0u16, loop_depth: 0u16, first_edge: e0, edge_count: 1u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32 })
+
+    let b1_first = g.nodes.len().to_u32()
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.Deopt, .Void, no, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    let b1_count = g.nodes.len().to_u32() - b1_first
+    g.blocks.push(jolt.opt.ir.Block { first_node: b1_first, node_count: b1_count, first_param: 0u32, param_count: 0u16, loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_EXIT, idom: 0u32, bc_pc: 8u32 })
+
+    let .Ok(lir) = jolt.opt.lir.lower_to_lir_arm64(g) else {
+        assert false
+        return
+    }
+    assert lir.param_count == 0u16
+    assert !lir.has_side_effects
+    assert lir.call_target_protos.len() == 2u64
+    assert lir.call_target_argcs.len() == 2u64
+    assert lir.call_target_protos[0] == 9u32 && lir.call_target_argcs[0] == 1u16
+    assert lir.call_target_protos[1] == 9u32 && lir.call_target_argcs[1] == 2u16
+    assert lir.insts[1].imm == 9u32 && lir.insts[1].aux_u64 == (1u64 << 32u64)
+    assert lir.insts[2].imm == 9u32 && lir.insts[2].aux_u64 == (1u64 << 32u64)
+    assert lir.insts[3].imm == 9u32 && lir.insts[3].aux_u64 == ((2u64 << 32u64) | 1u64)
+    assert lir.exit_recs[0].kind is .VirtualVec3
+    assert lir.exit_recs[0].const_bits == span_start.to_u64()
+    assert lir.exits[lir.exits.len() - 1u64].is_normal_loop_exit
+
+    // Adding a live ArrayStoreF64 marks has_side_effects = true.
+    let b2_first = g.nodes.len().to_u32()
+    let arr_ptr = g.add_node(jolt.opt.ir.Node.mk(.EntryArrayPtr, .ArrayPtr, no, no, 0u32), jolt.opt.ir.Fact.top(), orig, no)
+    let fval = g.add_node(jolt.opt.ir.Node.mk(.ConstF64, .F64, no, no, add_const(mut g, 1.0f64.to_bits())), jolt.opt.ir.Fact.exact_f64(1.0f64.to_bits()), orig, no)
+    let s_start = g.operands.len().to_u32()
+    g.operands.push(arr_ptr)
+    g.operands.push(a)
+    g.operands.push(fval)
+    let store_n = jolt.opt.ir.Node { op: .ArrayStoreF64, rep: .Void, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: s_start, b: 3u32, aux: 0u32 }
+    let _ = g.add_node(store_n, jolt.opt.ir.Fact.top(), orig, no)
+    let _ = g.add_node(jolt.opt.ir.Node.mk(.Deopt, .Void, no, no, no), jolt.opt.ir.Fact.top(), orig, no)
+    g.blocks[1] = jolt.opt.ir.Block { first_node: b2_first, node_count: 4u32, first_param: 0u32, param_count: 0u16, loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16, flags: 0u16, idom: 0u32, bc_pc: 8u32 }
+    let .Ok(lir2) = jolt.opt.lir.lower_to_lir_arm64(g) else {
+        assert false
+        return
+    }
+    assert lir2.has_side_effects
+    assert !lir2.exits[lir2.exits.len() - 1u64].is_normal_loop_exit
+}

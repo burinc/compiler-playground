@@ -60,6 +60,7 @@ Package {
             "sinhf"
             "coshf"
             "tanhf"
+            "jolt_opt_*"
             "@indirect"
         ]
     }

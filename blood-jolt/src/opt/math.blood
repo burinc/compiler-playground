@@ -1,0 +1,206 @@
+namespace jolt.opt.math
+
+// Native C-ABI math wrappers over Blood's `std.f64.*` implementation (Option C).
+// Preserves bit-for-bit numerical parity with `jolt.rt.jvm_time_io` (including
+// Blood's `pow(-1, +-Inf) == 1.0` and `pow(NaN, 0) == 1.0`) with zero C sources
+// and zero `dlsym` lookups.
+
+pub const MATH_SIN: u64 = 0
+pub const MATH_COS: u64 = 1
+pub const MATH_TAN: u64 = 2
+pub const MATH_ASIN: u64 = 3
+pub const MATH_ACOS: u64 = 4
+pub const MATH_ATAN: u64 = 5
+pub const MATH_EXP: u64 = 6
+pub const MATH_EXP2: u64 = 7
+pub const MATH_EXPM1: u64 = 8
+pub const MATH_LOG: u64 = 9
+pub const MATH_LOG10: u64 = 10
+pub const MATH_LOG1P: u64 = 11
+pub const MATH_CBRT: u64 = 12
+pub const MATH_SINH: u64 = 13
+pub const MATH_COSH: u64 = 14
+pub const MATH_TANH: u64 = 15
+pub const MATH_POW: u64 = 16
+pub const MATH_ATAN2: u64 = 17
+pub const MATH_HYPOT: u64 = 18
+pub const MATH_TABLE_SLOTS: u64 = 19
+
+@c_fn("jolt_opt_sin")
+pub fn opt_sin(x: f64) -> f64 { std.f64.sin(x) }
+
+@c_fn("jolt_opt_cos")
+pub fn opt_cos(x: f64) -> f64 { std.f64.cos(x) }
+
+@c_fn("jolt_opt_tan")
+pub fn opt_tan(x: f64) -> f64 { std.f64.tan(x) }
+
+@c_fn("jolt_opt_asin")
+pub fn opt_asin(x: f64) -> f64 { std.f64.asin(x) }
+
+@c_fn("jolt_opt_acos")
+pub fn opt_acos(x: f64) -> f64 { std.f64.acos(x) }
+
+@c_fn("jolt_opt_atan")
+pub fn opt_atan(x: f64) -> f64 { std.f64.atan(x) }
+
+@c_fn("jolt_opt_exp")
+pub fn opt_exp(x: f64) -> f64 { std.f64.exp(x) }
+
+@c_fn("jolt_opt_exp2")
+pub fn opt_exp2(x: f64) -> f64 { std.f64.exp2(x) }
+
+@c_fn("jolt_opt_expm1")
+pub fn opt_expm1(x: f64) -> f64 { std.f64.expm1(x) }
+
+@c_fn("jolt_opt_log")
+pub fn opt_log(x: f64) -> f64 { std.f64.ln(x) }
+
+@c_fn("jolt_opt_log10")
+pub fn opt_log10(x: f64) -> f64 { std.f64.log10(x) }
+
+@c_fn("jolt_opt_log1p")
+pub fn opt_log1p(x: f64) -> f64 { std.f64.log1p(x) }
+
+@c_fn("jolt_opt_cbrt")
+pub fn opt_cbrt(x: f64) -> f64 { std.f64.cbrt(x) }
+
+@c_fn("jolt_opt_sinh")
+pub fn opt_sinh(x: f64) -> f64 { std.f64.sinh(x) }
+
+@c_fn("jolt_opt_cosh")
+pub fn opt_cosh(x: f64) -> f64 { std.f64.cosh(x) }
+
+@c_fn("jolt_opt_tanh")
+pub fn opt_tanh(x: f64) -> f64 { std.f64.tanh(x) }
+
+@c_fn("jolt_opt_pow")
+pub fn opt_pow(x: f64, y: f64) -> f64 { std.f64.pow(x, y) }
+
+@c_fn("jolt_opt_atan2")
+pub fn opt_atan2(y: f64, x: f64) -> f64 { std.f64.atan2(y, x) }
+
+@c_fn("jolt_opt_hypot")
+pub fn opt_hypot(x: f64, y: f64) -> f64 { std.f64.hypot(x, y) }
+
+pub shareable extern service OptMath {
+    @c_symbol("jolt_opt_sin")
+    fn sin_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_cos")
+    fn cos_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_tan")
+    fn tan_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_asin")
+    fn asin_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_acos")
+    fn acos_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_atan")
+    fn atan_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_exp")
+    fn exp_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_exp2")
+    fn exp2_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_expm1")
+    fn expm1_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_log")
+    fn log_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_log10")
+    fn log10_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_log1p")
+    fn log1p_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_cbrt")
+    fn cbrt_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_sinh")
+    fn sinh_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_cosh")
+    fn cosh_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_tanh")
+    fn tanh_addr() -> std.ffi.CFn<fn(f64) -> f64>;
+    @c_symbol("jolt_opt_pow")
+    fn pow_addr() -> std.ffi.CFn<fn(f64, f64) -> f64>;
+    @c_symbol("jolt_opt_atan2")
+    fn atan2_addr() -> std.ffi.CFn<fn(f64, f64) -> f64>;
+    @c_symbol("jolt_opt_hypot")
+    fn hypot_addr() -> std.ffi.CFn<fn(f64, f64) -> f64>;
+}
+
+// Note: `@c_symbol` references in `OptMath` pull these `@c_fn` symbols in at link time.
+// Call `anchor_math_wrappers` from tests/main if explicit Blood reachability is ever needed.
+pub fn anchor_math_wrappers() -> f64 {
+    0.0
+}
+
+@derive(Copy)
+pub struct OptMathTable {
+    pub buf: jolt.jit.host.RawU64Buf
+}
+
+pub fn OptMathTable.empty() -> OptMathTable {
+    OptMathTable {
+        buf: jolt.jit.host.RawU64Buf { addr: 0u64, cap_bytes: 0u64, slot_count: 0u64 }
+    }
+}
+
+pub fn OptMathTable.init() -> Option<OptMathTable> needs { bbp.host.sys.BbpHostSys, OptMath, std.Unsafe } {
+    let .Some(buf) = jolt.jit.host.RawU64Buf.alloc(MATH_TABLE_SLOTS) else {
+        return .None
+    }
+    let p = std.ffi.MutPtr.from_raw<u64>(buf.addr)
+    p.write_at(MATH_SIN, std.ffi.CFn.raw(OptMath.sin_addr()))
+    p.write_at(MATH_COS, std.ffi.CFn.raw(OptMath.cos_addr()))
+    p.write_at(MATH_TAN, std.ffi.CFn.raw(OptMath.tan_addr()))
+    p.write_at(MATH_ASIN, std.ffi.CFn.raw(OptMath.asin_addr()))
+    p.write_at(MATH_ACOS, std.ffi.CFn.raw(OptMath.acos_addr()))
+    p.write_at(MATH_ATAN, std.ffi.CFn.raw(OptMath.atan_addr()))
+    p.write_at(MATH_EXP, std.ffi.CFn.raw(OptMath.exp_addr()))
+    p.write_at(MATH_EXP2, std.ffi.CFn.raw(OptMath.exp2_addr()))
+    p.write_at(MATH_EXPM1, std.ffi.CFn.raw(OptMath.expm1_addr()))
+    p.write_at(MATH_LOG, std.ffi.CFn.raw(OptMath.log_addr()))
+    p.write_at(MATH_LOG10, std.ffi.CFn.raw(OptMath.log10_addr()))
+    p.write_at(MATH_LOG1P, std.ffi.CFn.raw(OptMath.log1p_addr()))
+    p.write_at(MATH_CBRT, std.ffi.CFn.raw(OptMath.cbrt_addr()))
+    p.write_at(MATH_SINH, std.ffi.CFn.raw(OptMath.sinh_addr()))
+    p.write_at(MATH_COSH, std.ffi.CFn.raw(OptMath.cosh_addr()))
+    p.write_at(MATH_TANH, std.ffi.CFn.raw(OptMath.tanh_addr()))
+    p.write_at(MATH_POW, std.ffi.CFn.raw(OptMath.pow_addr()))
+    p.write_at(MATH_ATAN2, std.ffi.CFn.raw(OptMath.atan2_addr()))
+    p.write_at(MATH_HYPOT, std.ffi.CFn.raw(OptMath.hypot_addr()))
+    .Some(OptMathTable { buf })
+}
+
+pub fn OptMathTable.destroy(mut t: OptMathTable) needs { bbp.host.sys.BbpHostSys } {
+    t.buf.destroy()
+}
+
+pub fn lookup_math_slot(member: str, arity: u16) -> Option<u64> {
+    if arity == 1u16 {
+        return match member {
+            "sin" => .Some(MATH_SIN)
+            "cos" => .Some(MATH_COS)
+            "tan" => .Some(MATH_TAN)
+            "asin" => .Some(MATH_ASIN)
+            "acos" => .Some(MATH_ACOS)
+            "atan" => .Some(MATH_ATAN)
+            "exp" => .Some(MATH_EXP)
+            "exp2" => .Some(MATH_EXP2)
+            "expm1" => .Some(MATH_EXPM1)
+            "log" => .Some(MATH_LOG)
+            "log10" => .Some(MATH_LOG10)
+            "log1p" => .Some(MATH_LOG1P)
+            "cbrt" => .Some(MATH_CBRT)
+            "sinh" => .Some(MATH_SINH)
+            "cosh" => .Some(MATH_COSH)
+            "tanh" => .Some(MATH_TANH)
+            _ => .None
+        }
+    }
+    if arity == 2u16 {
+        return match member {
+            "pow" => .Some(MATH_POW)
+            "atan2" => .Some(MATH_ATAN2)
+            "hypot" => .Some(MATH_HYPOT)
+            _ => .None
+        }
+    }
+    .None
+}

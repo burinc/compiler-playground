@@ -112,7 +112,7 @@ test "stm_hardening_c13_history_eviction_and_snapshot_consistency" {
 test "stm_hardening_c14_cli_lazy_multicore_stm_transition" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
     provide { std.Unsafe } {
-    provide { bbp.host.sys.BbpHostSys } {
+    provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let expr = """
         (let [r (ref 1)
               v0 (dosync @r)

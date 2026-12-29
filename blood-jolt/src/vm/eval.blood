@@ -331,6 +331,7 @@ pub struct Vm {
     pub numeric_reducer: jolt.vm.chunk_math.Program
     // Process-local CALL/RETURN wrappers, indexed by macro argument count.
     pub macro_call_protos: Map<u16, u32>
+    pub proto_cache_epoch: u64
     pub ics: jolt.vm.bytecode.IcTable
     pub fibers: Vec<jolt.vm.stack.Fiber>
     // All allocated slots, including completed fibers still reachable
@@ -383,6 +384,7 @@ pub struct Vm {
     pub lazy_in_flight: Map<u32, (u64, Vec<jolt.vm.stack.FiberWaiter>)>
     pub multicore_active: bool
     pub active_txn_count: u32
+    pub opt_sync_entries: Vec<(u64, u32, u8)>
 }
 
 pub fn restore_fiber_slot(mut vm: Vm, slot: u32) {
@@ -707,6 +709,7 @@ pub fn Vm.invalidate_proto_caches(mut vm: Vm) {
     vm.proto_roots.invalidate()
     vm.numeric_reducer = jolt.vm.chunk_math.Program.new()
     vm.macro_call_protos.clear()
+    vm.proto_cache_epoch += 1u64
 }
 
 pub fn Vm.new() -> Vm {
@@ -719,6 +722,7 @@ pub fn Vm.new() -> Vm {
         proto_roots: jolt.vm.gc.ProtoRoots.new()
         numeric_reducer: jolt.vm.chunk_math.Program.new()
         macro_call_protos: Map.new()
+        proto_cache_epoch: 1u64
         ics: jolt.vm.bytecode.IcTable.new()
         fibers: []
         fiber_alive_bits: []
@@ -767,6 +771,7 @@ pub fn Vm.new() -> Vm {
         lazy_in_flight: Map.new()
         multicore_active: false
         active_txn_count: 0u32
+        opt_sync_entries: []
     }
     vm.protos.push(build_boot_thunk_proto(0u32))
     vm.protos.push(build_boot_call1_proto(1u32))

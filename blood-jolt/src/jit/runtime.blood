@@ -260,6 +260,7 @@ pub struct JitEngine {
     pub pure_host_flags: Vec<u8>
     pub sparkplug_helper_yields: u64
     pub sparkplug_native_calls: u64
+    pub opt_owned_protos: Vec<u8>
 }
 
 pub const PT_WORDS: u64 = 8u64
@@ -593,6 +594,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         pure_host_flags: []
         sparkplug_helper_yields: 0u64
         sparkplug_native_calls: 0u64
+        opt_owned_protos: []
     }
 }
 
@@ -742,6 +744,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         pure_host_flags: []
         sparkplug_helper_yields: 0u64
         sparkplug_native_calls: 0u64
+        opt_owned_protos: []
     }
 }
 
@@ -751,6 +754,7 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.sparkplug_proto_idx.clear()
     engine.sparkplug_compiled_bits.clear()
     engine.pure_host_flags.clear()
+    engine.opt_owned_protos.clear()
     engine.pc_backoff.clear()
     engine.disabled_pcs.clear()
     engine.ctx_buf.destroy()
@@ -3342,6 +3346,7 @@ priv fn run_jit_fast_slice(
     mut cache: FastProtoCache,
     next_gc_poll_step: u64,
     seq_pids: SeqPrimPids,
+    opt_live: OptLiveIndex,
     driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
 ) -> (FastSliceResult, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let slot = vm.cur_fiber_slot
@@ -3377,6 +3382,8 @@ priv fn run_jit_fast_slice(
     let regs = std.mem.take(mut vm.fibers[su].regs)
     let code = std.mem.take(mut vm.protos[pu].code)
     let code_len = code.len()
+    let opt_on = !opt_live.owned.is_empty()
+    let cur_opt_owned = opt_on && opt_owns_proto(opt_live.owned.view_of(), pu.to_u32())
     let cur_top_end = base + vm.protos[pu].max_regs.to_u64()
     let init_want = cur_top_end
     if regs.len() < init_want {
@@ -3416,6 +3423,11 @@ priv fn run_jit_fast_slice(
         let code_v = code.view_of()
         code_len = code_v.len()
         loop {
+        if cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), pc.to_u32()) is .Some(_) {
+            exit_res = .FallbackOne
+            need_sync_pc = true
+            break
+        }
         if pc >= code_len {
             exit_res = .FallbackOne
             break
@@ -3455,7 +3467,7 @@ priv fn run_jit_fast_slice(
                 let b = jolt.vm.bytecode.dec_b(word).to_u64()
                 rs[a] = rs[b]
                 pc = next_pc
-                while pc < code_len && ticks + 1u64 < check_limit {
+                while !cur_opt_owned && pc < code_len && ticks + 1u64 < check_limit {
                     let nw = code_v[pc]
                     if jolt.vm.bytecode.dec_op(nw) != jolt.vm.bytecode.OP_MOVE {
                         break
@@ -3686,7 +3698,7 @@ priv fn run_jit_fast_slice(
                     if jolt.vm.value.fits_fixnum(res) {
                         rs[a] = jolt.vm.value.JVal.fixnum(res)
                         pc = next_pc
-                        if pc < code_len && ticks + 1u64 < check_limit {
+                        if !cur_opt_owned && pc < code_len && ticks + 1u64 < check_limit {
                             let nw = code_v[pc]
                             if jolt.vm.bytecode.dec_op(nw) == jolt.vm.bytecode.OP_JUMP {
                                 let sbx = jolt.vm.bytecode.dec_sbx(nw).to_i64()
@@ -3744,7 +3756,7 @@ priv fn run_jit_fast_slice(
                 let eq = rs[b].word == rs[c].word
                 rs[a] = jolt.vm.value.JVal.bool_val(eq)
                 pc = next_pc
-                if pc < code_len && ticks + 1u64 < check_limit {
+                if !cur_opt_owned && pc < code_len && ticks + 1u64 < check_limit {
                     let nw = code_v[pc]
                     let nop = jolt.vm.bytecode.dec_op(nw)
                     if (nop == jolt.vm.bytecode.OP_JUMP_IF_FALSY || nop == jolt.vm.bytecode.OP_JUMP_IF_TRUTHY)
@@ -3798,7 +3810,7 @@ priv fn run_jit_fast_slice(
                     }
                     rs[a] = jolt.vm.value.JVal.bool_val(bres)
                     pc = next_pc
-                    if pc < code_len && ticks + 1u64 < check_limit {
+                    if !cur_opt_owned && pc < code_len && ticks + 1u64 < check_limit {
                         let nw = code_v[pc]
                         let nop = jolt.vm.bytecode.dec_op(nw)
                         if (nop == jolt.vm.bytecode.OP_JUMP_IF_FALSY || nop == jolt.vm.bytecode.OP_JUMP_IF_TRUTHY)
@@ -3824,7 +3836,7 @@ priv fn run_jit_fast_slice(
                 pc = dest
                 if is_back {
                     vm.protos[pu].backedge_count += 1u64
-                    if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                    if !cur_opt_owned && hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                         let pid = vm.protos[pu].id
                         if vm.protos[pu].jit_entry != 0u64 {
                             if !is_pc_disabled_fast(vm, pu, dest.to_u32(), engine.disabled_pcs, engine.disabled_pcs_ver, cache) {
@@ -3856,7 +3868,7 @@ priv fn run_jit_fast_slice(
                     pc = dest
                     if is_back {
                         vm.protos[pu].backedge_count += 1u64
-                        if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                        if !cur_opt_owned && hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                             let pid = vm.protos[pu].id
                             if vm.protos[pu].jit_entry != 0u64 {
                                 if !is_pc_disabled_fast(vm, pu, dest.to_u32(), engine.disabled_pcs, engine.disabled_pcs_ver, cache) {
@@ -3890,7 +3902,7 @@ priv fn run_jit_fast_slice(
                     pc = dest
                     if is_back {
                         vm.protos[pu].backedge_count += 1u64
-                        if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                        if !cur_opt_owned && hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                             let pid = vm.protos[pu].id
                             if vm.protos[pu].jit_entry != 0u64 {
                                 if !is_pc_disabled_fast(vm, pu, dest.to_u32(), engine.disabled_pcs, engine.disabled_pcs_ver, cache) {
@@ -3932,7 +3944,7 @@ priv fn run_jit_fast_slice(
                     pc = dest
                     if is_back {
                         vm.protos[pu].backedge_count += 1u64
-                        if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                        if !cur_opt_owned && hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                             let pid = vm.protos[pu].id
                             if vm.protos[pu].jit_entry != 0u64 {
                                 if !is_pc_disabled_fast(vm, pu, dest.to_u32(), engine.disabled_pcs, engine.disabled_pcs_ver, cache) {
@@ -3976,7 +3988,7 @@ priv fn run_jit_fast_slice(
                     pc = target
                     if is_back {
                         vm.protos[pu].backedge_count += 1u64
-                        if hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
+                        if !cur_opt_owned && hot_threshold > 0u64 && !vm.protos[pu].jit_disabled {
                             let pid = vm.protos[pu].id
                             if vm.protos[pu].jit_entry != 0u64 {
                                 if !is_pc_disabled_fast(vm, pu, target.to_u32(), engine.disabled_pcs, engine.disabled_pcs_ver, cache) {
@@ -4078,7 +4090,8 @@ priv fn run_jit_fast_slice(
                         }
                     }
                     // 2. Inline Sparkplug or legacy Tier 1 native call without exiting `run_jit_fast_slice`.
-                    if !handled_inline && !is_tail && sp_inline_ok {
+                    let opt_owned_callee = opt_on && opt_owns_proto(opt_live.owned.view_of(), c_proto_id)
+                    if !handled_inline && !is_tail && !opt_owned_callee && sp_inline_ok {
                         let c_pu = c_proto_id.to_u64()
                         if c_pu < vm.protos.len() && vm.protos[c_pu].jit_entry != 0u64 && !vm.protos[c_pu].jit_disabled && c_pu < engine.proto_tbl_len {
                             let rem_budget = if ticks + 1u64 < max_ticks { max_ticks - (ticks + 1u64) } else { 0u64 }
@@ -4145,7 +4158,7 @@ priv fn run_jit_fast_slice(
                             }
                         }
                     }
-                    if !handled_inline && !is_tail && can_inline_jit {
+                    if !handled_inline && !is_tail && !opt_owned_callee && can_inline_jit {
                         let c_pu = c_proto_id.to_u64()
                         if c_pu != pu && c_pu < vm.protos.len() && vm.protos[c_pu].jit_entry != 0u64 && !vm.protos[c_pu].jit_disabled {
                             let rem_budget = if ticks + 1u64 < max_ticks { max_ticks - (ticks + 1u64) } else { 0u64 }
@@ -4273,7 +4286,7 @@ priv fn run_jit_fast_slice(
                     }
                     rs[a] = jolt.vm.value.JVal.bool_val(is_r)
                     pc = next_pc
-                    if pc < code_len && ticks + 1u64 < check_limit {
+                    if !cur_opt_owned && pc < code_len && ticks + 1u64 < check_limit {
                         let nw = code_v[pc]
                         if jolt.vm.bytecode.dec_op(nw) == jolt.vm.bytecode.OP_JUMP_IF_FALSY
                             && jolt.vm.bytecode.dec_a(nw).to_u64() == a
@@ -4681,6 +4694,7 @@ priv fn run_jit_fast_slice(
                 && cf.flags == 0u32
                 && c_pu < vm.protos.len()
                 && !vm.protos[c_pu].jit_disabled
+                && !(opt_on && opt_owns_proto(opt_live.owned.view_of(), cf.proto_id))
                 && sp_has_proto(engine, cf.proto_id)
             {
                 exit_res = .JitReady { proto_id: cf.proto_id }
@@ -4691,6 +4705,7 @@ priv fn run_jit_fast_slice(
                 vm.protos[pu].code = move code
                 pu = c_pu
                 code = std.mem.take(mut vm.protos[pu].code)
+                cur_opt_owned = opt_on && opt_owns_proto(opt_live.owned.view_of(), cf.proto_id)
             }
             base = c_base
             pc = cf.pc.to_u64()
@@ -4738,7 +4753,14 @@ priv fn run_jit_fast_slice(
                         extent_base: ebase
                         flags: jolt.vm.stack.FRAME_NONE
                     })
-                    if hot_threshold > 0u64 && !vm.protos[c_pu].jit_disabled {
+                    let callee_opt_owned = opt_on && opt_owns_proto(opt_live.owned.view_of(), pending_proto_id)
+                    if callee_opt_owned {
+                        if opt_live_lookup(opt_live, pending_proto_id, a0.entry_pc) is .Some(_) {
+                            exit_res = .FallbackOne
+                            need_sync_pc = false
+                            break
+                        }
+                    } else if hot_threshold > 0u64 && !vm.protos[c_pu].jit_disabled {
                         if vm.protos[c_pu].jit_entry != 0u64 {
                             if !is_pc_disabled_fast(vm, c_pu, a0.entry_pc, engine.disabled_pcs, engine.disabled_pcs_ver, cache) {
                                 exit_res = .JitReady { proto_id: pending_proto_id }
@@ -4757,6 +4779,7 @@ priv fn run_jit_fast_slice(
                         pu = c_pu
                         code = std.mem.take(mut vm.protos[pu].code)
                     }
+                    cur_opt_owned = callee_opt_owned
                     base = new_base
                     pc = a0.entry_pc.to_u64()
                     did_inline_call = true
@@ -4797,24 +4820,34 @@ priv fn run_jit_fast_slice(
                 }
                 if st == 2u8 {
                     let top_pid = frames[frames.len() - 1u64].proto_id
-                    exit_res = .JitReady { proto_id: top_pid }
-                    need_sync_pc = false
-                    break
-                }
-                if st == 3u8 {
+                    if !(opt_on && opt_owns_proto(opt_live.owned.view_of(), top_pid)) {
+                        exit_res = .JitReady { proto_id: top_pid }
+                        need_sync_pc = false
+                        break
+                    }
+                } else if st == 3u8 {
                     let top_pid = frames[frames.len() - 1u64].proto_id
-                    exit_res = .JitCompile { proto_id: top_pid }
-                    need_sync_pc = false
-                    break
+                    if !(opt_on && opt_owns_proto(opt_live.owned.view_of(), top_pid)) {
+                        exit_res = .JitCompile { proto_id: top_pid }
+                        need_sync_pc = false
+                        break
+                    }
                 }
                 fidx = frames.len() - 1u64
                 let nf = frames[fidx]
                 let n_pu = nf.proto_id.to_u64()
+                let n_opt_owned = opt_on && opt_owns_proto(opt_live.owned.view_of(), nf.proto_id)
+                if n_opt_owned && opt_live_lookup(opt_live, nf.proto_id, nf.pc) is .Some(_) {
+                    exit_res = .FallbackOne
+                    need_sync_pc = false
+                    break
+                }
                 if n_pu != pu {
                     vm.protos[pu].code = move code
                     pu = n_pu
                     code = std.mem.take(mut vm.protos[pu].code)
                 }
+                cur_opt_owned = n_opt_owned
                 base = nf.base.to_u64()
                 pc = nf.pc.to_u64()
             }
@@ -4917,24 +4950,34 @@ priv fn run_jit_fast_slice(
             }
             if st == 2u8 {
                 let top_pid = frames[frames.len() - 1u64].proto_id
-                exit_res = .JitReady { proto_id: top_pid }
-                need_sync_pc = false
-                break
-            }
-            if st == 3u8 {
+                if !(opt_on && opt_owns_proto(opt_live.owned.view_of(), top_pid)) {
+                    exit_res = .JitReady { proto_id: top_pid }
+                    need_sync_pc = false
+                    break
+                }
+            } else if st == 3u8 {
                 let top_pid = frames[frames.len() - 1u64].proto_id
-                exit_res = .JitCompile { proto_id: top_pid }
-                need_sync_pc = false
-                break
+                if !(opt_on && opt_owns_proto(opt_live.owned.view_of(), top_pid)) {
+                    exit_res = .JitCompile { proto_id: top_pid }
+                    need_sync_pc = false
+                    break
+                }
             }
             fidx = frames.len() - 1u64
             let nf = frames[fidx]
             let n_pu = nf.proto_id.to_u64()
+            let n_opt_owned = opt_on && opt_owns_proto(opt_live.owned.view_of(), nf.proto_id)
+            if n_opt_owned && opt_live_lookup(opt_live, nf.proto_id, nf.pc) is .Some(_) {
+                exit_res = .FallbackOne
+                need_sync_pc = false
+                break
+            }
             if n_pu != pu {
                 vm.protos[pu].code = move code
                 pu = n_pu
                 code = std.mem.take(mut vm.protos[pu].code)
             }
+            cur_opt_owned = n_opt_owned
             base = nf.base.to_u64()
             pc = nf.pc.to_u64()
         }
@@ -6868,6 +6911,9 @@ priv fn compile_sparkplug(
     known_vars_len: u64,
     protos: [jolt.vm.bytecode.FnProto]
 ) -> Install needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if opt_owns_proto(engine.opt_owned_protos.view_of(), proto.id) {
+        return .Skipped
+    }
     if !engine.enabled || !engine.sparkplug_enabled || (!(engine.target.arch is .Arm64) && !(engine.target.arch is .X86_64)) || proto.jit_disabled {
         return .Skipped
     }
@@ -14028,15 +14074,357 @@ priv fn try_compile_hot_proto(
     compile_proto_with_policy(mut engine, mut vm.protos[pu], .Hot)
 }
 
+pub const DRIVER_EVENT_OPT_ENTER: u8 = 5u8
+pub const DRIVER_EVENT_OPT_SYNC: u8 = 6u8
+pub const OPT_RES_CONTINUE: u64 = 0u64
+pub const OPT_RES_PREEMPT: u64 = 1u64
+pub const OPT_RES_FALLBACK_ONE: u64 = 2u64
+pub const OPT_RES_FINISH: u64 = 3u64
+pub const OPT_RES_FLAG_DISABLED: u64 = 1u64 << 55u64
+pub const OPT_RES_STEPS_MASK: u64 = 0x007F_FFFF_FFFF_FFFFu64
+
+pub fn pack_opt_result_flags(code: u64, steps_used: u64, disabled: bool) -> jolt.vm.value.JVal {
+    let low = steps_used & OPT_RES_STEPS_MASK
+    let flag: u64 = if disabled { OPT_RES_FLAG_DISABLED } else { 0u64 }
+    jolt.vm.value.JVal { word: (code << 56u64) | flag | low }
+}
+
+pub fn opt_owns_proto(owned: [u8], pid: u32) -> bool {
+    let pu = pid.to_u64()
+    pu < owned.len() && owned[pu] != 0u8
+}
+
+const OPT_SINGLE_NONE: u32 = 0xFFFF_FFFFu32
+const OPT_SINGLE_MULTI: u32 = 0xFFFF_FFFEu32
+
+struct OptLiveIndex {
+    owned: Vec<u8>
+    single_pc: Vec<u32>
+    single_uidx: Vec<u32>
+    single_kind: Vec<u8>
+    multi_keys: Vec<u64>
+    multi_uidxs: Vec<u32>
+    multi_kinds: Vec<u8>
+    entry_count: u64
+}
+
+priv fn ensure_opt_live_proto(mut idx: OptLiveIndex, pu: u64) {
+    let cur = idx.owned.len()
+    if pu >= cur {
+        let add = (pu + 1u64) - cur
+        idx.owned.reserve(add)
+        idx.single_pc.reserve(add)
+        idx.single_uidx.reserve(add)
+        idx.single_kind.reserve(add)
+        for _ in 0..add {
+            idx.owned.push(0u8)
+            idx.single_pc.push(OPT_SINGLE_NONE)
+            idx.single_uidx.push(jolt.vm.value.NO_ID)
+            idx.single_kind.push(0u8)
+        }
+    }
+}
+
+priv fn opt_multi_lower_bound(keys: [u64], target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if keys[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn opt_multi_upsert(mut idx: OptLiveIndex, key: u64, uidx: u32, kind: u8) -> bool {
+    let pos = opt_multi_lower_bound(idx.multi_keys.view_of(), key)
+    if pos < idx.multi_keys.len() && idx.multi_keys[pos] == key {
+        idx.multi_uidxs[pos] = uidx
+        if idx.multi_kinds[pos] == 0u8 || (kind != 0u8 && kind < idx.multi_kinds[pos]) {
+            idx.multi_kinds[pos] = kind
+        }
+        return false
+    }
+    let n = idx.multi_keys.len()
+    idx.multi_keys.push(0u64)
+    idx.multi_uidxs.push(0u32)
+    idx.multi_kinds.push(0u8)
+    let i = n
+    while i > pos {
+        idx.multi_keys[i] = idx.multi_keys[i - 1u64]
+        idx.multi_uidxs[i] = idx.multi_uidxs[i - 1u64]
+        idx.multi_kinds[i] = idx.multi_kinds[i - 1u64]
+        i -= 1u64
+    }
+    idx.multi_keys[pos] = key
+    idx.multi_uidxs[pos] = uidx
+    idx.multi_kinds[pos] = kind
+    true
+}
+
+priv fn opt_multi_remove_at(mut idx: OptLiveIndex, pos: u64) {
+    let last = idx.multi_keys.len() - 1u64
+    let i = pos
+    while i < last {
+        idx.multi_keys[i] = idx.multi_keys[i + 1u64]
+        idx.multi_uidxs[i] = idx.multi_uidxs[i + 1u64]
+        idx.multi_kinds[i] = idx.multi_kinds[i + 1u64]
+        i += 1u64
+    }
+    idx.multi_keys.truncate(last)
+    idx.multi_uidxs.truncate(last)
+    idx.multi_kinds.truncate(last)
+}
+
+priv fn build_opt_live_index(owned_in: [u8], keys_in: [u64], units_in: [u32]) -> OptLiveIndex {
+    let idx = OptLiveIndex {
+        owned: []
+        single_pc: []
+        single_uidx: []
+        single_kind: []
+        multi_keys: []
+        multi_uidxs: []
+        multi_kinds: []
+        entry_count: 0u64
+    }
+    if !owned_in.is_empty() {
+        ensure_opt_live_proto(mut idx, owned_in.len() - 1u64)
+        for oi in 0..owned_in.len() {
+            idx.owned[oi] = owned_in[oi]
+        }
+    }
+    let i: u64 = 0u64
+    let n = keys_in.len()
+    while i < n {
+        let k0 = keys_in[i]
+        let pu0 = k0 >> 32u64
+        let j = i + 1u64
+        while j < n && (keys_in[j] >> 32u64) == pu0 {
+            j += 1u64
+        }
+        ensure_opt_live_proto(mut idx, pu0)
+        let kind: u8 = if pu0 < owned_in.len() && owned_in[pu0] != 0u8 { owned_in[pu0] } else { 1u8 }
+        if j == i + 1u64 {
+            let u0: u32 = if i < units_in.len() { units_in[i] } else { jolt.vm.value.NO_ID }
+            idx.single_pc[pu0] = (k0 & 0xFFFF_FFFFu64).to_u32()
+            idx.single_uidx[pu0] = u0
+            idx.single_kind[pu0] = kind
+            idx.owned[pu0] = kind
+            idx.entry_count += 1u64
+        } else {
+            idx.single_pc[pu0] = OPT_SINGLE_MULTI
+            idx.single_uidx[pu0] = jolt.vm.value.NO_ID
+            idx.single_kind[pu0] = 0u8
+            idx.owned[pu0] = kind
+            let m = i
+            while m < j {
+                let km = keys_in[m]
+                let um: u32 = if m < units_in.len() { units_in[m] } else { jolt.vm.value.NO_ID }
+                idx.multi_keys.push(km)
+                idx.multi_uidxs.push(um)
+                idx.multi_kinds.push(kind)
+                idx.entry_count += 1u64
+                m += 1u64
+            }
+        }
+        i = j
+    }
+    idx
+}
+
+priv fn opt_live_lookup(idx: OptLiveIndex, pid: u32, pc: u32) -> Option<u32> {
+    let pu = pid.to_u64()
+    if pu >= idx.single_pc.len() {
+        return .None
+    }
+    let sp = idx.single_pc[pu]
+    if sp == OPT_SINGLE_NONE {
+        return .None
+    }
+    if sp != OPT_SINGLE_MULTI {
+        if sp == pc {
+            return .Some(idx.single_uidx[pu])
+        }
+        return .None
+    }
+    let target = (pu << 32u64) | pc.to_u64()
+    let pos = opt_multi_lower_bound(idx.multi_keys.view_of(), target)
+    if pos < idx.multi_keys.len() && idx.multi_keys[pos] == target {
+        return .Some(idx.multi_uidxs[pos])
+    }
+    .None
+}
+
+priv fn opt_live_insert(mut idx: OptLiveIndex, mut engine: JitEngine, key: u64, uidx: u32, owned_kind: u8) {
+    let pu = key >> 32u64
+    let pc = (key & 0xFFFF_FFFFu64).to_u32()
+    let kind: u8 = if owned_kind != 0u8 { owned_kind } else { 1u8 }
+    ensure_opt_live_proto(mut idx, pu)
+    if pu >= engine.opt_owned_protos.len() {
+        let add = (pu + 1u64) - engine.opt_owned_protos.len()
+        engine.opt_owned_protos.reserve(add)
+        for _ in 0..add {
+            engine.opt_owned_protos.push(0u8)
+        }
+    }
+    let cur_sp = idx.single_pc[pu]
+    if cur_sp == OPT_SINGLE_NONE {
+        idx.single_pc[pu] = pc
+        idx.single_uidx[pu] = uidx
+        idx.single_kind[pu] = kind
+        idx.entry_count += 1u64
+        idx.owned[pu] = kind
+        engine.opt_owned_protos[pu] = kind
+    } else if cur_sp == pc {
+        idx.single_uidx[pu] = uidx
+        if idx.single_kind[pu] == 0u8 || kind < idx.single_kind[pu] {
+            idx.single_kind[pu] = kind
+        }
+        idx.owned[pu] = idx.single_kind[pu]
+        engine.opt_owned_protos[pu] = idx.owned[pu]
+    } else if cur_sp != OPT_SINGLE_MULTI {
+        let old_key = (pu << 32u64) | cur_sp.to_u64()
+        let old_uidx = idx.single_uidx[pu]
+        let old_kind = if idx.single_kind[pu] != 0u8 { idx.single_kind[pu] } else { 1u8 }
+        idx.single_pc[pu] = OPT_SINGLE_MULTI
+        idx.single_uidx[pu] = jolt.vm.value.NO_ID
+        idx.single_kind[pu] = 0u8
+        let _ = opt_multi_upsert(mut idx, old_key, old_uidx, old_kind)
+        if opt_multi_upsert(mut idx, key, uidx, kind) {
+            idx.entry_count += 1u64
+        }
+        let ok = if old_kind < kind { old_kind } else { kind }
+        idx.owned[pu] = ok
+        engine.opt_owned_protos[pu] = ok
+    } else {
+        if opt_multi_upsert(mut idx, key, uidx, kind) {
+            idx.entry_count += 1u64
+        }
+        if idx.owned[pu] == 0u8 || kind < idx.owned[pu] {
+            idx.owned[pu] = kind
+        }
+        engine.opt_owned_protos[pu] = idx.owned[pu]
+    }
+}
+
+priv fn opt_live_retire(mut idx: OptLiveIndex, mut engine: JitEngine, pid: u32, pc: u32) {
+    let pu = pid.to_u64()
+    if pu >= idx.single_pc.len() {
+        return
+    }
+    let cur_sp = idx.single_pc[pu]
+    if cur_sp == OPT_SINGLE_NONE {
+        return
+    }
+    if cur_sp != OPT_SINGLE_MULTI {
+        if cur_sp == pc {
+            idx.single_pc[pu] = OPT_SINGLE_NONE
+            idx.single_uidx[pu] = jolt.vm.value.NO_ID
+            idx.single_kind[pu] = 0u8
+            idx.owned[pu] = 0u8
+            if idx.entry_count > 0u64 { idx.entry_count -= 1u64 }
+            if pu < engine.opt_owned_protos.len() {
+                engine.opt_owned_protos[pu] = 0u8
+            }
+        }
+        return
+    }
+    let target = (pu << 32u64) | pc.to_u64()
+    let pos = opt_multi_lower_bound(idx.multi_keys.view_of(), target)
+    if pos >= idx.multi_keys.len() || idx.multi_keys[pos] != target {
+        return
+    }
+    opt_multi_remove_at(mut idx, pos)
+    if idx.entry_count > 0u64 { idx.entry_count -= 1u64 }
+    let p_start = opt_multi_lower_bound(idx.multi_keys.view_of(), pu << 32u64)
+    let p_end = p_start
+    let mn = idx.multi_keys.len()
+    while p_end < mn && (idx.multi_keys[p_end] >> 32u64) == pu {
+        p_end += 1u64
+    }
+    let rem = p_end - p_start
+    if rem == 0u64 {
+        idx.single_pc[pu] = OPT_SINGLE_NONE
+        idx.single_uidx[pu] = jolt.vm.value.NO_ID
+        idx.single_kind[pu] = 0u8
+        idx.owned[pu] = 0u8
+    } else if rem == 1u64 {
+        let rem_k = idx.multi_keys[p_start]
+        let rem_u = idx.multi_uidxs[p_start]
+        let rem_kind = idx.multi_kinds[p_start]
+        opt_multi_remove_at(mut idx, p_start)
+        idx.single_pc[pu] = (rem_k & 0xFFFF_FFFFu64).to_u32()
+        idx.single_uidx[pu] = rem_u
+        idx.single_kind[pu] = rem_kind
+        idx.owned[pu] = if rem_kind != 0u8 { rem_kind } else { 1u8 }
+    } else {
+        let best_k: u8 = 0u8
+        let scan = p_start
+        while scan < p_end {
+            let k = idx.multi_kinds[scan]
+            if k != 0u8 && (best_k == 0u8 || k < best_k) {
+                best_k = k
+            }
+            scan += 1u64
+        }
+        idx.owned[pu] = if best_k != 0u8 { best_k } else { 1u8 }
+    }
+    if pu < engine.opt_owned_protos.len() {
+        engine.opt_owned_protos[pu] = idx.owned[pu]
+    }
+}
+
+priv fn sync_opt_entries_if_needed(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut live: OptLiveIndex,
+    mut last_protos_len: u64,
+    mut opt_active: bool,
+    opt_sync_enabled: bool,
+    empty_ri: jolt.vm.eval.HostResumeInfo,
+    driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !opt_sync_enabled || vm.protos.len() <= last_protos_len {
+        return
+    }
+    last_protos_len = vm.protos.len()
+    let _ = driver(mut vm, DRIVER_EVENT_OPT_SYNC, 0u32, [], empty_ri)
+    if !vm.opt_sync_entries.is_empty() {
+        let synced = std.mem.take(mut vm.opt_sync_entries)
+        for ae in synced {
+            opt_live_insert(mut live, mut engine, ae.0, ae.1, ae.2)
+        }
+        opt_active = live.entry_count > 0u64
+    }
+}
+
 pub fn jit_run_scheduler_resumable(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
+    driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    jit_run_scheduler_with_opt_ex(mut engine, mut vm, [], [], [], false, driver)
+}
+
+pub fn jit_run_scheduler_with_opt_ex(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    opt_owned_protos: [u8],
+    opt_entry_keys: [u64],
+    opt_entry_units: [u32],
+    opt_sync_enabled: bool,
     driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
 ) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !engine.enabled || !engine.target.is_supported() {
         jolt.vm.eval.run_scheduler_resumable(mut vm, driver)
         return
     }
+    let live = build_opt_live_index(opt_owned_protos, opt_entry_keys, opt_entry_units)
+    let opt_active = live.entry_count > 0u64
+    let last_protos_len = vm.protos.len()
     let prev_ext = vm.external_gc_driver
     vm.external_gc_driver = true
     vm.scheduler_depth += 1u32
@@ -14107,7 +14495,7 @@ pub fn jit_run_scheduler_resumable(
                             break
                         }
                         let pu = proto_id.to_u64()
-                        if pu < vm.protos.len() && !vm.protos[pu].jit_disabled {
+                        if pu < vm.protos.len() && !vm.protos[pu].jit_disabled && !opt_owns_proto(live.owned.view_of(), proto_id) {
                             ensure_sparkplug_comp_hids(mut engine, vm)
                             let _ = try_compile_hot_proto(mut engine, mut vm, pu)
                         }
@@ -14158,6 +14546,7 @@ pub fn jit_run_scheduler_resumable(
                         if !engine.immutable_protos { fast_cache.cache_epoch += 1u64 }
                         skip_jit_once = !engine.sparkplug_enabled
                         pending_res = jolt.vm.eval.apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hstep, engine.hot_threshold)
+                        sync_opt_entries_if_needed(mut engine, mut vm, mut live, mut last_protos_len, mut opt_active, opt_sync_enabled, empty_ri, driver)
                     }
                     .ResumeHostCont => {
                         if slice_budget == 0u64 {
@@ -14190,6 +14579,7 @@ pub fn jit_run_scheduler_resumable(
                         if slice_budget > 0u64 { slice_budget -= 1u64 }
                         skip_jit_once = !engine.sparkplug_enabled
                         pending_res = jolt.vm.eval.apply_host_resume_result(mut vm, slot, ri.mode, move hstep, engine.hot_threshold)
+                        sync_opt_entries_if_needed(mut engine, mut vm, mut live, mut last_protos_len, mut opt_active, opt_sync_enabled, empty_ri, driver)
                     }
                     .Yield | .Park => {
                         if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
@@ -14239,13 +14629,98 @@ pub fn jit_run_scheduler_resumable(
                 break
             }
 
+            // -1. Attempt optimizing compiler native execution on registered entry PCs.
+            // Owned protos run non-registered PCs in `run_jit_fast_slice` (never Sparkplug/Tier 1).
+            if opt_active && fiber_top_can_enter_jit(vm, slot) {
+                let top_idx = vm.fibers[su].frames.len() - 1
+                let pid = vm.fibers[su].frames[top_idx].proto_id
+                let cur_pc = vm.fibers[su].frames[top_idx].pc
+                if opt_live_lookup(live, pid, cur_pc) is .Some(hint_uidx) {
+                    let single_fiber_fast = vm.active_fiber_count <= 1u64
+                        && vm.ready_head >= vm.ready_queue.len()
+                        && vm.preempt_quantum == jolt.vm.fiber.DEFAULT_PREEMPT_TICKS
+                        && !jolt.vm.heap.should_gc(vm.heap)
+                        && !vm.gc_requested
+                    let opt_budget = if single_fiber_fast { 10_000_000u64 } else { slice_budget }
+                    let or = driver(mut vm, DRIVER_EVENT_OPT_ENTER, pid, [], jolt.vm.eval.HostResumeInfo {
+                        cont_kind: cur_pc
+                        step: hint_uidx
+                        meta0: 0u64
+                        meta1: 0u64
+                        mode: empty_ri.mode
+                        val: jolt.vm.value.JVal { word: opt_budget }
+                    })
+                    let opt_word: u64 = match move or {
+                        .Return(v) => v.word
+                        _ => (OPT_RES_FALLBACK_ONE << 56u64)
+                    }
+                    let opt_code = opt_word >> 56u64
+                    let opt_disabled = (opt_word & OPT_RES_FLAG_DISABLED) != 0u64
+                    let opt_steps = opt_word & OPT_RES_STEPS_MASK
+                    if opt_disabled {
+                        opt_live_retire(mut live, mut engine, pid, cur_pc)
+                        opt_active = live.entry_count > 0u64
+                    }
+                    if single_fiber_fast && opt_code == OPT_RES_CONTINUE {
+                        if slice_budget > 1u64 { slice_budget -= 1u64 }
+                    } else {
+                        slice_budget = if opt_steps >= slice_budget { 0u64 } else { slice_budget - opt_steps }
+                    }
+                    if opt_code == OPT_RES_FINISH {
+                        if su >= vm.fibers.len() || !vm.fibers[su].alive {
+                            break
+                        }
+                        match vm.fibers[su].state {
+                            .Done => {
+                                if !(vm.fibers[su].mutator_state is .AtSafepoint) {
+                                    let v = vm.fibers[su].result
+                                    vm.fibers[su].state = .Running
+                                    pending_res = .FinishDone(v)
+                                    continue
+                                }
+                                break
+                            }
+                            .Dead => {
+                                if !(vm.fibers[su].mutator_state is .AtSafepoint) {
+                                    let e = vm.fibers[su].error
+                                    vm.fibers[su].state = .Running
+                                    pending_res = .FinishDead(e)
+                                    continue
+                                }
+                                break
+                            }
+                            _ => {
+                                pending_res = .Continue
+                                continue
+                            }
+                        }
+                    }
+                    if opt_code == OPT_RES_PREEMPT {
+                        poll_gc_driver(mut vm, slot, su, engine.immutable_protos, mut next_gc_poll_step, mut fast_cache.cache_epoch, driver)
+                        if jolt.vm.fiber.can_resume_fiber(vm, slot) {
+                            jolt.vm.fiber.enqueue_preempted(mut vm, slot)
+                        }
+                        break
+                    }
+                    if opt_code == OPT_RES_FALLBACK_ONE {
+                        pending_res = jolt.vm.eval.step_current_fiber_one(mut vm, engine.hot_threshold)
+                        if slice_budget > 0u64 { slice_budget -= 1u64 }
+                        skip_jit_once = false
+                        continue
+                    }
+                    skip_jit_once = false
+                    pending_res = .Continue
+                    continue
+                }
+            }
+
             // 0. Attempt Sparkplug Tier 1 flat-stack native burst when enabled (ARM64/x86-64 + immutable protos).
             let sp_active = engine.sparkplug_enabled && engine.immutable_protos && ((engine.target.arch is .Arm64) || (engine.target.arch is .X86_64))
             if sp_active && !skip_jit_once && fiber_top_can_enter_jit(vm, slot) {
                 let top_idx = vm.fibers[su].frames.len() - 1
                 let pid = vm.fibers[su].frames[top_idx].proto_id
                 let pu = pid.to_u64()
-                if pu < vm.protos.len() && !vm.protos[pu].jit_disabled {
+                if pu < vm.protos.len() && !vm.protos[pu].jit_disabled && !opt_owns_proto(live.owned.view_of(), pid) {
                     if !sp_has_proto(engine, pid)
                         && (vm.protos[pu].call_count >= engine.hot_threshold
                             || vm.protos[pu].backedge_count >= engine.hot_threshold)
@@ -14285,7 +14760,7 @@ pub fn jit_run_scheduler_resumable(
                 let pid = vm.fibers[su].frames[top_idx].proto_id
                 let entered_pc = vm.fibers[su].frames[top_idx].pc
                 let pu = pid.to_u64()
-                if pu < vm.protos.len() && !vm.protos[pu].jit_disabled {
+                if pu < vm.protos.len() && !vm.protos[pu].jit_disabled && !opt_owns_proto(live.owned.view_of(), pid) {
                     if vm.protos[pu].jit_entry == 0u64
                         && (vm.protos[pu].call_count >= engine.hot_threshold
                             || vm.protos[pu].backedge_count >= engine.hot_threshold)
@@ -14372,6 +14847,7 @@ pub fn jit_run_scheduler_resumable(
                 mut fast_cache,
                 next_gc_poll_step,
                 seq_pids,
+                live,
                 driver
             )
             slice_budget = if fticks >= slice_budget { 0u64 } else { slice_budget - fticks }
@@ -14489,6 +14965,7 @@ pub fn jit_run_scheduler_resumable(
                             pending_res = jolt.vm.eval.apply_host_call_result(mut vm, slot, ret_reg, is_tail, move other, engine.hot_threshold)
                         }
                     }
+                    sync_opt_entries_if_needed(mut engine, mut vm, mut live, mut last_protos_len, mut opt_active, opt_sync_enabled, empty_ri, driver)
                     continue
                 }
                 .FallbackOne => {
@@ -14510,8 +14987,23 @@ pub fn jit_run_scheduler_resumable(
                         jolt.vm.fiber.enqueue_preempted(mut vm, slot)
                         break
                     }
+                    let force_tier0_one = false
+                    if opt_active && !vm.fibers[su].frames.is_empty() {
+                        let top_i = vm.fibers[su].frames.len() - 1u64
+                        let tf = vm.fibers[su].frames[top_i]
+                        if !jolt.vm.stack.is_host_cont_frame(tf) {
+                            if fiber_top_can_enter_jit(vm, slot) && opt_live_lookup(live, tf.proto_id, tf.pc) is .Some(_) {
+                                pending_res = .Continue
+                                skip_jit_once = false
+                                continue
+                            }
+                            if opt_owns_proto(live.owned.view_of(), tf.proto_id) {
+                                force_tier0_one = true
+                            }
+                        }
+                    }
                     do_tier0 = true
-                    if vm.ready_head >= vm.ready_queue.len() && slice_budget > 1u64 {
+                    if (force_tier0_one || vm.ready_head >= vm.ready_queue.len()) && slice_budget > 1u64 {
                         tier0_budget = 1u64
                     }
                 }

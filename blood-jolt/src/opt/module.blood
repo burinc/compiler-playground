@@ -1,0 +1,663 @@
+namespace jolt.opt.module
+
+// Closed-world module index built from a live Vm snapshot.
+// Tracks immutable direct-linkable Vars, recognized clojure.core intrinsics,
+// defprotocol* method dispatchers & :jolt/builtin-impls atoms, and record/deftype
+// field layouts for the optimizing compiler in jolt.opt.optimize.
+
+@derive(Copy, Eq, Show)
+pub enum CoreOp {
+    None
+    Aget
+    Aset
+    Alength
+    Double
+    Float
+    Long
+    Int
+    Inc
+    Dec
+    Quot
+    Rem
+    Mod
+    UncheckedAdd
+    UncheckedSub
+    UncheckedMul
+    UncheckedInc
+    UncheckedDec
+    Add
+    Sub
+    Mul
+    Div
+    Lt
+    Le
+    Gt
+    Ge
+    NumEq
+    Eq
+    DeftypeGetField
+    RecordGet
+}
+
+pub struct VarInfo {
+    pub var_id: u32
+    pub ns_name: str
+    pub sym_name: str
+    pub root: jolt.vm.value.JVal
+    pub root_version: u64
+    pub is_dynamic: bool
+    pub is_redef: bool
+    pub ever_bound: bool
+    pub direct_linkable: bool
+}
+
+// Note: proto_id_obj holds the protocol registry id (sub_pid) indexing vm.env.protocols,
+// matching ProtocolCallIC.proto_id and Dep { kind: .ProtocolDep, id0: sub_pid, ... }.
+@derive(Copy, Eq, Show)
+pub struct ProtocolMethodInfo {
+    pub wrapper_proto_id: u32
+    pub proto_id_obj: u32
+    pub method_kw_id: u32
+    pub builtin_atom_oid: u32
+    pub impl_count: u32
+    pub single_type_id: u32
+    pub single_impl_proto_id: u32
+}
+
+pub struct ModuleIndex {
+    pub vars: Vec<VarInfo>
+    pub core_hids: Map<u32, CoreOp>
+    pub core_var_ids: Map<u32, CoreOp>
+    pub proto_wrappers: Map<u32, ProtocolMethodInfo>
+    pub proto_param_hints: Map<u64, Vec<jolt.opt.ir.TypeTag>>
+    pub type_fields: Vec<Vec<u32>>
+    pub type_mutables: Vec<Vec<bool>>
+    pub type_is_record: Vec<bool>
+    pub user_proto_ids: Vec<u32>
+}
+
+priv fn match_core_op_name(name: str) -> CoreOp {
+    match name {
+        "aget" => .Aget
+        "aset" => .Aset
+        "alength" => .Alength
+        "double" => .Double
+        "float" => .Float
+        "long" => .Long
+        "int" => .Int
+        "inc" => .Inc
+        "dec" => .Dec
+        "quot" => .Quot
+        "rem" => .Rem
+        "mod" => .Mod
+        "unchecked-add" => .UncheckedAdd
+        "unchecked-subtract" => .UncheckedSub
+        "unchecked-multiply" => .UncheckedMul
+        "unchecked-inc" => .UncheckedInc
+        "unchecked-dec" => .UncheckedDec
+        "+" => .Add
+        "-" => .Sub
+        "*" => .Mul
+        "/" => .Div
+        "<" => .Lt
+        "<=" => .Le
+        ">" => .Gt
+        ">=" => .Ge
+        "==" => .NumEq
+        "=" => .Eq
+        _ => .None
+    }
+}
+
+priv fn match_core_host_name(name: str) -> CoreOp {
+    match name {
+        "clojure.core/aget" | "__core/aget" => .Aget
+        "clojure.core/aset" | "__core/aset" => .Aset
+        "clojure.core/alength" | "__core/alength" => .Alength
+        "clojure.core/double" | "__core/double" => .Double
+        "clojure.core/float" | "__core/float" => .Float
+        "clojure.core/long" | "__core/long" => .Long
+        "clojure.core/int" | "__core/int" => .Int
+        "clojure.core/inc" | "__core/inc" => .Inc
+        "clojure.core/dec" | "__core/dec" => .Dec
+        "clojure.core/quot" | "__core/quot" => .Quot
+        "clojure.core/rem" | "__core/rem" => .Rem
+        "clojure.core/mod" | "__core/mod" => .Mod
+        "clojure.core/unchecked-add" | "__core/unchecked-add" => .UncheckedAdd
+        "clojure.core/unchecked-subtract" | "__core/unchecked-subtract" => .UncheckedSub
+        "clojure.core/unchecked-multiply" | "__core/unchecked-multiply" => .UncheckedMul
+        "clojure.core/unchecked-inc" | "__core/unchecked-inc" => .UncheckedInc
+        "clojure.core/unchecked-dec" | "__core/unchecked-dec" => .UncheckedDec
+        "clojure.core/+" | "__core/+" => .Add
+        "clojure.core/-" | "__core/-" => .Sub
+        "clojure.core/*" | "__core/*" => .Mul
+        "clojure.core//" | "__core//" => .Div
+        "clojure.core/<" | "__core/<" => .Lt
+        "clojure.core/<=" | "__core/<=" => .Le
+        "clojure.core/>" | "__core/>" => .Gt
+        "clojure.core/>=" | "__core/>=" => .Ge
+        "clojure.core/==" | "__core/==" => .NumEq
+        "clojure.core/=" | "__core/=" => .Eq
+        "jolt.comp/deftype-get-field" => .DeftypeGetField
+        "jolt.comp/record-get" => .RecordGet
+        _ => .None
+    }
+}
+
+priv fn is_bare_kw_named(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    if !v.is_keyword() { return false }
+    let id = v.as_keyword_id().to_u64()
+    if id >= heap.intern.keywords.entries.len() { return false }
+    let kw = heap.intern.keywords.entries[id]
+    kw.ns.is_none() && kw.name == target
+}
+
+priv fn meta_has_truthy_kw(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal, target: str) -> bool {
+    if !meta.is_obj() { return false }
+    let oid = meta.as_obj_id().to_u64()
+    if oid >= heap.objs.len() || !heap.objs[oid].alive { return false }
+    if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
+        for i in 0..len.to_u64() {
+            let slot = off.to_u64() + i * 2u64
+            let k = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
+            if is_bare_kw_named(heap, k, target) {
+                let v = jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
+                return jolt.vm.value.is_truthy(v)
+            }
+        }
+        return false
+    }
+    for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
+        if is_bare_kw_named(heap, pair.0, target) {
+            return jolt.vm.value.is_truthy(pair.1)
+        }
+    }
+    false
+}
+
+pub fn is_builtin_impls_empty(vm: jolt.vm.eval.Vm, builtin_atom_oid: u32) -> bool {
+    let u = builtin_atom_oid.to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
+    if vm.heap.objs[u].obj is .Atom { val, .. } {
+        if val.is_obj() && val.word == vm.heap.empty_map_val.word {
+            return true
+        }
+        if !val.is_obj() {
+            return false
+        }
+        let vu = val.as_obj_id().to_u64()
+        if vu >= vm.heap.objs.len() || !vm.heap.objs[vu].alive {
+            return false
+        }
+        match vm.heap.objs[vu].obj {
+            .ArrayMap { len, .. } => return len == 0u8
+            .HashMap { count, .. } => return count == 0u32
+            .SortedMap { count, .. } => return count == 0u32
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn inspect_proto_wrapper(vm: jolt.vm.eval.Vm, proto: jolt.vm.bytecode.FnProto) -> Option<ProtocolMethodInfo> {
+    if proto.consts.len() < 3 { return .None }
+    let proto_map = proto.consts[0]
+    let mname_v = proto.consts[1]
+    let bi_atom_v = proto.consts[2]
+    if !proto_map.is_obj() || !mname_v.is_string() || !bi_atom_v.is_obj() { return .None }
+    let atom_oid = bi_atom_v.as_obj_id()
+    let au = atom_oid.to_u64()
+    if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive { return .None }
+    if !(vm.heap.objs[au].obj is .Atom { .. }) { return .None }
+
+    let desc_atom = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
+    if desc_atom.word != bi_atom_v.word { return .None }
+
+    let method_protos = jolt.vm.protocol.field(vm.heap, proto_map, "method-protos")
+    let mname: view str = jolt.vm.intern.get_str_view(vm.heap.intern.strings, mname_v.as_string_id())
+    let .Some(sub_pid_v) = jolt.vm.protocol.named(vm.heap, method_protos, mname) else {
+        return .None
+    }
+    let .Some(sub_pid_i) = jolt.vm.ops.as_i64_exact(vm.heap, sub_pid_v) else {
+        return .None
+    }
+    if sub_pid_i < 0i64 || sub_pid_i.to_u64() >= vm.env.protocols.len() { return .None }
+    let sub_pid = sub_pid_i.to_u32()
+    let proto_oid = vm.env.protocols[sub_pid.to_u64()]
+    let pu = proto_oid.to_u64()
+    if pu >= vm.heap.objs.len() || !vm.heap.objs[pu].alive { return .None }
+
+    let impl_count: u32 = 0u32
+    let single_type_id = jolt.opt.ir.NO_ID
+    let single_impl_proto_id = jolt.opt.ir.NO_ID
+    match vm.heap.objs[pu].obj {
+        .Protocol(pb) => {
+            let pdata = pb.view()
+            for tid in pdata.impls.keys_view() {
+                impl_count += 1u32
+                if impl_count == 1u32 {
+                    single_type_id = tid
+                    if pdata.impls.get_view(tid) is .Some(fns) {
+                        if !fns.is_empty() && fns[0].is_obj() {
+                            let fo = fns[0].as_obj_id().to_u64()
+                            if fo < vm.heap.objs.len() && vm.heap.objs[fo].alive {
+                                if vm.heap.objs[fo].obj is .Closure { proto_id, upvalues, .. } {
+                                    if upvalues.is_empty() {
+                                        single_impl_proto_id = proto_id
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    single_type_id = jolt.opt.ir.NO_ID
+                    single_impl_proto_id = jolt.opt.ir.NO_ID
+                }
+            }
+        }
+        _ => return .None
+    }
+
+    let method_kw_id = if vm.heap.intern.keywords.bare_index.get_view(mname) is .Some(kid) {
+        kid
+    } else {
+        jolt.opt.ir.NO_ID
+    }
+
+    .Some(ProtocolMethodInfo {
+        wrapper_proto_id: proto.id
+        proto_id_obj: sub_pid
+        method_kw_id
+        builtin_atom_oid: atom_oid
+        impl_count
+        single_type_id
+        single_impl_proto_id
+    })
+}
+
+@overflow(wrap)
+priv fn param_hint_key(proto_id: u32, param_count: u16) -> u64 {
+    (proto_id.to_u64() << 16u64) | param_count.to_u64()
+}
+
+priv fn tag_val_to_array_hint(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.opt.ir.TypeTag {
+    if jolt.comp.form.symbol_name(heap, v) is .Some(s) {
+        if s == "doubles" || s == "[D" { return .ArrayDouble }
+        if s == "floats" || s == "[F" { return .ArrayFloat }
+        if s == "longs" || s == "[J" { return .ArrayLong }
+        if s == "ints" || s == "[I" { return .ArrayInt }
+    } else if v.is_string() {
+        let s: view str = jolt.vm.intern.get_str_view(heap.intern.strings, v.as_string_id())
+        if s == "doubles" || s == "[D" { return .ArrayDouble }
+        if s == "floats" || s == "[F" { return .ArrayFloat }
+        if s == "longs" || s == "[J" { return .ArrayLong }
+        if s == "ints" || s == "[I" { return .ArrayInt }
+    }
+    .Any
+}
+
+priv fn meta_tag_value(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !meta.is_obj() { return jolt.vm.value.JVal.nil() }
+    let oid = meta.as_obj_id().to_u64()
+    if oid >= heap.objs.len() || !heap.objs[oid].alive { return jolt.vm.value.JVal.nil() }
+    if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
+        for i in 0..len.to_u64() {
+            let slot = off.to_u64() + i * 2u64
+            let k = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
+            if is_bare_kw_named(heap, k, "tag") {
+                return jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
+            }
+        }
+        return jolt.vm.value.JVal.nil()
+    }
+    for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
+        if is_bare_kw_named(heap, pair.0, "tag") {
+            return pair.1
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
+priv fn meta_arglists_value(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !meta.is_obj() { return jolt.vm.value.JVal.nil() }
+    let oid = meta.as_obj_id().to_u64()
+    if oid >= heap.objs.len() || !heap.objs[oid].alive { return jolt.vm.value.JVal.nil() }
+    if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
+        for i in 0..len.to_u64() {
+            let slot = off.to_u64() + i * 2u64
+            let k = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
+            if is_bare_kw_named(heap, k, "arglists") {
+                return jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
+            }
+        }
+        return jolt.vm.value.JVal.nil()
+    }
+    for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
+        if is_bare_kw_named(heap, pair.0, "arglists") {
+            return pair.1
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
+priv fn is_amp_sym(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if jolt.comp.form.symbol_name(heap, v) is .Some(s) {
+        return s == "&"
+    }
+    false
+}
+
+priv fn extract_param_hints_from_var(vm: jolt.vm.eval.Vm, root: jolt.vm.value.JVal, meta: jolt.vm.value.JVal, mut out: Map<u64, Vec<jolt.opt.ir.TypeTag>>) {
+    if !root.is_obj() || meta.is_nil() { return }
+    let roid = root.as_obj_id().to_u64()
+    if roid >= vm.heap.objs.len() || !vm.heap.objs[roid].alive { return }
+    let proto_id = match vm.heap.objs[roid].obj {
+        .Closure { proto_id, upvalues, .. } => {
+            if !upvalues.is_empty() { return }
+            proto_id
+        }
+        _ => return
+    }
+    let arglists = meta_arglists_value(vm.heap, meta)
+    if arglists.is_nil() || !arglists.is_obj() { return }
+    let items = jolt.comp.form.seq_items(vm.heap, arglists)
+    for ai in 0..items.len() {
+        let pv = items[ai]
+        if !jolt.comp.form.is_vector(vm.heap, pv) { continue }
+        let syms = jolt.comp.form.seq_items(vm.heap, pv)
+        let variadic = false
+        let has_hint = false
+        let hints: Vec<jolt.opt.ir.TypeTag> = Vec.with_capacity(syms.len())
+        for si in 0..syms.len() {
+            let sym = syms[si]
+            if is_amp_sym(vm.heap, sym) {
+                variadic = true
+                break
+            }
+            let tv = meta_tag_value(vm.heap, jolt.vm.ops.coll_meta(vm.heap, sym))
+            let ht = tag_val_to_array_hint(vm.heap, tv)
+            if !(ht is .Any) { has_hint = true }
+            hints.push(ht)
+        }
+        if !variadic && has_hint {
+            out.insert(param_hint_key(proto_id, syms.len().to_u16()), move hints)
+        }
+    }
+}
+
+pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
+    let vars: Vec<VarInfo> = Vec.with_capacity(vm.env.vars.len())
+    let core_var_ids: Map<u32, CoreOp> = Map.new()
+    let core_hids: Map<u32, CoreOp> = Map.new()
+    let proto_param_hints: Map<u64, Vec<jolt.opt.ir.TypeTag>> = Map.new()
+    let unbound_word = jolt.vm.value.JVal.unbound().word
+
+    for i in 0..vm.env.vars.len() {
+        let cell = vm.env.vars[i]
+        let is_dyn = cell.is_dynamic || meta_has_truthy_kw(vm.heap, cell.meta, "dynamic")
+        let is_redef = meta_has_truthy_kw(vm.heap, cell.meta, "redef")
+        let has_root = cell.is_bound && cell.root.word != unbound_word
+        let direct = !is_dyn && !is_redef && !cell.ever_bound && has_root
+        if has_root {
+            extract_param_hints_from_var(vm, cell.root, cell.meta, mut proto_param_hints)
+        }
+        vars.push(VarInfo {
+            var_id: cell.id
+            ns_name: cell.ns_name.clone()
+            sym_name: cell.name.clone()
+            root: cell.root
+            root_version: cell.root_version
+            is_dynamic: is_dyn
+            is_redef
+            ever_bound: cell.ever_bound
+            direct_linkable: direct
+        })
+        if cell.ns_name == "clojure.core" {
+            let cop = match_core_op_name(cell.name)
+            if !(cop is .None) {
+                core_var_ids.insert(cell.id, cop)
+                if cell.root.is_host_fn() {
+                    core_hids.insert(cell.root.as_host_fn_id(), cop)
+                }
+            }
+        }
+    }
+
+    for hname in vm.host_fn_by_name.keys_view() {
+        let cop = match_core_host_name(hname)
+        if !(cop is .None) {
+            if vm.host_fn_by_name.get_view(hname) is .Some(hid) {
+                core_hids.insert(hid, cop)
+            }
+        }
+    }
+
+    let proto_wrappers: Map<u32, ProtocolMethodInfo> = Map.new()
+    let user_proto_ids: Vec<u32> = []
+    for pi in 0..vm.protos.len() {
+        let proto = vm.protos[pi]
+        if inspect_proto_wrapper(vm, proto) is .Some(info) {
+            proto_wrappers.insert(proto.id, info)
+        } else if proto.id > jolt.vm.eval.SHARED_THUNK_PROTO_ID {
+            user_proto_ids.push(proto.id)
+        }
+    }
+
+    let type_fields: Vec<Vec<u32>> = Vec.with_capacity(vm.env.types.len())
+    let type_mutables: Vec<Vec<bool>> = Vec.with_capacity(vm.env.types.len())
+    let type_is_record: Vec<bool> = Vec.with_capacity(vm.env.types.len())
+    for ti in 0..vm.env.types.len() {
+        let td = vm.env.types[ti]
+        let kws: Vec<u32> = Vec.with_capacity(td.field_kw_ids.len())
+        let muts: Vec<bool> = Vec.with_capacity(td.mutable_fields.len())
+        for ki in 0..td.field_kw_ids.len() {
+            kws.push(td.field_kw_ids[ki])
+        }
+        for mi in 0..td.mutable_fields.len() {
+            muts.push(td.mutable_fields[mi])
+        }
+        type_fields.push(move kws)
+        type_mutables.push(move muts)
+        type_is_record.push(td.is_record)
+    }
+
+    ModuleIndex {
+        vars: move vars
+        core_hids: move core_hids
+        core_var_ids: move core_var_ids
+        proto_wrappers: move proto_wrappers
+        proto_param_hints: move proto_param_hints
+        type_fields: move type_fields
+        type_mutables: move type_mutables
+        type_is_record: move type_is_record
+        user_proto_ids: move user_proto_ids
+    }
+}
+
+pub fn lookup_param_hints(m: ModuleIndex, proto_id: u32, param_count: u16) -> Option<Vec<jolt.opt.ir.TypeTag>> {
+    let k = param_hint_key(proto_id, param_count)
+    if m.proto_param_hints.get_view(k) is .Some(v) {
+        let out: Vec<jolt.opt.ir.TypeTag> = Vec.with_capacity(v.len())
+        for i in 0..v.len() {
+            out.push(v[i])
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn lookup_var(m: ModuleIndex, vid: u32) -> Option<VarInfo> {
+    let u = vid.to_u64()
+    if m.vars.get_view(u) is .Some(v) {
+        return .Some(VarInfo {
+            var_id: v.var_id
+            ns_name: v.ns_name.clone()
+            sym_name: v.sym_name.clone()
+            root: v.root
+            root_version: v.root_version
+            is_dynamic: v.is_dynamic
+            is_redef: v.is_redef
+            ever_bound: v.ever_bound
+            direct_linkable: v.direct_linkable
+        })
+    }
+    .None
+}
+
+pub fn lookup_math_member(_vm: jolt.vm.eval.Vm, cls_str: str, mem_str: str, arity: u16) -> Option<u64> {
+    if cls_str == "java.lang.Math" || cls_str == "Math" {
+        return jolt.opt.math.lookup_math_slot(mem_str, arity)
+    }
+    .None
+}
+
+pub fn recognize_core_op(m: ModuleIndex, vid: u32) -> CoreOp {
+    m.core_var_ids.get_cloned(vid) ?? .None
+}
+
+pub fn recognize_core_hid(m: ModuleIndex, hid: u32) -> CoreOp {
+    m.core_hids.get_cloned(hid) ?? .None
+}
+
+pub fn lookup_proto_wrapper(m: ModuleIndex, pid: u32) -> Option<ProtocolMethodInfo> {
+    if m.proto_wrappers.get_view(pid) is .Some(info) { .Some(info) } else { .None }
+}
+
+// Returns (impl_proto_id, proto_obj_oid, proto_version) when wrapper_pid dispatches
+// monomorphically for receiver_type_id with an empty :jolt/builtin-impls table and
+// a capture-free closure implementation.
+pub fn resolve_mono_proto_impl(
+    m: ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    wrapper_pid: u32,
+    receiver_type_id: u32
+) -> Option<(u32, u32, u64)> {
+    let .Some(info) = lookup_proto_wrapper(m, wrapper_pid) else {
+        return .None
+    }
+    if !is_builtin_impls_empty(vm, info.builtin_atom_oid) {
+        return .None
+    }
+    let sub_pid = info.proto_id_obj
+    if sub_pid.to_u64() >= vm.env.protocols.len() { return .None }
+    let proto_oid = vm.env.protocols[sub_pid.to_u64()]
+    let pu = proto_oid.to_u64()
+    if pu >= vm.heap.objs.len() || !vm.heap.objs[pu].alive { return .None }
+    match vm.heap.objs[pu].obj {
+        .Protocol(pb) => {
+            let pdata = pb.view()
+            let ver = pdata.version
+            if pdata.impls.get_view(receiver_type_id) is .Some(fns) {
+                if !fns.is_empty() && fns[0].is_obj() {
+                    let fo = fns[0].as_obj_id().to_u64()
+                    if fo < vm.heap.objs.len() && vm.heap.objs[fo].alive {
+                        if vm.heap.objs[fo].obj is .Closure { proto_id, upvalues, .. } {
+                            if upvalues.is_empty() {
+                                return .Some((proto_id, proto_oid, ver))
+                            }
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn find_record_field_idx(m: ModuleIndex, type_id: u32, kw_id: u32) -> Option<u16> {
+    let tu = type_id.to_u64()
+    if tu >= m.type_fields.len() { return .None }
+    let kws: [u32] = m.type_fields[tu].view_of()
+    for i in 0..kws.len() {
+        if kws[i] == kw_id {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+pub fn find_record_field_idx_by_name(m: ModuleIndex, vm: jolt.vm.eval.Vm, type_id: u32, field_name: str) -> Option<(u16, u32)> {
+    let .Some(kw_id) = vm.heap.intern.keywords.bare_index.get_view(field_name) else {
+        return .None
+    }
+    let .Some(fidx) = find_record_field_idx(m, type_id, kw_id) else {
+        return .None
+    }
+    .Some((fidx, kw_id))
+}
+
+pub fn find_unique_record_with_immutable_field(m: ModuleIndex, vm: jolt.vm.eval.Vm, field_name: str) -> Option<(u32, u16, u32)> {
+    let .Some(kw_id) = vm.heap.intern.keywords.bare_index.get_view(field_name) else {
+        return .None
+    }
+    let found_tid = jolt.opt.ir.NO_ID
+    let found_fidx = 0u16
+    let matches: u32 = 0u32
+    for ti in 0..m.type_is_record.len() {
+        if !m.type_is_record[ti] { continue }
+        let tid = ti.to_u32()
+        if find_record_field_idx(m, tid, kw_id) is .Some(fidx) {
+            if is_record_field_immutable(m, tid, fidx) {
+                matches += 1u32
+                if matches > 1u32 {
+                    return .None
+                }
+                found_tid = tid
+                found_fidx = fidx
+            }
+        }
+    }
+    if matches == 1u32 {
+        return .Some((found_tid, found_fidx, kw_id))
+    }
+    .None
+}
+
+pub fn is_record_field_immutable(m: ModuleIndex, type_id: u32, field_idx: u16) -> bool {
+    let tu = type_id.to_u64()
+    let fu = field_idx.to_u64()
+    if tu >= m.type_is_record.len() || !m.type_is_record[tu] { return false }
+    if tu >= m.type_mutables.len() || fu >= m.type_mutables[tu].len() { return false }
+    !m.type_mutables[tu][fu]
+}
+
+pub fn var_root_record_type(vm: jolt.vm.eval.Vm, val: jolt.vm.value.JVal) -> u32 {
+    if !val.is_obj() { return jolt.opt.ir.NO_ID }
+    let u = val.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return jolt.opt.ir.NO_ID }
+    if vm.heap.objs[u].obj is .RecordInstance { type_id, .. } {
+        return type_id
+    }
+    jolt.opt.ir.NO_ID
+}
+
+pub fn var_root_array_kind(vm: jolt.vm.eval.Vm, val: jolt.vm.value.JVal) -> u8 {
+    if !val.is_obj() { return 0u8 }
+    let u = val.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return 0u8 }
+    if vm.heap.objs[u].obj is .JvmObj { kind, .. } {
+        let ku = kind.to_u64()
+        if ku == jolt.opt.abi.ARR_KIND_DOUBLE
+            || ku == jolt.opt.abi.ARR_KIND_FLOAT
+            || ku == jolt.opt.abi.ARR_KIND_LONG
+            || ku == jolt.opt.abi.ARR_KIND_INT
+            || ku == jolt.opt.abi.ARR_KIND_SHORT
+            || ku == jolt.opt.abi.ARR_KIND_BYTE {
+            return kind.to_u8()
+        }
+    }
+    0u8
+}
+
+pub fn array_kind_to_type_tag(kind: u8) -> jolt.opt.ir.TypeTag {
+    match kind.to_u64() {
+        jolt.opt.abi.ARR_KIND_DOUBLE => .ArrayDouble
+        jolt.opt.abi.ARR_KIND_FLOAT => .ArrayFloat
+        jolt.opt.abi.ARR_KIND_LONG => .ArrayLong
+        jolt.opt.abi.ARR_KIND_INT => .ArrayInt
+        jolt.opt.abi.ARR_KIND_SHORT => .ArrayShort
+        jolt.opt.abi.ARR_KIND_BYTE => .ArrayByte
+        _ => .Any
+    }
+}

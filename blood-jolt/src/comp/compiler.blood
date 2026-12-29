@@ -130,6 +130,7 @@ pub fn ensure_compiler_runtime(mut vm: jolt.vm.eval.Vm) {
         let lvid = jolt.vm.var_ns.intern_var(mut vm.env, "jolt.continuations", "letcc")
         vm.env.vars[lvid.to_u64()].is_macro = true
         vm.env.dirty_vars.push(lvid)
+        vm.env.var_epoch += 1u64
     }
 }
 
@@ -1502,6 +1503,7 @@ pub fn dispatch_compiler_host(
                     vm.env.vars[vu].is_private = is_priv
                     vm.env.vars[vu].is_macro = is_mac
                     vm.env.dirty_vars.push(vid)
+                    vm.env.var_epoch += 1u64
                 }
             }
             .Ok(if args.is_empty() { nil_v } else { args[0] })
@@ -1511,6 +1513,7 @@ pub fn dispatch_compiler_host(
                 let vid = args[0].as_var_id()
                 vm.env.vars[vid.to_u64()].is_macro = jolt.vm.value.is_truthy(args[1])
                 vm.env.dirty_vars.push(vid)
+                vm.env.var_epoch += 1u64
             }
             .Ok(nil_v)
         }
@@ -1523,6 +1526,7 @@ pub fn dispatch_compiler_host(
         30u8 => {
             if args.len() >= 2 && args[0].is_var() {
                 vm.env.vars[args[0].as_var_id().to_u64()].is_private = jolt.vm.value.is_truthy(args[1])
+                vm.env.var_epoch += 1u64
             }
             .Ok(nil_v)
         }
@@ -3961,6 +3965,7 @@ priv fn compile_def(
             adj_eval = jolt.vm.ops.map_assoc(mut vm.heap, adj_eval, k, eval_v).ok() ?? adj_eval
         }
         vm.env.vars[vid.to_u64()].meta = snap_meta
+        vm.env.var_epoch += 1u64
         eval_meta = adj_eval
         if is_dyn { jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, true) }
         if is_priv { vm.env.vars[vid.to_u64()].is_private = true }
@@ -6489,6 +6494,7 @@ priv fn compile_defmulti(
             snap_meta = jolt.vm.ops.map_assoc(mut vm.heap, snap_meta, k, v).ok() ?? snap_meta
         }
         vm.env.vars[vid.to_u64()].meta = snap_meta
+        vm.env.var_epoch += 1u64
         if is_dyn { jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, true) }
         if is_priv { vm.env.vars[vid.to_u64()].is_private = true }
     }
