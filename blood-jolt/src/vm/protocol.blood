@@ -1,0 +1,324 @@
+namespace jolt.vm.protocol
+
+// Protocol descriptors use :jolt keywords. The method tables they contain
+// use string keys. Compare the interned spellings without allocating copies.
+@inline(always)
+priv fn matches_field(heap: jolt.vm.heap.Heap, key: jolt.vm.value.JVal, name: str, keyword: bool) -> bool {
+    if !keyword {
+        return key.is_string() && jolt.vm.intern.get_str_view(heap.intern.strings, key.as_string_id()) == name
+    }
+    if !key.is_keyword() { return false }
+    let id = key.as_keyword_id().to_u64()
+    if id >= heap.intern.keywords.entries.len() { return false }
+    let kw = heap.intern.keywords.entries[id]
+    kw.name == name && kw.ns is .Some(ns) && ns == "jolt"
+}
+
+@inline(always)
+priv fn get_named(
+    heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str, keyword: bool
+) -> Option<jolt.vm.value.JVal> {
+    if !table.is_obj() { return .None }
+    let oid = table.as_obj_id().to_u64()
+    if oid >= heap.objs.len() || !heap.objs[oid].alive { return .None }
+    if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
+        for i in 0..len.to_u64() {
+            let slot = off.to_u64() + i * 2
+            let key = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
+            if matches_field(heap, key, name, keyword) {
+                return .Some(jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1) })
+            }
+        }
+    } else {
+        for pair in jolt.vm.ops.map_entries_raw(heap, table) {
+            if matches_field(heap, pair.0, name, keyword) { return .Some(pair.1) }
+        }
+    }
+    .None
+}
+
+pub fn field(heap: jolt.vm.heap.Heap, descriptor: jolt.vm.value.JVal, name: str) -> jolt.vm.value.JVal {
+    get_named(heap, descriptor, name, true) ?? jolt.vm.value.JVal.nil()
+}
+
+pub fn named(heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str) -> Option<jolt.vm.value.JVal> {
+    get_named(heap, table, name, false)
+}
+
+// Core descriptor atoms can change on any extension. Always read the
+// current table, even when the descriptor itself has not changed.
+pub fn builtin_table(heap: jolt.vm.heap.Heap, descriptor: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let a = field(heap, descriptor, "builtin-impls")
+    if a.is_obj() {
+        let u = a.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive && heap.objs[u].obj is .Atom { val, .. } {
+            return val
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
+// The host and the native tier use the same ordered protocol hierarchy.
+// Err defers receivers that need the runtime's class or interface tables.
+pub fn lookup_builtin(
+    vm: jolt.vm.eval.Vm, target: jolt.vm.value.JVal, table: jolt.vm.value.JVal,
+    name: str, presence_only: bool
+) -> Result<Option<jolt.vm.value.JVal>, ()> {
+    if jolt.vm.ops.map_count(vm.heap, table) == 0 { return .Ok(.None) }
+    if presence_only && !target.is_nil() && named(vm.heap, table, "Object") is .Some(f) {
+        return .Ok(.Some(f))
+    }
+    // Scalar tag chains are fixed. Keep them on the stack and preserve
+    // most-specific-first resolution, including a missing method on a child.
+    if target.is_nil() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["nil"])) }
+    if target.is_bool() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Boolean", "Comparable", "Object"])) }
+    if target.is_fixnum() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Long", "Integer", "Number", "Comparable", "Object"])) }
+    if target.is_inline_double() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Double", "Number", "Comparable", "Object"])) }
+    if target.is_float32() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Float", "Number", "Comparable", "Object"])) }
+    if target.is_string() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["String", "CharSequence", "Comparable", "Seqable", "Object"])) }
+    if target.is_char() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Character", "Comparable", "Object"])) }
+    if target.is_keyword() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Keyword", "Named", "IFn", "Comparable", "Object"])) }
+    if target.is_sym_spelling() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Symbol", "Named", "IFn", "Comparable", "Object"])) }
+    if target.is_var() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Var", "IDeref", "IMeta", "IFn", "Object"])) }
+    if !target.is_obj() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Object"])) }
+    let u = target.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .Err(()) }
+    let result = match vm.heap.objs[u].obj {
+        .Long64(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Long", "Integer", "Number", "Comparable", "Object"])
+        .RawDouble { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Double", "Number", "Comparable", "Object"])
+        .BigInt(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["BigInt", "Number", "Comparable", "Object"])
+        .Ratio { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Ratio", "Number", "Comparable", "Object"])
+        .BigDecimal { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["BigDecimal", "Number", "Comparable", "Object"])
+        .Symbol { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Symbol", "Named", "IFn", "IMeta", "IObj", "Comparable", "Object"])
+        .Vector { .. } | .SubVec { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "Vector", "IPersistentVector", "Associative", "Sequential", "Seqable",
+                "IPersistentCollection", "IPersistentStack", "Indexed", "Counted", "Reversible",
+                "IKVReduce", "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta", "IObj", "Object"
+            ])
+        .ArrayMap { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "ArrayMap", "Map", "Associative", "IPersistentMap", "Seqable", "IPersistentCollection",
+                "Counted", "IKVReduce", "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta", "IObj",
+                "Object"
+            ])
+        .HashMap { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "HashMap", "Map", "Associative", "IPersistentMap", "Seqable", "IPersistentCollection",
+                "Counted", "IKVReduce", "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta", "IObj",
+                "Object"
+            ])
+        .SortedMap { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "SortedMap", "Map", "Associative", "IPersistentMap", "Sorted", "Reversible", "Seqable",
+                "IPersistentCollection", "Counted", "IKVReduce", "IReduceInit", "IReduce", "CollReduce",
+                "IFn", "IMeta", "IObj", "Object"
+            ])
+        .HashSet { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "HashSet", "Set", "IPersistentSet", "Seqable", "IPersistentCollection", "Counted",
+                "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta", "IObj", "Object"
+            ])
+        .SortedSet { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "SortedSet", "Set", "IPersistentSet", "Sorted", "Reversible", "Seqable",
+                "IPersistentCollection", "Counted", "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta",
+                "IObj", "Object"
+            ])
+        .EmptyList { .. } | .List { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "List", "IPersistentList", "ISeq", "Sequential", "Seqable", "IPersistentCollection",
+                "IPersistentStack", "Counted", "IReduceInit", "IReduce", "CollReduce", "IMeta", "IObj",
+                "Object"
+            ])
+        .Cons { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "Cons", "List", "ISeq", "Sequential", "Seqable", "IPersistentCollection", "IReduceInit",
+                "IReduce", "CollReduce", "IMeta", "IObj", "Object"
+            ])
+        .LazySeq { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "LazySeq", "ISeq", "Sequential", "Seqable", "IPersistentCollection", "IReduceInit",
+                "IReduce", "CollReduce", "IMeta", "IObj", "Object"
+            ])
+        .LongRange { .. } | .Range { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "Range", "ISeq", "Sequential", "Seqable", "IPersistentCollection", "IReduceInit", "IReduce",
+                "CollReduce", "IMeta", "IObj", "Object"
+            ])
+        .ChunkedSeq { .. } | .StringSeq { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "ISeq", "Sequential", "Seqable", "IPersistentCollection", "IReduceInit", "IReduce",
+                "CollReduce", "Object"
+            ])
+        .MapEntry { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "MapEntry", "Vector", "IPersistentVector", "Associative", "Sequential", "Seqable",
+                "IPersistentCollection", "Counted", "Indexed", "Object"
+            ])
+        .Closure { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Fn", "IFn", "IMeta", "IObj", "Object"])
+        .Atom { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Atom", "IDeref", "IMeta", "Object"])
+        .Delay { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Delay", "IDeref", "Object"])
+        .Promise { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["IDeref", "Object"])
+        .Future(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Future", "IDeref", "Object"])
+        .Volatile(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Volatile", "IDeref", "Object"])
+        .RecordInstance { type_id, .. } => {
+            let tu = type_id.to_u64()
+            if tu < vm.env.types.len() && vm.env.types[tu].name != "__jolt_meta"
+                && named(vm.heap, table, vm.env.types[tu].name) is .Some(methods) {
+                if presence_only { return .Ok(.Some(methods)) }
+                if named(vm.heap, methods, name) is .Some(f) { return .Ok(.Some(f)) }
+            }
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "IRecord", "Map", "Associative", "IPersistentMap", "Seqable", "IPersistentCollection",
+                "Counted", "IKVReduce", "IReduceInit", "IReduce", "CollReduce", "IMeta", "IObj", "Object"
+            ])
+        }
+        .DeftypeInstance { .. } | .Throwable { .. } | .JvmObj { .. } => return .Err(())
+        _ => lookup_tags(vm.heap, table, name, presence_only, ["Object"])
+    }
+    .Ok(result)
+}
+
+pub fn lookup_tags(
+    heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str, presence_only: bool, tags: [str]
+) -> Option<jolt.vm.value.JVal> {
+    if table.is_obj() && heap.objs[table.as_obj_id().to_u64()].obj is .ArrayMap { .. } {
+        for tag in tags {
+            if tag == "__jolt_meta" { continue }
+            if named(heap, table, tag) is .Some(methods) {
+                if presence_only { return .Some(methods) }
+                if named(heap, methods, name) is .Some(f) { return .Some(f) }
+            }
+        }
+        return .None
+    }
+    let entries = jolt.vm.ops.map_entries_raw(heap, table)
+    for tag in tags {
+        if tag == "__jolt_meta" { continue }
+        for pair in entries {
+            if pair.0.is_string() && jolt.vm.intern.get_str_view(heap.intern.strings, pair.0.as_string_id()) == tag {
+                if presence_only { return .Some(pair.1) }
+                if named(heap, pair.1, name) is .Some(f) { return .Some(f) }
+            }
+        }
+    }
+    .None
+}
+
+// An explicit extension is sufficient for satisfies?, even when an
+// instance supplies metadata overrides. A miss still needs host dispatch.
+pub fn implements_type(
+    vm: jolt.vm.eval.Vm, descriptor: jolt.vm.value.JVal, target: jolt.vm.value.JVal
+) -> bool {
+    let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target).to_u64()
+    if tid >= vm.env.types.len() { return false }
+    let pid = field(vm.heap, descriptor, "proto-id")
+    let .Some(id) = jolt.vm.ops.as_i64_exact(vm.heap, pid) else { return false }
+    vm.env.types[tid].proto_impls.contains(id.to_u32())
+}
+
+// Callers check metadata overrides before looking up an explicit type.
+pub fn lookup_type(
+    vm: jolt.vm.eval.Vm, descriptor: jolt.vm.value.JVal, name: str, tid: u32
+) -> Option<jolt.vm.value.JVal> {
+    if tid == jolt.vm.value.NO_ID { return .None }
+    let methods = field(vm.heap, descriptor, "method-protos")
+    let .Some(id) = named(vm.heap, methods, name) else { return .None }
+    let .Some(pid) = jolt.vm.ops.as_i64_exact(vm.heap, id) else { return .None }
+    jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, pid.to_u32(), tid, 0)
+}
+
+// The registry and the per-type implementation table are both observable.
+// Check them against the exact method values rather than method names alone.
+priv fn has_method(
+    vm: jolt.vm.eval.Vm, tid: u32, pid: u32, count: u64, index: u64, expected: jolt.vm.value.JVal
+) -> bool {
+    let .Some(impls) = vm.env.types[tid.to_u64()].proto_impls.get_view(pid) else { return false }
+    if impls.len() != count || impls[index].word != expected.word { return false }
+    jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, pid, tid, index.to_u16()) == .Some(expected)
+}
+
+// Each entry records immutable identities after a full registration check.
+// A collection that can recycle their object IDs changes heap.mirror_gen.
+// Registrations in arenas deliberately stay on the general path.
+@derive(Copy, Eq)
+pub struct Registration {
+    descriptor: u64
+    pairs: u64
+    iface_root: u64
+    protocol_version: u64
+    heap_gen: u64
+}
+
+// A repeated reify registers the same static trampolines, while its captures
+// live in a fresh per-instance vector. A partial extension clears the missing
+// methods on the main protocol but leaves their individual registries alone.
+// A redefinition, changed method or JVM interface takes the normal host path.
+pub fn extension_is_current(
+    mut cache: Vec<Registration>, vm: jolt.vm.eval.Vm,
+    tid: u32, descriptor: jolt.vm.value.JVal, pairs: jolt.vm.value.JVal
+) -> bool {
+    if vm.heap.tx_recording || vm.heap.arena_depth != 0 || tid.to_u64() >= vm.env.types.len() || !descriptor.is_obj() || !pairs.is_obj() { return false }
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*type-iface-methods*") else { return false }
+    let root = vm.env.vars[vid.to_u64()].root
+    let registration = Registration {
+        descriptor: descriptor.word, pairs: pairs.word, iface_root: root.word,
+        protocol_version: vm.env.protocol_version, heap_gen: vm.heap.mirror_gen
+    }
+    let tu = tid.to_u64()
+    if tu < cache.len() && cache[tu] == registration { return true }
+
+    let ou = pairs.as_obj_id().to_u64()
+    if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive { return false }
+    let .ArrayMap { off, len, .. } = vm.heap.objs[ou].obj else { return false }
+    if len == 0 { return false }
+    let main = field(vm.heap, descriptor, "proto-id")
+    if !main.is_fixnum() || main.as_fixnum() < 0 || main.as_fixnum().to_u64() >= vm.env.protocols.len() { return false }
+    let names = field(vm.heap, descriptor, "method-names")
+    let methods = field(vm.heap, descriptor, "method-protos")
+    if !jolt.vm.ops.is_vector_or_subvec(vm.heap, names) || !jolt.vm.ops.is_map_val(vm.heap, methods) { return false }
+    let count = jolt.vm.ops.vec_count(vm.heap, names).to_u64()
+    if count < len.to_u64() || count > 16 || jolt.vm.ops.map_count(vm.heap, methods).to_u64() != count { return false }
+    for i in 0..count {
+        let .Ok(name) = jolt.vm.ops.vec_nth(vm.heap, names, i.to_u32()) else { return false }
+        if !name.is_string() { return false }
+        let method = jolt.vm.ops.map_get(vm.heap, pairs, name, jolt.vm.value.JVal.nil())
+        if !has_method(vm, tid, main.as_fixnum().to_u32(), count, i, method) { return false }
+    }
+    let .Some(iface) = jolt.vm.ops.map_get_opt(vm.heap, root, jolt.vm.value.JVal.fixnum(tid.to_i64())) else { return false }
+    if !jolt.vm.ops.is_map_val(vm.heap, root) || !jolt.vm.ops.is_map_val(vm.heap, iface) { return false }
+    for i in 0..len.to_u64() {
+        let slot = off.to_u64() + i * 2
+        let key = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot) }
+        let method = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot + 1) }
+        if !key.is_string() { return false }
+        let .Some(sub) = jolt.vm.ops.map_get_opt(vm.heap, methods, key) else { return false }
+        if !sub.is_fixnum() || sub.as_fixnum() < 0 || sub.as_fixnum().to_u64() >= vm.env.protocols.len() { return false }
+        if !has_method(vm, tid, sub.as_fixnum().to_u32(), 1, 0, method) { return false }
+        if jolt.vm.ops.map_get_opt(vm.heap, iface, key) != .Some(method) { return false }
+    }
+    if cache.len() <= tu {
+        let extra = tu + 1 - cache.len()
+        cache.reserve(extra)
+        for _ in 0..extra {
+            cache.push(Registration {
+                descriptor: 0, pairs: 0, iface_root: 0, protocol_version: 0, heap_gen: 0
+            })
+        }
+    }
+    cache[tu] = registration
+    true
+}

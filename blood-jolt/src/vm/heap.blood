@@ -1,0 +1,1928 @@
+namespace jolt.vm.heap
+
+// Stable-ID Mark-Sweep Heap for Blood Jolt (C6).
+//
+// Live ObjId, StringId, VecNodeId, and HamtNodeId values NEVER move.
+// Reclaimed slots are placed on per-pool freelists and their `gen` counter
+// wraps upward so stale references can be caught in debug/verification checks.
+
+pub const VEC_BRANCH_BITS: u32 = 5
+pub const VEC_BRANCH_FACTOR: u64 = 32
+pub const VEC_BRANCH_MASK: u32 = 0x1f
+
+pub const ARRAY_MAP_THRESHOLD: u64 = 8
+pub const HAMT_BRANCH_BITS: u32 = 5
+pub const HAMT_BRANCH_MASK: u32 = 0x1f
+
+pub const BT_LEAF_MAX: u64 = 16
+pub const BT_INNER_MAX: u64 = 32
+
+pub const ESCAPE_LIVE: u8 = 0
+pub const ESCAPE_SPENT: u8 = 1
+pub const ESCAPE_EXPIRED: u8 = 2
+
+pub const GC_MIN_THRESHOLD: u64 = 256
+pub const MAX_RECYCLED_VECS: u64 = 4096
+
+// Compact slot header flags (fits inside existing 3-byte padding between `alive: bool` and `gen: u32`).
+// Flags are semantically distinct: publication, immutability, arena membership, ownership, identity pinning.
+pub const SLOT_FLAG_NONE: u8 = 0x00u8
+pub const SLOT_FLAG_SHARED: u8 = 0x01u8       // Sticky once published/aliased; cleared only on sweep+gen++
+pub const SLOT_FLAG_IMMUTABLE: u8 = 0x02u8    // Frozen literal/boot constant or snapshot-frozen object
+pub const SLOT_FLAG_ARENA: u8 = 0x04u8        // Allocated inside an active Layer-2 request arena
+pub const SLOT_FLAG_OWNED_EDIT: u8 = 0x08u8   // Eligible for compiler-proved owned in-place editing
+pub const SLOT_FLAG_PINNED_ID: u8 = 0x10u8    // Monitor key, weak referent, or identity-observed object
+
+pub const RC_UNPROVED: u16 = 0u16
+pub const RC_OWNED: u16 = 1u16
+pub const RC_PINNED: u16 = 0xffffu16
+
+// ============================================================================
+// Persistent 32-way Vector Trie Node Pool
+// ============================================================================
+
+pub enum VecNodeKind {
+    Free
+    Internal { children: Vec<u32> }
+    RrbBranch { sizes: Vec<u32>, children: Vec<u32> }
+    Leaf { off: u32, len: u8 }
+}
+
+pub struct VecNodeSlot {
+    pub alive: bool
+    pub flags: u8
+    pub local_rc: u16
+    pub gen: u32
+    pub edit_id: u64
+    pub kind: VecNodeKind
+}
+
+// ============================================================================
+// Persistent 32-way HAMT Node Pool
+// ============================================================================
+
+// Reserved NaN-box sentinel in 0xFFFC..=0xFFFF (never equal to any valid JVal word).
+// In `hamt_entry_slab`, each entry occupies 2 u64 words (w0, w1):
+//   w0 == HAMT_SUBNODE_SENTINEL => SubNode { node_id: w1.to_u32() }
+//   otherwise                   => Kv { key: JVal { word: w0 }, val: JVal { word: w1 } }
+pub const HAMT_SUBNODE_SENTINEL: u64 = 0xFFFF_0000_0000_0000u64
+
+// Both node kinds store ordered key/value pairs in the entry slab.
+// Only a bitmap may contain subnodes. Full-hash collisions can have
+// more than 32 entries, so neither their count nor their index is a byte.
+@derive(Copy)
+pub enum HamtNodeKind {
+    Free
+    Bitmap { bitmap: u32, off: u32, len: u32 }
+    Collision { hash: i32, off: u32, len: u32 }
+}
+
+pub fn HamtNodeKind.with_offset(kind: HamtNodeKind, off: u32) -> HamtNodeKind {
+    match kind {
+        .Free => .Free
+        .Bitmap { bitmap, len, .. } => .Bitmap { bitmap, off, len }
+        .Collision { hash, len, .. } => .Collision { hash, off, len }
+    }
+}
+
+@derive(Copy)
+pub struct HamtNodeSlot {
+    pub alive: bool
+    pub flags: u8
+    pub local_rc: u16
+    pub gen: u32
+    pub edit_id: u64
+    pub kind: HamtNodeKind
+}
+
+// ============================================================================
+// Persistent B+tree Node Pool (SortedMap / SortedSet)
+// ============================================================================
+
+// Each immutable node owns a contiguous slice of btree_entry_slab.
+// Leaves store (key, value) and inner nodes store (max key, child ID).
+// Offsets count u64 words, lengths count pairs. Node IDs survive GC.
+@derive(Copy)
+pub struct BTreeNodeSlot {
+    pub alive: bool
+    pub leaf: bool
+    pub len: u8
+    pub flags: u8
+    pub local_rc: u16
+    pub gen: u32
+    pub off: u32
+}
+
+// ============================================================================
+// Native Jolt Heap Objects
+// ============================================================================
+
+pub struct FutureData {
+    pub val: jolt.vm.value.JVal
+    pub err: jolt.vm.value.JVal
+    pub realized: bool
+    pub cancelled: bool
+    pub fiber_slot: u32
+    pub fiber_id: u64
+    pub waiters: Vec<jolt.vm.stack.FiberWaiter>
+}
+
+pub struct ProtocolData {
+    pub id: u32
+    pub name: str
+    pub ns_name: str
+    pub method_names: Vec<str>
+    pub impls: Map<u32, Vec<jolt.vm.value.JVal>>
+    pub version: u64
+}
+
+pub struct MultimethodData {
+    pub name: str
+    pub dispatch_fn: jolt.vm.value.JVal
+    pub default_val: jolt.vm.value.JVal
+    pub hierarchy_var: jolt.vm.value.JVal
+    pub method_table: jolt.vm.value.JVal
+    pub prefer_table: jolt.vm.value.JVal
+    pub cache_map: jolt.vm.value.JVal
+    pub cache_hier: jolt.vm.value.JVal
+    pub version: u64
+}
+
+// Up to three JVals fit in the same payload as a Vec. The tag uses
+// spare space in the 64-byte heap slot. Bytecode and images still see
+// the environment as an indexed sequence of values.
+pub enum Captures {
+    Empty
+    One(jolt.vm.value.JVal)
+    Two(jolt.vm.value.JVal, jolt.vm.value.JVal)
+    Three(jolt.vm.value.JVal, jolt.vm.value.JVal, jolt.vm.value.JVal)
+    Many(Vec<jolt.vm.value.JVal>)
+}
+
+pub fn Captures.with_capacity(n: u64) -> Captures {
+    if n <= 3 { .Empty } else { .Many(Vec.with_capacity(n)) }
+}
+
+@inline(always)
+pub fn Captures.len(env: Captures) -> u64 {
+    match env { .Empty => 0, .One(_) => 1, .Two(_, _) => 2, .Three(_, _, _) => 3, .Many(v) => v.len() }
+}
+
+pub fn Captures.is_empty(env: Captures) -> bool { env.len() == 0 }
+
+@inline(always)
+pub fn Captures.get(env: Captures, i: u64) -> jolt.vm.value.JVal {
+    assert i < env.len()
+    match env {
+        .Empty => jolt.vm.value.JVal.nil()
+        .One(a) => a
+        .Two(a, b) => if i == 0 { a } else { b }
+        .Three(a, b, c) => if i == 0 { a } else if i == 1 { b } else { c }
+        .Many(v) => v[i]
+    }
+}
+
+pub fn Captures.push(mut env: Captures, x: jolt.vm.value.JVal) {
+    let prev = std.mem.replace(mut env, .Empty)
+    env = match move prev {
+        .Empty => .One(x)
+        .One(a) => .Two(a, x)
+        .Two(a, b) => .Three(a, b, x)
+        .Three(a, b, c) => .Many([a, b, c, x])
+        .Many(v) => { v.push(x); .Many(move v) }
+    }
+}
+
+pub fn Captures.set(mut env: Captures, i: u64, x: jolt.vm.value.JVal) {
+    assert i < env.len()
+    let prev = std.mem.replace(mut env, .Empty)
+    env = match move prev {
+        .Empty => .Empty
+        .One(_) => .One(x)
+        .Two(a, b) => if i == 0 { .Two(x, b) } else { .Two(a, x) }
+        .Three(a, b, c) => if i == 0 { .Three(x, b, c) } else if i == 1 { .Three(a, x, c) } else { .Three(a, b, x) }
+        .Many(v) => { v[i] = x; .Many(move v) }
+    }
+}
+
+pub enum HeapObj {
+    Free
+
+    // --- Boxed numbers ---
+    Long64(i64)
+    RawDouble { bits: u64, boxed: bool }
+    Ratio { num: jolt.vm.value.JVal, den: jolt.vm.value.JVal }
+    BigDecimal { unscaled: jolt.vm.value.JVal, scale: i32 }
+
+    // --- Identity / metadata symbol (H8) ---
+    Symbol { spelling_id: u32, meta: jolt.vm.value.JVal }
+
+    // --- Persistent & transient collections ---
+    EmptyList { meta: jolt.vm.value.JVal }
+    List {
+        first: jolt.vm.value.JVal
+        rest: jolt.vm.value.JVal
+        count: u32
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    Cons {
+        first: jolt.vm.value.JVal
+        more: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+    }
+    Vector {
+        meta: jolt.vm.value.JVal
+        count: u32
+        root: u32
+        tail_off: u32
+        hash_cache: i32
+        shift: u8
+        tail_len: u8
+        has_hash: bool
+    }
+    SubVec {
+        vec_val: jolt.vm.value.JVal
+        start: u32
+        end: u32
+        meta: jolt.vm.value.JVal
+    }
+    ArrayMap {
+        meta: jolt.vm.value.JVal
+        off: u32
+        hash_cache: i32
+        len: u8
+        has_hash: bool
+    }
+    HashMap {
+        count: u32
+        root: u32
+        has_null: bool
+        null_val: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    TransientMap {
+        edit_id: u64
+        persisted: bool
+        count: u32
+        root: u32
+        has_null: bool
+        null_val: jolt.vm.value.JVal
+    }
+    MapEntry { key: jolt.vm.value.JVal, val: jolt.vm.value.JVal }
+    SortedMap {
+        comparator: jolt.vm.value.JVal
+        root: u32
+        count: u32
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    HashSet { map_val: jolt.vm.value.JVal, meta: jolt.vm.value.JVal }
+    TransientSet { tmap_val: jolt.vm.value.JVal, persisted: bool }
+    SortedSet {
+        smap_val: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    VecSeq {
+        vec_val: jolt.vm.value.JVal
+        idx: u32
+        end: u32
+        rev: bool
+        meta: jolt.vm.value.JVal
+    }
+    Queue {
+        front: jolt.vm.value.JVal
+        rear: jolt.vm.value.JVal
+        count: u32
+        meta: jolt.vm.value.JVal
+        hash_cache: i32
+        has_hash: bool
+    }
+    LazySeq {
+        thunk: jolt.vm.value.JVal
+        seq_val: jolt.vm.value.JVal
+        realized: bool
+        meta: jolt.vm.value.JVal
+    }
+    LongRange {
+        cur: i64
+        end: i64
+        step: i64
+        meta: jolt.vm.value.JVal
+    }
+    Range {
+        start: jolt.vm.value.JVal
+        end: jolt.vm.value.JVal
+        step: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+    }
+    ChunkedSeq {
+        chunk_vec: jolt.vm.value.JVal
+        offset: u32
+        len: u32
+        more: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+    }
+    StringSeq { str_val: jolt.vm.value.JVal, idx: u32 }
+    Reduced(jolt.vm.value.JVal)
+
+    // --- Dynamic bindings and state ---
+    MutCell { val: jolt.vm.value.JVal }
+    BindingCell { val: jolt.vm.value.JVal, owner_id: u64 }
+    Atom {
+        val: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+        validator: jolt.vm.value.JVal
+        watches: jolt.vm.value.JVal
+    }
+    Volatile { val: jolt.vm.value.JVal }
+    Delay {
+        fn_val: jolt.vm.value.JVal
+        val: jolt.vm.value.JVal
+        err: jolt.vm.value.JVal
+        realized: bool
+    }
+
+    // --- Wave 1B runtime hooks ---
+    EscapeToken {
+        extent_id: u64
+        target_frame_idx: u32
+        target_reg: u16
+        owner_thread_id: u64
+        owner_fiber_id: u64
+        state: u8
+    }
+    MultiShotCont { snap_id: u32 }
+    FiberHandle { fiber_id: u64, slot_idx: u32 }
+    ChannelHandle { chan_id: u32 }
+    SchemePair { car: jolt.vm.value.JVal, cdr: jolt.vm.value.JVal }
+
+    // Finalization notifications also form a single range.
+    Throwable {
+        class_id: u32
+        message: jolt.vm.value.JVal
+        data: jolt.vm.value.JVal
+        cause: jolt.vm.value.JVal
+        stack_trace: jolt.vm.value.JVal
+    }
+    JvmObj { class_id: u32, kind: u32, payload_idx: u32 }
+
+    // Keep payloads with a native destructor together. Generated drop
+    // code then skips dispatch for scalar and slab-backed objects. Image
+    // and cache tags are explicit, independent of this layout.
+    DeftypeInstance { type_id: u32, fields: Vec<jolt.vm.value.JVal> }
+    Closure { proto_id: u32, upvalues: Captures, meta: jolt.vm.value.JVal }
+    BigInt(bbp.vm.integer.BigInt)
+    TransientVector {
+        tail: Vec<jolt.vm.value.JVal>
+        edit_id: u64
+        count: u32
+        root: u32
+        shift: u8
+        persisted: bool
+    }
+    BTreeSeq {
+        stack: Vec<(u32, u32)>
+        ascending: bool
+        mode: u8
+        meta: jolt.vm.value.JVal
+    }
+    ArrayChunk {
+        items: Vec<jolt.vm.value.JVal>
+        off: u32
+        end: u32
+    }
+    BindingFrame {
+        owner_id: u64
+        parent: jolt.vm.value.JVal
+        entries: Vec<(u32, u32)>
+    }
+    Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<jolt.vm.stack.FiberWaiter> }
+    Future(std.Box<FutureData>)
+    Protocol(std.Box<ProtocolData>)
+    Multimethod(std.Box<MultimethodData>)
+    RecordInstance {
+        type_id: u32
+        fields: Vec<jolt.vm.value.JVal>
+        ext_map: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+    }
+    RegexObj { pattern: str, compiled_id: u32 }
+    SchemeVec { items: Vec<jolt.vm.value.JVal> }
+    SchemeProc { name: str, proc_id: u32 }
+}
+
+pub struct HeapSlot {
+    pub alive: bool
+    pub flags: u8
+    pub local_rc: u16
+    pub gen: u32
+    pub obj: HeapObj
+}
+
+@derive(Eq, Show)
+pub struct ArenaFrame {
+    pub touched_objs_mark: u64
+    pub touched_strs_mark: u64
+    pub dirty_objs_mark: u64
+    pub dirty_outer_mark: u64
+    pub arena_id: u64
+    pub obj_mark: u64
+    pub str_mark: u64
+    pub vec_mark: u64
+    pub hamt_mark: u64
+    pub btree_mark: u64
+    pub jval_slab_mark: u64
+    pub pair_slab_mark: u64
+    pub hamt_slab_mark: u64
+    pub btree_slab_mark: u64
+    pub alloc_bytes_mark: u64
+    pub payload_bytes_mark: u64
+    pub str_alloc_bytes_mark: u64
+    pub owner_fiber_id: u64
+    pub committed: bool
+    pub has_external_alloc: bool
+    pub start_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct ArenaTelemetry {
+    pub arenas_entered: u64
+    pub arenas_discarded: u64
+    pub arenas_committed: u64
+    pub last_alloc_objs: u64
+    pub last_alloc_bytes: u64
+    pub last_promoted_objs: u64
+    pub last_promoted_bytes: u64
+    pub last_discarded_objs: u64
+    pub last_discarded_bytes: u64
+    pub last_discard_ns: u64
+    pub last_committed: bool
+    pub total_discarded_objs: u64
+    pub total_promoted_objs: u64
+}
+
+pub fn ArenaTelemetry.empty() -> ArenaTelemetry {
+    ArenaTelemetry {
+        arenas_entered: 0u64
+        arenas_discarded: 0u64
+        arenas_committed: 0u64
+        last_alloc_objs: 0u64
+        last_alloc_bytes: 0u64
+        last_promoted_objs: 0u64
+        last_promoted_bytes: 0u64
+        last_discarded_objs: 0u64
+        last_discarded_bytes: 0u64
+        last_discard_ns: 0u64
+        last_committed: false
+        total_discarded_objs: 0u64
+        total_promoted_objs: 0u64
+    }
+}
+
+pub struct JvmValIdentity {
+    pub kind: u32
+    pub eq_key: str
+    pub hash_code: i32
+}
+
+// Sweep returns ids in descending order. Keep each contiguous interval
+// as a bump cursor, with a stack of older intervals for fragmented heaps.
+// This preserves LIFO order across GC, image load and transaction rollback.
+pub struct FreeSlots {
+    first: u32
+    limit: u32
+    older: Vec<(u32, u32)>
+}
+
+pub fn FreeSlots.new() -> FreeSlots {
+    FreeSlots { first: 0, limit: 0, older: [] }
+}
+
+pub fn FreeSlots.len(slots: FreeSlots) -> u64 {
+    let n = (slots.limit - slots.first).to_u64()
+    for span in slots.older { n += (span.1 - span.0).to_u64() }
+    n
+}
+
+pub fn FreeSlots.push_run(mut slots: FreeSlots, first: u32, limit: u32) {
+    if limit != slots.first {
+        if slots.first != slots.limit { slots.older.push((slots.first, slots.limit)) }
+        slots.limit = limit
+    }
+    slots.first = first
+}
+
+pub fn FreeSlots.push(mut slots: FreeSlots, id: u32) {
+    slots.push_run(id, id + 1)
+}
+
+@inline(always)
+priv fn FreeSlots.take(mut slots: FreeSlots) -> u32 {
+    let id = slots.first
+    slots.first += 1
+    if slots.first == slots.limit {
+        let (first, limit) = slots.older.pop() ?? (0u32, 0u32)
+        slots.first = first
+        slots.limit = limit
+    }
+    id
+}
+
+pub struct Heap {
+    pub objs: Vec<HeapSlot>
+    pub free_objs: FreeSlots
+    pub live_objs: u64
+    pub obj_alive_bits: Vec<u64>
+    pub obj_marked_bits: Vec<u64>
+
+    pub vec_nodes: Vec<VecNodeSlot>
+    pub free_vec_nodes: FreeSlots
+    pub live_vec_nodes: u64
+    pub vec_alive_bits: Vec<u64>
+    pub vec_marked_bits: Vec<u64>
+    pub jval_slab: buf<u64>
+    pub jval_slab_cap: u64
+    pub jval_slab_ptr_gen: u64
+    pub pair_slab: buf<u64>
+    pub pair_slab_cap: u64
+    pub pair_slab_ptr_gen: u64
+
+    pub hamt_nodes: Vec<HamtNodeSlot>
+    pub free_hamt_nodes: FreeSlots
+    pub live_hamt_nodes: u64
+    pub hamt_alive_bits: Vec<u64>
+    pub hamt_marked_bits: Vec<u64>
+    pub hamt_entry_slab: buf<u64>
+    pub hamt_slab_cap: u64
+
+    pub btree_nodes: Vec<BTreeNodeSlot>
+    pub free_btree_nodes: Vec<u32>
+    pub live_btree_nodes: u64
+    pub btree_alive_bits: Vec<u64>
+    pub btree_marked_bits: Vec<u64>
+    pub btree_entry_slab: buf<u64>
+
+    pub intern: jolt.vm.intern.InternTables
+    pub host_roots: Vec<jolt.vm.value.JVal>
+    pub jvm_val_ids: Map<u64, JvmValIdentity>
+
+    pub next_edit_id: u64
+    pub next_gc_threshold: u64
+    pub gc_collections: u64
+    pub total_allocs: u64
+    pub alloc_bytes_since_gc: u64
+    // Portion of alloc_bytes_since_gc owned by individual slots outside the slot array.
+    pub payload_bytes_since_gc: u64
+    pub gc_byte_threshold: u64
+    pub gc_adaptive: bool
+    pub gc_headroom_min: u64
+    pub gc_last_pause_ns: u64
+
+    pub tx_recording: bool
+    pub tx_depth: u32
+    pub tx_reused_objs: Vec<u32>
+    pub tx_reused_vec_nodes: Vec<u32>
+    pub tx_reused_hamt_nodes: Vec<u32>
+
+    pub empty_vec_val: jolt.vm.value.JVal
+    pub empty_map_val: jolt.vm.value.JVal
+    pub empty_set_val: jolt.vm.value.JVal
+    pub empty_list_val: jolt.vm.value.JVal
+
+    // Sparkplug mirror dirty tracking (ordinary Blood — no Unsafe/BbpHostSys; C-03, P-05).
+    pub mirror_gen: u64
+    pub mirror_tracking: bool
+    pub dirty_objs: Vec<u32>
+
+    // Bounded GC buffer recycling pools.
+    pub free_jval_vecs: Vec<Vec<jolt.vm.value.JVal>>
+    // Multi-core domain identity, revocable ownership epochs, Layer-2 arenas, and canonical identity maps.
+    pub domain_id: u32
+    pub ownership_epoch: u64
+    pub owned_edit_count: u64
+    pub owned_fallback_count: u64
+    pub active_edit_tokens: Map<u32, (u64, u64)>
+    pub arena_gen_floor: u32
+    pub arena_trunc_mark: u64
+    pub arena_trunc_vec_mark: u64
+    pub arena_trunc_hi: u64
+    pub arena_depth: u32
+    pub next_arena_id: u64
+    pub arena_owner_fiber: u64
+    pub arena_frames: Vec<ArenaFrame>
+    pub arena_stats: ArenaTelemetry
+    pub arena_touched_objs: Vec<u32>
+    pub arena_touched_strs: Vec<u32>
+    pub arena_dirty_outer: Vec<u32>
+    pub canonical_str_hashes: Map<u64, i32>
+    pub local_ref_versions: Map<u32, u64>
+    pub code_ids: jolt.vm.shared_world.CodeIds
+    pub published_vars: u64
+    pub published_mm_ver: u64
+    pub published_proto_ver: u64
+    pub released_objs: Vec<u64>
+    pub released_strs: Vec<u64>
+    pub parked_promises: Vec<(u64, u64)>
+    pub canonical_hashes: Map<u64, i32>
+    pub local_to_shared: Map<u64, u64>
+    pub shared_to_local: Map<u64, u32>
+    pub local_str_to_shared: Map<u64, u64>
+    pub shared_str_to_local: Map<u64, u32>
+}
+
+pub fn Heap.new() -> Heap {
+    let h = Heap {
+        objs: []
+        free_objs: FreeSlots.new()
+        live_objs: 0
+        obj_alive_bits: []
+        obj_marked_bits: []
+        vec_nodes: []
+        free_vec_nodes: FreeSlots.new()
+        live_vec_nodes: 0
+        vec_alive_bits: []
+        vec_marked_bits: []
+        jval_slab: std.buf.new<u64>()
+        jval_slab_cap: 0u64
+        jval_slab_ptr_gen: 0u64
+        pair_slab: std.buf.new<u64>()
+        pair_slab_cap: 0u64
+        pair_slab_ptr_gen: 0u64
+        hamt_nodes: []
+        free_hamt_nodes: FreeSlots.new()
+        live_hamt_nodes: 0
+        hamt_alive_bits: []
+        hamt_marked_bits: []
+        hamt_entry_slab: std.buf.new<u64>()
+        hamt_slab_cap: 0u64
+        btree_nodes: []
+        free_btree_nodes: []
+        live_btree_nodes: 0
+        btree_alive_bits: []
+        btree_marked_bits: []
+        btree_entry_slab: std.buf.new<u64>()
+        intern: jolt.vm.intern.InternTables.new()
+        host_roots: []
+        jvm_val_ids: Map.new()
+        next_edit_id: 1
+        next_gc_threshold: GC_MIN_THRESHOLD
+        gc_collections: 0
+        total_allocs: 0
+        alloc_bytes_since_gc: 0u64
+        payload_bytes_since_gc: 0u64
+        gc_byte_threshold: 0u64
+        gc_adaptive: false
+        gc_headroom_min: 0u64
+        gc_last_pause_ns: 0u64
+        tx_recording: false
+        tx_depth: 0u32
+        tx_reused_objs: []
+        tx_reused_vec_nodes: []
+        tx_reused_hamt_nodes: []
+        empty_vec_val: jolt.vm.value.JVal.nil()
+        empty_map_val: jolt.vm.value.JVal.nil()
+        empty_set_val: jolt.vm.value.JVal.nil()
+        empty_list_val: jolt.vm.value.JVal.nil()
+        mirror_gen: 1u64
+        mirror_tracking: false
+        dirty_objs: []
+        free_jval_vecs: []
+        domain_id: 0u32
+        ownership_epoch: 1u64
+        owned_edit_count: 0u64
+        owned_fallback_count: 0u64
+        active_edit_tokens: Map.new()
+        arena_gen_floor: 0u32
+        arena_trunc_mark: std.u64.MAX
+        arena_trunc_vec_mark: std.u64.MAX
+        arena_trunc_hi: 0u64
+        arena_depth: 0u32
+        next_arena_id: 1u64
+        arena_owner_fiber: 0u64
+        arena_frames: []
+        arena_stats: ArenaTelemetry.empty()
+        arena_touched_objs: []
+        arena_touched_strs: []
+        arena_dirty_outer: []
+        canonical_str_hashes: Map.new()
+        local_ref_versions: Map.new()
+        code_ids: jolt.vm.shared_world.CodeIds.new(), published_vars: 0u64, published_mm_ver: 0u64, published_proto_ver: 0u64
+        released_objs: [], released_strs: []
+        parked_promises: []
+        canonical_hashes: Map.new()
+        local_to_shared: Map.new()
+        shared_to_local: Map.new()
+        local_str_to_shared: Map.new()
+        shared_str_to_local: Map.new()
+    }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let empty_vec = alloc_obj(mut h, .Vector {
+        count: 0
+        shift: 5
+        root: jolt.vm.value.NO_ID
+        tail_off: 0u32
+        tail_len: 0u8
+        meta: nil_v
+        hash_cache: 0
+        has_hash: false
+    })
+    let empty_map = alloc_obj(mut h, .ArrayMap {
+        off: 0u32
+        len: 0u8
+        meta: nil_v
+        hash_cache: 0
+        has_hash: false
+    })
+    let empty_set = alloc_obj(mut h, .HashSet {
+        map_val: empty_map
+        meta: nil_v
+    })
+    let empty_list = alloc_obj(mut h, .EmptyList {
+        meta: nil_v
+    })
+    mark_obj_const_immutable(mut h, empty_vec)
+    mark_obj_const_immutable(mut h, empty_map)
+    mark_obj_const_immutable(mut h, empty_set)
+    mark_obj_const_immutable(mut h, empty_list)
+    h.empty_vec_val = empty_vec
+    h.empty_map_val = empty_map
+    h.empty_set_val = empty_set
+    h.empty_list_val = empty_list
+    move h
+}
+
+pub fn mark_obj_const_immutable(mut heap: Heap, v: jolt.vm.value.JVal) {
+    if !v.is_obj() { return }
+    let u = v.as_obj_id().to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        heap.objs[u].flags = (heap.objs[u].flags | SLOT_FLAG_SHARED | SLOT_FLAG_IMMUTABLE) & (SLOT_FLAG_OWNED_EDIT ^ 0xffu8)
+        heap.objs[u].local_rc = RC_PINNED
+        let _ = heap.active_edit_tokens.remove(v.as_obj_id())
+    }
+}
+
+pub fn mark_obj_shared(mut heap: Heap, oid: u32) {
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        heap.objs[u].flags = (heap.objs[u].flags | SLOT_FLAG_SHARED) & (SLOT_FLAG_OWNED_EDIT ^ 0xffu8)
+        heap.objs[u].local_rc = RC_PINNED
+        let _ = heap.active_edit_tokens.remove(oid)
+    }
+}
+
+// Once an observer can recognize this object, persistent edits must allocate
+// a new wrapper. The pin affects edit ownership only. GC still traces roots.
+pub fn mark_obj_pinned_id(mut heap: Heap, v: jolt.vm.value.JVal) {
+    if !v.is_obj() { return }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        heap.objs[u].flags = (heap.objs[u].flags | SLOT_FLAG_PINNED_ID) & (SLOT_FLAG_OWNED_EDIT ^ 0xffu8)
+        heap.objs[u].local_rc = RC_PINNED
+        let _ = heap.active_edit_tokens.remove(oid)
+    }
+}
+
+pub fn revoke_all_owned_edits(mut heap: Heap) {
+    heap.ownership_epoch += 1u64
+    if !heap.active_edit_tokens.is_empty() {
+        heap.active_edit_tokens = Map.new()
+    }
+}
+
+pub fn obj_gen_key(heap: Heap, oid: u32) -> u64 {
+    let u = oid.to_u64()
+    if u < heap.objs.len() {
+        heap_obj_gen_key(oid, heap.objs[u].gen)
+    } else {
+        oid.to_u64()
+    }
+}
+
+// Frames keep offsets into these journals so inner promotions can transfer
+// ownership of side entries without moving or copying an outer frame.
+pub fn touch_arena_obj(mut heap: Heap, oid: u32) {
+    if heap.arena_depth > 0u32 { heap.arena_touched_objs.push(oid) }
+}
+
+pub fn touch_arena_str(mut heap: Heap, sid: u32) {
+    if heap.arena_depth > 0u32 { heap.arena_touched_strs.push(sid) }
+}
+
+pub fn clear_dirty(mut heap: Heap) {
+    heap.dirty_objs.clear()
+    heap.arena_dirty_outer.clear()
+    if heap.arena_depth > 0u32 {
+        for frame in mut heap.arena_frames {
+            frame.dirty_objs_mark = 0u64
+            frame.dirty_outer_mark = 0u64
+        }
+    }
+}
+
+pub fn record_canonical_hash(mut heap: Heap, v: jolt.vm.value.JVal, h: i32) {
+    if !v.is_obj() { return }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        let gk = heap_obj_gen_key(oid, heap.objs[u].gen)
+        touch_arena_obj(mut heap, oid)
+        heap.canonical_hashes.insert(gk, h)
+    }
+}
+
+pub fn get_canonical_hash(heap: Heap, v: jolt.vm.value.JVal) -> Option<i32> {
+    if !v.is_obj() || heap.canonical_hashes.is_empty() { return .None }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        let gk = heap_obj_gen_key(oid, heap.objs[u].gen)
+        if heap.canonical_hashes.get_view(gk) is .Some(h) {
+            return .Some(h)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn heap_obj_gen_key(oid: u32, gen: u32) -> u64 {
+    (oid.to_u64() << 32u64) | gen.to_u64()
+}
+
+@overflow(wrap)
+pub fn heap_str_gen_key(sid: u32, gen: u32) -> u64 {
+    (gen.to_u64() << 32u64) | sid.to_u64()
+}
+
+pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq_key: str, hash_code: i32) {
+    if !v.is_obj() { return }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        let gk = heap_obj_gen_key(oid, heap.objs[u].gen)
+        touch_arena_obj(mut heap, oid)
+        heap.jvm_val_ids.insert(gk, JvmValIdentity { kind, eq_key: eq_key.clone(), hash_code })
+    }
+}
+
+// ============================================================================
+// Allocation helpers
+// ============================================================================
+
+// The next contiguous interval of object ids, without consuming any.
+// Never cross a free-list hole or mix reused slots with fresh appends.
+@inline(always)
+pub fn next_obj_span(heap: Heap, maximum: u64) -> (u64, u64) {
+    if heap.arena_depth == 0 && heap.free_objs.first < heap.free_objs.limit {
+        let start = heap.free_objs.first.to_u64()
+        (start, std.num.min(start + maximum, heap.free_objs.limit.to_u64()))
+    } else {
+        (heap.objs.len(), heap.objs.len() + maximum)
+    }
+}
+
+// Look ahead along the allocator's free spans, then the append area.
+// Only valid while the caller consumes exactly these ids in order, with
+// no intervening GC, callbacks or other object allocations.
+@derive(Copy)
+pub struct ObjIdCursor {
+    first: u64
+    limit: u64
+    older: u64
+    pub pending: u64
+}
+
+pub fn ObjIdCursor.new(heap: Heap) -> ObjIdCursor {
+    let (first, limit) = next_obj_span(heap, jolt.vm.value.NO_ID.to_u64())
+    ObjIdCursor { first, limit, older: heap.free_objs.older.len(), pending: 0 }
+}
+
+@inline(always)
+pub fn ObjIdCursor.next(mut cursor: ObjIdCursor, heap: Heap) -> u64 {
+    let id = cursor.first
+    cursor.first += 1
+    cursor.pending += 1
+    // Advance before the allocator can pop this span.
+    if cursor.first == cursor.limit {
+        if cursor.older != 0 {
+            cursor.older -= 1
+            let span = heap.free_objs.older[cursor.older]
+            cursor.first = span.0.to_u64()
+            cursor.limit = span.1.to_u64()
+        } else {
+            cursor.first = heap.objs.len()
+            cursor.limit = jolt.vm.value.NO_ID.to_u64()
+        }
+    }
+    id
+}
+
+// Count the initialized words of fixed-length, separately stored buffers.
+// Inline captures fit in the slot. Persistent collection slabs can be
+// shared by many objects and already have their own allocation accounting.
+@inline(always)
+pub fn owned_payload_bytes(obj: HeapObj) -> u64 {
+    let words = match obj {
+        .DeftypeInstance { fields, .. } | .RecordInstance { fields, .. } => fields.len()
+        .Closure { upvalues: .Many(items), .. } => items.len()
+        .ArrayChunk { items, .. } | .SchemeVec { items } => items.len()
+        .BindingFrame { entries, .. } => entries.len()
+        .BTreeSeq { stack, .. } => stack.len()
+        _ => 0u64
+    }
+    words * 8u64
+}
+
+pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
+    let payload = owned_payload_bytes(obj)
+    if payload != 0u64 {
+        heap.payload_bytes_since_gc += payload
+        heap.alloc_bytes_since_gc += payload
+    }
+    let init_flags = if heap.arena_depth > 0u32 {
+        match obj {
+            .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_) => {
+                if !heap.arena_frames.is_empty() {
+                    let top = heap.arena_frames.len() - 1
+                    heap.arena_frames[top].has_external_alloc = true
+                }
+            }
+            _ => ()
+        }
+        SLOT_FLAG_ARENA
+    } else {
+        SLOT_FLAG_NONE
+    }
+    let id = if heap.arena_depth == 0u32 && heap.free_objs.first < heap.free_objs.limit {
+        let reused = heap.free_objs.take()
+        if heap.tx_recording {
+            heap.tx_reused_objs.push(reused)
+        }
+        let prev_gen = heap.objs[reused.to_u64()].gen
+        let next_gen = if prev_gen < heap.arena_gen_floor { heap.arena_gen_floor } else { prev_gen }
+        heap.objs[reused.to_u64()] = HeapSlot {
+            alive: true
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: next_gen
+            obj: move obj
+        }
+        reused
+    } else {
+        let next_id = heap.objs.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.objs.push(HeapSlot {
+            alive: true
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: heap.arena_gen_floor
+            obj: move obj
+        })
+        next_id
+    }
+    jolt.vm.intern.bit_set(mut heap.obj_alive_bits, id.to_u64())
+    heap.live_objs += 1
+    heap.total_allocs += 1
+    heap.alloc_bytes_since_gc += 64u64
+    id
+}
+
+pub fn alloc_obj_id(mut heap: Heap, move obj: HeapObj) -> u32 {
+    let id = alloc_obj_id_no_dirty(mut heap, move obj)
+    if heap.mirror_tracking {
+        heap.dirty_objs.push(id)
+    }
+    id
+}
+
+pub fn alloc_obj(mut heap: Heap, move obj: HeapObj) -> jolt.vm.value.JVal {
+    jolt.vm.value.JVal.obj_id(alloc_obj_id(mut heap, move obj))
+}
+
+pub fn mark_obj_dirty(mut heap: Heap, oid: u32) {
+    if heap.mirror_tracking {
+        if heap.arena_depth > 0u32 && oid.to_u64() < heap.arena_frames[heap.arena_frames.len() - 1].obj_mark {
+            heap.arena_dirty_outer.push(oid)
+        }
+        heap.dirty_objs.push(oid)
+    }
+}
+
+pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u32 {
+    let init_flags = if heap.arena_depth > 0u32 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
+    let id = if heap.arena_depth == 0u32 && heap.free_vec_nodes.first < heap.free_vec_nodes.limit {
+        let reused = heap.free_vec_nodes.take()
+        if heap.tx_recording {
+            heap.tx_reused_vec_nodes.push(reused)
+        }
+        let prev_gen = heap.vec_nodes[reused.to_u64()].gen
+        let next_gen = if prev_gen < heap.arena_gen_floor { heap.arena_gen_floor } else { prev_gen }
+        heap.vec_nodes[reused.to_u64()] = VecNodeSlot {
+            alive: true
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: next_gen
+            edit_id
+            kind: move kind
+        }
+        reused
+    } else {
+        let next_id = heap.vec_nodes.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.vec_nodes.push(VecNodeSlot {
+            alive: true
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: heap.arena_gen_floor
+            edit_id
+            kind: move kind
+        })
+        next_id
+    }
+    jolt.vm.intern.bit_set(mut heap.vec_alive_bits, id.to_u64())
+    heap.live_vec_nodes += 1
+    heap.total_allocs += 1
+    heap.alloc_bytes_since_gc += 72u64
+    id
+}
+
+pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) -> u32 {
+    let init_flags = if heap.arena_depth > 0u32 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
+    let id = if heap.arena_depth == 0u32 && heap.free_hamt_nodes.first < heap.free_hamt_nodes.limit {
+        let reused = heap.free_hamt_nodes.take()
+        if heap.tx_recording {
+            heap.tx_reused_hamt_nodes.push(reused)
+        }
+        let prev_gen = heap.hamt_nodes[reused.to_u64()].gen
+        let next_gen = if prev_gen < heap.arena_gen_floor { heap.arena_gen_floor } else { prev_gen }
+        heap.hamt_nodes[reused.to_u64()] = HamtNodeSlot {
+            alive: true
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: next_gen
+            edit_id
+            kind: move kind
+        }
+        reused
+    } else {
+        let next_id = heap.hamt_nodes.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.hamt_nodes.push(HamtNodeSlot {
+            alive: true
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: heap.arena_gen_floor
+            edit_id
+            kind: move kind
+        })
+        next_id
+    }
+    jolt.vm.intern.bit_set(mut heap.hamt_alive_bits, id.to_u64())
+    heap.live_hamt_nodes += 1
+    heap.total_allocs += 1
+    heap.alloc_bytes_since_gc += std.mem.size_of<HamtNodeSlot>()
+    id
+}
+
+pub fn alloc_btree_node(mut heap: Heap, leaf: bool, off: u32, len: u64) -> u32 {
+    assert len <= BT_INNER_MAX && off.to_u64() + 2u64 * len <= heap.btree_entry_slab.len()
+    let init_flags = if heap.arena_depth > 0u32 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
+    let id = if heap.arena_depth == 0u32 && !heap.free_btree_nodes.is_empty() {
+        let last = heap.free_btree_nodes.len() - 1
+        let reused = heap.free_btree_nodes[last]
+        heap.free_btree_nodes.truncate(last)
+        let prev_gen = heap.btree_nodes[reused.to_u64()].gen
+        let next_gen = if prev_gen < heap.arena_gen_floor { heap.arena_gen_floor } else { prev_gen }
+        heap.btree_nodes[reused.to_u64()] = BTreeNodeSlot {
+            alive: true
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: next_gen
+            leaf
+            off
+            len: len.to_u8()
+        }
+        reused
+    } else {
+        let next_id = heap.btree_nodes.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.btree_nodes.push(BTreeNodeSlot {
+            alive: true
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: heap.arena_gen_floor
+            leaf
+            off
+            len: len.to_u8()
+        })
+        next_id
+    }
+    jolt.vm.intern.bit_set(mut heap.btree_alive_bits, id.to_u64())
+    heap.live_btree_nodes += 1
+    heap.total_allocs += 1
+    heap.alloc_bytes_since_gc += 16u64 + 16u64 * len
+    id
+}
+
+pub fn alloc_string(mut heap: Heap, s: str) -> jolt.vm.value.JVal {
+    heap.total_allocs += 1
+    if heap.arena_depth > 0u32 {
+        return jolt.vm.intern.alloc_string_bump(mut heap.intern.strings, s, heap.arena_gen_floor)
+    }
+    jolt.vm.intern.alloc_string_with_floor(mut heap.intern.strings, s, heap.arena_gen_floor)
+}
+
+pub fn intern_keyword(mut heap: Heap, ns: Option<str>, name: str) -> jolt.vm.value.JVal {
+    let id = jolt.vm.intern.intern_keyword(mut heap.intern.keywords, ns, name)
+    jolt.vm.value.JVal.keyword_id(id)
+}
+
+pub fn alloc_symbol(mut heap: Heap, ns: Option<str>, name: str) -> jolt.vm.value.JVal {
+    let spelling_id = jolt.vm.intern.intern_sym_spelling(mut heap.intern.sym_spellings, ns, name)
+    alloc_obj(mut heap, .Symbol {
+        spelling_id
+        meta: jolt.vm.value.JVal.nil()
+    })
+}
+
+pub fn alloc_symbol_with_meta(mut heap: Heap, ns: Option<str>, name: str, meta: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let spelling_id = jolt.vm.intern.intern_sym_spelling(mut heap.intern.sym_spellings, ns, name)
+    alloc_obj(mut heap, .Symbol {
+        spelling_id
+        meta
+    })
+}
+
+pub fn next_edit(mut heap: Heap) -> u64 {
+    let id = heap.next_edit_id
+    heap.next_edit_id += 1
+    id
+}
+
+// ============================================================================
+// Bounded GC buffer recycling pool helpers
+// ============================================================================
+
+pub fn take_jval_vec(mut heap: Heap, cap: u64) -> Vec<jolt.vm.value.JVal> {
+    if !heap.free_jval_vecs.is_empty() {
+        let v = heap.free_jval_vecs.pop() catch { NotFound => Vec.with_capacity(cap) }
+        v.clear()
+        return move v
+    }
+    Vec.with_capacity(cap)
+}
+
+// ============================================================================
+// Flat compacting JVal slab helpers (Vector tails & VecNodeKind.Leaf)
+// ============================================================================
+
+@inline
+pub fn ensure_jval_slab_room(mut heap: Heap, extra: u64) {
+    let need = heap.jval_slab.len() + extra
+    if need > heap.jval_slab_cap {
+        let cur = heap.jval_slab_cap
+        let next = if cur == 0u64 {
+            if need > 1024u64 { need } else { 1024u64 }
+        } else {
+            let doubled = cur * 2u64
+            if doubled > need { doubled } else { need }
+        }
+        heap.jval_slab.reserve(next - heap.jval_slab.len())
+        heap.jval_slab_cap = next
+        heap.jval_slab_ptr_gen += 1u64
+    }
+}
+
+@inline
+pub fn ensure_pair_slab_room(mut heap: Heap, extra: u64) {
+    let need = heap.pair_slab.len() + extra
+    if need > heap.pair_slab_cap {
+        let cur = heap.pair_slab_cap
+        let next = if cur == 0u64 {
+            if need > 1024u64 { need } else { 1024u64 }
+        } else {
+            let doubled = cur * 2u64
+            if doubled > need { doubled } else { need }
+        }
+        heap.pair_slab.reserve(next - heap.pair_slab.len())
+        heap.pair_slab_cap = next
+        heap.pair_slab_ptr_gen += 1u64
+    }
+}
+
+@inline
+pub fn ensure_hamt_slab_room(mut heap: Heap, extra: u64) {
+    let need = heap.hamt_entry_slab.len() + extra
+    if need > heap.hamt_slab_cap {
+        let cur = heap.hamt_slab_cap
+        let next = if cur == 0u64 {
+            if need > 1024u64 { need } else { 1024u64 }
+        } else {
+            let doubled = cur * 2u64
+            if doubled > need { doubled } else { need }
+        }
+        heap.hamt_entry_slab.reserve(next - heap.hamt_entry_slab.len())
+        heap.hamt_slab_cap = next
+    }
+}
+
+pub fn alloc_jval_slice_empty() -> u32 {
+    0u32
+}
+
+pub fn alloc_jval_slice_1(mut heap: Heap, v0: jolt.vm.value.JVal) -> u32 {
+    let base = heap.jval_slab.len()
+    assert base <= std.u32.MAX_U64 - 1u64
+    ensure_jval_slab_room(mut heap, 1u64)
+    heap.jval_slab.push(v0.word)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_2(mut heap: Heap, v0: jolt.vm.value.JVal, v1: jolt.vm.value.JVal) -> u32 {
+    let base = heap.jval_slab.len()
+    assert base <= std.u32.MAX_U64 - 2u64
+    ensure_jval_slab_room(mut heap, 2u64)
+    heap.jval_slab.push(v0.word)
+    heap.jval_slab.push(v1.word)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += 16u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_3(mut heap: Heap, v0: jolt.vm.value.JVal, v1: jolt.vm.value.JVal, v2: jolt.vm.value.JVal) -> u32 {
+    let base = heap.jval_slab.len()
+    assert base <= std.u32.MAX_U64 - 3u64
+    ensure_jval_slab_room(mut heap, 3u64)
+    heap.jval_slab.push(v0.word)
+    heap.jval_slab.push(v1.word)
+    heap.jval_slab.push(v2.word)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += 24u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_4(
+    mut heap: Heap,
+    v0: jolt.vm.value.JVal,
+    v1: jolt.vm.value.JVal,
+    v2: jolt.vm.value.JVal,
+    v3: jolt.vm.value.JVal
+) -> u32 {
+    let base = heap.jval_slab.len()
+    assert base <= std.u32.MAX_U64 - 4u64
+    ensure_jval_slab_room(mut heap, 4u64)
+    heap.jval_slab.push(v0.word)
+    heap.jval_slab.push(v1.word)
+    heap.jval_slab.push(v2.word)
+    heap.jval_slab.push(v3.word)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += 32u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_from_slice(mut heap: Heap, items: [jolt.vm.value.JVal]) -> u32 {
+    let n = items.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    assert n <= 32u64
+    let base = heap.jval_slab.len()
+    assert base <= std.u32.MAX_U64 - n
+    ensure_jval_slab_room(mut heap, n)
+    for item in items {
+        heap.jval_slab.push(item.word)
+    }
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += n * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_from_words(mut heap: Heap, words: [u64], start: u64, cnt: u64) -> u32 {
+    if cnt == 0u64 {
+        return 0u32
+    }
+    assert cnt <= 32u64
+    assert start + cnt <= words.len()
+    let base = heap.jval_slab.len()
+    assert base <= std.u32.MAX_U64 - cnt
+    ensure_jval_slab_room(mut heap, cnt)
+    heap.jval_slab.copy_from_slice(base, words, start, cnt)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += cnt * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
+    let n = src_len.to_u64()
+    if n == 0u64 {
+        return 0u32
+    }
+    let src = src_off.to_u64()
+    let base = heap.jval_slab.len()
+    assert n <= 32u64 && src + n <= base
+    assert base <= std.u32.MAX_U64 - n
+    ensure_jval_slab_room(mut heap, n)
+    heap.jval_slab.copy_within(base, src, n)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += n * 8u64
+    }
+    base.to_u32()
+}
+
+// Persistent tails are immutable. At the end of the slab we can append
+// directly and keep the old vector's shorter view of the same prefix.
+// An arena mark must never split a range, so copy normally in arenas.
+pub fn alloc_jval_slice_copy_push(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    item: jolt.vm.value.JVal
+) -> u32 {
+    let n = src_len.to_u64()
+    let new_len = n + 1u64
+    assert new_len <= 32u64
+    let src = src_off.to_u64()
+    let base = heap.jval_slab.len()
+    assert src + n <= base
+    if src + n == base && heap.arena_depth == 0 {
+        let _ = alloc_jval_slice_1(mut heap, item)
+        return src_off
+    }
+    assert base <= std.u32.MAX_U64 - new_len
+    ensure_jval_slab_room(mut heap, new_len)
+    if n > 0u64 {
+        heap.jval_slab.copy_within(base, src, n)
+    }
+    heap.jval_slab.push(item.word)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += new_len * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_copy_append_slice(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    extra: [jolt.vm.value.JVal]
+) -> u32 {
+    let n = src_len.to_u64()
+    let m = extra.len()
+    let new_len = n + m
+    if new_len == 0u64 {
+        return 0u32
+    }
+    assert new_len <= 32u64
+    let src = src_off.to_u64()
+    let base = heap.jval_slab.len()
+    assert src + n <= base
+    if src + n == base && heap.arena_depth == 0 {
+        let _ = alloc_jval_slice_from_slice(mut heap, extra)
+        return src_off
+    }
+    assert base <= std.u32.MAX_U64 - new_len
+    ensure_jval_slab_room(mut heap, new_len)
+    if n > 0u64 {
+        heap.jval_slab.copy_within(base, src, n)
+    }
+    for item in extra {
+        heap.jval_slab.push(item.word)
+    }
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += new_len * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_copy_set(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    idx: u64,
+    val: jolt.vm.value.JVal
+) -> u32 {
+    let n = src_len.to_u64()
+    assert idx < n && n <= 32u64
+    let src = src_off.to_u64()
+    let base = heap.jval_slab.len()
+    assert src + n <= base
+    assert base <= std.u32.MAX_U64 - n
+    ensure_jval_slab_room(mut heap, n)
+    heap.jval_slab.copy_within(base, src, n)
+    heap.jval_slab.set(base + idx, val.word)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += n * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_copy_range(mut heap: Heap, src_off: u32, start: u64, count: u64) -> u32 {
+    if count == 0u64 {
+        return 0u32
+    }
+    assert count <= 32u64
+    let src = src_off.to_u64() + start
+    let base = heap.jval_slab.len()
+    assert src + count <= base
+    assert base <= std.u32.MAX_U64 - count
+    ensure_jval_slab_room(mut heap, count)
+    heap.jval_slab.copy_within(base, src, count)
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += count * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_jval_slice_concat(
+    mut heap: Heap,
+    a_off: u32,
+    a_len: u8,
+    b_off: u32,
+    b_len: u8
+) -> u32 {
+    let na = a_len.to_u64()
+    let nb = b_len.to_u64()
+    let tot = na + nb
+    if tot == 0u64 {
+        return 0u32
+    }
+    assert tot <= 32u64
+    let sa = a_off.to_u64()
+    let sb = b_off.to_u64()
+    let base = heap.jval_slab.len()
+    assert sa + na <= base && sb + nb <= base
+    assert base <= std.u32.MAX_U64 - tot
+    ensure_jval_slab_room(mut heap, tot)
+    if na > 0u64 {
+        heap.jval_slab.copy_within(base, sa, na)
+    }
+    if nb > 0u64 {
+        heap.jval_slab.copy_within(base + na, sb, nb)
+    }
+    if heap.jval_slab.len() > 6_000_000u64 {
+        heap.alloc_bytes_since_gc += tot * 8u64
+    }
+    base.to_u32()
+}
+
+// ============================================================================
+// Flat compacting Pair slab helpers (HeapObj.ArrayMap)
+// Interleaved [k0.word, v0.word, k1.word, v1.word, ...] (2 u64 words per pair).
+// ArrayMap.off is the u64 word offset into pair_slab; ArrayMap.len is pair count.
+// ============================================================================
+
+pub fn alloc_pair_slice_empty() -> u32 {
+    0u32
+}
+
+pub fn alloc_pair_slice_1(
+    mut heap: Heap,
+    k0: jolt.vm.value.JVal,
+    v0: jolt.vm.value.JVal
+) -> u32 {
+    let base = heap.pair_slab.len()
+    assert base <= std.u32.MAX_U64 - 2u64
+    ensure_pair_slab_room(mut heap, 2u64)
+    heap.pair_slab.push(k0.word)
+    heap.pair_slab.push(v0.word)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += 16u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_pair_slice_2(
+    mut heap: Heap,
+    k0: jolt.vm.value.JVal,
+    v0: jolt.vm.value.JVal,
+    k1: jolt.vm.value.JVal,
+    v1: jolt.vm.value.JVal
+) -> u32 {
+    let base = heap.pair_slab.len()
+    assert base <= std.u32.MAX_U64 - 4u64
+    ensure_pair_slab_room(mut heap, 4u64)
+    heap.pair_slab.push(k0.word)
+    heap.pair_slab.push(v0.word)
+    heap.pair_slab.push(k1.word)
+    heap.pair_slab.push(v1.word)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += 32u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_pair_slice_from_slice(
+    mut heap: Heap,
+    pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)]
+) -> u32 {
+    let n = pairs.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    assert n <= 255u64
+    let need = n * 2u64
+    let base = heap.pair_slab.len()
+    assert base <= std.u32.MAX_U64 - need
+    ensure_pair_slab_room(mut heap, need)
+    for pair in pairs {
+        heap.pair_slab.push(pair.0.word)
+        heap.pair_slab.push(pair.1.word)
+    }
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_pair_slice_from_words(mut heap: Heap, words: [u64], start: u64, cnt: u64) -> u32 {
+    if cnt == 0u64 {
+        return 0u32
+    }
+    assert cnt <= 255u64
+    let need = cnt * 2u64
+    assert start + need <= words.len()
+    let base = heap.pair_slab.len()
+    assert base <= std.u32.MAX_U64 - need
+    ensure_pair_slab_room(mut heap, need)
+    heap.pair_slab.copy_from_slice(base, words, start, need)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_pair_slice_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
+    let n = src_len.to_u64()
+    if n == 0u64 {
+        return 0u32
+    }
+    let need = n * 2u64
+    let src = src_off.to_u64()
+    let base = heap.pair_slab.len()
+    assert src + need <= base
+    assert base <= std.u32.MAX_U64 - need
+    ensure_pair_slab_room(mut heap, need)
+    heap.pair_slab.copy_within(base, src, need)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_pair_slice_copy_push(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    k: jolt.vm.value.JVal,
+    v: jolt.vm.value.JVal
+) -> u32 {
+    let n = src_len.to_u64()
+    let new_len = n + 1u64
+    assert new_len <= 255u64
+    let src_words = n * 2u64
+    let need = new_len * 2u64
+    let src = src_off.to_u64()
+    let base = heap.pair_slab.len()
+    assert src + src_words <= base
+    assert base <= std.u32.MAX_U64 - need
+    ensure_pair_slab_room(mut heap, need)
+    if src_words > 0u64 {
+        heap.pair_slab.copy_within(base, src, src_words)
+    }
+    heap.pair_slab.push(k.word)
+    heap.pair_slab.push(v.word)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_pair_slice_copy_set(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    idx: u64,
+    val: jolt.vm.value.JVal
+) -> u32 {
+    let n = src_len.to_u64()
+    assert idx < n
+    let need = n * 2u64
+    let src = src_off.to_u64()
+    let base = heap.pair_slab.len()
+    assert src + need <= base
+    assert base <= std.u32.MAX_U64 - need
+    ensure_pair_slab_room(mut heap, need)
+    heap.pair_slab.copy_within(base, src, need)
+    heap.pair_slab.set(base + idx * 2u64 + 1u64, val.word)
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_pair_slice_copy_remove(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    idx: u64
+) -> u32 {
+    let n = src_len.to_u64()
+    assert idx < n && n > 1u64
+    let new_len = n - 1u64
+    let src_words = n * 2u64
+    let need = new_len * 2u64
+    let src = src_off.to_u64()
+    let base = heap.pair_slab.len()
+    assert src + src_words <= base
+    assert base <= std.u32.MAX_U64 - need
+    ensure_pair_slab_room(mut heap, need)
+    let pre = idx * 2u64
+    if pre > 0u64 {
+        heap.pair_slab.copy_within(base, src, pre)
+    }
+    let suf = (n - idx - 1u64) * 2u64
+    if suf > 0u64 {
+        heap.pair_slab.copy_within(base + pre, src + pre + 2u64, suf)
+    }
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+@overflow(wrap)
+pub fn alloc_pair_slice_copy_remove_mask(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    rm_mask: u64,
+    keep_len: u64
+) -> u32 {
+    if keep_len == 0u64 {
+        return 0u32
+    }
+    let n = src_len.to_u64()
+    let src = src_off.to_u64()
+    let need = keep_len * 2u64
+    let base = heap.pair_slab.len()
+    assert n <= 64u64 && src + n * 2u64 <= base
+    assert base <= std.u32.MAX_U64 - need
+    ensure_pair_slab_room(mut heap, need)
+    for i in 0..n {
+        if (rm_mask & (1u64 << i)) == 0u64 {
+            let slot = src + i * 2u64
+            let kw = heap.pair_slab.get(slot)
+            let vw = heap.pair_slab.get(slot + 1u64)
+            heap.pair_slab.push(kw)
+            heap.pair_slab.push(vw)
+        }
+    }
+    if heap.pair_slab.len() > 4_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+// ============================================================================
+// Flat compacting HAMT entry slab helpers (packed 16B = 2 u64 words per entry)
+// ============================================================================
+
+pub fn alloc_hamt_entries_1(mut heap: Heap, w0: u64, w1: u64) -> u32 {
+    let base = heap.hamt_entry_slab.len()
+    assert base <= std.u32.MAX_U64 - 2u64
+    ensure_hamt_slab_room(mut heap, 2u64)
+    heap.hamt_entry_slab.push(w0)
+    heap.hamt_entry_slab.push(w1)
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += 16u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_2(mut heap: Heap, a0: u64, a1: u64, b0: u64, b1: u64) -> u32 {
+    let base = heap.hamt_entry_slab.len()
+    assert base <= std.u32.MAX_U64 - 4u64
+    ensure_hamt_slab_room(mut heap, 4u64)
+    heap.hamt_entry_slab.push(a0)
+    heap.hamt_entry_slab.push(a1)
+    heap.hamt_entry_slab.push(b0)
+    heap.hamt_entry_slab.push(b1)
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += 32u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_copy_set(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u32,
+    idx: u64,
+    w0: u64,
+    w1: u64
+) -> u32 {
+    let n = src_len.to_u64()
+    let need = n * 2u64
+    let src = src_off.to_u64()
+    let base = heap.hamt_entry_slab.len()
+    assert idx < n
+    assert src + need <= base
+    assert base <= std.u32.MAX_U64 - need
+    ensure_hamt_slab_room(mut heap, need)
+    heap.hamt_entry_slab.copy_within(base, src, need)
+    let dst = base + idx * 2u64
+    heap.hamt_entry_slab.set(dst, w0)
+    heap.hamt_entry_slab.set(dst + 1u64, w1)
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_copy_insert(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u32,
+    idx: u64,
+    w0: u64,
+    w1: u64
+) -> u32 {
+    let n = src_len.to_u64()
+    let new_len = n + 1u64
+    let src_words = n * 2u64
+    let need = new_len * 2u64
+    let src = src_off.to_u64()
+    let base = heap.hamt_entry_slab.len()
+    assert idx <= n && need <= std.u32.MAX_U64
+    assert src + src_words <= base
+    assert base <= std.u32.MAX_U64 - need
+    ensure_hamt_slab_room(mut heap, need)
+    let pre = idx * 2u64
+    if pre > 0u64 {
+        heap.hamt_entry_slab.copy_within(base, src, pre)
+    }
+    heap.hamt_entry_slab.push(w0)
+    heap.hamt_entry_slab.push(w1)
+    let suf = (n - idx) * 2u64
+    if suf > 0u64 {
+        heap.hamt_entry_slab.copy_within(base + pre + 2u64, src + pre, suf)
+    }
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_copy_remove(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u32,
+    idx: u64
+) -> u32 {
+    let n = src_len.to_u64()
+    assert idx < n && n > 1u64
+    let new_len = n - 1u64
+    let src_words = n * 2u64
+    let need = new_len * 2u64
+    let src = src_off.to_u64()
+    let base = heap.hamt_entry_slab.len()
+    assert src + src_words <= base
+    assert base <= std.u32.MAX_U64 - need
+    ensure_hamt_slab_room(mut heap, need)
+    let pre = idx * 2u64
+    if pre > 0u64 {
+        heap.hamt_entry_slab.copy_within(base, src, pre)
+    }
+    let suf = (n - idx - 1u64) * 2u64
+    if suf > 0u64 {
+        heap.hamt_entry_slab.copy_within(base + pre, src + pre + 2u64, suf)
+    }
+    if heap.hamt_entry_slab.len() > 8_000_000u64 {
+        heap.alloc_bytes_since_gc += need * 8u64
+    }
+    base.to_u32()
+}
+
+// ============================================================================
+// Scoped root stack (C6)
+// ============================================================================
+
+pub fn root_mark(heap: Heap) -> u64 {
+    heap.host_roots.len()
+}
+
+pub fn push_root(mut heap: Heap, v: jolt.vm.value.JVal) {
+    heap.host_roots.push(v)
+}
+
+pub fn pop_roots(mut heap: Heap, saved_len: u64) {
+    assert saved_len <= heap.host_roots.len()
+    heap.host_roots.truncate(saved_len)
+}
+
+pub fn total_live_count(heap: Heap) -> u64 {
+    heap.live_objs + heap.intern.strings.live_count + heap.live_vec_nodes + heap.live_hamt_nodes + heap.live_btree_nodes
+}
+
+pub fn total_alloc_bytes_since_gc(heap: Heap) -> u64 {
+    heap.alloc_bytes_since_gc + heap.intern.strings.alloc_bytes_since_gc
+}
+
+pub fn chunked_seq_from_vec(
+    mut heap: Heap,
+    vec_val: jolt.vm.value.JVal,
+    offset: u32,
+    more: jolt.vm.value.JVal,
+    meta: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    if vec_val.is_obj() {
+        let u = vec_val.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            let vinfo: Option<(u32, u8, u32, u32, u8, jolt.vm.value.JVal, i32, bool)> = match heap.objs[u].obj {
+                .Vector { count, shift, root, tail_off, tail_len, meta: vm, hash_cache, has_hash } => {
+                    .Some((count, shift, root, tail_off, tail_len, vm, hash_cache, has_hash))
+                }
+                _ => .None
+            }
+            if vinfo is .Some((count, shift, root, tail_off, tail_len, vm, hash_cache, has_hash)) {
+                let chunk_vec = if vm.is_nil() {
+                    vec_val
+                } else {
+                    alloc_obj(mut heap, .Vector {
+                        count
+                        shift
+                        root
+                        tail_off
+                        tail_len
+                        meta: jolt.vm.value.JVal.nil()
+                        hash_cache
+                        has_hash
+                    })
+                }
+                return alloc_obj(mut heap, .ChunkedSeq {
+                    chunk_vec
+                    offset
+                    len: count
+                    more
+                    meta
+                })
+            }
+        }
+    }
+    alloc_obj(mut heap, .ChunkedSeq {
+        chunk_vec: heap.empty_vec_val
+        offset: 0u32
+        len: 0u32
+        more
+        meta
+    })
+}
+
+pub const ARENA_GC_SOFT_CAP_OBJS: u64 = 65_536u64
+pub const ARENA_GC_SOFT_CAP_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+@inline(never)
+priv fn should_gc_in_arena(heap: Heap) -> bool {
+    for base in heap.arena_frames {
+        if base.committed { continue }
+        let arena_objs = if heap.objs.len() >= base.obj_mark { heap.objs.len() - base.obj_mark } else { 0u64 }
+        let arena_obj_bytes = if heap.alloc_bytes_since_gc >= base.alloc_bytes_mark {
+            heap.alloc_bytes_since_gc - base.alloc_bytes_mark
+        } else { 0u64 }
+        let arena_str_bytes = if heap.intern.strings.alloc_bytes_since_gc >= base.str_alloc_bytes_mark {
+            heap.intern.strings.alloc_bytes_since_gc - base.str_alloc_bytes_mark
+        } else { 0u64 }
+        return arena_objs >= ARENA_GC_SOFT_CAP_OBJS || (arena_obj_bytes + arena_str_bytes) >= ARENA_GC_SOFT_CAP_BYTES
+    }
+    gc_threshold_reached(heap)
+}
+
+@inline(always)
+priv fn gc_threshold_reached(heap: Heap) -> bool {
+    // The adaptive allowance is in slot equivalents. Keep live counts
+    // exact and retain the raw object limit for fixed-threshold embedders.
+    let extra = if heap.gc_adaptive { heap.payload_bytes_since_gc / std.mem.size_of<HeapSlot>() } else { 0u64 }
+    total_live_count(heap) + extra >= heap.next_gc_threshold
+        || (heap.gc_byte_threshold > 0u64 && total_alloc_bytes_since_gc(heap) >= heap.gc_byte_threshold)
+}
+
+@inline(always)
+pub fn should_gc(heap: Heap) -> bool {
+    if heap.arena_depth == 0u32 { return gc_threshold_reached(heap) }
+    should_gc_in_arena(heap)
+}

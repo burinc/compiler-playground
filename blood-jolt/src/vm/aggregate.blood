@@ -1,0 +1,105 @@
+namespace jolt.vm.aggregate
+
+// For these immediates, exact word equality agrees with map key equality
+// provided every key in the batch qualifies. In particular 1 and 1N must
+// be counted together, so encountering *any* boxed number aborts the pass.
+priv fn immediate_key(k: jolt.vm.value.JVal) -> bool {
+    k.is_fixnum() || k.is_keyword() || k.is_char() || k.is_nil() || k.is_bool()
+}
+
+// Count duplicates before allocating the persistent map. A miss is free
+// of VM effects and leaves the original vector for the bytecode loop.
+pub fn try_frequencies(mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !jolt.vm.ops.is_vector_or_subvec(heap, coll) { return miss }
+    let n = jolt.vm.ops.vec_count(heap, coll)
+    if n == 0 { return heap.empty_map_val }
+    if n > jolt.vm.fold.BATCH { return miss }
+    let keys: Map<u64, u64> = Map.with_capacity(std.num.min(n.to_u64(), 32u64))
+    let counts: Vec<i64> = []
+    let i = 0u32
+    while i < n {
+        let .Some(chunk) = jolt.vm.ops.vec_chunk(heap, coll, i) else { return miss }
+        for word in chunk {
+            if !immediate_key(jolt.vm.value.JVal { word }) { return miss }
+            if keys.lookup(word) is .Some(idx) {
+                counts[idx] += 1
+            } else {
+                keys.insert(word, counts.len())
+                counts.push(1)
+            }
+        }
+        i += chunk.len().to_u32()
+    }
+    // Retain encounter order for array maps and HAMT hash collisions.
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(counts.len())
+    for key in keys.keys_view() {
+        pairs.push((jolt.vm.value.JVal { word: key }, jolt.vm.value.JVal.fixnum(counts[pairs.len()])))
+    }
+    jolt.vm.ops.map_from_pairs(mut heap, pairs)
+}
+
+// Group without exposing any mutable builder to a callback. Only the same
+// pure expressions as a lazy chunk are eligible. A miss at any position
+// leaves the entire input to the ordinary resumable VM callback loop.
+priv struct Groups {
+    keys: Map<u64, u64>
+    values: Vec<Vec<jolt.vm.value.JVal>>
+}
+
+@inline(always)
+priv fn add_group(
+    mut groups: Groups, heap: jolt.vm.heap.Heap, mut plan: jolt.vm.chunk.Unary, x: jolt.vm.value.JVal
+) -> bool {
+    let .Some(key) = jolt.vm.chunk.apply_unary(heap, mut plan, x) else { return false }
+    if !immediate_key(key) { return false }
+    if groups.keys.lookup(key.word) is .Some(idx) {
+        groups.values[idx].push(x)
+    } else {
+        groups.keys.insert(key.word, groups.values.len())
+        groups.values.push([x])
+    }
+    true
+}
+
+pub fn try_group_by(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, coll: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !coll.is_obj() { return miss }
+    let u = coll.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
+    let .Some(plan) = jolt.vm.chunk.prepare_unary(vm, f) else { return miss }
+    let groups = Groups { keys: Map.new(), values: [] }
+    match vm.heap.objs[u].obj {
+        .LongRange { cur, end, step, .. } => {
+            let n = jolt.vm.ops.range_long_count(cur, end, step)
+            if n > jolt.vm.fold.BATCH.to_u64() { return miss }
+            let x = cur
+            for _ in 0..n {
+                if !jolt.vm.value.fits_fixnum(x)
+                    || !add_group(mut groups, vm.heap, mut plan, jolt.vm.value.JVal.fixnum(x)) { return miss }
+                x = x.wrapping_add(step)
+            }
+        }
+        .Vector { .. } | .SubVec { .. } => {
+            let n = jolt.vm.ops.vec_count(vm.heap, coll)
+            if n > jolt.vm.fold.BATCH { return miss }
+            let i = 0u32
+            while i < n {
+                let .Some(chunk) = jolt.vm.ops.vec_chunk(vm.heap, coll, i) else { return miss }
+                for word in chunk {
+                    if !add_group(mut groups, vm.heap, mut plan, jolt.vm.value.JVal { word }) { return miss }
+                }
+                i += chunk.len().to_u32()
+            }
+        }
+        _ => return miss
+    }
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(groups.values.len())
+    for key in groups.keys.keys_view() {
+        let group = jolt.vm.ops.vec_from_slice(mut vm.heap, groups.values[pairs.len()])
+        pairs.push((jolt.vm.value.JVal { word: key }, group))
+    }
+    jolt.vm.ops.map_from_pairs(mut vm.heap, pairs)
+}

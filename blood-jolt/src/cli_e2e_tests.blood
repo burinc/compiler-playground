@@ -1,0 +1,944 @@
+namespace jolt.tests_cli_e2e
+
+priv fn assert_msg(cond: bool, msg: str) {
+    if !cond {
+        dbg(msg.clone())
+        assert false
+    }
+}
+
+priv fn write_text_checked(path: str, content: str) needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        err => {
+            dbg("write_text failed for $path: ${err.path}")
+            assert false
+        }
+    }
+}
+
+priv fn mk_env_cfg(cache_dir: str, aot: bool, core_img: bool, profile: bool) -> jolt.jolt_cli.CliEnvConfig {
+    jolt.jolt_cli.CliEnvConfig {
+        cache_dir: cache_dir.clone()
+        aot_cache_enabled: aot
+        core_image_enabled: core_img
+        no_jit: false
+        profile_boot: profile
+    }
+}
+
+priv fn run_captured(
+    args: Vec<str>,
+    project_dir: str,
+    env_cfg: jolt.jolt_cli.CliEnvConfig,
+    stdin_text: str
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    provide { std.sys.Stdio.Capture } {
+        if !stdin_text.is_empty() {
+            std.sys.Stdio.Capture.feed_text(stdin_text)
+        }
+        let code = jolt.jolt_cli.run_jolt_cli_in_dir(args, project_dir, env_cfg)
+        let out = try std.sys.Stdio.Capture.stdout_text()
+        let err = try std.sys.Stdio.Capture.stderr_text()
+        assert out.is_ok()
+        assert err.is_ok()
+        (code, out.unwrap_or(""), err.unwrap_or(""))
+    }
+}
+
+test "jolt_cli_e2e_eval_expr_and_nil_suppression" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_eval_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        let (c1, o1, e1) = run_captured(["-e", "(+ 1 (* 2 3))"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "stderr=$e1")
+        assert_msg(o1 == "7\n", "got stdout='$o1' stderr='$e1'")
+
+        let (c2, o2, e2) = run_captured(["-e", "nil"], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "stderr=$e2")
+        assert_msg(o2 == "", "expected empty stdout for nil, got '$o2'")
+
+        let (c3, o3, e3) = run_captured(["-e", "\"hello\""], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "stderr=$e3")
+        assert_msg(o3 == "\"hello\"\n", "got stdout='$o3'")
+
+        let (c4, o4, e4) = run_captured(["-e", "(prn *command-line-args*)", "foo", "bar"], tmp.path(), env_cfg, "")
+        assert_msg(c4 == 0, "stderr=$e4")
+        assert_msg(o4 == "(\"foo\" \"bar\")\n", "got stdout='$o4'")
+
+        let (c5, o5, e5) = run_captured(["-e", "(prn *command-line-args*)"], tmp.path(), env_cfg, "")
+        assert_msg(c5 == 0, "stderr=$e5")
+        assert_msg(o5 == "nil\n", "got stdout='$o5'")
+
+        let (cv, ov, _) = run_captured(["--version"], tmp.path(), env_cfg, "")
+        assert cv == 0
+        assert_msg(ov.contains("jolt 0.9.0-blood"), "got version='$ov'")
+
+        let (ch, oh, _) = run_captured(["--help"], tmp.path(), env_cfg, "")
+        assert ch == 0
+        assert_msg(oh.contains("usage: jolt"), "got help='$oh'")
+        assert_msg(!oh.contains("script FILE"), "script should not be listed as a separate mode in help: '$oh'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_e2e_transient_checks_editability_and_copies_subvec" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_transient_")
+        let .Ok(tmp) = move td else { assert false; return }
+        let src = """
+            [(try (transient (sorted-map 1 2)) (catch ClassCastException e (.getMessage e)))
+             (try (apply transient [(sorted-set 1)]) (catch ClassCastException e (.getMessage e)))
+             (try (transient nil) (catch NullPointerException _ :nil))
+             (persistent! (conj! (transient (subvec [1 2 3 4] 1 3)) 9))]
+            """
+        let expected = "[\"class clojure.lang.PersistentTreeMap cannot be cast to class clojure.lang.IEditableCollection\" \"class clojure.lang.PersistentTreeSet cannot be cast to class clojure.lang.IEditableCollection\" :nil [2 3 9]]\n"
+        for no_jit in [true, false] {
+            let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+            cfg.no_jit = no_jit
+            let (code, out, err) = run_captured(["-e", src.clone()], tmp.path(), cfg, "")
+            assert_msg(code == 0, "stderr=$err")
+            assert_msg(out == expected, "stdout='$out' stderr='$err'")
+        }
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_e2e_run_file_and_command_line_args" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_run_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, false, false)
+
+        let script = std.path.join(tmp.path(), "args.clj")
+        write_text_checked(script, "(prn *command-line-args*)\n")
+
+        let (c1, o1, e1) = run_captured(["run", script.clone(), "p", "q"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "stderr=$e1")
+        assert_msg(o1 == "(\"p\" \"q\")\n", "got '$o1'")
+
+        let (c2, o2, e2) = run_captured(["run", script.clone()], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "stderr=$e2")
+        assert_msg(o2 == "nil\n", "got '$o2'")
+
+        let (c3, o3, e3) = run_captured([script.clone(), "solo"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "stderr=$e3")
+        assert_msg(o3 == "(\"solo\")\n", "got '$o3'")
+
+        let (c3s, o3s, e3s) = run_captured(["script", script, "p", "q"], tmp.path(), env_cfg, "")
+        assert_msg(c3s == 0, "stderr=$e3s")
+        assert_msg(o3s == o1, "script alias stdout '$o3s' != run stdout '$o1'")
+
+        let (c3m, _, _) = run_captured(["script"], tmp.path(), env_cfg, "")
+        assert_msg(c3m == 2, "expected exit 2 for bare script, got $c3m")
+
+        let (c4, o4, e4) = run_captured(["-", "a", "b"], tmp.path(), env_cfg, "(println \"stdin:\" *command-line-args*)\n")
+        assert_msg(c4 == 0, "stderr=$e4")
+        assert_msg(o4 == "stdin: (a b)\n", "got '$o4'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_e2e_stdin_keeps_text_around_malformed_utf8" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_stdin")?
+        let cfg = mk_env_cfg(tmp.path(), false, false, false)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("(println \"a")
+            std.sys.Stdio.Capture.feed([0xffu8])
+            std.sys.Stdio.Capture.feed_text("b\")\n")
+            assert jolt.jolt_cli.run_jolt_cli_in_dir(["-"], tmp.path(), cfg) == 0
+            assert std.sys.Stdio.Capture.stdout_bytes() == std.bytes.of_str("a�b\n")
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed([97u8, 0xffu8, 98u8, 13u8, 10u8, 99u8, 0xc3u8])
+            let args: Vec<str> = ["-e", "[(read-line) (read-line) (read-line)]"]
+            assert jolt.jolt_cli.run_jolt_cli_in_dir(args, tmp.path(), cfg) == 0
+            assert std.sys.Stdio.Capture.stdout_bytes() == std.bytes.of_str("[\"a�b\" \"c�\" nil]\n")
+        }
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_cli_e2e_main_ns_deps_require_and_jbc1_warm_hit" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_main_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let demo_dir = std.path.join(tmp.path(), "src/demo")
+        let dev_dir = std.path.join(tmp.path(), "dev")
+        try {
+            std.sys.Fs.make_dir_all(demo_dir)?
+            std.sys.Fs.make_dir_all(dev_dir)?
+        } catch {
+            std.sys.IoError { .. } => {
+                dbg("make_dir_all failed")
+                assert false
+            }
+        }
+
+        write_text_checked(
+            std.path.join(tmp.path(), "deps.edn"),
+            "{:paths [\"src\"] :aliases {:dev {:extra-paths [\"dev\"]}}}\n"
+        )
+        write_text_checked(
+            std.path.join(demo_dir, "lib.clj"),
+            "(ns demo.lib)\n(defn double-it [x] (* x 2))\n"
+        )
+        write_text_checked(
+            std.path.join(demo_dir, "app.clj"),
+            "(ns demo.app (:require [demo.lib :as lib]))\n(defn -main [& args] (println (lib/double-it 21) args))\n"
+        )
+
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, true, true)
+
+        let (cp, op, ep) = run_captured(["path"], tmp.path(), env_cfg, "")
+        assert_msg(cp == 0, "stderr=$ep")
+        assert_msg(op.contains("src"), "expected src in path '$op'")
+
+        let (cpa, opa, epa) = run_captured(["-A:dev", "path"], tmp.path(), env_cfg, "")
+        assert_msg(cpa == 0, "stderr=$epa")
+        assert_msg(opa.contains("dev") && opa.contains("src"), "expected dev and src in path '$opa'")
+
+        // Cold run: core_img=miss, JBC1 cache_misses > 0
+        let (c1, o1, e1) = run_captured(["-m", "demo.app", "x", "y"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "cold stderr=$e1")
+        assert_msg(o1 == "42 (x y)\n", "cold stdout='$o1' stderr='$e1'")
+        assert_msg(e1.contains("core_img=miss"), "expected core_img=miss in '$e1'")
+        assert_msg(e1.contains("boot_ms=") && e1.contains("discover_ms=") && e1.contains("compile_ms="), "missing profile keys in '$e1'")
+        assert_msg(!e1.contains("cache_misses=0"), "expected cache_misses>0 in '$e1'")
+
+        // Warm run: core_img=hit, JBC1 cache_hits > 0
+        let (c2, o2, e2) = run_captured(["-m", "demo.app", "x", "y"], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "warm stderr=$e2")
+        assert_msg(o2 == "42 (x y)\n", "warm stdout='$o2' stderr='$e2'")
+        assert_msg(e2.contains("core_img=hit"), "expected core_img=hit in '$e2'")
+        assert_msg(!e2.contains("cache_hits=0"), "expected cache_hits>0 in '$e2'")
+
+        // `script` alias uses the same JBC1 bytecode cache as `run`
+        let (c3, o3, e3) = run_captured(["script", "-m", "demo.app", "x", "y"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "script alias stderr=$e3")
+        assert_msg(o3 == "42 (x y)\n", "script alias stdout='$o3' stderr='$e3'")
+        assert_msg(e3.contains("core_img=hit"), "expected core_img=hit for script alias in '$e3'")
+        assert_msg(!e3.contains("cache_hits=0"), "expected cache_hits>0 for script alias in '$e3'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_e2e_runtime_loader_hooks" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_hooks_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let mod_dir = std.path.join(tmp.path(), "src/hook")
+        try {
+            std.sys.Fs.make_dir_all(mod_dir)?
+        } catch {
+            std.sys.IoError { .. } => {
+                dbg("make_dir_all failed")
+                assert false
+            }
+        }
+
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+        write_text_checked(
+            std.path.join(mod_dir, "mod.clj"),
+            "(ns hook.mod)\n(defn greet [w] (str \"hi \" w))\n"
+        )
+        let extra_file = std.path.join(tmp.path(), "extra.clj")
+        write_text_checked(extra_file, "(+ 100 23)\n")
+
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, false, false)
+
+        let (c1, o1, e1) = run_captured(["-e", "(load-string \"(+ 10 32)\")"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "stderr=$e1")
+        assert_msg(o1 == "42\n", "got '$o1'")
+
+        let (c2, o2, e2) = run_captured(["-e", "(require '[hook.mod :as hm]) (hm/greet \"jolt\")"], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "top-level require stderr=$e2")
+        assert_msg(o2 == "\"hi jolt\"\n", "top-level require got '$o2'")
+
+        let (c2b, o2b, e2b) = run_captured(["-e", "((fn [] (require 'hook.mod) (@(find-var 'hook.mod/greet) \"jolt\")))"], tmp.path(), env_cfg, "")
+        assert_msg(c2b == 0, "runtime require stderr=$e2b")
+        assert_msg(o2b == "\"hi jolt\"\n", "runtime require got '$o2b'")
+
+        let (c3, o3, e3) = run_captured(["-e", "(let [v (requiring-resolve 'hook.mod/greet)] (@v \"rr\"))"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "stderr=$e3")
+        assert_msg(o3 == "\"hi rr\"\n", "got '$o3'")
+
+        let (c4, o4, e4) = run_captured(["-e", "(load-file \"$extra_file\")"], tmp.path(), env_cfg, "")
+        assert_msg(c4 == 0, "stderr=$e4")
+        assert_msg(o4 == "123\n", "got '$o4'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_e2e_jimg_core_image_completeness_roundtrip_and_corruption" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        // 1. Exact host fn completeness check: register_core_host_fns == install_core_runtime + ensure_compiler_runtime
+        let vm_full = jolt.vm.eval.Vm.new()
+        let rt_full = jolt.rt.core_natives.RuntimeHost.new()
+        jolt.rt.core_natives.install_core_runtime(mut vm_full, mut rt_full)
+        jolt.comp.compiler.ensure_compiler_runtime(mut vm_full)
+
+        let vm_reg = jolt.vm.eval.Vm.new()
+        jolt.rt.core_natives.register_core_host_fns(mut vm_reg)
+
+        let full_set: Set<str> = Set.new()
+        for e in vm_full.host_fns {
+            if !e.name.is_empty() { let _ = full_set.insert(e.name.clone()) }
+        }
+        let reg_set: Set<str> = Set.new()
+        for e in vm_reg.host_fns {
+            if !e.name.is_empty() { let _ = reg_set.insert(e.name.clone()) }
+        }
+        for nm in full_set.items_view() {
+            assert_msg(reg_set.contains(nm), "missing from register_core_host_fns: $nm")
+        }
+        for nm in reg_set.items_view() {
+            assert_msg(full_set.contains(nm), "extra in register_core_host_fns: $nm")
+        }
+
+        // 2. Cold boot -> JIMG written -> warm thaw -> verify handles & execution
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_jimg_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let env_on = mk_env_cfg(cache_dir, false, true, true)
+        let env_off = mk_env_cfg(cache_dir, false, false, true)
+
+        let b_cold = jolt.jolt_cli.boot_vm(env_on)
+        assert b_cold.core_img_status == "miss"
+        let img_path = jolt.jolt_cli.core_image_path(env_on)
+        let img_bytes = std.sys.Fs.read(img_path) catch { std.sys.IoError { .. } => Vec.new() }
+        assert_msg(!img_bytes.is_empty(), "expected non-empty JIMG file")
+
+        let b_warm = jolt.jolt_cli.boot_vm(env_on)
+        assert b_warm.core_img_status == "hit"
+        assert b_warm.rt.eduction_type_id == b_cold.rt.eduction_type_id
+        assert b_warm.rt.async_buf_type_id == b_cold.rt.async_buf_type_id
+        assert b_warm.rt.matcher_type_id == b_cold.rt.matcher_type_id
+        assert b_warm.rt.ns_type_id == b_cold.rt.ns_type_id
+        assert b_warm.rt.hierarchy_var_id == b_cold.rt.hierarchy_var_id
+        assert b_warm.rt.tramp_proto_id == b_cold.rt.tramp_proto_id
+        assert b_warm.rt.mm_call_proto_id == b_cold.rt.mm_call_proto_id
+        assert b_warm.rt.scheme_lambda_proto_id == b_cold.rt.scheme_lambda_proto_id
+
+        // Execute protocol, record, multimethod, regex, string, babashka.fs, scheme on warmed image
+        let expr = "(do (defprotocol P (f [x])) (defrecord R [v] P (f [x] (+ (:v x) 1))) (defmulti m :k) (defmethod m :a [x] (:n x)) [(clojure.string/upper-case \"ok\") (satisfies? P (->R 41)) (f (->R 41)) (m {:k :a :n 7}) (re-find #\"\\d+\" \"ab42cd\") (babashka.fs/file-name \"/tmp/foo.clj\") (jolt.scheme/eval-string \"(+ 20 22)\")])"
+        let (cw, ow, ew) = run_captured(["-e", expr], tmp.path(), env_on, "")
+        assert_msg(cw == 0, "warm expr stderr=$ew")
+        assert_msg(ow == "[\"OK\" true 42 7 \"42\" \"foo.clj\" 42]\n", "warm expr stdout='$ow' stderr='$ew'")
+        assert_msg(ew.contains("core_img=hit"), "expected core_img=hit in '$ew'")
+
+        // 3. Corrupt JIMG -> fallback to miss & rewrite -> subsequent hit
+        let bad: [u8] = [0x4a, 0x49, 0x4d, 0x47, 0xde, 0xad, 0xbe, 0xef]
+        try {
+            std.sys.Fs.write_atomic(img_path, bad)?
+        } catch {
+            std.sys.IoError { .. } => {
+                dbg("corrupt write failed")
+                assert false
+            }
+        }
+        let b_rec = jolt.jolt_cli.boot_vm(env_on)
+        assert_msg(b_rec.core_img_status == "miss", "expected miss on corrupt JIMG")
+        let b_hit2 = jolt.jolt_cli.boot_vm(env_on)
+        assert_msg(b_hit2.core_img_status == "hit", "expected hit after rewrite")
+
+        // 4. Disabled core image -> off
+        let b_off = jolt.jolt_cli.boot_vm(env_off)
+        assert b_off.core_img_status == "off"
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_e2e_pipe_readline_flush_nanotime_and_repl" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_pipe_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        let pipe_expr = "(do (println \"workload-ready\") (flush) (let [a (read-line) b (read-line) c (read-line)] (println a b c) (flush) (println (pos? (System/nanoTime)))))"
+        let (c1, o1, e1) = run_captured(["-e", pipe_expr], tmp.path(), env_cfg, "ping\npong\n")
+        assert_msg(c1 == 0, "stderr=$e1")
+        assert_msg(o1 == "workload-ready\nping pong nil\ntrue\n", "got stdout='$o1' stderr='$e1'")
+
+        let repl_in = "(+ 1 2)\n(defn sq [x]\n  (* x x))\n(sq 7)\n:repl/quit\n"
+        let (c2, o2, e2) = run_captured(["repl"], tmp.path(), env_cfg, repl_in)
+        assert_msg(c2 == 0, "repl stderr=$e2")
+        assert_msg(o2.contains("3\n") && o2.contains("49\n"), "repl stdout='$o2' stderr='$e2'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase4a_continuations_ns_require" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_cont_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (require '[jolt.continuations :as k]) [(k/call-cc (fn [esc] (+ 1 (esc 42)))) (k/call-cc (fn [esc] (k/escape-fn? esc))) (k/escape-fn? inc)])"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[42 true false]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase4a_jvm_std_classes_and_imports" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_jvm_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (ns test.jvm.p4a (:import [java.nio ByteBuffer ByteOrder] [java.time Duration Instant] [java.util ArrayDeque ArrayList UUID] [java.util.concurrent.atomic AtomicLong] [java.util.zip CRC32])) (let [buf (ByteBuffer/allocate 8) _ (.order buf ByteOrder/BIG_ENDIAN) _ (.putLong buf 123456789) _ (.flip buf) d (Duration/ofMillis 250) inst (Instant/ofEpochMilli 1000) u (UUID/fromString \"00000000-0000-0000-0000-000000000001\") dq (ArrayDeque.) _ (.addLast dq :a) al (ArrayList.) _ (.add al 7) at (AtomicLong. 10) _ (.addAndGet at 5) crc (CRC32.) _ (.update crc (.getBytes \"123456789\")) sb (StringBuilder. \"hi\")] (.append sb \"!\") [(.getLong buf) (.toMillis d) (.toEpochMilli inst) (str u) (.size dq) (.get al 0) (.get at) (str at) (str sb) (pos? (.getValue crc)) (= Integer/MIN_VALUE -2147483648) (Double/isNaN Double/NaN) (instance? ArrayDeque dq) (instance? StringBuilder sb)]))"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[123456789 250 1000 \"00000000-0000-0000-0000-000000000001\" 1 7 15 \"15\" \"hi!\" true true true true true]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase4a_macro_lazy_seq_and_delay_body" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_mac_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (defmacro mk-proto-and-rec [pname rname fname] (let [items (list (list 'defprotocol pname (list fname '[this])) (list 'defrecord rname '[x] pname (list fname '[_] 'x)))] (cons 'do (map identity items)))) (mk-proto-and-rec P4AProto P4ARec p4a-val) (let [calls (atom 0) d (delay (swap! calls inc) (swap! calls inc) 99) v1 @d v2 @d] [(p4a-val (->P4ARec 42)) v1 v2 @calls]))"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[42 99 99 2]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase4a_record_ops_and_core_fns" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_rec_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (defrecord P4APoint [x y]) (let [p (->P4APoint 10 20) p2 (assoc p :x 15) p3 (assoc p :z 30) p4 (assoc-in p [:meta :k] 7) p5 (update p :x + 5) p6 (update-in p3 [:z] + 12)] [(:x p) (:missing p) (get p :y :nf) (get p :missing :nf) (count p) (count p3) (:x p2) (:z p3) (select-keys p3 [:x :z]) (:z (merge p {:z 99})) (get-in p4 [:meta :k]) (:x p5) (:z p6)]))"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[10 nil 20 :nf 2 3 15 30 {:x 10, :z 30} 99 7 15 42]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase4a_multimethod_global_hierarchy" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_mm_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(do (derive ::p4a-child ::p4a-parent) (defmulti p4a-mm :tag) (defmethod p4a-mm ::p4a-parent [m] (:v m)) (defmethod p4a-mm :default [_] -1) [(isa? ::p4a-child ::p4a-parent) (p4a-mm {:tag ::p4a-child :v 42}) (p4a-mm {:tag :other :v 9}) (fn? (get-method p4a-mm ::p4a-parent)) (count (methods p4a-mm))])"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[true 42 -1 true 2]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase4a_kw_destructuring_and_run_bang" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p4a_dest_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let expr = "(let [acc (atom []) r (run! (fn [x] (swap! acc conj x)) [1 2 3]) f (fn [& {:keys [a b] :or {b 9}}] [a b])] [r @acc (f :a 3) (f :a 4 :b 5)])"
+        let (c, o, e) = run_captured(["-e", expr], tmp.path(), env_cfg, "")
+        assert_msg(c == 0, "stderr=$e")
+        assert_msg(o == "[nil [1 2 3] [3 9] [4 5]]\n", "got stdout='$o' stderr='$e'")
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase5b_cli_jit_parity_and_profile_stats" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p5b_jit_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let env_jit = jolt.jolt_cli.CliEnvConfig {
+            cache_dir: cache_dir.clone()
+            aot_cache_enabled: false
+            core_image_enabled: false
+            no_jit: false
+            profile_boot: true
+        }
+        let env_nojit = jolt.jolt_cli.CliEnvConfig {
+            cache_dir: cache_dir.clone()
+            aot_cache_enabled: false
+            core_image_enabled: false
+            no_jit: true
+            profile_boot: true
+        }
+        let expr = "(do (defn sum-to [n] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (+ acc i)) acc))) (println (loop [k 0 tot 0] (if (< k 60) (recur (inc k) (+ tot (sum-to 40))) tot))))"
+
+        let (cj, oj, ej) = run_captured(["-e", expr.clone()], tmp.path(), env_jit, "")
+        let (cn, on, en) = run_captured(["-e", expr.clone()], tmp.path(), env_nojit, "")
+        assert_msg(cj == 0 && cn == 0, "jit_err=$ej nojit_err=$en")
+        assert_msg(oj == "46800\n" && on == oj, "jit_out='$oj' nojit_out='$on'")
+        assert_msg(ej.contains("jit_compiled=") && ej.contains("jit_entries=") && ej.contains("jit_osr=") && ej.contains("jit_bailouts=") && ej.contains("jit_ns="), "missing jit keys in '$ej'")
+        assert_msg(!ej.contains("jit_compiled=0 "), "expected jit_compiled>0 in '$ej'")
+        assert_msg(!ej.contains("jit_entries=0 "), "expected jit_entries>0 in '$ej'")
+        assert_msg(en.contains("jit_compiled=0 ") && en.contains("jit_entries=0 "), "expected disabled jit stats in '$en'")
+
+        let script = std.path.join(tmp.path(), "hot.clj")
+        write_text_checked(script, "$expr\n")
+        let (rfj, rfoj, rfej) = run_captured(["run", script.clone()], tmp.path(), env_jit, "")
+        let (rfn, rfon, rfen) = run_captured(["run", script], tmp.path(), env_nojit, "")
+        assert_msg(rfj == 0 && rfn == 0, "file jit_err=$rfej nojit_err=$rfen")
+        assert_msg(rfoj == "46800\n" && rfon == rfoj, "file jit_out='$rfoj' nojit_out='$rfon'")
+        assert_msg(!rfej.contains("jit_compiled=0 ") && !rfej.contains("jit_entries=0 "), "expected hot file jit stats in '$rfej'")
+        assert_msg(rfen.contains("jit_compiled=0 ") && rfen.contains("jit_entries=0 "), "expected disabled file jit stats in '$rfen'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase6b2a_cascade_load_string_and_refer_clojure" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_cas_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // Cascade #0: load-string with ns + :refer-clojure :exclude + syntax-quote + caller *ns* preserved.
+        let expr1 = "(let [r (load-string \"(ns rcx-e (:refer-clojure :exclude [map])) [`map `filter]\")] [r (ns-name *ns*)])"
+        let (c1, o1, e1) = run_captured(["-e", expr1], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "cascade stderr=$e1")
+        assert_msg(o1 == "[[rcx-e/map clojure.core/filter] user]\n", "cascade got='$o1' stderr='$e1'")
+
+        // Standalone refer-clojure + sibling defmacro in load-string.
+        let expr2b = "(load-string \"(ns rcx-m2) (refer-clojure :exclude [map]) (defmacro dbl [x] `(+ ~x ~x)) [`map (dbl 21)]\")"
+        let (c2b, o2b, e2b) = run_captured(["-e", expr2b], tmp.path(), env_cfg, "")
+        assert_msg(c2b == 0, "rcx-m2 stderr=$e2b")
+        assert_msg(o2b == "[rcx-m2/map 42]\n", "rcx-m2 got='$o2b' stderr='$e2b'")
+
+        // with-out-str and with-in-str
+        let expr3 = "[(with-out-str (print \"hi\") (println \" there\")) (with-in-str \"alpha\\nbeta\" [(read-line) (read-line)])]"
+        let (c3, o3, e3) = run_captured(["-e", expr3], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "with-io stderr=$e3")
+        assert_msg(o3 == "[\"hi there\\n\" [\"alpha\" \"beta\"]]\n", "with-io got='$o3' stderr='$e3'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase6b2a_lazy_seqs_no_sync_suspend_and_strictness" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_lz_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // LazySeq realized? + external-host thunk forcing in = / pr-str / first / rest / nth / apply
+        let expr1 = "(let [s (lazy-seq (cons 1 nil)) before (realized? s) f (first s) after (realized? s)] [before f after (= (map inc (range 5)) [1 2 3 4 5]) (pr-str (take 3 (map inc (range)))) (nth (map inc (range)) 4) (apply + (take 4 (map inc (range))))])"
+        let (c1, o1, e1) = run_captured(["-e", expr1], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "lazy stderr=$e1")
+        assert_msg(o1 == "[false 1 true true \"(1 2 3)\" 5 10]\n", "lazy got='$o1' stderr='$e1'")
+
+        // Lazy infinite producers (#1255, #1258, #1526, #1529, #3929, #3930, #3945..#3947, #4145, #5484)
+        let expr2 = "[(vec (take 5 (for [x (range)] (* x 2)))) (vec (take 5 (mapcat (fn [x] [x x]) (range)))) (vec (take 5 (interpose :x (range)))) (vec (take 4 (take-nth 3 (range)))) (vec (take 4 (sequence (map inc) (range)))) (vec (take 5 (reductions + (range)))) (vec (take 3 (partition 2 (range)))) (vec (take 3 (partition 2 1 (range)))) (vec (take 3 (partition-all 2 (range)))) (vec (take 2 (partition-by (fn [x] (quot x 2)) (range)))) (vec (take 3 (keep-indexed (fn [i x] (when (even? i) x)) (range)))) (vec (take 3 (map-indexed (fn [i x] [i x]) (range 10 100)))) (vec (take 3 (partition 0 [1 2]))) (vec (partition 0 2 [1 2 3]))]"
+        let (c2, o2, e2) = run_captured(["-e", expr2], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "lazy-prod stderr=$e2")
+        assert_msg(o2 == "[[0 2 4 6 8] [0 0 1 1 2] [0 :x 1 :x 2] [0 3 6 9] [1 2 3 4] [0 1 3 6 10] [(0 1) (2 3) (4 5)] [(0 1) (1 2) (2 3)] [(0 1) (2 3) (4 5)] [(0 1) (2 3)] [0 2 4] [[0 10] [1 11] [2 12]] [() () ()] [() ()]]\n", "lazy-prod got='$o2' stderr='$e2'")
+
+        // Map conj, callable Var/transients, strictness, variadic alter-meta!/vswap!
+        let expr3 = "[(conj {:a 1} {:b 2}) (conj {:a 1} nil) (= (into {} [{:a 1} {:b 2}]) {:a 1 :b 2}) ((var inc) 41) ((transient [10 20]) 1) ((transient {:a 1}) :a) ((transient #{:a}) :a) (try (do (count 1) :ok) (catch Exception _ :err)) (try (do (count :a) :ok) (catch Exception _ :err)) (try (do (merge {} []) :ok) (catch Exception _ :err)) (try (do (reduce-kv + 0 5) :ok) (catch Exception _ :err)) (try (do (max 1 :a) :ok) (catch Exception _ :err)) (let [v (volatile! 1)] (vswap! v + 2 3) @v) (let [a (atom 0 :meta {:n 1})] (alter-meta! a update :n + 4 5) (:n (meta a)))]"
+        let (c3, o3, e3) = run_captured(["-e", expr3], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "misc stderr=$e3")
+        assert_msg(o3 == "[{:a 1, :b 2} {:a 1} true 42 20 1 :a :err :err :err :err :err 6 10]\n", "misc got='$o3' stderr='$e3'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase6b2a_protocols_stdlibs_and_io" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p6b2a_proto_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // Protocols: :extend-via-metadata true, extend-type nil, extend
+        let expr1 = "(do (defprotocol PMeta :extend-via-metadata true (pm [x])) (extend-type nil PMeta (pm [_] :nil-val)) (defrecord PR [v]) (extend PR PMeta {:pm (fn [r] (* 2 (:v r)))}) [(pm (with-meta [] {`pm (fn [_] :from-meta)})) (pm nil) (pm (->PR 21))])"
+        let (c1, o1, e1) = run_captured(["-e", expr1], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0, "proto stderr=$e1")
+        assert_msg(o1 == "[:from-meta :nil-val 42]\n", "proto got='$o1' stderr='$e1'")
+
+        // A warm dispatcher must still honor metadata and live extensions.
+        let dispatch = """
+        (do
+          (defprotocol Score :extend-via-metadata true (score [r x]))
+          (defrecord Box [k] Score (score [_ x] (+ k x)))
+          (extend-type Number Score (score [x k] (+ x k)))
+          (extend-type Object Score (score [_ k] (- k 2)))
+          (def direct (->Box 30))
+          (def marked (with-meta direct {'user/score (fn [_ x] (+ x 100))}))
+          (defn sample [] [(score direct 10) (score marked 10) (score 5 10) (score [0] 10)])
+          (dotimes [_ 64] (sample))
+          (def before (sample))
+          (extend-type Box Score (score [x k] (+ (:k x) k 1)))
+          (extend-type Number Score (score [x k] (- x k)))
+          [before (sample)])
+        """
+        let (cd, od, ed) = run_captured(["-e", dispatch], tmp.path(), env_cfg, "")
+        assert_msg(cd == 0 && od == "[[40 110 15 8] [41 110 -5 8]]\n", "dispatch got='$od' stderr='$ed'")
+
+        // slurp / spit round-trip
+        let fpath = std.path.join(tmp.path(), "sample.txt")
+        let expr2 = "(do (spit \"$fpath\" \"hello\") (spit \"$fpath\" \" world\" :append true) (slurp \"$fpath\"))"
+        let (c2, o2, e2) = run_captured(["-e", expr2], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 0, "io stderr=$e2")
+        assert_msg(o2 == "\"hello world\"\n", "io got='$o2' stderr='$e2'")
+
+        // Stdlibs via require + future/pmap/with-precision
+        let expr3 = "(do (require '[clojure.math :as m]) (require '[clojure.data.json :as json]) (require '[clojure.zip :as z]) (let [fut (future (+ 20 22))] [(m/sin 0) (json/read-str (json/write-str {:k 7})) (z/node (z/right (z/down (z/vector-zip [1 2])))) @fut (realized? fut) (vec (pmap inc [1 2 3])) (with-precision 4 (+ 1 2))]))"
+        let (c3, o3, e3) = run_captured(["-e", expr3], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0, "stdlib stderr=$e3")
+        assert_msg(o3 == "[0.0 {\"k\" 7} 2 42 true [2 3 4] 3]\n", "stdlib got='$o3' stderr='$e3'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_phase6b3b_cli_system_shell_eval_deftype" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_p6b3b_cli_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // System/gc and System/exit (uncatchable, exact exit code, empty stderr)
+        let (c1, o1, e1) = run_captured(["-e", "(do (System/gc) (println :ok))"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0 && o1 == ":ok\n", "gc c=$c1 o='$o1' e='$e1'")
+
+        let (c2, _o2, e2) = run_captured(["-e", "(try (System/exit 7) (catch Throwable _ 99))"], tmp.path(), env_cfg, "")
+        assert_msg(c2 == 7 && e2.is_empty(), "exit c=$c2 e='$e2'")
+
+        // clojure.java.shell bindings & live SystemProcess execution
+        let (c3, o3, e3) = run_captured(["-e", "(do (require '[clojure.java.shell :as sh]) [(sh/with-sh-dir \"/tmp\" sh/*sh-dir*) (sh/with-sh-env {\"A\" \"1\"} sh/*sh-env*) (sh/sh \"/bin/echo\" \"hi\")])"], tmp.path(), env_cfg, "")
+        assert_msg(c3 == 0 && o3 == "[\"/tmp\" {\"A\" \"1\"} {:exit 0, :out \"hi\\n\", :err \"\"}]\n", "sh c=$c3 o='$o3' e='$e3'")
+
+        // Dynamic *ns* eval preserving exception class
+        let (c4, o4, e4) = run_captured(["-e", "(try (eval '(throw (ex-info \"boom\" {:k 9}))) (catch clojure.lang.ExceptionInfo e [(:k (ex-data e)) (ex-message e)]))"], tmp.path(), env_cfg, "")
+        assert_msg(c4 == 0 && o4 == "[9 \"boom\"]\n", "eval-exc c=$c4 o='$o4' e='$e4'")
+
+        // Dashed record JVM class name
+        let (c5, o5, e5) = run_captured(["-e", "(do (defrecord my-rec [a]) (.getName (class (->my-rec 1))))"], tmp.path(), env_cfg, "")
+        assert_msg(c5 == 0 && o5 == "\"user.my-rec\"\n", "dashed-rec c=$c5 o='$o5' e='$e5'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_reg4_m04_ns_reopen_and_eval_clauses" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_reg4_m04_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // CLI reopening ns clears obsolete :refer-clojure exclusions.
+        let (c1, o1, e1) = run_captured(
+            ["-e", "(ns demo (:refer-clojure :exclude [when first]))\n(ns demo)\n(println (when true (first [10 20])))"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c1 == 0 && o1 == "10\n", "reopen c=$c1 o='$o1' e='$e1'")
+
+        // Runtime eval ns supports :refer-clojure, :require, :import, and clears exclusions on reopen.
+        let (c2, o2, e2) = run_captured(
+            ["-e", "(do (eval '(ns ev.demo (:refer-clojure :exclude [inc]) (:require [clojure.string :as s]) (:import [java.util ArrayList]))) [(try (eval 'inc) :bad (catch Exception _ :excl)) (eval '(s/upper-case \"ok\")) (eval '(.getName (class (ArrayList.)))) (do (eval '(ns ev.demo)) (eval '(inc 4)))])"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c2 == 0 && o2 == "[:excl \"OK\" \"java.util.ArrayList\" 5]\n", "eval-ns c=$c2 o='$o2' e='$e2'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_qw1_embed_compiler_and_corpus_e2e" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_cli_qw1_")
+        let .Ok(tmp) = move td else {
+            dbg("TempDir failed")
+            assert false
+            return
+        }
+        let env_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // #118 quoted #inst literal constructs a Date value
+        let (c1, o1, e1) = run_captured(["-e", "(pr-str (quote (f #inst \"1939\")))"], tmp.path(), env_cfg, "")
+        assert_msg(c1 == 0 && o1 == "\"(f #inst \\\"1939-01-01T00:00:00.000-00:00\\\")\"\n", "c1=$c1 o1='$o1' e1='$e1'")
+
+        // #249, #253, #254, #256 syntax-quote class/record qualification + dashed ns + lazy-seq eval
+        let (c2, o2, e2) = run_captured(
+            ["-e", "(load-string \"(ns sq-dash.core) (defrecord Sqd [a]) (pr-str [`Sqd `Sqd. `Sqd/create])\")"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c2 == 0 && o2 == "\"[sq_dash.core.Sqd sq_dash.core.Sqd. sq_dash.core.Sqd/create]\"\n", "c2=$c2 o2='$o2' e2='$e2'")
+
+        let (c3, o3, e3) = run_captured(
+            ["-e", "(load-string \"(ns user) (defrecord Sqm [a]) (defprotocol Psqm (psqm [x])) (defmacro mk-sqm [] `(extend-protocol Psqm Sqm (psqm [x#] :ok))) (mk-sqm) [(psqm (->Sqm 1)) (instance? Sqm (eval `(Sqm. 1))) (instance? Sqm (eval `(new Sqm 1)))]\")"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c3 == 0 && o3 == "[:ok true true]\n", "c3=$c3 o3='$o3' e3='$e3'")
+
+        // Lazy-seq fn eval (expand-preempt-test) + jolt.continuations/letcc (aliased & referred)
+        let (c4, o4, e4) = run_captured(
+            ["-e", "(do (require '[jolt.continuations :as k :refer [letcc]]) [((eval `(fn [~'n] (+ ~'n 1))) 41) (k/letcc [esc] (esc 7) 0) (letcc [esc] :a :b)])"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c4 == 0 && o4 == "[42 7 :b]\n", "c4=$c4 o4='$o4' e4='$e4'")
+
+        // proxy [ThreadLocal] + top-level (set! *warn-on-reflection* true) + embedded clojure.core.reducers
+        let (c5, o5, e5) = run_captured(
+            ["-e", "(set! *warn-on-reflection* true) (require '[clojure.core.reducers :as r]) (let [tl (proxy [ThreadLocal] [] (initialValue [] :init))] [*warn-on-reflection* (.get tl) (do (.set tl :v) (.get tl)) (do (.remove tl) (.get tl)) (into [] (r/map inc [1 2]))])"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c5 == 0 && o5 == "[true :init :v :init [2 3]]\n", "c5=$c5 o5='$o5' e5='$e5'")
+
+        // #439/#440 defn arglists meta without :line/:column leak + #265/#266/#276 defprotocol
+        let (c6, o6, e6) = run_captured(
+            ["-e", "(do (defprotocol Pq :extend-via-metadata true (mq [this] [this x] \"d\")) [(eval (meta (second (macroexpand-1 (quote (defn aq2 ([x] x) ([x y] y))))))) (:extend-via-metadata Pq) (-> Pq :sigs :mq :doc)])"],
+            tmp.path(),
+            env_cfg,
+            ""
+        )
+        assert_msg(c6 == 0 && o6 == "[{:arglists ([x] [x y])} true \"d\"]\n", "c6=$c6 o6='$o6' e6='$e6'")
+
+        let _ = try tmp.close()
+    }
+    } }
+}
+
+// Reuse the domain tests' source and oracle through a real namespace load.
+// A warm boot alone does not guarantee that the JBC1 artifact was installed.
+pub fn check_cached_domain_source(src: str, expected: str) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process,
+    std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe
+} {
+    let td = try std.r#test.TempDir.with_prefix("jolt_domain_cache")
+    let .Ok(tmp) = move td else { assert false; return }
+    let root = std.path.join(tmp.path(), "src")
+    let made = try std.sys.Fs.make_dir_all(root)
+    assert made is .Ok(_)
+    write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+    write_text_checked(std.path.join(root, "review.clj"), "(ns review)\n(defn -main [] (prn $src))\n")
+    for no_jit in [true, false] {
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), if no_jit { "interp" } else { "jit" }), true, true, true)
+        cfg.no_jit = no_jit
+        for warm in [false, true] {
+            let (code, out, err) = run_captured(["-m", "review"], tmp.path(), cfg, "")
+            assert_msg(code == 0 && out == "$expected\n", "out=$out err=$err")
+            if warm {
+                assert_msg(err.contains("cache_hits=1") && err.contains("core_img=hit"), err)
+            } else {
+                assert_msg(err.contains("cache_misses=1"), err)
+            }
+        }
+    }
+    let closed = try tmp.close()
+    assert closed is .Ok(_)
+}
+
+test "jolt_edit_guard_cached_update_redefs" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        check_cached_domain_source("""
+            (let [f (fn [n] (-> {:a n :b 3} (update :a inc) (update :b dec)))
+                  g (fn [m] (-> m (update :a inc) (assoc :b 4)))
+                  h (fn [m k f] (assoc m k 90))]
+              [(f 1) (with-redefs [update h] [(f 2) (g {:a 3})]) (g {:a 4})])
+        """, "[{:a 2, :b 2} [{:a 90, :b 90} {:a 90, :b 4}] {:a 5, :b 4}]")
+    }
+    } }
+}
+
+test "jolt_review_cli_cold_warm_domains_and_literal_ownership" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_domains")?
+        let src = std.path.join(tmp.path(), "src")
+        let _ = try std.sys.Fs.make_dir_all(src)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+        write_text_checked(std.path.join(src, "review.clj"), """
+          (ns review)
+          (defn build [] (loop [v [1] i 0] (if (< i 1) (recur (conj v 2) (inc i)) v)))
+          (defn -main []
+            (let [a (atom 0) d (delay (swap! a inc)) p (promise)
+                  saved (atom nil) x (vector 1)
+                  _ (loop [v [1] count (fn [x] (reset! saved x)) i 0]
+                      (if (< i 1) (do (count v) (recur (conj v 2) count (inc i))) v))
+                  _ (with-redefs [clojure.core/vector (fn [] x)]
+                      (loop [v (clojure.core/vector) i 0]
+                        (if (< i 1) (recur (conj v 2) (inc i)) v)))
+                  s (jolt.fibers/spawn (fn [] @p))
+                  _ (jolt.fibers/yield)
+                  f (future (deliver p :ok) @d)]
+              (prn [(build) (build) @saved x @f @d @a (jolt.fibers/join s) (.isDone f)])))
+        """)
+        for no_jit in [true, false] {
+            let dir = std.path.join(tmp.path(), if no_jit { "interp" } else { "jit" })
+            let cfg = mk_env_cfg(dir, true, true, true)
+            cfg.no_jit = no_jit
+            for warm in [false, true] {
+                let (code, out, err) = run_captured(["-m", "review"], tmp.path(), cfg, "")
+                assert_msg(code == 0 && out == "[[1 2] [1 2] [1] [1] 1 1 1 :ok true]\n", "out=$out err=$err")
+                assert_msg(err.contains("supervisor_fork_ns="), err)
+                let (mc, result, detail) = run_captured(["-e", """
+                    (do (defmulti m identity) (defmethod m :x [_] 42)
+                        [(m :x) @(future (m :x))])
+                """], tmp.path(), cfg, "")
+                assert_msg(mc == 0 && result == "[42 42]\n", "multimethod=$result err=$detail")
+                if warm {
+                    assert_msg(err.contains("cache_hits=1") && err.contains("core_img=hit"), err)
+                } else {
+                    assert_msg(err.contains("cache_misses=1"), err)
+                }
+            }
+        }
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_jit_tail_seq_primitive_resumes_request_arena" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_arena_return")?
+        let cfg = mk_env_cfg(tmp.path(), false, false, false)
+        let (code, out, err) = run_captured(["-e", """
+            (do (defn sample [x] (first (cons x nil)))
+                (let [[v s] (jolt.arena/call-with-arena-stats sample 42)]
+                  [v (:discarded-objs s) (:committed? s)]))
+        """], tmp.path(), cfg, "")
+        assert_msg(code == 0 && out == "[42 1 false]\n", "out=$out err=$err")
+        tmp.close()?
+    }
+    } }
+}

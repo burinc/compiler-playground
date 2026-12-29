@@ -1,0 +1,348 @@
+namespace jolt.vm.chunk
+
+// These operations are pure on fixnums. Returning nil for any unsupported
+// input restarts the chunk in the regular callback loop, including promotion,
+// type errors and effects. Neither this helper nor its caller forces the tail.
+@inline(always)
+priv fn unary(hid: u32, x: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !x.is_fixnum() { return jolt.vm.value.JVal.nil() }
+    let v = x.as_fixnum()
+    match hid {
+        jolt.vm.eval.HFN_CORE_INC => if v != jolt.vm.value.FIXNUM_MAX { jolt.vm.value.JVal.fixnum(v + 1) } else { jolt.vm.value.JVal.nil() }
+        jolt.vm.eval.HFN_CORE_DEC => if v != jolt.vm.value.FIXNUM_MIN { jolt.vm.value.JVal.fixnum(v - 1) } else { jolt.vm.value.JVal.nil() }
+        jolt.vm.eval.HFN_CORE_POS_Q => jolt.vm.value.JVal.bool_val(v > 0)
+        jolt.vm.eval.HFN_CORE_NEG_Q => jolt.vm.value.JVal.bool_val(v < 0)
+        jolt.vm.eval.HFN_CORE_ZERO_Q => jolt.vm.value.JVal.bool_val(v == 0)
+        jolt.vm.eval.HFN_CORE_EVEN_Q => jolt.vm.value.JVal.bool_val((v & 1) == 0)
+        jolt.vm.eval.HFN_CORE_ODD_Q => jolt.vm.value.JVal.bool_val((v & 1) != 0)
+        _ => jolt.vm.value.JVal.nil()
+    }
+}
+
+pub struct Unary {
+    hid: u32
+    math: jolt.vm.chunk_math.Program
+    lookup: jolt.vm.value.JVal
+}
+
+pub fn prepare_unary(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Unary> {
+    let .Some(plan) = prepare_chunk(vm, f) else { return .None }
+    if plan.math.width != 0 { return .None }
+    .Some(move plan)
+}
+
+priv fn prepare_chunk(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Unary> {
+    let hid = if f.is_host_fn() { f.as_host_fn_id() } else { jolt.vm.value.NO_ID }
+    let math = jolt.vm.chunk_math.Program.new()
+    let lookup = jolt.vm.value.JVal.nil()
+    match hid {
+        jolt.vm.eval.HFN_CORE_INC | jolt.vm.eval.HFN_CORE_DEC
+        | jolt.vm.eval.HFN_CORE_POS_Q | jolt.vm.eval.HFN_CORE_NEG_Q | jolt.vm.eval.HFN_CORE_ZERO_Q
+        | jolt.vm.eval.HFN_CORE_EVEN_Q | jolt.vm.eval.HFN_CORE_ODD_Q => ()
+        jolt.vm.value.NO_ID => {
+            if !jolt.vm.chunk_math.prepare_mapping(mut math, vm, f, 1, mut lookup) { return .None }
+        }
+        _ => return .None
+    }
+    .Some(Unary { hid, math: move math, lookup })
+}
+
+@inline(always)
+pub fn apply_unary(
+    heap: jolt.vm.heap.Heap, mut plan: Unary, x: jolt.vm.value.JVal
+) -> Option<jolt.vm.value.JVal> {
+    if plan.hid != jolt.vm.value.NO_ID {
+        let y = unary(plan.hid, x)
+        return if y.is_nil() { .None } else { .Some(y) }
+    }
+    if !x.is_fixnum() { return .None }
+    let r = jolt.vm.chunk_math.run(mut plan.math, x.as_fixnum(), 0)
+    if r == jolt.vm.chunk_math.MISS { return .None }
+    if plan.lookup.is_nil() { return .Some(jolt.vm.chunk_math.scalar_result(plan.math, r)) }
+    if r < 0 || r >= jolt.vm.ops.vec_count(heap, plan.lookup).to_i64() { return .None }
+    jolt.vm.ops.vec_nth(heap, plan.lookup, r.to_u32()).ok()
+}
+
+// A state-free reducing step either passes f(x) on or passes x on when
+// f(x) is truthy. Match the selected two-argument code, including the
+// non-matching return, so a redefined transducer cannot bypass a callback.
+priv struct Step {
+    filter: bool
+    plan: Unary
+}
+
+priv fn append_step(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<(Step, jolt.vm.value.JVal)> {
+    if !f.is_obj() { return .None }
+    let u = f.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    let .Closure { proto_id, upvalues, .. } = vm.heap.objs[u].obj else { return .None }
+    if upvalues.len() != 2 || proto_id.to_u64() >= vm.protos.len() { return .None }
+    let p = vm.protos[proto_id.to_u64()]
+    let .Some(ai) = jolt.vm.eval.select_arity(p, 2) else { return .None }
+    if p.arities[ai].is_variadic || !p.handlers.is_empty() || p.max_regs < 5 { return .None }
+    let pc = p.arities[ai].entry_pc.to_u64()
+    if pc + 7 > p.code.len() { return .None }
+    let code = p.code[pc..p.code.len()]
+    if code[0] != jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2, 0)
+        || code[1] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3, 1, 0) { return .None }
+    let filter = code[2] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2, 2, 1)
+    if filter {
+        if code.len() < 10 || code[3] != jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2, 1)
+            || code[4] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+            || code[7] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 4, 1, 0) { return .None }
+    } else if code[2] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4, 2, 1) { return .None }
+    let pos = if filter { 5u64 } else { 3u64 }
+    // ProtoBuilder lowers a tail call into CALL followed by RETURN.
+    let tail = if filter { 8u64 } else { 5u64 }
+    if code[pos] != jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2, 1)
+        || code[pos + 1] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3, 0, 0)
+        || code[tail] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2, 2, 2)
+        || code[tail + 1] != jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0) {
+        return .None
+    }
+    let .Some(plan) = prepare_unary(vm, upvalues.get(0)) else { return .None }
+    .Some((Step { filter, plan: move plan }, upvalues.get(1)))
+}
+
+// Only a chain ending in the built-in conj can use a private builder.
+// No calls or VM-visible writes occur before every input succeeds. Leave
+// the completion arity to transduce, including when no element survived.
+pub fn try_append_steps(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal,
+    coll: jolt.vm.value.JVal, first: i64, stride: i64, n: u64
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    let steps: Vec<Step> = []
+    let rf = f
+    while !rf.is_host_fn() {
+        if steps.len() >= 8 { return miss }
+        let .Some((step, next)) = append_step(vm, rf) else { return miss }
+        steps.push(move step)
+        rf = next
+    }
+    if steps.is_empty() || rf.as_host_fn_id() != jolt.vm.eval.HFN_ST_CONJ { return miss }
+    let .Ok(out) = jolt.vm.ops.vec_transient_checked(mut vm.heap, init) else { return miss }
+    let changed = false
+    for i in 0..n {
+        let item = if stride == 0 {
+            let .Ok(v) = jolt.vm.ops.vec_nth(vm.heap, coll, (first + i.to_i64()).to_u32()) else { return miss }
+            v
+        } else { jolt.vm.value.JVal.fixnum(first + i.to_i64() * stride) }
+        let keep = for step in mut steps {
+            let .Some(v) = apply_unary(vm.heap, mut step.plan, item) else { return miss }
+            if step.filter {
+                if !jolt.vm.value.is_truthy(v) { break false }
+            } else { item = v }
+        } else { true }
+        if keep {
+            if jolt.vm.ops.tvec_conj(mut vm.heap, out, item).is_err() { return miss }
+            changed = true
+        }
+    }
+    if !changed { return init }
+    jolt.vm.ops.tvec_persistent(mut vm.heap, out).ok() ?? miss
+}
+
+// Each chunk holds at most 32 inputs, with up to four projected fields
+// per result. Stage the values on the stack so a miss allocates nothing.
+priv struct Output {
+    items: [jolt.vm.value.JVal; 128]
+    len: u64
+    width: u64
+}
+
+@inline(always)
+priv fn append(
+    heap: jolt.vm.heap.Heap, mut out: Output, mut plan: Unary, filter: bool, x: jolt.vm.value.JVal
+) -> bool {
+    if plan.math.width > 0 {
+        if !x.is_fixnum() || jolt.vm.chunk_math.run(mut plan.math, x.as_fixnum(), 0) == jolt.vm.chunk_math.MISS {
+            return false
+        }
+        if filter {
+            // A vector is always truthy. The arithmetic above can still fail.
+            out.items[out.len] = x
+        } else {
+            out.width = plan.math.width
+            let start = out.width * out.len
+            for i in 0..out.width { out.items[start + i] = jolt.vm.chunk_math.field(plan.math, i) }
+        }
+        out.len += 1
+        return true
+    }
+    let .Some(y) = apply_unary(heap, mut plan, x) else { return false }
+    if !filter || jolt.vm.value.is_truthy(y) {
+        out.items[out.len] = if filter { x } else { y }
+        out.len += 1
+    }
+    true
+}
+
+priv fn try_transform(
+    vm: jolt.vm.eval.Vm, mut out: Output,
+    f: jolt.vm.value.JVal, input: jolt.vm.value.JVal, filter: bool
+) -> bool {
+    if !input.is_obj() { return false }
+    let .Some(plan) = prepare_chunk(vm, f) else { return false }
+    let u = input.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
+    match vm.heap.objs[u].obj {
+        .LongRange { cur, end, step, .. } => {
+            // Match the regular LongRange loop's signed count and leave
+            // any out-of-fixnum arithmetic to its normal numeric slow path.
+            let count = jolt.vm.ops.range_long_count(cur, end, step)
+            if count.to_i64() <= 0 { return false }
+            let n = std.num.min(count, 32u64)
+            if !jolt.vm.value.fits_fixnum(step) || !jolt.vm.value.fits_fixnum(cur)
+                || !jolt.vm.value.fits_fixnum(cur + (n - 1).to_i64() * step) { return false }
+            let v = cur
+            for _ in 0..n {
+                if !append(vm.heap, mut out, mut plan, filter, jolt.vm.value.JVal.fixnum(v)) { return false }
+                v += step
+            }
+            true
+        }
+        .ChunkedSeq { chunk_vec, offset, len, .. } => {
+            if offset >= len || len - offset > 32 { return false }
+            transform_leaf(vm.heap, chunk_vec, offset, (len - offset).to_u64(), mut out, mut plan, filter)
+        }
+        .Vector { count, .. } if count > 0 => {
+            transform_leaf(vm.heap, input, 0, std.num.min(count.to_u64(), 32u64), mut out, mut plan, filter)
+        }
+        .SubVec { start, end, .. } if start < end => {
+            // A view can start partway through a leaf. transform_leaf
+            // declines if the logical chunk spans two physical leaves.
+            transform_leaf(vm.heap, input, 0, std.num.min((end - start).to_u64(), 32u64), mut out, mut plan, filter)
+        }
+        .VecSeq { vec_val, idx, end, rev: false, .. } if idx < end => {
+            let n = std.num.min((end - idx).to_u64(), 32u64)
+            transform_leaf(vm.heap, vec_val, idx, n, mut out, mut plan, filter)
+        }
+        _ => false
+    }
+}
+
+priv fn transform_leaf(
+    heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, offset: u32, n: u64, mut out: Output,
+    mut plan: Unary, filter: bool
+) -> bool {
+    let .Some(xs) = jolt.vm.ops.vec_chunk(heap, v, offset) else { return false }
+    if xs.len() < n { return false }
+    for i in 0..n {
+        if !append(heap, mut out, mut plan, filter, jolt.vm.value.JVal { word: xs[i] }) { return false }
+    }
+    true
+}
+
+// The actual conj builtin on a vector cannot run user code or stop
+// early. Copy at most one source leaf to the stack before mutating the
+// heap, since extending the destination may move the value slab.
+pub fn append_vector(
+    mut heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, source: jolt.vm.value.JVal, start: u32, count: u64
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    let items = [miss; 32]
+    let acc = to
+    let i = 0u64
+    while i < count {
+        let .Some(words) = jolt.vm.ops.vec_chunk(heap, source, start + i.to_u32()) else { return miss }
+        let n = std.num.min(words.len(), count - i)
+        if n == 0 || n > items.len() { return miss }
+        for j in 0..n { items[j] = jolt.vm.value.JVal { word: words[j] } }
+        let .Ok(out) = jolt.vm.ops.vec_conj_multi(mut heap, acc, items[0..n]) else { return miss }
+        acc = out
+        i += n
+    }
+    acc
+}
+
+// Consume exactly the elements that chunk-first would expose. The caller
+// still advances with chunk-rest, including a possibly lazy successor.
+pub fn try_conj_chunk(
+    mut heap: jolt.vm.heap.Heap, to: jolt.vm.value.JVal, seq: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !to.is_obj() || !seq.is_obj() { return miss }
+    let u = to.as_obj_id().to_u64()
+    let i = seq.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive || !(heap.objs[u].obj is .Vector { .. })
+        || i >= heap.objs.len() || !heap.objs[i].alive { return miss }
+    let (source, start, count) = match heap.objs[i].obj {
+        .ChunkedSeq { chunk_vec, offset, len, .. } if offset < len && len - offset <= 32 =>
+            (chunk_vec, offset, (len - offset).to_u64())
+        .VecSeq { vec_val, idx, end, rev: false, .. } if idx < end =>
+            (vec_val, idx, std.num.min(32u64, (end - idx).to_u64()))
+        _ => return miss
+    }
+    append_vector(mut heap, to, source, start, count)
+}
+
+// chunk-rest collapses any empty list, including one with metadata.
+// Keep all other tails untouched, especially unforced lazy sequences.
+// Invalid references leave optimized paths to their ordinary fallback.
+pub fn normalize_tail(heap: jolt.vm.heap.Heap, more: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    if more.is_obj() {
+        let u = more.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+        if heap.objs[u].obj is .EmptyList { .. } { return .Some(jolt.vm.value.JVal.nil()) }
+    }
+    .Some(more)
+}
+
+// Keep the same lazy tail as the bytecode loop. False means that the
+// filter produced no items. Nil leaves the input for the normal loop.
+pub fn try_chunk(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, input: jolt.vm.value.JVal,
+    filter: bool, self_pid: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if !self_pid.is_fixnum() || self_pid.as_fixnum() < 0 { return nil_v }
+    let pid = self_pid.as_fixnum().to_u64()
+    if pid >= vm.protos.len() || vm.protos[pid].upvalues.len() != 2 || vm.protos[pid].ns_name != "clojure.core"
+        || vm.protos[pid].name != (if filter { "filter-lazy" } else { "map-lazy" }) { return nil_v }
+    let chunk = Output { items: [nil_v; 128], len: 0, width: 0 }
+    if !try_transform(vm, mut chunk, f, input, filter) { return nil_v }
+    if chunk.len == 0 {
+        // The empty-filter continuation advances with chunk-rest. A raw
+        // vector is not a chunked seq, so leave its nonempty suffix to
+        // the regular vector loop, which advances with drop instead.
+        match vm.heap.objs[input.as_obj_id().to_u64()].obj {
+            .Vector { count, .. } if count > 32 => return nil_v
+            .SubVec { start, end, .. } if end - start > 32 => return nil_v
+            _ => return jolt.vm.value.JVal.false_val()
+        }
+    }
+    let rest = match vm.heap.objs[input.as_obj_id().to_u64()].obj {
+        .ChunkedSeq { more, .. } => {
+            let .Some(tail) = normalize_tail(vm.heap, more) else { return nil_v }
+            tail
+        }
+        _ => {
+            let .Some(tail) = jolt.vm.ops.coll_drop_fast(mut vm.heap, input, 32) else { return nil_v }
+            tail
+        }
+    }
+    let tail = if rest.is_nil() || rest == vm.heap.empty_list_val { nil_v } else {
+        let thunk = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+            proto_id: pid.to_u32()
+            upvalues: .Two(f, rest)
+            meta: nil_v
+        })
+        jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+            thunk
+            seq_val: nil_v
+            realized: false
+            meta: nil_v
+        })
+    }
+    if chunk.width != 0 {
+        // Each result slot is at or before the first input slot of its row.
+        for i in 0..chunk.len {
+            let start = i * chunk.width
+            let row = jolt.vm.ops.vec_from_slice(mut vm.heap, chunk.items[start..start + chunk.width])
+            chunk.items[i] = row
+        }
+    }
+    let vec_val = jolt.vm.ops.vec_from_slice(mut vm.heap, chunk.items[0..chunk.len])
+    jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, vec_val, 0, tail, nil_v)
+}

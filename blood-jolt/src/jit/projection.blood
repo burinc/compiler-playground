@@ -1,0 +1,303 @@
+namespace jolt.jit.projection
+
+// Scalar replacement for projections of immutable temporary values. The
+// producer and consumer must be adjacent, with no other entry to the region
+// and no other read of the temporary. On a failed guard neither has run.
+@derive(Copy)
+priv struct Metadata {
+    producer: u16
+    consumer: u16
+}
+
+@derive(Copy)
+priv enum MapRead {
+    Keyword(u32)
+    Get(u16)
+    GetDefault(u16)
+    Count
+}
+
+@derive(Copy)
+priv enum Output {
+    Reg(u16)
+    CountCall { producer: u16, consumer: u16, argc: u16 }
+    LiteralMap { src: u16, count: u16, read: MapRead }
+}
+
+pub struct Projection {
+    pub pc: u32
+    pub resume_addr: u64
+    pub cost: u64
+    pub dst: u16
+    metadata: Vec<Metadata>
+    output: Output
+}
+
+priv fn has_entry(plan: jolt.jit.plan.JitPlan, first: u32, last: u32) -> bool {
+    for pc in plan.arity_entry_pcs {
+        if pc > first && pc <= last { return true }
+    }
+    for insn in plan.insns {
+        match insn.op {
+            .Jump { target_pc, .. } | .JumpIfTruthy { target_pc, .. } | .JumpIfFalsy { target_pc, .. }
+            | .JumpIfNil { target_pc, .. } | .JumpIfNotNil { target_pc, .. }
+            | .JumpIfEq { target_pc, .. } | .JumpIfLt { target_pc, .. } => {
+                if target_pc > first && target_pc <= last { return true }
+            }
+            .Recur { target_pc, .. } => {
+                if target_pc > first && target_pc <= last { return true }
+            }
+            .Switch { .. } | .SwitchSlow { .. } => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+// Adjacent calls also admit count(produce(...)). Defer all callee
+// checks until the live registers are available. A pair may have several
+// possible meanings, including with-meta followed by meta.
+priv fn collect_count(
+    mut out: Vec<Projection>, plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)], start: u64, single: u64
+) {
+    if start + 1 >= plan.insns.len() { return }
+    let first = plan.insns[start]
+    let last = plan.insns[start + 1]
+    let .Call { ret_reg: tmp, fn_reg: producer, argc } = first.op else { return }
+    if argc < 1 || argc > 3 { return }
+    // Two calls plus the five-instruction counted? path. For a tail
+    // call use the caller's adjacent return as the callee's final step.
+    let (dst, consumer, cost): (u16, u16, u64) = match last.op {
+        .Call { ret_reg, fn_reg, argc: 1 } if fn_reg + 1 == tmp => {
+            // Reuse of the argument register is safe if all paths kill its
+            // old value before another read. single_reads excludes captures.
+            let bit = 1u64 << tmp.to_u64()
+            if ret_reg != tmp && (single & bit) == 0
+                && (jolt.jit.live.at(plan, [], last.pc + last.word_len) & bit) != 0 { return }
+            (ret_reg, fn_reg, 7)
+        }
+        .TailCall { fn_reg, argc: 1 } if fn_reg + 1 == tmp && start + 2 < plan.insns.len() => {
+            let .Return { src } = plan.insns[start + 2].op else { return }
+            (src, fn_reg, 6)
+        }
+        _ => return
+    }
+    if has_entry(plan, first.pc, last.pc) { return }
+    for entry in resumes {
+        if entry.0 == last.pc + last.word_len {
+            out.push(Projection {
+                pc: first.pc, resume_addr: entry.1, cost, dst, metadata: [],
+                output: .CountCall { producer, consumer, argc }
+            })
+            break
+        }
+    }
+}
+
+// Each consecutive pair of live with-meta/meta calls forwards the value
+// unchanged. Combine these identities with a final read of a map literal
+// only if *all* the intermediate values have exactly one consumer.
+pub fn collect(plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)]) -> Vec<Projection> {
+    let out: Vec<Projection> = []
+    if !plan.may_call && !plan.may_allocate { return move out }
+    let single = jolt.jit.temps.single_reads(plan)
+    if plan.max_regs > 64 || !plan.handler_pcs.is_empty() { return move out }
+    for start in 0..plan.insns.len() {
+        let first = plan.insns[start]
+        if first.op is .Call { .. } { collect_count(mut out, plan, resumes, start, single) }
+        // Adjacent counts can also prove the producer dead locally.
+        // A different branch containing closures may defeat single_reads.
+        if single == 0 { continue }
+        let i = start
+        let current = match first.op {
+            .MakeMap { dst, cnt, .. } if cnt.to_u64() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD => {
+                i += 1
+                dst
+            }
+            .Call { fn_reg, argc: 2, .. } => fn_reg + 2
+            _ => continue
+        }
+        let output: Output = .Reg(current)
+        let metadata: Vec<Metadata> = []
+        while i + 1 < plan.insns.len() {
+            let .Call { ret_reg: tmp, fn_reg: producer, argc: 2 } = plan.insns[i].op else { break }
+            let .Call { ret_reg: dst, fn_reg: consumer, argc: 1 } = plan.insns[i + 1].op else { break }
+            if producer + 2 != current || consumer + 1 != tmp { break }
+            if i != start && (single & (1u64 << current.to_u64())) == 0 { break }
+            if (single & (1u64 << tmp.to_u64())) == 0 { break }
+            metadata.push(Metadata { producer, consumer })
+            current = dst
+            i += 2
+        }
+        if first.op is .MakeMap { src_base, cnt, .. } {
+            if i >= plan.insns.len() || (single & (1u64 << current.to_u64())) == 0 { continue }
+            let (dst, read): (u16, MapRead) = match plan.insns[i].op {
+                .GetKeywordIc { dst, obj, ic_idx } if obj == current => (dst, .Keyword(ic_idx))
+                .Get { dst, coll, key } if coll == current => (dst, .Get(key))
+                .GetDefault { dst, coll, key_base } if coll == current => (dst, .GetDefault(key_base))
+                .Count { dst, src } if src == current => (dst, .Count)
+                _ => continue
+            }
+            output = .LiteralMap { src: src_base, count: cnt, read }
+            current = dst
+            i += 1
+        } else if metadata.is_empty() {
+            continue
+        }
+        let last = plan.insns[i - 1]
+        if has_entry(plan, first.pc, last.pc) { continue }
+        for entry in resumes {
+            if entry.0 == last.pc + last.word_len {
+                out.push(Projection {
+                    pc: first.pc, resume_addr: entry.1, cost: i - start, dst: current,
+                    metadata: move metadata, output
+                })
+                break
+            }
+        }
+    }
+    move out
+}
+
+// These built-ins implement with-meta by copying an immutable value and
+// setting its metadata field. User-defined types, Vars, atoms and errors
+// keep their normal semantics via the full host dispatch.
+priv fn copies_metadata(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> bool {
+    if !x.is_obj() { return false }
+    let u = x.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    match heap.objs[u].obj {
+        .Symbol { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. }
+        | .Vector { .. } | .SubVec { .. } | .ArrayMap { .. } | .HashMap { .. }
+        | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .BTreeSeq { .. }
+        | .VecSeq { .. } | .Queue { .. } | .LazySeq { .. } | .LongRange { .. }
+        | .Range { .. } | .ChunkedSeq { .. } | .Closure { .. } | .RecordInstance { .. } => true
+        _ => false
+    }
+}
+
+// Use the same primitive-key restrictions as HLP_MAKE_MAP. A duplicate,
+// object key or nontrivial equality must still take the ordinary map path.
+priv fn simple_key(word: u64) -> bool {
+    let v = jolt.vm.value.JVal { word }
+    v.is_keyword() || v.is_fixnum() || v.is_nil() || v.is_bool() || v.is_char()
+}
+
+priv fn read_literal_map(
+    vm: jolt.vm.eval.Vm, regs: [u64], base: u64, start: u64, count: u64, read: MapRead
+) -> Option<u64> {
+    let result = jolt.jit.host.JVAL_NIL
+    let key = match read {
+        .Keyword(idx) => {
+            if idx.to_u64() >= vm.ics.get_keyword.len() { return .None }
+            let kid = vm.ics.get_keyword[idx.to_u64()].kw_id
+            if kid == jolt.vm.value.NO_ID { return .None }
+            jolt.vm.value.JVal.keyword_id(kid).word
+        }
+        .Get(src) => regs[base + src.to_u64()]
+        .GetDefault(src) => {
+            result = regs[base + src.to_u64() + 1]
+            regs[base + src.to_u64()]
+        }
+        .Count => jolt.jit.host.JVAL_NIL
+    }
+    if !simple_key(key) { return .None }
+    for i in 0..count {
+        let k = regs[start + 2 * i]
+        if !simple_key(k) { return .None }
+        for j in 0..i {
+            if regs[start + 2 * j] == k { return .None }
+        }
+        if k == key { result = regs[start + 2 * i + 1] }
+    }
+    if read is .Count { return .Some(jolt.vm.value.JVal.fixnum(count.to_i64()).word) }
+    .Some(result)
+}
+
+// Recognize the live closure's actual counted? branch, independent of
+// namespace, aliases or the current root of the count Var. For nil, lists,
+// strings and vectors that predicate is always true.
+priv fn counts_collections(vm: jolt.vm.eval.Vm, word: u64) -> bool {
+    let f = jolt.vm.value.JVal { word }
+    if !f.is_obj() { return false }
+    let u = f.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
+    let .Closure { proto_id, .. } = vm.heap.objs[u].obj else { return false }
+    if proto_id.to_u64() >= vm.protos.len() { return false }
+    let p = vm.protos[proto_id.to_u64()]
+    if p.arities.len() != 1 || !p.handlers.is_empty() || p.arities[0].param_count != 1
+        || p.arities[0].is_variadic { return false }
+    let pc = p.arities[0].entry_pc.to_u64()
+    pc + 4 < p.code.len()
+        && p.code[pc] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+        && p.code[pc + 1] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1, jolt.vm.eval.HFN_ST_IS_COUNTED.to_u8(), 1)
+        && p.code[pc + 2] == jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1, 2)
+        && p.code[pc + 3] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 0, 0, 0)
+        && p.code[pc + 4] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+}
+
+priv fn count_call(
+    mut cache: jolt.rt.regex.CountCache, vm: jolt.vm.eval.Vm, regs: [u64], producer: u64, consumer: u64, argc: u16
+) -> Option<u64> {
+    let f = jolt.vm.value.JVal { word: regs[producer] }
+    if !f.is_host_fn() || !counts_collections(vm, regs[consumer]) { return .None }
+    let hid = f.as_host_fn_id().to_u64()
+    if hid >= vm.host_fns.len() { return .None }
+    if argc == 1 {
+        if hid != jolt.vm.eval.HFN_CORE_NAME.to_u64() { return .None }
+        // Count code points in the unqualified spelling without copying
+        // the name or allocating an intermediate VM string.
+        let x = jolt.vm.value.JVal { word: regs[producer + 1] }
+        let n = if x.is_string() {
+            jolt.vm.intern.codepoint_len(vm.heap.intern.strings, x.as_string_id())
+        } else if x.is_keyword() {
+            let k = x.as_keyword_id().to_u64()
+            if k >= vm.heap.intern.keywords.entries.len() { return .None }
+            jolt.vm.intern.hash_codepoints_len(vm.heap.intern.keywords.entries[k].name)
+        } else {
+            let .Some(s) = jolt.vm.ops.is_symbol_obj(vm.heap, x) else { return .None }
+            if s.to_u64() >= vm.heap.intern.sym_spellings.entries.len() { return .None }
+            jolt.vm.intern.hash_codepoints_len(vm.heap.intern.sym_spellings.entries[s.to_u64()].name)
+        }
+        return .Some(jolt.vm.value.JVal.fixnum(n.to_i64()).word)
+    }
+    let split = match vm.host_fns[hid].name {
+        "clojure.core/re-seq" if argc == 2 => false
+        "clojure.string/split" => true
+        _ => return .None
+    }
+    let text = jolt.vm.value.JVal { word: regs[producer + (if split { 1 } else { 2 })] }
+    let regex = jolt.vm.value.JVal { word: regs[producer + (if split { 2 } else { 1 })] }
+    if !text.is_string() || !regex.is_obj() { return .None }
+    let ru = regex.as_obj_id().to_u64()
+    if ru >= vm.heap.objs.len() || !vm.heap.objs[ru].alive { return .None }
+    let .RegexObj { pattern, .. } = vm.heap.objs[ru].obj else { return .None }
+    let limit: Option<i64> = if argc == 3 {
+        let arg = jolt.vm.value.JVal { word: regs[producer + 3] }
+        if !arg.is_fixnum() { return .None }
+        .Some(arg.as_fixnum())
+    } else if split { .Some(0) } else { .None }
+    let bytes = jolt.vm.intern.get_str_view(vm.heap.intern.strings, text.as_string_id())
+    if bytes.len() >= 0xFFFF_FFFFu64 { return .None } // Counts in the heap are u32.
+    let .Some(n) = jolt.rt.regex.fast_result_count(mut cache, pattern, bytes, limit) else { return .None }
+    .Some(jolt.vm.value.JVal.fixnum(n.to_i64()).word)
+}
+
+pub fn evaluate(
+    proj: Projection, vm: jolt.vm.eval.Vm, regs: [u64], base: u64, mut cache: jolt.rt.regex.CountCache
+) -> Option<u64> {
+    for pair in proj.metadata {
+        let producer = base + pair.producer.to_u64()
+        let consumer = base + pair.consumer.to_u64()
+        if regs[producer] != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word
+            || regs[consumer] != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_META).word
+            || !copies_metadata(vm.heap, jolt.vm.value.JVal { word: regs[producer + 1] })
+        { return .None }
+    }
+    match proj.output {
+        .Reg(r) => .Some(regs[base + r.to_u64()])
+        .CountCall { producer, consumer, argc } =>
+            count_call(mut cache, vm, regs, base + producer.to_u64(), base + consumer.to_u64(), argc)
+        .LiteralMap { src, count, read } => read_literal_map(vm, regs, base, base + src.to_u64(), count.to_u64(), read)
+    }
+}

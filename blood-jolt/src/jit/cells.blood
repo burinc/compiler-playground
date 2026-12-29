@@ -1,0 +1,291 @@
+namespace jolt.jit.cells
+
+// Native code has exclusive use of a short contiguous run of real ids.
+// Most bursts can publish without scanning or relocating registers. Longer
+// chains use the last WINDOW mirror slots and only publish escaping cells.
+pub const WINDOW: u64 = 16384
+pub const RESERVED: u64 = 8
+
+@inline(always)
+pub fn begin(limit: u64, heap: jolt.vm.heap.Heap) -> u64 {
+    if heap.tx_recording || heap.objs.len() + RESERVED + 2 * WINDOW > limit
+        || limit > jolt.vm.value.NO_ID.to_u64() { return 0 }
+    let (first, end) = jolt.vm.heap.next_obj_span(heap, RESERVED)
+    if first == 0 { return 0 }
+    first | (end << 32)
+}
+
+// The future mirror slots form a FIFO in allocation order. Each newly
+// reached cell stores a forwarding address immediately, so a cycle or a
+// forward edge needs neither a provisional heap object nor a fixup pass.
+const ESCAPES: u64 = 1u64 << 14
+
+@inline(always)
+priv fn forward(
+    mut table: Vec<u64>, mut cursor: jolt.vm.heap.ObjIdCursor, heap: jolt.vm.heap.Heap,
+    base: u64, end: u64, word: u64
+) -> u64 {
+    let v = jolt.vm.value.JVal { word }
+    if !v.is_obj() { return word }
+    let id = v.as_obj_id().to_u64()
+    if id < base || id >= end { return word }
+    let offset = id * jolt.jit.runtime.OF_WORDS
+    let link = offset + jolt.jit.runtime.OF_WORD3
+    if (table[offset] & ESCAPES) == 0 {
+        let dest = cursor.next(heap)
+        let real = dest * jolt.jit.runtime.OF_WORDS
+        table[real] = offset
+        table[real + jolt.jit.runtime.OF_WORD3] = table[link]
+        table[offset] |= ESCAPES
+        table[link] = jolt.vm.value.JVal.obj_id(dest.to_u32()).word
+    }
+    table[link]
+}
+
+priv fn active_frame_count(engine: jolt.jit.runtime.JitEngine, rc: u64) -> u64 {
+    if rc == jolt.jit.host.BAIL_NONE { return 0 }
+    let fp = engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR]
+    (fp - engine.burst_frames_addr) / jolt.jit.runtime.NF_BYTES + 1
+}
+
+priv fn active_regs(engine: jolt.jit.runtime.JitEngine, n: u64) -> u64 {
+    let size = 0u64
+    for i in 0..n {
+        let info = engine.burst_frames[i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_REGS_META]
+        size = std.num.max(size, (info & 0xFFFF_FFFF) + ((info >> 32) & 0xFFFF))
+    }
+    size
+}
+
+// Map entries and small vectors can back a forward view directly.
+// Word 2 holds the backing value instead of a speculative successor.
+// Bits 16..31 hold the current index and bits 32..63 the remaining count.
+pub const BACKED_VIEW_BIT: u8 = 15
+pub const BACKED_VIEW_TAG: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << BACKED_VIEW_BIT.to_u64())
+// A chunk also needs its tail. Its remaining count is local to the
+// backing vector and must never satisfy a count of the whole sequence.
+pub const CHUNK_TAG: u64 = jolt.jit.compiler_arm64.SP_OBJ_CHUNKED
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+pub const ENTRY_VIEW_META: u64 = BACKED_VIEW_TAG | (2u64 << 32)
+
+pub const ENTRY_TAIL_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << 32)
+
+pub const RANGE_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_RANGE
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+
+pub const LAZY_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+
+// A freshly staged lazy can be forced without leaving native code. Only
+// this burst owns it, so no pending store is needed. Clear the private
+// flag whenever an unforced lazy is published as a real object.
+pub const STAGED_LAZY_META: u64 = LAZY_META | (1u64 << 9)
+pub const REALIZED_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_LAZY_REALIZED
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+
+// Rootless vectors use the first two mirror words for their elements.
+@inline
+pub fn rootless_vector_meta(count: u64) -> u64 {
+    let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
+    jolt.jit.compiler_arm64.SP_OBJ_VECTOR | (flags << 8) | (count << 16) | (count << 32)
+}
+
+pub fn closure_meta(pid: u32, count: u16) -> u64 {
+    jolt.jit.compiler_arm64.SP_OBJ_CLOSURE | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+        | (count.to_u64() << 16) | (pid.to_u64() << 32)
+}
+
+pub fn uses_third_word(header: u64) -> bool {
+    (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_RANGE
+        || (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CHUNKED
+        || ((header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE && (header >> 16).to_u16() == 3)
+}
+
+// Capture descriptors are stable only for immutable prototypes. Keep
+// non-local or larger environments and the scalar replacement candidate
+// on their existing helper paths.
+pub fn plan_closures(
+    mut plan: jolt.jit.plan.JitPlan, protos: [jolt.vm.bytecode.FnProto], local_pc: u32
+) {
+    for i in 0..plan.insns.len() {
+        let .MakeClosure { dst, child_proto_id, .. } = plan.insns[i].op else { continue }
+        let pid = child_proto_id.to_u64()
+        if pid >= protos.len() || plan.insns[i].pc == local_pc { continue }
+        let captures = protos[pid].upvalues
+        let n = captures.len()
+        if n > 3 || (n >= 1 && (!captures[0].is_local || captures[0].index >= plan.max_regs))
+            || (n >= 2 && (!captures[1].is_local || captures[1].index >= plan.max_regs))
+            || (n >= 3 && (!captures[2].is_local || captures[2].index >= plan.max_regs)) { continue }
+        let first = if n >= 1 { captures[0].index } else { 0u16 }
+        let second = if n >= 2 { captures[1].index } else { 0u16 }
+        let third = if n >= 3 { captures[2].index } else { 0u16 }
+        plan.insns[i].op = .MakeClosure { dst, child_proto_id, locals: .Some((n.to_u16(), first, second, third)) }
+    }
+}
+
+priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64, z: u64) -> u32 {
+    let a = jolt.vm.value.JVal { word: x }
+    let b = jolt.vm.value.JVal { word: y }
+    if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CONS {
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
+            first: a, more: b, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if header == ENTRY_TAIL_META || (header & 0xFFFF) == BACKED_VIEW_TAG {
+        let idx = if header == ENTRY_TAIL_META { 1u32 } else { (header >> 16).to_u16().to_u32() }
+        let end = idx + (header >> 32).to_u32()
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .VecSeq {
+            vec_val: b, idx, end, rev: false, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if (header & 0xFFFF) == CHUNK_TAG {
+        let offset = (header >> 16).to_u16().to_u32()
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .ChunkedSeq {
+            chunk_vec: b, offset, len: offset + (header >> 32).to_u32(),
+            more: jolt.vm.value.JVal { word: z }, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if header == RANGE_META {
+        // Only a unit step lets us reconstruct the exact exclusive end
+        // from the mirrored count. The sum of two fixnums fits in i64.
+        let count = jolt.vm.value.JVal { word: z }.as_fixnum()
+        assert b == jolt.vm.value.JVal.fixnum(1) && count > 0
+        let cur = a.as_fixnum()
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .LongRange {
+            cur, end: cur + count, step: 1, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if header == REALIZED_META {
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .LazySeq {
+            thunk: jolt.vm.value.JVal.nil(), seq_val: a, realized: true, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if header == LAZY_META {
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .LazySeq {
+            thunk: a, seq_val: jolt.vm.value.JVal.nil(), realized: false, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE {
+        let n = (header >> 16).to_u16()
+        assert n <= 3
+        let upvalues: jolt.vm.heap.Captures = match n {
+            0 => .Empty
+            1 => .One(a)
+            2 => .Two(a, b)
+            _ => .Three(a, b, jolt.vm.value.JVal { word: z })
+        }
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Closure {
+            proto_id: (header >> 32).to_u32(), upvalues: move upvalues, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    let count = (header >> 32).to_u32()
+    assert (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_VECTOR && (count == 1 || count == 2)
+    let tail_off = if count == 1 {
+        jolt.vm.heap.alloc_jval_slice_1(mut heap, a)
+    } else {
+        jolt.vm.heap.alloc_jval_slice_2(mut heap, a, b)
+    }
+    jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Vector {
+        count, shift: 5, root: jolt.vm.value.NO_ID, tail_off, tail_len: count.to_u8()
+        meta: jolt.vm.value.JVal.nil(), hash_cache: 0, has_hash: false
+    })
+}
+
+// The reserved prefix has stable ids. A forced lazy is the only cell that
+// can be updated to point beyond the prefix, into the relocation window.
+@inline
+priv fn commit(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, id: u64) {
+    let offset = id * jolt.jit.runtime.OF_WORDS
+    if engine.obj_fast[offset] == STAGED_LAZY_META { engine.obj_fast[offset] = LAZY_META }
+    let oid = allocate(mut heap, engine.obj_fast[offset], engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1],
+        engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2], engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3])
+    assert oid.to_u64() == id
+}
+
+pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, reserved: u64, rc: u64) {
+    let end = engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT].to_u32().to_u64()
+    engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT] = 0
+    let first = reserved.to_u32().to_u64()
+    let limit = reserved >> 32
+    for id in first..std.num.min(end, limit) { commit(mut engine, mut heap, id) }
+    let base = engine.obj_fast_len - WINDOW
+    if end <= base { return }
+
+    // The reserved prefix, pending stores and active VM state are roots.
+    let cursor = jolt.vm.heap.ObjIdCursor.new(heap)
+    for id in first..limit {
+        let off = id * jolt.jit.runtime.OF_WORDS
+        if engine.obj_fast[off] == REALIZED_META {
+            let w = off + jolt.jit.runtime.OF_WORD1
+            let old = engine.obj_fast[w]
+            let v = forward(mut engine.obj_fast, mut cursor, heap, base, end, old)
+            if v != old {
+                engine.obj_fast[w] = v
+                heap.objs[id].obj = .LazySeq {
+                    thunk: jolt.vm.value.JVal.nil(), seq_val: jolt.vm.value.JVal { word: v },
+                    realized: true, meta: jolt.vm.value.JVal.nil()
+                }
+            }
+        }
+    }
+    let lazy = engine.sp_ctx[jolt.jit.host.CTX_PENDING_LAZY]
+    while lazy != 0 {
+        let off = lazy.to_u32().to_u64() * jolt.jit.runtime.OF_WORDS
+        let word = off + jolt.jit.runtime.OF_WORD1
+        let old = engine.obj_fast[word]
+        engine.obj_fast[word] = forward(mut engine.obj_fast, mut cursor, heap, base, end, old)
+        lazy = engine.obj_fast[off + jolt.jit.runtime.OF_WORD2]
+    }
+    let frames = active_frame_count(engine, rc)
+    let regs = active_regs(engine, frames)
+    let out = engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD]
+    let pending = engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE]
+    let entry = pending.to_u32().to_u64() * jolt.jit.runtime.OF_WORDS
+    let values = entry + jolt.jit.runtime.OF_WORD1
+    let count = if pending == 0 { 0u64 }
+        else if (engine.obj_fast[entry] & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_DEFTYPE {
+            (engine.obj_fast[entry] >> 16) & 0xFFFF
+        } else { 1u64 }
+    let staged = engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN]
+    for i in 0..regs {
+        engine.burst_regs[i] = forward(mut engine.obj_fast, mut cursor, heap, base, end, engine.burst_regs[i])
+    }
+    // A tail call can overwrite the register that held its own closure.
+    for i in 0..frames {
+        let f = i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_CLOSURE
+        engine.burst_frames[f] = forward(mut engine.obj_fast, mut cursor, heap, base, end, engine.burst_frames[f])
+    }
+    engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD] = forward(mut engine.obj_fast, mut cursor, heap, base, end, out)
+    for i in values..values + count {
+        let old = engine.obj_fast[i]
+        engine.obj_fast[i] = forward(mut engine.obj_fast, mut cursor, heap, base, end, old)
+    }
+    for i in 0..staged {
+        engine.tvec_stage_buf[i] = forward(mut engine.obj_fast, mut cursor, heap, base, end, engine.tvec_stage_buf[i])
+    }
+    while cursor.pending > 0 {
+        let (dest, _) = jolt.vm.heap.next_obj_span(heap, 1)
+        let real = dest * jolt.jit.runtime.OF_WORDS
+        let offset = engine.obj_fast[real]
+        let raw = engine.obj_fast[offset] ^ ESCAPES
+        let meta = if raw == STAGED_LAZY_META { LAZY_META } else { raw }
+        let x0 = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1]
+        let y0 = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2]
+        let x = forward(mut engine.obj_fast, mut cursor, heap, base, end, x0)
+        let y = forward(mut engine.obj_fast, mut cursor, heap, base, end, y0)
+        let z = if uses_third_word(meta) {
+            let z0 = engine.obj_fast[real + jolt.jit.runtime.OF_WORD3]
+            forward(mut engine.obj_fast, mut cursor, heap, base, end, z0)
+        } else { 0u64 }
+        let oid = allocate(mut heap, meta, x, y, z)
+        assert oid.to_u64() == dest
+        cursor.pending -= 1
+        engine.obj_fast[real] = meta
+        engine.obj_fast[real + jolt.jit.runtime.OF_WORD1] = x
+        engine.obj_fast[real + jolt.jit.runtime.OF_WORD2] = y
+        engine.obj_fast[real + jolt.jit.runtime.OF_WORD3] = z
+    }
+    for id in base..end { engine.obj_fast[id * jolt.jit.runtime.OF_WORDS] = 0 }
+}

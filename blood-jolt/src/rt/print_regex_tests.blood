@@ -1,0 +1,1149 @@
+namespace jolt.rt.tests_print_regex
+
+// Comprehensive tests for `jolt.rt.print_read` (Clojure printer & format engine)
+// and `jolt.rt.regex` (Java/Clojure regex engine).
+
+priv fn make_bigint_from_str(mut heap: jolt.vm.heap.Heap, s: str) -> jolt.vm.value.JVal {
+    let bytes = std.bytes.of_str(s)
+    let units: Vec<u16> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        units.push(b.to_u16())
+    }
+    let bi = bbp.vm.bigint_core.parse_bigint_u16(units) ?? bbp.vm.integer.BigInt.zero()
+    jolt.vm.ops.alloc_bigint(mut heap, move bi)
+}
+
+priv fn make_bigdec_from_i64(mut heap: jolt.vm.heap.Heap, unscaled: i64, scale: i32) -> jolt.vm.value.JVal {
+    let uv = jolt.vm.ops.make_long(mut heap, unscaled)
+    jolt.vm.ops.make_bigdec(mut heap, uv, scale)
+}
+
+priv fn must_ok_str<E>(r: Result<str, E>) -> str {
+    let .Ok(s) = r else {
+        assert false
+        return ""
+    }
+    s.clone()
+}
+
+priv fn must_ok_val(r: Result<jolt.vm.value.JVal, str>) -> jolt.vm.value.JVal {
+    let .Ok(v) = r else {
+        assert false
+        return jolt.vm.value.JVal.nil()
+    }
+    v
+}
+
+// ============================================================================
+// Printer tests: scalars, floats, exact numbers, chars, strings
+// ============================================================================
+
+test "jolt_rt_pr_regex_scalars_and_nil_bool" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let t_v = jolt.vm.value.JVal.true_val()
+    let f_v = jolt.vm.value.JVal.false_val()
+
+    assert jolt.rt.print_read.pr_str(heap, nil_v) == "nil"
+    let print_opts = jolt.rt.print_read.PrintOpts.print_defaults()
+    assert jolt.rt.print_read.pr_str_opts(heap, nil_v, print_opts) == "nil"
+    assert jolt.rt.print_read.str_val(heap, nil_v) == ""
+
+    assert jolt.rt.print_read.pr_str(heap, t_v) == "true"
+    assert jolt.rt.print_read.pr_str(heap, f_v) == "false"
+    assert jolt.rt.print_read.str_val(heap, t_v) == "true"
+    assert jolt.rt.print_read.str_val(heap, f_v) == "false"
+
+    // Fixnum and boxed Long64
+    let fix0 = jolt.vm.value.JVal.fixnum(0)
+    let fix42 = jolt.vm.value.JVal.fixnum(-42)
+    let big_long = jolt.vm.ops.make_long(mut heap, jolt.vm.value.FIXNUM_MAX + 100)
+    let min_long = jolt.vm.ops.make_long(mut heap, std.i64.MIN)
+    assert jolt.rt.print_read.pr_str(heap, fix0) == "0"
+    assert jolt.rt.print_read.pr_str(heap, fix42) == "-42"
+    assert jolt.rt.print_read.pr_str(heap, big_long) == "140737488355427"
+    assert jolt.rt.print_read.pr_str(heap, min_long) == "-9223372036854775808"
+}
+
+test "jolt_rt_pr_regex_double_and_float32_exact_formatting" {
+    let heap = jolt.vm.heap.Heap.new()
+
+    // Inline Double & boxed RawDouble
+    let d1 = jolt.vm.ops.make_double(mut heap, 1.0)
+    let d0 = jolt.vm.ops.make_double(mut heap, 0.0)
+    let dneg0 = jolt.vm.ops.make_double_raw(mut heap, jolt.vm.value.F64_NEG_ZERO_BITS, false)
+    let dneg0_box = jolt.vm.ops.make_double_raw(mut heap, jolt.vm.value.F64_NEG_ZERO_BITS, true)
+    let dinf = jolt.vm.ops.make_double(mut heap, std.f64.INFINITY)
+    let dninf = jolt.vm.ops.make_double(mut heap, std.f64.NEG_INFINITY)
+    let dnan_inline = jolt.vm.ops.make_double_raw(mut heap, jolt.vm.value.CANONICAL_F64_NAN_BITS, false)
+    let dnan_boxed = jolt.vm.ops.make_double_raw(mut heap, 0xfff8_0000_1234_5678u64, false)
+
+    assert jolt.rt.print_read.pr_str(heap, d1) == "1.0"
+    assert jolt.rt.print_read.pr_str(heap, d0) == "0.0"
+    assert jolt.rt.print_read.pr_str(heap, dneg0) == "-0.0"
+    assert jolt.rt.print_read.pr_str(heap, dneg0_box) == "-0.0"
+    assert jolt.rt.print_read.pr_str(heap, dinf) == "Infinity"
+    assert jolt.rt.print_read.pr_str(heap, dninf) == "-Infinity"
+    assert jolt.rt.print_read.pr_str(heap, dnan_inline) == "NaN"
+    assert jolt.rt.print_read.pr_str(heap, dnan_boxed) == "NaN"
+
+    // Java Double.toString scientific notation thresholds: 1e-3 <= |x| < 1e7 fixed, else E
+    let d_1e_3 = jolt.vm.ops.make_double(mut heap, 0.001)
+    let d_1e_4 = jolt.vm.ops.make_double(mut heap, 0.0001)
+    let d_999e_6 = jolt.vm.ops.make_double(mut heap, 0.000999)
+    let d_9999999 = jolt.vm.ops.make_double(mut heap, 9999999.0)
+    let d_1e7 = jolt.vm.ops.make_double(mut heap, 10000000.0)
+    let d_neg_1e_4 = jolt.vm.ops.make_double(mut heap, -0.0001)
+    let d_123_45 = jolt.vm.ops.make_double(mut heap, 123.45)
+
+    assert jolt.rt.print_read.pr_str(heap, d_1e_3) == "0.001"
+    assert jolt.rt.print_read.pr_str(heap, d_1e_4) == "1.0E-4"
+    assert jolt.rt.print_read.pr_str(heap, d_999e_6) == "9.99E-4"
+    assert jolt.rt.print_read.pr_str(heap, d_9999999) == "9999999.0"
+    assert jolt.rt.print_read.pr_str(heap, d_1e7) == "1.0E7"
+    assert jolt.rt.print_read.pr_str(heap, d_neg_1e_4) == "-1.0E-4"
+    assert jolt.rt.print_read.pr_str(heap, d_123_45) == "123.45"
+
+    // Float32 exact single-precision Float.toString
+    let f01 = jolt.vm.value.JVal.float32(0.1f32)
+    let f03 = jolt.vm.value.JVal.float32(0.3f32)
+    let f0 = jolt.vm.value.JVal.float32(0.0f32)
+    let fneg0 = jolt.vm.value.JVal.float32_bits(jolt.vm.value.F32_NEG_ZERO_BITS)
+    let finf = jolt.vm.value.JVal.float32_bits(0x7f80_0000u32)
+    let fninf = jolt.vm.value.JVal.float32_bits(0xff80_0000u32)
+    let fnan = jolt.vm.value.JVal.float32_bits(jolt.vm.value.CANONICAL_F32_NAN_BITS)
+    let f1e7 = jolt.vm.value.JVal.float32(10000000.0f32)
+
+    assert jolt.rt.print_read.pr_str(heap, f01) == "0.1"
+    assert jolt.rt.print_read.pr_str(heap, f03) == "0.3"
+    assert jolt.rt.print_read.pr_str(heap, f0) == "0.0"
+    assert jolt.rt.print_read.pr_str(heap, fneg0) == "-0.0"
+    assert jolt.rt.print_read.pr_str(heap, finf) == "Infinity"
+    assert jolt.rt.print_read.pr_str(heap, fninf) == "-Infinity"
+    assert jolt.rt.print_read.pr_str(heap, fnan) == "NaN"
+    assert jolt.rt.print_read.pr_str(heap, f1e7) == "1.0E7"
+}
+
+test "jolt_rt_pr_regex_bigint_ratio_bigdec" {
+    let heap = jolt.vm.heap.Heap.new()
+
+    // BigInt
+    let bi = make_bigint_from_str(mut heap, "123456789012345678901234567890")
+    let bi_neg = make_bigint_from_str(mut heap, "-99999999999999999999")
+    assert jolt.rt.print_read.pr_str(heap, bi) == "123456789012345678901234567890N"
+    let print_opts = jolt.rt.print_read.PrintOpts.print_defaults()
+    assert jolt.rt.print_read.pr_str_opts(heap, bi, print_opts) == "123456789012345678901234567890"
+    assert jolt.rt.print_read.str_val(heap, bi) == "123456789012345678901234567890"
+    assert jolt.rt.print_read.pr_str(heap, bi_neg) == "-99999999999999999999N"
+
+    // Ratio
+    let r1 = must_ok_val(jolt.vm.ops.make_ratio(
+        mut heap,
+        jolt.vm.value.JVal.fixnum(3),
+        jolt.vm.value.JVal.fixnum(4)
+    ))
+    let r2 = must_ok_val(jolt.vm.ops.make_ratio(
+        mut heap,
+        jolt.vm.value.JVal.fixnum(-7),
+        jolt.vm.value.JVal.fixnum(3)
+    ))
+    assert jolt.rt.print_read.pr_str(heap, r1) == "3/4"
+    assert jolt.rt.print_read.str_val(heap, r1) == "3/4"
+    assert jolt.rt.print_read.pr_str(heap, r2) == "-7/3"
+
+    // BigDecimal
+    let bd1 = make_bigdec_from_i64(mut heap, 150, 2)
+    let bd2 = make_bigdec_from_i64(mut heap, 42, 0)
+    let bd3 = make_bigdec_from_i64(mut heap, 5, 3)
+    let bd4 = make_bigdec_from_i64(mut heap, 1, 7)
+    let bd5 = make_bigdec_from_i64(mut heap, -123, 10)
+    let bd6 = make_bigdec_from_i64(mut heap, 5, -2)
+    let bd0 = make_bigdec_from_i64(mut heap, 0, 2)
+
+    assert jolt.rt.print_read.pr_str(heap, bd1) == "1.50M"
+    assert jolt.rt.print_read.pr_str_opts(heap, bd1, print_opts) == "1.50"
+    assert jolt.rt.print_read.str_val(heap, bd1) == "1.50"
+    assert jolt.rt.print_read.pr_str(heap, bd2) == "42M"
+    assert jolt.rt.print_read.pr_str(heap, bd3) == "0.005M"
+    assert jolt.rt.print_read.pr_str(heap, bd4) == "1E-7M"
+    assert jolt.rt.print_read.pr_str(heap, bd5) == "-1.23E-8M"
+    assert jolt.rt.print_read.pr_str(heap, bd6) == "5E+2M"
+    assert jolt.rt.print_read.pr_str(heap, bd0) == "0.00M"
+}
+
+test "jolt_rt_pr_regex_chars_strings_symbols_keywords_regex" {
+    let heap = jolt.vm.heap.Heap.new()
+
+    // Chars
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.char_val(10)) == "\\newline"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.char_val(32)) == "\\space"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.char_val(9)) == "\\tab"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.char_val(8)) == "\\backspace"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.char_val(12)) == "\\formfeed"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.char_val(13)) == "\\return"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.char_val('a')) == "\\a"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.char_val(0x1f600u32)) == "\\😀"
+    let print_opts = jolt.rt.print_read.PrintOpts.print_defaults()
+    assert jolt.rt.print_read.pr_str_opts(heap, jolt.vm.value.JVal.char_val(10), print_opts) == "\n"
+    assert jolt.rt.print_read.pr_str_opts(heap, jolt.vm.value.JVal.char_val('Z'), print_opts) == "Z"
+    assert jolt.rt.print_read.str_val(heap, jolt.vm.value.JVal.char_val(0x1f600u32)) == "😀"
+
+    // Strings & escaping
+    let s1 = jolt.vm.heap.alloc_string(mut heap, "a\"b\\c\nd\re\tf")
+    assert jolt.rt.print_read.pr_str(heap, s1) == "\"a\\\"b\\\\c\\nd\\re\\tf\""
+    assert jolt.rt.print_read.pr_str_opts(heap, s1, print_opts) == "a\"b\\c\nd\re\tf"
+    assert jolt.rt.print_read.str_val(heap, s1) == "a\"b\\c\nd\re\tf"
+
+    let s_ctrl_buf = std.bytes.Bytes.new()
+    s_ctrl_buf.push_byte(8u8)
+    s_ctrl_buf.push_byte(12u8)
+    let s_ctrl = jolt.vm.heap.alloc_string(mut heap, s_ctrl_buf.to_str() ?? "")
+    assert jolt.rt.print_read.pr_str(heap, s_ctrl) == "\"\\b\\f\""
+
+    // Keywords & Symbols
+    let kw1 = jolt.vm.heap.intern_keyword(mut heap, .None, "foo")
+    let kw2 = jolt.vm.heap.intern_keyword(mut heap, .Some("my.ns"), "bar")
+    let sym1 = jolt.vm.heap.alloc_symbol(mut heap, .None, "baz")
+    let sym2 = jolt.vm.heap.alloc_symbol(mut heap, .Some("clojure.core"), "map")
+    assert jolt.rt.print_read.pr_str(heap, kw1) == ":foo"
+    assert jolt.rt.print_read.pr_str(heap, kw2) == ":my.ns/bar"
+    assert jolt.rt.print_read.pr_str(heap, sym1) == "baz"
+    assert jolt.rt.print_read.pr_str(heap, sym2) == "clojure.core/map"
+
+    // RegexObj
+    let re_obj = jolt.vm.heap.alloc_obj(mut heap, .RegexObj { pattern: "\\d+", compiled_id: 0 })
+    assert jolt.rt.print_read.pr_str(heap, re_obj) == "#\"\\d+\""
+    assert jolt.rt.print_read.str_val(heap, re_obj) == "\\d+"
+}
+
+test "jolt_rt_pr_regex_collections_and_limits" {
+    let heap = jolt.vm.heap.Heap.new()
+    let k1 = jolt.vm.heap.intern_keyword(mut heap, .None, "a")
+    let k2 = jolt.vm.heap.intern_keyword(mut heap, .None, "b")
+    let k3 = jolt.vm.heap.intern_keyword(mut heap, .None, "c")
+    let v1 = jolt.vm.value.JVal.fixnum(1)
+    let v2 = jolt.vm.value.JVal.fixnum(2)
+    let v3 = jolt.vm.value.JVal.fixnum(3)
+    let hi = jolt.vm.heap.alloc_string(mut heap, "hi")
+
+    // Empty & nested Vector, SubVec
+    assert jolt.rt.print_read.pr_str(heap, heap.empty_vec_val) == "[]"
+    let vec = jolt.vm.ops.vec_from_slice(mut heap, [v1, hi, k1])
+    assert jolt.rt.print_read.pr_str(heap, vec) == "[1 \"hi\" :a]"
+    let print_opts = jolt.rt.print_read.PrintOpts.print_defaults()
+    assert jolt.rt.print_read.pr_str_opts(heap, vec, print_opts) == "[1 hi :a]"
+    let sv = must_ok_val(jolt.vm.ops.vec_subvec(mut heap, vec, 1, 3))
+    assert jolt.rt.print_read.pr_str(heap, sv) == "[\"hi\" :a]"
+
+    // List, EmptyList, Cons, Range, StringSeq, Queue
+    assert jolt.rt.print_read.pr_str(heap, heap.empty_list_val) == "()"
+    let lst = jolt.vm.ops.list_from_slice(mut heap, [v1, v2, v3])
+    assert jolt.rt.print_read.pr_str(heap, lst) == "(1 2 3)"
+    let cons_v = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: k1, more: lst, meta: jolt.vm.value.JVal.nil() })
+    assert jolt.rt.print_read.pr_str(heap, cons_v) == "(:a 1 2 3)"
+    let rng = jolt.vm.heap.alloc_obj(mut heap, .LongRange {
+        cur: 1
+        end: 5
+        step: 1
+        meta: jolt.vm.value.JVal.nil()
+    })
+    assert jolt.rt.print_read.pr_str(heap, rng) == "(1 2 3 4)"
+    let sseq = jolt.vm.heap.alloc_obj(mut heap, .StringSeq { str_val: hi, idx: 0 })
+    assert jolt.rt.print_read.pr_str(heap, sseq) == "(\\h \\i)"
+    let q0 = jolt.vm.ops.queue_empty(mut heap)
+    let q1 = must_ok_val(jolt.vm.ops.queue_conj(mut heap, q0, v1))
+    let q2 = must_ok_val(jolt.vm.ops.queue_conj(mut heap, q1, v2))
+    let q3 = must_ok_val(jolt.vm.ops.queue_conj(mut heap, q2, v3))
+    assert jolt.rt.print_read.pr_str(heap, q3) == "(1 2 3)"
+    let q4 = must_ok_val(jolt.vm.ops.queue_pop(mut heap, q3))
+    let q5 = must_ok_val(jolt.vm.ops.queue_pop(mut heap, q4))
+    let q6 = must_ok_val(jolt.vm.ops.queue_conj(mut heap, q5, v1))
+    assert jolt.rt.print_read.pr_str(heap, q4) == "(2 3)"
+    assert jolt.rt.print_read.pr_str(heap, q6) == "(3 1)"
+
+    // Map, MapEntry, HashSet
+    let mp = jolt.vm.ops.map_from_pairs(mut heap, [(k1, v1), (k2, v2), (k3, v3)])
+    assert jolt.rt.print_read.pr_str(heap, mp) == "{:a 1, :b 2, :c 3}"
+    let me = jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key: k1, val: v1 })
+    assert jolt.rt.print_read.pr_str(heap, me) == "[:a 1]"
+    let st = jolt.vm.ops.set_from_slice(mut heap, [v1])
+    assert jolt.rt.print_read.pr_str(heap, st) == "#{1}"
+
+    // RecordInstance & Atom & Throwable & Wave 1B handles
+    let rec = jolt.vm.heap.alloc_obj(mut heap, .RecordInstance {
+        type_id: 7
+        fields: [v1, v2]
+        ext_map: jolt.vm.value.JVal.nil()
+        meta: jolt.vm.value.JVal.nil()
+    })
+    assert jolt.rt.print_read.pr_str(heap, rec) == "#jolt.Record7{:field0 1, :field1 2}"
+
+    let atom = jolt.vm.heap.alloc_obj(mut heap, .Atom {
+        val: v1
+        meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil()
+        watches: jolt.vm.value.JVal.nil()
+    })
+    assert jolt.rt.print_read.pr_str(heap, atom).starts_with("#object[clojure.lang.Atom ")
+    assert jolt.rt.print_read.pr_str(heap, atom).ends_with("{:status :ready, :val 1}]")
+
+    let fib = jolt.vm.heap.alloc_obj(mut heap, .FiberHandle { fiber_id: 99, slot_idx: 1 })
+    assert jolt.rt.print_read.pr_str(heap, fib) == "#object[jolt.FiberHandle 99]"
+
+    // print_length
+    let opts_len2 = jolt.rt.print_read.PrintOpts {
+        readably: true
+        print_length: .Some(2)
+        print_level: .None
+        print_meta: false
+        dup: false
+    }
+    assert jolt.rt.print_read.pr_str_opts(heap, vec, opts_len2) == "[1 \"hi\" ...]"
+    assert jolt.rt.print_read.pr_str_opts(heap, lst, opts_len2) == "(1 2 ...)"
+    assert jolt.rt.print_read.pr_str_opts(heap, mp, opts_len2) == "{:a 1, :b 2, ...}"
+    assert jolt.rt.print_read.pr_str_opts(heap, rng, opts_len2) == "(1 2 ...)"
+
+    let opts_len0 = jolt.rt.print_read.PrintOpts {
+        readably: true
+        print_length: .Some(0)
+        print_level: .None
+        print_meta: false
+        dup: false
+    }
+    assert jolt.rt.print_read.pr_str_opts(heap, vec, opts_len0) == "[...]"
+    assert jolt.rt.print_read.pr_str_opts(heap, mp, opts_len0) == "{...}"
+
+    // print_level
+    let inner_vec = jolt.vm.ops.vec_from_slice(mut heap, [v2, v3])
+    let nested = jolt.vm.ops.vec_from_slice(mut heap, [v1, inner_vec])
+    let opts_lvl1 = jolt.rt.print_read.PrintOpts {
+        readably: true
+        print_length: .None
+        print_level: .Some(1)
+        print_meta: false
+        dup: false
+    }
+    assert jolt.rt.print_read.pr_str_opts(heap, nested, opts_lvl1) == "[1 #]"
+    let opts_lvl0 = jolt.rt.print_read.PrintOpts {
+        readably: true
+        print_length: .None
+        print_level: .Some(0)
+        print_meta: false
+        dup: false
+    }
+    assert jolt.rt.print_read.pr_str_opts(heap, nested, opts_lvl0) == "#"
+    assert jolt.rt.print_read.pr_str_opts(heap, v1, opts_lvl0) == "1"
+
+    // print_meta
+    let sym_meta = jolt.vm.heap.alloc_symbol_with_meta(mut heap, .None, "x", mp)
+    let opts_meta = jolt.rt.print_read.PrintOpts {
+        readably: true
+        print_length: .None
+        print_level: .None
+        print_meta: true
+        dup: false
+    }
+    assert jolt.rt.print_read.pr_str_opts(heap, sym_meta, opts_meta) == "^{:a 1, :b 2, :c 3} x"
+}
+
+// ============================================================================
+// format_str tests
+// ============================================================================
+
+test "jolt_rt_pr_regex_format_str" {
+    let heap = jolt.vm.heap.Heap.new()
+    let s_hi = jolt.vm.heap.alloc_string(mut heap, "hi")
+    let n42 = jolt.vm.value.JVal.fixnum(42)
+    let nneg = jolt.vm.value.JVal.fixnum(-42)
+    let n255 = jolt.vm.value.JVal.fixnum(255)
+    let n8 = jolt.vm.value.JVal.fixnum(8)
+    let pi = jolt.vm.ops.make_double(mut heap, 3.14159265)
+    let f1234 = jolt.vm.ops.make_double(mut heap, 1234.5)
+    let f15 = jolt.vm.ops.make_double(mut heap, 1.5)
+    let ch_a = jolt.vm.value.JVal.char_val('a')
+
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%d", [n42])) == "42"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%05d", [n42])) == "00042"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%05d", [nneg])) == "-0042"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%+d % d", [n42, n42])) == "+42  42"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%-6s|", [s_hi])) == "hi    |"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%6s|%S", [s_hi, s_hi])) == "    hi|HI"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%.2f", [pi])) == "3.14"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%08.2f", [pi])) == "00003.14"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%x %X %#x %o", [n255, n255, n255, n8])) == "ff FF 0xff 10"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%b %B %b", [n42, jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.false_val()])) == "true FALSE false"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "100%% %c %C%n", [ch_a, ch_a])) == "100% a A\n"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%.2e %.2E", [f1234, f1234])) == "1.23e+03 1.23E+03"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%.4g %s", [f15, jolt.vm.value.JVal.nil()])) == "1.500 null"
+
+    // Error cases
+    assert jolt.rt.print_read.format_str_detailed(heap, "%d", []).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%d", [s_hi]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%z", [n42]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "abc%", []).is_err()
+}
+
+// ============================================================================
+// Regex tests: re_find, re_matches, re_seq, inline flags, replace, split
+// ============================================================================
+
+test "jolt_rt_pr_regex_re_find_groups_and_unicode" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // No match -> nil
+    let r_none = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "\\d+", "abcdef"))
+    assert r_none.is_nil()
+
+    // Match without groups -> string
+    let r_str = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "\\d+", "abc123def"))
+    assert jolt.rt.print_read.pr_str(heap, r_str) == "\"123\""
+
+    // Match with capturing groups & unmatched optional group -> vector with nil
+    let r_grp = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(\\w+)(?:-(\\d+))?", "hello"))
+    assert jolt.rt.print_read.pr_str(heap, r_grp) == "[\"hello\" \"hello\" nil]"
+
+    let r_grp2 = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(\\w+)-(\\d+)", "key-42!"))
+    assert jolt.rt.print_read.pr_str(heap, r_grp2) == "[\"key-42\" \"key\" \"42\"]"
+
+    // Unicode (BMP + supplementary emoji) & re_find_from codepoint offset
+    let utext = "α😀β😀γ"
+    let m1 = jolt.rt.regex.re_find_from(mut cache, "😀(.)", utext, 0)
+    let .Ok(.Some(rm1)) = m1 else { assert false; return }
+    assert rm1.start_cp == 1
+    assert rm1.end_cp == 3
+    assert rm1.groups[0] == .Some("😀β")
+    assert rm1.groups[1] == .Some("β")
+
+    let m2 = jolt.rt.regex.re_find_from(mut cache, "😀(.)", utext, 2)
+    let .Ok(.Some(rm2)) = m2 else { assert false; return }
+    assert rm2.start_cp == 3
+    assert rm2.end_cp == 5
+    assert rm2.groups[0] == .Some("😀γ")
+    assert rm2.groups[1] == .Some("γ")
+
+    // Caching: re_compile returns the exact same ID for same pattern
+    let id1 = jolt.rt.regex.re_compile(mut cache, "\\d+")
+    let id2 = jolt.rt.regex.re_compile(mut cache, "\\d+")
+    assert id1 == id2
+}
+
+test "jolt_rt_pr_regex_re_matches_and_anchors" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // Full string vs partial
+    let m_full = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\d+", "12345"))
+    assert jolt.rt.print_read.pr_str(heap, m_full) == "\"12345\""
+    let m_part = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\d+", "123abc"))
+    assert m_part.is_nil()
+
+    // Backtracking full-match: `a|ab` MUST match `"ab"` in re-matches!
+    let m_alt = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "a|ab", "ab"))
+    assert jolt.rt.print_read.pr_str(heap, m_alt) == "\"ab\""
+
+    // Capturing groups in re-matches
+    let m_grp = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "(\\w+)=(\\d+)", "x=99"))
+    assert jolt.rt.print_read.pr_str(heap, m_grp) == "[\"x=99\" \"x\" \"99\"]"
+
+    // Java anchors \A, \z, \Z even under (?m)
+    let a_ok = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?m)\\Afoo", "foo\nbar"))
+    assert jolt.rt.print_read.pr_str(heap, a_ok) == "\"foo\""
+    let a_no = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?m)\\Abar", "foo\nbar"))
+    assert a_no.is_nil()
+    let z_no = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?m)bar\\z", "foo\nbar\n"))
+    assert z_no.is_nil()
+    let big_z_ok = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?m)bar\\Z", "foo\nbar\n"))
+    assert jolt.rt.print_read.pr_str(heap, big_z_ok) == "\"bar\""
+}
+
+test "jolt_rt_pr_regex_inline_flags" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // (?i) and (?-i)
+    let f_i = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?i)hello", "HeLLo"))
+    assert jolt.rt.print_read.pr_str(heap, f_i) == "\"HeLLo\""
+
+    let f_toggle_ok = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "a(?i)b(?-i)c", "aBc"))
+    assert jolt.rt.print_read.pr_str(heap, f_toggle_ok) == "\"aBc\""
+    let f_toggle_no = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "a(?i)b(?-i)c", "aBC"))
+    assert f_toggle_no.is_nil()
+
+    // Precedence of | with inline flag: `a(?i)b|c` matches "aB" and "C"
+    let f_alt1 = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "a(?i)b|c", "aB"))
+    assert jolt.rt.print_read.pr_str(heap, f_alt1) == "\"aB\""
+    let f_alt2 = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "a(?i)b|c", "C"))
+    assert jolt.rt.print_read.pr_str(heap, f_alt2) == "\"C\""
+
+    // (?m) multiline
+    let f_m = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "(?m)^\\w+$$", "one\ntwo\nthree"))
+    assert jolt.rt.print_read.pr_str(heap, f_m) == "(\"one\" \"two\" \"three\")"
+
+    // (?s) dotall
+    let f_s_no = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "a.b", "a\nb"))
+    assert f_s_no.is_nil()
+    let f_s_ok = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?s)a.b", "a\nb"))
+    assert jolt.rt.print_read.pr_str(heap, f_s_ok) == "\"a\\nb\""
+
+    // (?u) accepted cleanly
+    let f_u = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?iu)café", "CAFÉ"))
+    assert jolt.rt.print_read.pr_str(heap, f_u) == "\"CAFÉ\""
+}
+
+test "jolt_rt_pr_regex_re_seq_and_zero_width" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // Normal re-seq
+    let s1 = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "\\d+", "a1b22c333"))
+    assert jolt.rt.print_read.pr_str(heap, s1) == "(\"1\" \"22\" \"333\")"
+
+    // No matches -> nil
+    let s_none = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "\\d+", "abc"))
+    assert s_none.is_nil()
+
+    // Capturing groups in re-seq
+    let s_grp = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "(\\w)=(\\d)", "a=1 b=2"))
+    assert jolt.rt.print_read.pr_str(heap, s_grp) == "([\"a=1\" \"a\" \"1\"] [\"b=2\" \"b\" \"2\"])"
+
+    // Zero-width matches: must terminate cleanly and match Java/Clojure exactly
+    let s_empty = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "", "ab"))
+    assert jolt.rt.print_read.pr_str(heap, s_empty) == "(\"\" \"\" \"\")"
+
+    let s_star = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "a*", "bab"))
+    assert jolt.rt.print_read.pr_str(heap, s_star) == "(\"\" \"a\" \"\" \"\")"
+}
+
+test "jolt_rt_pr_regex_replace_and_split" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // re_quote_replacement
+    assert jolt.rt.regex.re_quote_replacement("$$1\\x") == "\\$$1\\\\x"
+
+    // re_replace_all & re_replace_first with $0, $1, \$, \\
+    let r1 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, "(\\w+)=(\\d+)", "a=1, b=2", "$$2:$$1[$$0]"))
+    assert r1 == "1:a[a=1], 2:b[b=2]"
+
+    let r2 = must_ok_str(jolt.rt.regex.re_replace_first(mut cache, "(\\w+)=(\\d+)", "a=1, b=2", "$$2:$$1"))
+    assert r2 == "1:a, b=2"
+
+    let r3 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, "\\d+", "x1y2", "\\$$0\\\\"))
+    assert r3 == "x$$0\\y$$0\\"
+
+    // Zero-width replace_all
+    let r4 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, "", "ab", "-"))
+    assert r4 == "-a-b-"
+
+    // Invalid group / trailing backslash rejected cleanly
+    assert jolt.rt.regex.re_replace_all(mut cache, "(\\d+)", "123", "$$2").is_err()
+    assert jolt.rt.regex.re_replace_all(mut cache, "\\d+", "123", "abc\\").is_err()
+    assert jolt.rt.regex.re_replace_all(mut cache, "\\d+", "123", "$$").is_err()
+
+    // re_split: limit = 0 (strip trailing empties), limit = -1 (preserve), limit = 2 (cap)
+    let sp0 = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, ",", "a,b,,", 0))
+    assert jolt.rt.print_read.pr_str(heap, sp0) == "[\"a\" \"b\"]"
+
+    let sp_neg = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, ",", "a,b,,", -1))
+    assert jolt.rt.print_read.pr_str(heap, sp_neg) == "[\"a\" \"b\" \"\" \"\"]"
+
+    let sp2 = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, ",", "a,b,c,d", 2))
+    assert jolt.rt.print_read.pr_str(heap, sp2) == "[\"a\" \"b,c,d\"]"
+
+    let sp_all_delim = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, ",", ",,,", 0))
+    assert jolt.rt.print_read.pr_str(heap, sp_all_delim) == "[]"
+
+    let sp_empty_in = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, ",", "", 0))
+    assert jolt.rt.print_read.pr_str(heap, sp_empty_in) == "[\"\"]"
+
+    let sp_zero_width = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, "", "ab", 0))
+    assert jolt.rt.print_read.pr_str(heap, sp_zero_width) == "[\"a\" \"b\"]"
+}
+
+test "jolt_rt_pr_regex_extra_types_and_edge_cases" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+
+    // Large HashMap (>8 entries promotes from ArrayMap to HAMT HashMap)
+    let hm = heap.empty_map_val
+    for i in 0..10 {
+        let k = jolt.vm.value.JVal.fixnum(i.to_i64())
+        let v = jolt.vm.value.JVal.fixnum(i.to_i64() * 10)
+        hm = must_ok_val(jolt.vm.ops.map_assoc(mut heap, hm, k, v))
+    }
+    let hm_str = jolt.rt.print_read.pr_str(heap, hm)
+    assert hm_str.starts_with("{")
+    assert hm_str.ends_with("}")
+    assert hm_str.contains("0 0")
+    assert hm_str.contains("9 90")
+
+    // ChunkedSeq & LazySeq (realized + unrealized)
+    let cvec = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(20), jolt.vm.value.JVal.fixnum(30)])
+    let cseq = jolt.vm.heap.chunked_seq_from_vec(mut heap, cvec, 1u32, nil_v, nil_v)
+    assert jolt.rt.print_read.pr_str(heap, cseq) == "(20 30)"
+
+    let lseq_real = jolt.vm.heap.alloc_obj(mut heap, .LazySeq {
+        thunk: nil_v
+        seq_val: cseq
+        realized: true
+        meta: nil_v
+    })
+    assert jolt.rt.print_read.pr_str(heap, lseq_real) == "(20 30)"
+
+    let lseq_unreal = jolt.vm.heap.alloc_obj(mut heap, .LazySeq {
+        thunk: nil_v
+        seq_val: nil_v
+        realized: false
+        meta: nil_v
+    })
+    assert jolt.rt.print_read.pr_str(heap, lseq_unreal).starts_with("#object[clojure.lang.LazySeq ")
+
+    // Throwable, VarId, ClassId, HostFnId, EscapeToken, ChannelHandle, MultiShotCont, JvmObj
+    let msg = jolt.vm.heap.alloc_string(mut heap, "boom")
+    let thr = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: 3
+        message: msg
+        data: nil_v
+        cause: nil_v
+        stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.pr_str(heap, thr) == "#error {\n :cause \"boom\"\n :via [ {:type java.lang.RuntimeException :message \"boom\" :at nil}]\n :trace []}"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.var_id(5)) == "#'var/5"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.class_id(2)) == "#object[java.lang.Class 2]"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.host_fn_id(4)) == "#object[jolt.HostFn 4]"
+    let esc = jolt.vm.heap.alloc_obj(mut heap, .EscapeToken {
+        extent_id: 11, target_frame_idx: 0, target_reg: 0, owner_thread_id: 1, owner_fiber_id: 1, state: 0
+    })
+    assert jolt.rt.print_read.pr_str(heap, esc) == "#object[jolt.EscapeToken 11]"
+    let ch = jolt.vm.heap.alloc_obj(mut heap, .ChannelHandle { chan_id: 7 })
+    assert jolt.rt.print_read.pr_str(heap, ch) == "#object[jolt.ChannelHandle 7]"
+    let cont = jolt.vm.heap.alloc_obj(mut heap, .MultiShotCont { snap_id: 8 })
+    assert jolt.rt.print_read.pr_str(heap, cont) == "#object[jolt.MultiShotCont 8]"
+    let jvm = jolt.vm.heap.alloc_obj(mut heap, .JvmObj { class_id: 1, kind: 2, payload_idx: 3 })
+    assert jolt.rt.print_read.pr_str(heap, jvm).contains("class=1 kind=2 idx=3")
+
+    // format_str edge cases: BigInt, negative hex, positional args, NaN/Inf/-0.0
+    let bi = make_bigint_from_str(mut heap, "100000000000000000000")
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%d", [bi])) == "100000000000000000000"
+    let dneg0 = jolt.vm.ops.make_double_raw(mut heap, jolt.vm.value.F64_NEG_ZERO_BITS, false)
+    let dinf = jolt.vm.ops.make_double(mut heap, std.f64.INFINITY)
+    let dnan = jolt.vm.ops.make_double(mut heap, std.f64.NAN)
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%.2f %f %G", [dneg0, dinf, dnan])) == "-0.00 Infinity NAN"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%2$$s-%1$$d", [jolt.vm.value.JVal.fixnum(7), msg])) == "boom-7"
+
+    // Regex edge cases: nested group flag scoping, \Q...\E, lone braces, optional group in replace, syntax error
+    let nested_ok = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "(a(?i)b)c", "aBc"))
+    assert jolt.rt.print_read.pr_str(heap, nested_ok) == "[\"aBc\" \"aB\"]"
+    let nested_no = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "(a(?i)b)c", "aBC"))
+    assert nested_no.is_nil()
+
+    let q_ok = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "\\Qa+b*(c)\\E", "xxa+b*(c)yy"))
+    assert jolt.rt.print_read.pr_str(heap, q_ok) == "\"a+b*(c)\""
+
+    let brace_ok = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "{foo}", "x{foo}y"))
+    assert jolt.rt.print_read.pr_str(heap, brace_ok) == "\"{foo}\""
+
+    let opt_rep = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, "(a)(b)?", "a ab", "[$$1:$$2]"))
+    assert opt_rep == "[a:] [a:b]"
+
+    let dws = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\d+\\s+\\w+\\D\\S\\W", "42 \tfoo!x@"))
+    assert jolt.rt.print_read.pr_str(heap, dws) == "\"42 \\tfoo!x@\""
+
+    // Invalid regex syntax returns Err cleanly
+    assert jolt.rt.regex.re_compile(mut cache, "(unclosed").is_err()
+    assert jolt.rt.regex.re_compile(mut cache, "[unclosed").is_err()
+}
+
+test "jolt_rt_pr_regex_phase6b1_format_compat" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let s_abc = jolt.vm.heap.alloc_string(mut heap, "abc")
+    let s_hello = jolt.vm.heap.alloc_string(mut heap, "hello")
+    let d1_0 = jolt.vm.ops.make_double(mut heap, 1.0)
+    let d0_0 = jolt.vm.ops.make_double(mut heap, 0.0)
+    let dm0_0 = jolt.vm.ops.make_double_raw(mut heap, jolt.vm.value.F64_NEG_ZERO_BITS, false)
+    let d255_5 = jolt.vm.ops.make_double(mut heap, 255.5)
+    let d0_1 = jolt.vm.ops.make_double(mut heap, 0.1)
+    let d1_5 = jolt.vm.ops.make_double(mut heap, 1.5)
+    let d_sub = jolt.vm.ops.make_double(mut heap, 4.9e-324)
+    let d_max = jolt.vm.ops.make_double(mut heap, 1.7976931348623157e308)
+    let d_nan = jolt.vm.ops.make_double(mut heap, std.f64.NAN)
+    let d_inf = jolt.vm.ops.make_double(mut heap, std.f64.INFINITY)
+    let d_ninf = jolt.vm.ops.make_double(mut heap, std.f64.NEG_INFINITY)
+
+    // %h / %H
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%h %h %h %h %h %h %h %h", [
+        nil_v, s_abc, s_hello, jolt.vm.value.JVal.fixnum(42),
+        jolt.vm.value.JVal.true_val(), jolt.vm.value.JVal.false_val(),
+        jolt.vm.value.JVal.char_val('a'), d1_5
+    ])) == "null 17862 5e918d2 2a 4cf 4d5 61 3ff80000"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%H %H %.2h %10h| %-10h|", [
+        nil_v, s_abc, s_abc, s_abc, s_abc
+    ])) == "NULL 17862 17      17862| 17862     |"
+
+    // %a / %A
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%a %a %a %a %a %a %a %a %a %a", [
+        d1_0, d0_0, dm0_0, d255_5, d0_1, d_sub, d_max, d_nan, d_inf, d_ninf
+    ])) == "0x1.0p0 0x0.0p0 -0x0.0p0 0x1.ffp7 0x1.999999999999ap-4 0x0.0000000000001p-1022 0x1.fffffffffffffp1023 NaN Infinity -Infinity"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%A %A %A %A", [d255_5, d_inf, d_ninf, d_nan])) == "0X1.FFP7 INFINITY -INFINITY NAN"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%.2a %.20a %.1a %.1a %.1a %.1a %.0a", [
+        d1_0, d0_1,
+        jolt.vm.ops.make_double(mut heap, 1.03125),
+        jolt.vm.ops.make_double(mut heap, 1.09375),
+        jolt.vm.ops.make_double(mut heap, 1.9999),
+        d_sub, d0_1
+    ])) == "0x1.00p0 0x1.999999999999a0000000p-4 0x1.0p0 0x1.2p0 0x1.0p1 0x1.0p-1074 0x1.ap-4"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%20a| %+a % a %08a %-10a| %08a", [
+        d1_0, d1_0, d1_0, d1_0, d1_0, jolt.vm.ops.make_double(mut heap, -1.0)
+    ])) == "             0x1.0p0| +0x1.0p0  0x1.0p0 0x01.0p0 0x1.0p0   | -0x1.0p0"
+
+    // ( flag & + flag
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%(e %(d %(d %(06d %(6d %-(6d| %(.2f %(,.2f %(f", [
+        jolt.vm.ops.make_double(mut heap, -1.0),
+        jolt.vm.value.JVal.fixnum(-5), jolt.vm.value.JVal.fixnum(5),
+        jolt.vm.value.JVal.fixnum(-5), jolt.vm.value.JVal.fixnum(-5), jolt.vm.value.JVal.fixnum(-5),
+        jolt.vm.ops.make_double(mut heap, -1.5),
+        jolt.vm.ops.make_double(mut heap, -1234.5),
+        d_ninf
+    ])) == "(1.000000e+00) (5) 5 (0005)    (5) (5)   | (1.50) (1,234.50) (Infinity)"
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%+d %+f %+e %+g %+a", [
+        jolt.vm.value.JVal.fixnum(3), d1_0, d1_0, d1_0, d1_0
+    ])) == "+3 +1.000000 +1.000000e+00 +1.00000 +0x1.0p0"
+
+    // Shortest-digits float rounding, grouping on %f/%g, BigDecimal zero scale
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%.2e %.3e %.2f %.20f %e %g %,.2f %,.10g", [
+        jolt.vm.ops.make_double(mut heap, 1.005),
+        jolt.vm.ops.make_double(mut heap, 9.9995),
+        jolt.vm.ops.make_double(mut heap, 1.005),
+        d0_1,
+        jolt.vm.ops.make_double(mut heap, 1e-320),
+        jolt.vm.ops.make_double(mut heap, 1e-320),
+        jolt.vm.ops.make_double(mut heap, 1234.5),
+        jolt.vm.ops.make_double(mut heap, 1234567.0)
+    ])) == "1.01e+00 1.000e+01 1.01 0.10000000000000000000 1.000000e-320 1.00000e-320 1,234.50 1,234,567.000"
+    let bd_1005 = jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(1005), 3)
+    let bd_0e1 = jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(0), -1)
+    let bd_000 = jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(0), 2)
+    let bd_0e5 = jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(0), -5)
+    let bd_0000 = jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(0), 3)
+    let bd_00 = jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(0), 1)
+    let bd_0 = jolt.vm.ops.make_bigdec(mut heap, jolt.vm.value.JVal.fixnum(0), 0)
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%.2f %e %.2e %g %g %.3g %g", [
+        bd_1005, bd_0e1, bd_000, bd_0e5, bd_0000, bd_00, bd_0
+    ])) == "1.01 0.000000e+01 0.00e-02 0.00000e+05 0.00000e-03 0.00e-01 0.00000"
+
+    // nil handling, trailing %, flag mismatches, width/prec overflow, int rejected on %f/%a
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%E %.2e %X %C %d %a %h", [
+        nil_v, nil_v, nil_v, nil_v, nil_v, nil_v, nil_v
+    ])) == "NULL nu NULL NULL null null null"
+    assert jolt.rt.print_read.format_str_detailed(heap, "abc%", []).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%#g", [d1_0]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%,a", [d1_0]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%(a", [d1_0]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%f", [jolt.vm.value.JVal.fixnum(1)]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%a", [jolt.vm.value.JVal.fixnum(1)]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%99999999999s", [s_abc]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%.99999999999f", [d1_0]).is_err()
+    assert jolt.rt.print_read.format_str_detailed(heap, "%99999999999$$s", [s_abc]).is_err()
+}
+
+test "jolt_rt_pr_regex_phase6b1_unicode_properties" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // Unicode / brace-less / POSIX / IsHex_Digit / java* / key=value
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "\\pL", "a"))) == "\"a\""
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "\\p{Lu}+", "abCDe"))) == "\"CD\""
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "\\p{Nd}+", "x١٢٣y"))) == "\"١٢٣\""
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\p{Alpha}+", "abcZ"))) == "\"abcZ\""
+    assert must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\p{Alpha}", "é")).is_nil()
+    assert must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\p{Digit}", "١")).is_nil()
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\p{IsHex_Digit}+", "09afAF"))) == "\"09afAF\""
+    assert must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\p{IsHex_Digit}", "g")).is_nil()
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "[\\P{IsHex_Digit}]+", "xyz"))) == "\"xyz\""
+    assert must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "[\\P{IsHex_Digit}]", "a")).is_nil()
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\p{javaLowerCase}", "é"))) == "\"é\""
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "\\p{GC=Lu}", "A"))) == "\"A\""
+
+    // Comments mode (?x) & whitespace in \p{ Lu}
+    assert jolt.rt.regex.re_compile(mut cache, "\\p{ Lu}").is_err()
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?x)\\p{ Lu}", "aB"))) == "\"B\""
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "(?sx)foo # comment\n bar.", "foobar\n"))) == "\"foobar\\n\""
+
+    // Char-class dash after shorthand, \R outside vs inside class, [\b] rejected
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "[\\w-_]+", "a_b-c"))) == "\"a_b-c\""
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, "[\\w-_\\.]+", "a.b_c-d"))) == "\"a.b_c-d\""
+    assert jolt.rt.print_read.pr_str(heap, must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, "\\R", "\r\n"))) == "\"\\r\\n\""
+    assert jolt.rt.regex.re_compile(mut cache, "[\\b]").is_err()
+    assert jolt.rt.regex.re_compile(mut cache, "[\\R]").is_err()
+}
+
+test "jolt_rt_pr_regex_phase6b3a_print_and_formatter" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let k_a = jolt.vm.heap.intern_keyword(mut heap, .None, "a")
+    let data_m = jolt.vm.ops.map_assoc(mut heap, heap.empty_map_val, k_a, jolt.vm.value.JVal.fixnum(1)).ok() ?? heap.empty_map_val
+    let s_boom = jolt.vm.heap.alloc_string(mut heap, "boom")
+    let s_empty = jolt.vm.heap.alloc_string(mut heap, "")
+    let s_inner = jolt.vm.heap.alloc_string(mut heap, "inner")
+
+    // Throwable / ExceptionInfo printing
+    let exi = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO, message: s_boom, data: data_m, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.pr_str(heap, exi) == "#error {\n :cause \"boom\"\n :data {:a 1}\n :via [ {:type clojure.lang.ExceptionInfo :message \"boom\" :data {:a 1} :at nil}]\n :trace []}"
+    let print_opts = jolt.rt.print_read.PrintOpts.print_defaults()
+    assert jolt.rt.print_read.pr_str_opts(heap, exi, print_opts) == "#error {\n :cause boom\n :data {:a 1}\n :via [ {:type clojure.lang.ExceptionInfo :message boom :data {:a 1} :at nil}]\n :trace []}"
+    assert jolt.rt.print_read.str_val(heap, exi) == "clojure.lang.ExceptionInfo: boom {:a 1}"
+
+    let exi_nil_data = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO, message: s_boom, data: nil_v, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.str_val(heap, exi_nil_data) == "clojure.lang.ExceptionInfo: boom {}"
+
+    let exi_nil_msg = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO, message: nil_v, data: data_m, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.str_val(heap, exi_nil_msg) == "clojure.lang.ExceptionInfo {:a 1}"
+
+    let exc_inner = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION, message: s_inner, data: nil_v, cause: nil_v, stack_trace: nil_v
+    })
+    let exi_chain = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION_INFO, message: s_boom, data: data_m, cause: exc_inner, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.pr_str(heap, exi_chain) == "#error {\n :cause \"inner\"\n :data {:a 1}\n :via [ {:type clojure.lang.ExceptionInfo :message \"boom\" :data {:a 1} :at nil}  {:type java.lang.Exception :message \"inner\" :at nil}]\n :trace []}"
+
+    let exc_empty = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION, message: s_empty, data: nil_v, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.str_val(heap, exc_empty) == "java.lang.Exception: "
+    let exc_nil = jolt.vm.heap.alloc_obj(mut heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXCEPTION, message: nil_v, data: nil_v, cause: nil_v, stack_trace: nil_v
+    })
+    assert jolt.rt.print_read.str_val(heap, exc_nil) == "java.lang.Exception"
+
+    // IDeref printing + non-recursive str_val (including self-cycle)
+    let vol = jolt.vm.heap.alloc_obj(mut heap, .Volatile { val: jolt.vm.value.JVal.fixnum(1) })
+    assert jolt.rt.print_read.pr_str(heap, vol).contains("{:status :ready, :val 1}")
+    assert jolt.rt.print_read.str_val(heap, vol).starts_with("clojure.lang.Volatile@")
+
+    let prom = jolt.vm.heap.alloc_obj(mut heap, .Promise { val: nil_v, realized: false, waiters: [] })
+    assert jolt.rt.print_read.pr_str(heap, prom).starts_with("#object[clojure.core$$promise$$reify__1 0x")
+    assert jolt.rt.print_read.str_val(heap, prom).starts_with("clojure.core$$promise$$reify__1@")
+
+    let cyc_oid = jolt.vm.heap.alloc_obj_id(mut heap, .Atom {
+        val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v
+    })
+    let cyc = jolt.vm.value.JVal.obj_id(cyc_oid)
+    heap.objs[cyc_oid.to_u64()].obj = .Atom { val: cyc, meta: nil_v, validator: nil_v, watches: nil_v }
+    assert jolt.rt.print_read.str_val(heap, cyc).starts_with("clojure.lang.Atom@")
+
+    let dly = jolt.vm.heap.alloc_obj(mut heap, .Delay { fn_val: nil_v, val: nil_v, err: nil_v, realized: false })
+    assert jolt.rt.print_read.str_val(heap, dly).starts_with("clojure.lang.Delay@")
+    let red = jolt.vm.heap.alloc_obj(mut heap, .Reduced(jolt.vm.value.JVal.fixnum(5)))
+    assert jolt.rt.print_read.str_val(heap, red).starts_with("clojure.lang.Reduced@")
+
+    // #inst RFC3339 normalization and epoch-ms formatting
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("1939")) == "1939-01-01T00:00:00.000-00:00"
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("1970-01-01")) == "1970-01-01T00:00:00.000-00:00"
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("2020-05-06T12:34:56.789+02:00")) == "2020-05-06T10:34:56.789-00:00"
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("2020-05-06T12:34:56.1-00:00")) == "2020-05-06T12:34:56.100-00:00"
+    assert must_ok_str(jolt.rt.print_read.normalize_inst_rfc3339("2020-05-06T12:34:56Z")) == "2020-05-06T12:34:56.000-00:00"
+    assert jolt.rt.print_read.format_epoch_ms_inst(0) == "#inst \"1970-01-01T00:00:00.000-00:00\""
+
+    // Formatter #8882 check order
+    let one = jolt.vm.value.JVal.fixnum(1)
+    let f15 = jolt.vm.ops.make_double(mut heap, 1.5)
+    let sx = jolt.vm.heap.alloc_string(mut heap, "x")
+    let order_cases: [(str, str)] = [
+        ("%+%", "IllegalFormatFlagsException"),
+        ("%#.2d", "IllegalFormatPrecisionException"),
+        ("%-#d", "MissingFormatWidthException"),
+        ("%+2n", "IllegalFormatWidthException"),
+        ("%#.1n", "IllegalFormatPrecisionException")
+    ]
+    for oc in order_cases {
+        let .Err((cls, _)) = jolt.rt.print_read.format_str_detailed(heap, oc.0, [one]) else { assert false; return }
+        assert cls == oc.1
+    }
+
+    // Formatter #8883 two-pass validation (every specifier checked before reading any arg)
+    let .Err((c_tp1, _)) = jolt.rt.print_read.format_str_detailed(heap, "%d %#.2d", [sx]) else { assert false; return }
+    assert c_tp1 == "IllegalFormatPrecisionException"
+    let .Err((c_tp2, _)) = jolt.rt.print_read.format_str_detailed(heap, "%s %.2c", []) else { assert false; return }
+    assert c_tp2 == "IllegalFormatPrecisionException"
+    let .Err((c_tp3, _)) = jolt.rt.print_read.format_str_detailed(heap, "%s %tq", [sx]) else { assert false; return }
+    assert c_tp3 == "UnknownFormatConversionException"
+
+    // Formatter #8884 exact messages in Formatter's canonical flag order
+    let msg_cases: [(str, Vec<jolt.vm.value.JVal>, str)] = [
+        ("%+-5d", [], "Format specifier '%-+5d'"),
+        ("%1$$-5d", [], "Format specifier '%-1$$5d'"),
+        ("%-TB", [one], "%-TB"),
+        ("%+ X", [one], "Flags = '^+ '"),
+        ("%(+x", [one], "Conversion = x, Flags = +("),
+        ("%(,a", [f15], "Conversion = a, Flags = ,("),
+        ("%.s", [one], "Conversion = '.'"),
+        ("%-t", [one], "Conversion = 't'"),
+        ("%99999999999s", [one], "-2147483648"),
+        ("%.99999999999f", [f15], "-2147483648"),
+        ("%99999999999$$s", [one], "Format argument index: (not representable as int)")
+    ]
+    for mc in msg_cases {
+        let .Err((_, got_msg)) = jolt.rt.print_read.format_str_detailed(heap, mc.0, mc.1.view_of()) else { assert false; return }
+        assert got_msg == mc.2
+    }
+    assert must_ok_str(jolt.rt.print_read.format_str_detailed(heap, "%-5%|%5%", [])) == "%    |    %"
+}
+
+// ============================================================================
+// FastRegexPlan classification & fast-vs-general equivalence tests
+// ============================================================================
+
+priv fn assert_fast_matches_general(
+    mut heap: jolt.vm.heap.Heap,
+    mut cache: jolt.rt.regex.RegexCache,
+    pat: str,
+    texts: [str]
+) {
+    let cid = match jolt.rt.regex.re_compile(mut cache, pat) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert !(cache.compiled[cid.to_u64()].plan is .General)
+
+    let gen_pat = "(?:$pat)"
+    let gcid = match jolt.rt.regex.re_compile(mut cache, gen_pat) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert cache.compiled[gcid.to_u64()].plan is .General
+
+    let counts = jolt.rt.regex.CountCache.new()
+    let limits: [i64] = [-1, 0, 1, 2, 5]
+    let start_cps: [u64] = [0, 1, 2, 4, 8, 50]
+
+    for text in texts {
+        // re_seq
+        let fs = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, pat, text))
+        let gs = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, gen_pat, text))
+        assert jolt.rt.print_read.pr_str(heap, fs) == jolt.rt.print_read.pr_str(heap, gs)
+
+        assert jolt.rt.regex.fast_result_count(mut counts, pat, text, .None) == .Some(jolt.vm.ops.coll_count(heap, fs).to_u64())
+
+        // re_find
+        let ff = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, pat, text))
+        let gf = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, gen_pat, text))
+        assert jolt.rt.print_read.pr_str(heap, ff) == jolt.rt.print_read.pr_str(heap, gf)
+
+        // re_matches
+        let fm = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, pat, text))
+        let gm = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, gen_pat, text))
+        assert jolt.rt.print_read.pr_str(heap, fm) == jolt.rt.print_read.pr_str(heap, gm)
+
+        // re_find_from across codepoint offsets (including multibyte UTF-8 & emoji)
+        for scp in start_cps {
+            let fff = jolt.rt.regex.re_find_from(mut cache, pat, text, scp)
+            let gff = jolt.rt.regex.re_find_from(mut cache, gen_pat, text, scp)
+            assert fff == gff
+        }
+
+        // re_split across limits -1, 0, 1, 2, 5
+        for lim in limits {
+            let fsp = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, pat, text, lim))
+            let gsp = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, gen_pat, text, lim))
+            assert jolt.rt.print_read.pr_str(heap, fsp) == jolt.rt.print_read.pr_str(heap, gsp)
+            assert jolt.rt.regex.fast_result_count(mut counts, pat, text, .Some(lim))
+                == .Some(jolt.vm.ops.coll_count(heap, fsp).to_u64())
+        }
+
+        // re_replace_all: plain replacement, $0 + escapes, and error parity
+        let fr1 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, pat, text, "X"))
+        let gr1 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, gen_pat, text, "X"))
+        assert fr1 == gr1
+
+        let fr2 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, pat, text, "[$$0]\\$$\\\\"))
+        let gr2 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, gen_pat, text, "[$$0]\\$$\\\\"))
+        assert fr2 == gr2
+
+        let fr_err = jolt.rt.regex.re_replace_all(mut cache, pat, text, "$$1")
+        let gr_err = jolt.rt.regex.re_replace_all(mut cache, gen_pat, text, "$$1")
+        assert fr_err.is_err() == gr_err.is_err()
+
+        let fr_bs = jolt.rt.regex.re_replace_all(mut cache, pat, text, "end\\")
+        let gr_bs = jolt.rt.regex.re_replace_all(mut cache, gen_pat, text, "end\\")
+        assert fr_bs.is_err() == gr_bs.is_err()
+    }
+}
+
+test "jolt_rt_pr_regex_fast_plan_classification" {
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // LiteralAscii
+    let lit_pats: [str] = [",", "::", "hello", "a/b"]
+    for p in lit_pats {
+        let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
+        assert cache.compiled[cid.to_u64()].plan is .LiteralAscii { .. }
+    }
+
+    // AsciiClassPlus (non-negated)
+    let plus_pos: [str] = ["[a-z]+", "[A-Za-z0-9_]+", "\\d+", "\\w+", "\\s+", "[\\[\\]\\\\\\-]+"]
+    for p in plus_pos {
+        let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
+        let .AsciiClassPlus { negated, .. } = cache.compiled[cid.to_u64()].plan else {
+            assert false
+            return
+        }
+        assert !negated
+    }
+
+    // AsciiClassPlus (negated)
+    let .Ok(neg_plus_id) = jolt.rt.regex.re_compile(mut cache, "[^,]+") else { assert false; return }
+    let .AsciiClassPlus { negated: neg_plus, .. } = cache.compiled[neg_plus_id.to_u64()].plan else {
+        assert false
+        return
+    }
+    assert neg_plus
+
+    // AsciiClassSingle (positive and negated)
+    let single_pos: [str] = ["[;,:]", "\\d", "\\w", "\\s"]
+    for p in single_pos {
+        let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
+        let .AsciiClassSingle { negated, .. } = cache.compiled[cid.to_u64()].plan else {
+            assert false
+            return
+        }
+        assert !negated
+    }
+    let .Ok(neg_single_id) = jolt.rt.regex.re_compile(mut cache, "[^,]") else { assert false; return }
+    let .AsciiClassSingle { negated: neg_single, .. } = cache.compiled[neg_single_id.to_u64()].plan else {
+        assert false
+        return
+    }
+    assert neg_single
+
+    // Must fall back to .General
+    let counts = jolt.rt.regex.CountCache.new()
+    let general_pats: [str] = [
+        "(?i)[a-z]+",
+        "([a-z]+)",
+        "(?:[a-z]+)",
+        "[a-z]*",
+        "[a-z]+?",
+        "^[a-z]+",
+        "[a-z]+$$",
+        "[a-z]|[0-9]",
+        "\\p{Alpha}+",
+        "",
+        "café"
+    ]
+    for p in general_pats {
+        let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
+        assert cache.compiled[cid.to_u64()].plan is .General
+        assert jolt.rt.regex.fast_result_count(mut counts, p, "abc", .None) is .None
+        assert jolt.rt.regex.fast_result_count(mut counts, p, "abc", .Some(0)) is .None
+    }
+}
+
+test "jolt_rt_pr_regex_fast_vs_general_equivalence" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    let texts: [str] = [
+        "",
+        "abc",
+        ",",
+        ",,,",
+        ",a,",
+        ",a,,b,,",
+        "a,b,c,d",
+        "::a::::b::",
+        "alpha123beta456gamma,",
+        "  hello \t world\r\n\x0c foo  ",
+        "café,naïve,日本語",
+        "α😀β,γ😀δ,",
+        "a;b,c:d;e",
+        "a[b]c\\d-e"
+    ]
+
+    let fast_pats: [str] = [
+        "[a-z]+",
+        ",",
+        "::",
+        "[A-Za-z0-9_]+",
+        "\\d+",
+        "\\w+",
+        "\\s+",
+        "[^,]+",
+        "[;,:]",
+        "[^,]",
+        "[\\[\\]\\\\\\-]+"
+    ]
+
+    for pat in fast_pats {
+        assert_fast_matches_general(mut heap, mut cache, pat, texts)
+    }
+
+    // Verify StringPool metadata (java_hash, hasheq, cp_len) for ASCII fast-allocated strings
+    let seq_v = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "[a-z]+", "alpha123beta456gamma"))
+    let cur = seq_v
+    while !cur.is_nil() {
+        let oid = cur.as_obj_id().to_u64()
+        let .List { first, rest, .. } = heap.objs[oid].obj else { break }
+        let sid = first.as_string_id().to_u64()
+        let entry = heap.intern.strings.entries[sid]
+        let (exp_jh, exp_cp) = jolt.vm.intern.hash_and_cp_len(entry.text)
+        assert entry.java_hash == exp_jh
+        assert entry.hasheq == jolt.vm.intern.hash_int(exp_jh)
+        assert entry.cp_len == exp_cp
+        cur = rest
+    }
+    let sp_v = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, ",", "alpha123,beta456,gamma", 0))
+    let sp_cnt = jolt.vm.ops.vec_count(heap, sp_v)
+    assert sp_cnt == 3
+    for idx in 0..sp_cnt {
+        let elem = must_ok_val(jolt.vm.ops.vec_nth(heap, sp_v, idx))
+        let sid = elem.as_string_id().to_u64()
+        let entry = heap.intern.strings.entries[sid]
+        let (exp_jh, exp_cp) = jolt.vm.intern.hash_and_cp_len(entry.text)
+        assert entry.java_hash == exp_jh
+        assert entry.hasheq == jolt.vm.intern.hash_int(exp_jh)
+        assert entry.cp_len == exp_cp
+    }
+}
+
+test "jolt_rt_pr_regex_general_fallback_and_prefilter" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // (?i)[a-z]+ falls back to .General and matches mixed case
+    let .Ok(ci_id) = jolt.rt.regex.re_compile(mut cache, "(?i)[a-z]+") else { assert false; return }
+    assert cache.compiled[ci_id.to_u64()].plan is .General
+    let ci_seq = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "(?i)[a-z]+", "AbC123dEf,GHI"))
+    assert jolt.rt.print_read.pr_str(heap, ci_seq) == "(\"AbC\" \"dEf\" \"GHI\")"
+    let ci_sp = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, "(?i)[a-z]+", "1aB2Cd3", 0))
+    assert jolt.rt.print_read.pr_str(heap, ci_sp) == "[\"1\" \"2\" \"3\"]"
+    assert must_ok_str(jolt.rt.regex.re_replace_all(mut cache, "(?i)[a-z]+", "1aB2Cd3", "_")) == "1_2_3"
+
+    // ([a-z]+) capture group falls back to .General, exercises Matcher reuse & search_u16 range prefilter
+    let .Ok(cap_id) = jolt.rt.regex.re_compile(mut cache, "([a-z]+)") else { assert false; return }
+    assert cache.compiled[cap_id.to_u64()].plan is .General
+    let cap_seq = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "([a-z]+)", "123abc456def789"))
+    assert jolt.rt.print_read.pr_str(heap, cap_seq) == "([\"abc\" \"abc\"] [\"def\" \"def\"])"
+    let cap_rep = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, "([a-z]+)", "123abc456def789", "<$$1>"))
+    assert cap_rep == "123<abc>456<def>789"
+    // Emoji before ASCII match: ensures search_u16 prefilter skips surrogate pairs cleanly
+    let cap_emoji = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "([a-z]+)", "😀😀abc😀def"))
+    assert jolt.rt.print_read.pr_str(heap, cap_emoji) == "([\"abc\" \"abc\"] [\"def\" \"def\"])"
+    let lit_emoji = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "(foo)", "😀😀foo😀foo"))
+    assert jolt.rt.print_read.pr_str(heap, lit_emoji) == "([\"foo\" \"foo\"] [\"foo\" \"foo\"])"
+}

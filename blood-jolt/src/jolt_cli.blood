@@ -1,0 +1,3015 @@
+namespace jolt.jolt_cli
+
+// Wave 3D / Phase 2C: Blood Jolt CLI, Core Boot Image (JIMG v1),
+// Loader/Runtime Integration, and End-to-End Entry Point.
+
+pub const JOLT_VERSION: str = "jolt 0.9.0-blood"
+
+pub struct CliEnvConfig {
+    pub cache_dir: str
+    pub aot_cache_enabled: bool
+    pub core_image_enabled: bool
+    pub no_jit: bool
+    pub profile_boot: bool
+}
+
+priv fn env_is_falsy(val: str) -> bool {
+    val == "0" || val == "false" || val == "off" || val == "no" || val == "FALSE" || val == "OFF" || val == "NO"
+}
+
+priv fn env_is_truthy(val: str) -> bool {
+    val == "1" || val == "true" || val == "on" || val == "yes" || val == "TRUE" || val == "ON" || val == "YES"
+}
+
+pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
+    let cache = jolt.comp.cache.CacheConfig.from_env(default_cache_dir())
+    let core_image_enabled = match std.sys.Env.var("JOLT_CORE_IMAGE") {
+        .Some(v) => !env_is_falsy(v)
+        .None => true
+    }
+    let no_jit = match std.sys.Env.var("JOLT_NO_JIT") {
+        .Some(v) => env_is_truthy(v)
+        .None => false
+    }
+    let profile_boot = match std.sys.Env.var("JOLT_PROFILE_BOOT") {
+        .Some(v) => env_is_truthy(v)
+        .None => false
+    }
+    CliEnvConfig {
+        aot_cache_enabled: cache.enabled
+        cache_dir: move cache.dir
+        core_image_enabled
+        no_jit
+        profile_boot
+    }
+}
+
+priv fn default_cache_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => {
+            if !h.is_empty() { std.path.join(h, ".cache/blood-jolt") } else { ".jolt-cache" }
+        }
+        .None => ".jolt-cache"
+    }
+}
+
+// ============================================================================
+// Argument Parsing
+// ============================================================================
+
+pub enum CliMode {
+    Help
+    Version
+    PrintPath
+    Repl
+    EvalExpr { expr: str, script_args: Vec<str> }
+    RunFile { path: str, script_args: Vec<str> }
+    RunMain { ns_name: str, script_args: Vec<str> }
+    RunStdin { script_args: Vec<str> }
+    Error { message: str }
+}
+
+pub struct ParsedCli {
+    pub mode: CliMode
+    pub aliases: Vec<str>
+    pub sdeps: Option<str>
+    pub source_paths: Vec<str>
+    pub deps_file: Option<str>
+    pub no_deps: bool
+    pub has_source_paths_flag: bool
+}
+
+priv fn path_list_sep() -> str {
+    if std.os.windows() { ";" } else { ":" }
+}
+
+priv fn push_colon_items(mut out: Vec<str>, raw: str) {
+    let sep = path_list_sep()
+    let parts = raw.split(sep)
+    for p in parts {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() {
+            out.push(move trimmed)
+        }
+    }
+}
+
+priv fn push_aliases(mut out: Vec<str>, raw: str) {
+    let parts = raw.split(":")
+    for p in parts {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() {
+            out.push(move trimmed)
+        }
+    }
+}
+
+priv fn rest_args(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(if args.len() > start { args.len() - start } else { 0 })
+    for i in start..args.len() {
+        out.push(args[i].clone())
+    }
+    move out
+}
+
+priv fn is_harmless_value_flag(tok: str) -> bool {
+    tok == "-Sthreads"
+        || tok == "--print-length"
+        || tok == "--print-level"
+        || tok == "--warnings"
+        || tok == "--engine"
+        || tok == "--memory-limit"
+        || tok == "--stack-limit"
+        || tok == "--source-limit"
+        || tok == "--output-limit"
+}
+
+priv fn is_harmless_bool_flag(tok: str) -> bool {
+    tok == "-Srepro"
+        || tok == "-Sverbose"
+        || tok == "-Sforce"
+        || tok == "--no-trace"
+        || tok == "--elide-asserts"
+        || tok == "--stats"
+}
+
+pub fn parse_cli_args(args: [str]) -> ParsedCli {
+    let parsed = ParsedCli {
+        mode: .Repl
+        aliases: []
+        sdeps: .None
+        source_paths: []
+        deps_file: .None
+        no_deps: false
+        has_source_paths_flag: false
+    }
+    if args.is_empty() {
+        return move parsed
+    }
+
+    let i: u64 = 0
+    let in_subcmd = false
+    let stop_flags = false
+
+    while i < args.len() {
+        let tok = args[i]
+
+        if !stop_flags {
+            if tok == "--" {
+                stop_flags = true
+                i += 1
+                continue
+            }
+            if !in_subcmd && (tok == "--help" || tok == "-h" || tok == "help") {
+                parsed.mode = .Help
+                return move parsed
+            }
+            if !in_subcmd && (tok == "--version" || tok == "-V" || tok == "version") {
+                parsed.mode = .Version
+                return move parsed
+            }
+            if !in_subcmd && (tok == "path" || tok == "-Spath") {
+                parsed.mode = .PrintPath
+                return move parsed
+            }
+            if !in_subcmd && tok == "repl" {
+                parsed.mode = .Repl
+                return move parsed
+            }
+            // `script` is kept strictly as a backwards-compatibility alias for `run`.
+            if !in_subcmd && (tok == "run" || tok == "script") {
+                in_subcmd = true
+                i += 1
+                if i >= args.len() {
+                    parsed.mode = .Error { message: "missing file or -m NS after '$tok'" }
+                    return move parsed
+                }
+                continue
+            }
+            if tok == "-Spath" {
+                parsed.mode = .PrintPath
+                return move parsed
+            }
+            if tok == "--no-deps" {
+                parsed.no_deps = true
+                i += 1
+                continue
+            }
+            if tok == "-A" || tok == "--deps-alias" || tok == "-M" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing alias argument after '$tok'" }
+                    return move parsed
+                }
+                push_aliases(mut parsed.aliases, args[i + 1])
+                i += 2
+                continue
+            }
+            if tok.starts_with("-A:") {
+                let tail: view str = tok[3..tok.len()]
+                push_aliases(mut parsed.aliases, tail.to_owned())
+                i += 1
+                continue
+            }
+            if tok.starts_with("-M:") {
+                let tail: view str = tok[3..tok.len()]
+                push_aliases(mut parsed.aliases, tail.to_owned())
+                i += 1
+                continue
+            }
+            if tok.starts_with("--deps-alias=") {
+                let tail: view str = tok[13..tok.len()]
+                push_aliases(mut parsed.aliases, tail.to_owned())
+                i += 1
+                continue
+            }
+            if tok == "-Sdeps" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing EDN map after '-Sdeps'" }
+                    return move parsed
+                }
+                parsed.sdeps = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if tok.starts_with("-Sdeps=") {
+                let tail: view str = tok[7..tok.len()]
+                parsed.sdeps = .Some(tail.to_owned())
+                i += 1
+                continue
+            }
+            if tok == "--source-paths" || tok == "-Scp" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing paths after '$tok'" }
+                    return move parsed
+                }
+                parsed.has_source_paths_flag = true
+                push_colon_items(mut parsed.source_paths, args[i + 1])
+                i += 2
+                continue
+            }
+            if tok.starts_with("--source-paths=") {
+                let tail: view str = tok[15..tok.len()]
+                parsed.has_source_paths_flag = true
+                push_colon_items(mut parsed.source_paths, tail.to_owned())
+                i += 1
+                continue
+            }
+            if tok == "--deps" || tok == "--deps-file" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing path after '$tok'" }
+                    return move parsed
+                }
+                parsed.deps_file = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if tok.starts_with("--deps-file=") {
+                let tail: view str = tok[12..tok.len()]
+                parsed.deps_file = .Some(tail.to_owned())
+                i += 1
+                continue
+            }
+            if is_harmless_bool_flag(tok) || tok.starts_with("-J") {
+                i += 1
+                continue
+            }
+            if is_harmless_value_flag(tok) {
+                i += if i + 1 < args.len() { 2 } else { 1 }
+                continue
+            }
+            if tok == "-e" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing expression after '-e'" }
+                    return move parsed
+                }
+                let expr = args[i + 1].clone()
+                let tail = rest_args(args, i + 2)
+                if expr == "-" {
+                    parsed.mode = .RunStdin { script_args: move tail }
+                } else {
+                    parsed.mode = .EvalExpr { expr: move expr, script_args: move tail }
+                }
+                return move parsed
+            }
+            if tok == "-m" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing namespace after '-m'" }
+                    return move parsed
+                }
+                let ns_name = args[i + 1].clone()
+                let tail = rest_args(args, i + 2)
+                parsed.mode = .RunMain { ns_name: move ns_name, script_args: move tail }
+                return move parsed
+            }
+            if tok == "-f" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing file path after '-f'" }
+                    return move parsed
+                }
+                let path = args[i + 1].clone()
+                let tail = rest_args(args, i + 2)
+                parsed.mode = .RunFile { path: move path, script_args: move tail }
+                return move parsed
+            }
+            if tok == "-" {
+                let tail = rest_args(args, i + 1)
+                parsed.mode = .RunStdin { script_args: move tail }
+                return move parsed
+            }
+            if tok.starts_with("-") && !in_subcmd {
+                parsed.mode = .Error { message: "unknown option: $tok" }
+                return move parsed
+            }
+        }
+
+        // Positional file path
+        let path = tok.clone()
+        let tail = rest_args(args, i + 1)
+        parsed.mode = .RunFile { path: move path, script_args: move tail }
+        return move parsed
+    }
+
+    move parsed
+}
+
+// ============================================================================
+// Help & Source Root Resolution
+// ============================================================================
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let text = "usage: jolt [options] [subcommand] [args...]\n\n"
+    text.push("Subcommands:\n")
+    text.push("  run FILE [args...]      Run a Clojure source file\n")
+    text.push("  run -m NS [args...]     Load NS and invoke -main with args\n")
+    text.push("  repl                    Start an interactive line-oriented REPL\n")
+    text.push("  path                    Print resolved source roots from deps.edn\n")
+    text.push("  -e EXPR [args...]       Evaluate an expression and print result\n")
+    text.push("  -m NS [args...]         Load NS and invoke -main with args\n")
+    text.push("  - [args...]             Read and evaluate Clojure code from stdin\n")
+    text.push("  --version, -V           Print version information\n")
+    text.push("  --help, -h              Print this help message\n\n")
+    text.push("Options:\n")
+    text.push("  -A:alias, --deps-alias  Activate deps.edn alias(es)\n")
+    text.push("  -Sdeps EDN              Inline deps.edn override map\n")
+    text.push("  --source-paths PATHS    Override source roots (colon-separated)\n")
+    text.push("  --deps, --deps-file F   Specify an explicit deps.edn file\n")
+    text.push("  --no-deps               Skip reading deps.edn\n\n")
+    text.push("Environment:\n")
+    text.push("  JOLT_CACHE_DIR          Cache directory for JIMG/JBC1 files\n")
+    text.push("  JOLT_AOT_CACHE=0        Disable JBC1 namespace cache\n")
+    text.push("  JOLT_CORE_IMAGE=0       Disable JIMG v1 core boot image cache\n")
+    text.push("  JOLT_NO_JIT=1           Disable JIT engine flag\n")
+    text.push("  JOLT_PROFILE_BOOT=1     Emit boot timing summary to stderr\n")
+    let _ok: bool = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn push_unique_root(mut out: Vec<str>, root: str) {
+    for r in out {
+        if r == root {
+            return
+        }
+    }
+    out.push(root.clone())
+}
+
+priv fn join_root_path(base_dir: str, rel: str) -> str {
+    if rel.starts_with("/") || base_dir.is_empty() || base_dir == "." {
+        if rel.starts_with("/") || rel.starts_with("./") {
+            return rel.clone()
+        }
+        return "./$rel"
+    }
+    std.path.join(base_dir, rel)
+}
+
+priv fn resolve_roots_from_deps_file(deps_path: str, aliases: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let base_dir = std.path.parent(deps_path) catch { NotFound { .. } => "." }
+    let src = std.sys.Fs.read_text(deps_path) catch {
+        std.sys.IoError { .. } => return [base_dir],
+        std.Malformed { .. } => return [base_dir]
+    }
+    let cfg = match jolt.comp.deps.parse_deps_edn(src) {
+        .Ok(c) => move c
+        .Err(_) => return [base_dir]
+    }
+    let active_paths: Vec<str> = []
+    for p in cfg.paths {
+        active_paths.push(p.clone())
+    }
+    for ep in cfg.extra_paths {
+        push_unique_root(mut active_paths, ep)
+    }
+    for al in aliases {
+        let key = if al.starts_with(":") {
+            let t: view str = al[1..al.len()]
+            t.to_owned()
+        } else {
+            al.clone()
+        }
+        if cfg.aliases.get_view(key) is .Some(ac) {
+            if ac.replace_paths is .Some(rps) {
+                active_paths.clear()
+                for rp in rps {
+                    active_paths.push(rp.clone())
+                }
+            }
+            for ep in ac.extra_paths {
+                push_unique_root(mut active_paths, ep.clone())
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for p in active_paths {
+        push_unique_root(mut out, join_root_path(base_dir, p))
+    }
+    for lr in cfg.local_roots {
+        push_unique_root(mut out, join_root_path(base_dir, lr))
+    }
+    if out.is_empty() {
+        out.push(base_dir)
+    }
+    move out
+}
+
+pub fn resolve_roots_for_cli(project_dir: str, parsed: ParsedCli) -> Vec<str> needs { std.sys.Fs } {
+    if parsed.has_source_paths_flag {
+        if parsed.source_paths.is_empty() {
+            return [project_dir.clone()]
+        }
+        let out: Vec<str> = []
+        for p in parsed.source_paths {
+            push_unique_root(mut out, p)
+        }
+        return move out
+    }
+    if parsed.no_deps {
+        return [project_dir.clone()]
+    }
+    if parsed.deps_file is .Some(df) {
+        return resolve_roots_from_deps_file(df, parsed.aliases.view_of())
+    }
+    jolt.comp.deps.resolve_source_roots(project_dir, parsed.aliases.view_of(), parsed.sdeps)
+}
+
+pub fn format_path_output(roots: [str]) -> str {
+    let sep = path_list_sep()
+    let out = ""
+    for i in 0..roots.len() {
+        if i > 0 { out.push(sep) }
+        out.push(roots[i])
+    }
+    move out
+}
+
+// ============================================================================
+// Core Boot Image (JIMG v1) Fingerprinting, Cold Boot & Warm Thaw
+// ============================================================================
+
+@overflow(wrap)
+priv fn fnv1a_update_bytes(h: u64, bytes: [u8]) -> u64 {
+    let cur = h
+    for b in bytes {
+        cur = (cur ^ b.to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    cur
+}
+
+priv fn fnv1a_update_u32(h: u64, v: u32) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(v)
+    fnv1a_update_bytes(h, b.view_of())
+}
+
+pub fn compute_core_fingerprint(host_fns: [jolt.vm.eval.HostFnEntry]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v40"))
+    h = fnv1a_update_u32(h, jolt.vm.image.FORMAT_VERSION)
+    h = fnv1a_update_u32(h, jolt.vm.image.VALUE_LAYOUT_VERSION)
+    h = fnv1a_update_u32(h, jolt.vm.image.OPCODE_VERSION)
+    h = fnv1a_update_u32(h, jolt.vm.image.HEAP_SCHEMA_VERSION)
+    h = fnv1a_update_u32(h, jolt.vm.image.HOST_ABI_VERSION)
+    h = fnv1a_update_u32(h, jolt.vm.fiber.HFN_USER_BASE)
+    h = fnv1a_update_u32(h, jolt.vm.var_ns.CLASS_USER_BASE)
+    let names: Vec<str> = Vec.with_capacity(host_fns.len())
+    for i in 0..host_fns.len() {
+        let nm = host_fns[i].name
+        if !nm.is_empty() {
+            names.push(nm.clone())
+        }
+    }
+    names.sort()
+    let sep: [u8] = [0u8]
+    for nm in names {
+        h = fnv1a_update_bytes(h, std.bytes.of_str(nm))
+        h = fnv1a_update_bytes(h, sep)
+    }
+    h
+}
+
+pub fn build_host_lookup(vm: jolt.vm.eval.Vm) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    for i in 0..vm.host_fns.len() {
+        let nm = vm.host_fns[i].name
+        if !nm.is_empty() {
+            out.insert(nm.clone(), i.to_u32())
+        }
+    }
+    move out
+}
+
+pub struct BootResult {
+    pub vm: jolt.vm.eval.Vm
+    pub rt: jolt.rt.core_natives.RuntimeHost
+    pub core_img_status: str
+    pub boot_ms: u64
+}
+
+pub fn core_image_path(env_cfg: CliEnvConfig) -> str {
+    std.path.join(env_cfg.cache_dir, "jolt_core_v1.jimg")
+}
+
+pub fn boot_vm(env_cfg: CliEnvConfig) -> BootResult needs { std.sys.Fs, std.sys.Clock } {
+    let t_boot = std.time.Timer.start()
+    let img_path = core_image_path(env_cfg)
+
+    if env_cfg.core_image_enabled {
+        let read_res = try {
+            std.sys.Fs.read(img_path)?
+        } catch { std.sys.IoError { .. } => Vec.new() }
+        if !read_res.is_empty() {
+            let scratch = jolt.vm.eval.Vm.new()
+            jolt.rt.core_natives.register_core_host_fns(mut scratch)
+            let fp = compute_core_fingerprint(scratch.host_fns.view_of())
+            let lookup = build_host_lookup(scratch)
+            let thaw_res = jolt.vm.image.thaw_vm(read_res.view_of(), fp, lookup)
+            if thaw_res is .Ok(thawed) {
+                let rt = jolt.rt.core_natives.RuntimeHost.new()
+                if jolt.rt.core_natives.rehydrate_runtime_host(thawed, mut rt).is_ok() {
+                    return BootResult {
+                        vm: move thawed
+                        rt: move rt
+                        core_img_status: "hit"
+                        boot_ms: t_boot.elapsed_ms()
+                    }
+                }
+            }
+        }
+    }
+
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+
+    let status = if env_cfg.core_image_enabled {
+        let fp = compute_core_fingerprint(vm.host_fns.view_of())
+        if jolt.vm.image.freeze_vm(vm, fp) is .Ok(img_bytes) {
+            let _ = jolt.comp.cache.write_artifact(env_cfg.cache_dir, img_path, img_bytes.view_of())
+        }
+        "miss"
+    } else {
+        "off"
+    }
+
+    BootResult {
+        vm: move vm
+        rt: move rt
+        core_img_status: status
+        boot_ms: t_boot.elapsed_ms()
+    }
+}
+
+// ============================================================================
+// Loader Integration, Runtime Hooks & Evaluation
+// ============================================================================
+
+pub struct CliLoaderConfig {
+    pub roots: Vec<str>
+    pub cache: jolt.comp.cache.CacheConfig
+    pub env_map: std.sys.EnvMap
+}
+
+priv fn clone_env_map(m: std.sys.EnvMap) -> std.sys.EnvMap {
+    std.sys.EnvMap.from_entries_in(m.case_mode(), m.entries_bytes()) catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty()
+    }
+}
+
+pub fn make_cli_loader(cfg: CliLoaderConfig) -> jolt.comp.loader.Loader {
+    let loader = jolt.comp.loader.Loader.new(cfg.roots, cfg.cache)
+    loader.register_builtin_ns("jolt.cont")
+    loader.register_builtin_ns("jolt.continuations")
+    move loader
+}
+
+priv fn make_cache_cfg(env_cfg: CliEnvConfig) -> jolt.comp.cache.CacheConfig {
+    if !env_cfg.aot_cache_enabled {
+        return jolt.comp.cache.CacheConfig.disabled()
+    }
+    jolt.comp.cache.CacheConfig.at(env_cfg.cache_dir)
+}
+
+priv fn mk_err_val(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
+    jolt.vm.eval.make_throwable(mut vm, class_id, msg, jolt.vm.value.JVal.nil())
+}
+
+priv fn is_bare_sym(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        return ns_o.is_none() && nm == target
+    }
+    false
+}
+
+priv fn is_kw_named(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    if jolt.comp.form.keyword_parts(heap, v) is .Some((ns_o, nm)) {
+        return ns_o.is_none() && nm == target
+    }
+    false
+}
+
+priv fn sym_or_str_name(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<str> {
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        return match ns_o {
+            .Some(n) => .Some("$n/$nm")
+            .None => .Some(nm)
+        }
+    }
+    if v.is_string() {
+        return .Some(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
+    }
+    .None
+}
+
+priv fn apply_refer_all(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, target_ns: str, exclude: Set<str>, rename: Map<str, str>) {
+    let .Some(caller_nid) = jolt.vm.var_ns.find_ns(env, caller_ns) else { return }
+    let .Some(target_nid) = jolt.vm.var_ns.find_ns(env, target_ns) else { return }
+    let tkeys: Vec<str> = []
+    for k in env.namespaces[target_nid.to_u64()].mappings.keys_view() {
+        tkeys.push(k.clone())
+    }
+    for k in tkeys {
+        if exclude.contains(k) { continue }
+        if env.namespaces[target_nid.to_u64()].mappings.get_view(k) is .Some(vid) {
+            let v = vid
+            let local_name = match rename.get_view(k) {
+                .Some(rn) => rn.to_owned()
+                .None => k.clone()
+            }
+            env.namespaces[caller_nid.to_u64()].refers.insert(move local_name, v)
+        }
+    }
+}
+
+priv fn apply_refer_subset(
+    mut env: jolt.vm.var_ns.VmEnv,
+    caller_ns: str,
+    target_ns: str,
+    names: [str],
+    rename: Map<str, str>
+) {
+    let .Some(caller_nid) = jolt.vm.var_ns.find_ns(env, caller_ns) else { return }
+    let .Some(target_nid) = jolt.vm.var_ns.find_ns(env, target_ns) else { return }
+    for nm in names {
+        if env.namespaces[target_nid.to_u64()].mappings.get_view(nm) is .Some(vid) {
+            let v = vid
+            let local_name = match rename.get_view(nm) {
+                .Some(rn) => rn.to_owned()
+                .None => nm.clone()
+            }
+            env.namespaces[caller_nid.to_u64()].refers.insert(move local_name, v)
+        }
+    }
+}
+
+priv fn apply_alias(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, alias_name: str, target_ns: str) {
+    let .Some(caller_nid) = jolt.vm.var_ns.find_ns(env, caller_ns) else { return }
+    let target_nid = jolt.vm.var_ns.intern_ns(mut env, target_ns)
+    env.namespaces[caller_nid.to_u64()].aliases.insert(alias_name.clone(), target_nid)
+}
+
+priv fn read_name_list(heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal) -> Vec<str> {
+    let out: Vec<str> = []
+    let items = jolt.comp.form.seq_items(heap, coll)
+    for it in items {
+        if sym_or_str_name(heap, it) is .Some(s) {
+            out.push(move s)
+        }
+    }
+    move out
+}
+
+priv fn read_rename_map(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let entries = jolt.vm.ops.map_entries_raw(heap, m)
+    for pair in entries {
+        if sym_or_str_name(heap, pair.0) is .Some(k) {
+            if sym_or_str_name(heap, pair.1) is .Some(v) {
+                out.insert(move k, move v)
+            }
+        }
+    }
+    move out
+}
+
+priv fn host_fn_needs_env(vm: jolt.vm.eval.Vm, host_fn_id: u32) -> bool {
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() {
+        return false
+    }
+    let nm: view str = vm.host_fns[hu].name
+    nm == "System/getenv"
+        || nm == "System/getProperty"
+        || nm == "clojure.core/__jvm_static"
+        || nm == "jolt.interop/invoke-static"
+}
+
+priv fn host_fn_needs_io(vm: jolt.vm.eval.Vm, host_fn_id: u32) -> bool {
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() {
+        return false
+    }
+    let nm: view str = vm.host_fns[hu].name
+    if nm.starts_with("__st/") || nm.starts_with("jolt.comp/") || nm.starts_with("__rt/") {
+        return false
+    }
+    if nm.starts_with("clojure.core/") {
+        let sub: view str = nm[13..nm.len()]
+        return sub == "__jvm_static"
+            || sub == "__jvm_new"
+            || sub == "__jvm_method"
+            || sub == "flush"
+            || sub == "read-line"
+            || sub == "pr"
+            || sub == "prn"
+            || sub == "print"
+            || sub == "println"
+            || sub == "printf"
+            || sub == "newline"
+            || sub == "slurp"
+            || sub == "spit"
+            || sub == "read"
+            || sub == "random-uuid"
+            || sub == "eval"
+            || sub == "load-string"
+    }
+    nm.starts_with("babashka.fs/")
+        || nm.starts_with("System/")
+        || nm.starts_with("jolt.interop/")
+        || nm.starts_with("clojure.java.io/")
+        || nm.starts_with("clojure.java.shell/")
+        || nm.starts_with("clojure.data.json/read")
+        || nm.starts_with("clojure.data.json/write")
+        || nm.starts_with("clojure.pprint/pprint")
+        || nm.starts_with("clojure.pprint/write")
+        || nm.starts_with("clojure.pprint/print-table")
+        || nm.starts_with("clojure.test/report")
+        || nm.starts_with("clojure.stacktrace/")
+        || nm.starts_with("clojure.repl/")
+        || nm == "jolt.host/delete-file!"
+}
+
+pub fn dispatch_cli_host_leaf(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() {
+        return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
+    }
+    if hu >= rt.cli_io_cache.len() {
+        let old_len = rt.cli_io_cache.len()
+        let new_len = vm.host_fns.len()
+        rt.cli_io_cache.reserve(new_len - old_len)
+        for _ in old_len..new_len {
+            rt.cli_io_cache.push(0u8)
+        }
+    }
+    let io_tag = rt.cli_io_cache[hu]
+    if io_tag == 0u8 {
+        io_tag = if !host_fn_needs_io(vm, host_fn_id) {
+            1u8
+        } else if host_fn_needs_env(vm, host_fn_id) {
+            3u8
+        } else {
+            let nm: view str = vm.host_fns[hu].name
+            if nm == "jolt.interop/invoke-method" { 4u8 } else { 2u8 }
+        }
+        rt.cli_io_cache[hu] = io_tag
+    }
+    if io_tag == 1u8 {
+        return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
+    }
+    if io_tag == 4u8 {
+        if !args.is_empty() {
+            let a0 = args[0]
+            if a0.is_string() || a0.is_fixnum() || jolt.vm.value.is_inline_f64_bits(a0.word) || a0.is_float32() || a0.is_bool() || a0.is_char() || a0.is_keyword() {
+                return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
+            }
+        }
+        return provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+            jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, host_fn_id, args)
+        }
+    }
+    let need_env = io_tag == 3u8
+    if need_env {
+        let is_static_host = {
+            let nm: view str = vm.host_fns[hu].name
+            nm == "clojure.core/__jvm_static" || nm == "jolt.interop/invoke-static"
+        }
+        if is_static_host {
+            need_env = !args.is_empty() && {
+                if args[0].is_string() {
+                    let cn = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[0].as_string_id())
+                    cn == "System" || cn == "java.lang.System"
+                } else if jolt.comp.form.symbol_parts(vm.heap, args[0]) is .Some((_, cn)) {
+                    cn == "System" || cn == "java.lang.System"
+                } else { false }
+            }
+        }
+    }
+    if need_env {
+        provide { std.sys.Env.Fixed(clone_env_map(cfg.env_map)) } {
+            jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, host_fn_id, args)
+        }
+    } else {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+            jolt.rt.core_natives.dispatch_host_io(mut vm, mut rt, host_fn_id, args)
+        }
+    }
+}
+
+pub fn dispatch_cli_host_leaf_resumable(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() {
+        return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+    }
+    if hu >= rt.cli_io_cache.len() {
+        let old_len = rt.cli_io_cache.len()
+        let new_len = vm.host_fns.len()
+        rt.cli_io_cache.reserve(new_len - old_len)
+        for _ in old_len..new_len {
+            rt.cli_io_cache.push(0u8)
+        }
+    }
+    let io_tag = rt.cli_io_cache[hu]
+    if io_tag == 0u8 {
+        io_tag = if !host_fn_needs_io(vm, host_fn_id) {
+            1u8
+        } else if host_fn_needs_env(vm, host_fn_id) {
+            3u8
+        } else {
+            let nm: view str = vm.host_fns[hu].name
+            if nm == "jolt.interop/invoke-method" { 4u8 } else { 2u8 }
+        }
+        rt.cli_io_cache[hu] = io_tag
+    }
+    if io_tag == 1u8 {
+        return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+    }
+    if io_tag == 4u8 {
+        if !args.is_empty() {
+            let a0 = args[0]
+            if a0.is_string() || a0.is_fixnum() || jolt.vm.value.is_inline_f64_bits(a0.word) || a0.is_float32() || a0.is_bool() || a0.is_char() || a0.is_keyword() {
+                return jolt.rt.core_natives.res_to_step(jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args))
+            }
+        }
+        return provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+            jolt.rt.core_natives.dispatch_host_io_resumable(mut vm, mut rt, host_fn_id, args)
+        }
+    }
+    let need_env = io_tag == 3u8
+    if need_env {
+        let is_static_host = {
+            let nm: view str = vm.host_fns[hu].name
+            nm == "clojure.core/__jvm_static" || nm == "jolt.interop/invoke-static"
+        }
+        if is_static_host {
+            need_env = !args.is_empty() && {
+                if args[0].is_string() {
+                    let cn = jolt.vm.intern.get_str_view(vm.heap.intern.strings, args[0].as_string_id())
+                    cn == "System" || cn == "java.lang.System"
+                } else if jolt.comp.form.symbol_parts(vm.heap, args[0]) is .Some((_, cn)) {
+                    cn == "System" || cn == "java.lang.System"
+                } else { false }
+            }
+        }
+    }
+    if need_env {
+        provide { std.sys.Env.Fixed(clone_env_map(cfg.env_map)) } {
+            jolt.rt.core_natives.dispatch_host_io_resumable(mut vm, mut rt, host_fn_id, args)
+        }
+    } else {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+            jolt.rt.core_natives.dispatch_host_io_resumable(mut vm, mut rt, host_fn_id, args)
+        }
+    }
+}
+
+pub fn dispatch_cli_host_resumable(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    if host_fn_id >= jolt.vm.eval.HFN_MC_DEREF && host_fn_id <= jolt.vm.eval.HFN_MC_MUT_CELL_SET {
+        return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+    }
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() {
+        return .Throw(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
+    }
+    if hu >= rt.cli_dispatch_cache.len() {
+        let old_len = rt.cli_dispatch_cache.len()
+        let new_len = hu + 1u64
+        rt.cli_dispatch_cache.reserve(new_len - old_len)
+        let i = old_len
+        while i < new_len {
+            rt.cli_dispatch_cache.push(0u8)
+            i += 1u64
+        }
+    }
+    let ctag = rt.cli_dispatch_cache[hu]
+    if ctag == 1u8 {
+        return jolt.rt.core_natives.res_to_step(jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args))
+    }
+    if ctag == 2u8 {
+        return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+    }
+    if ctag == 4u8 {
+        if !args.is_empty() {
+            let a0 = args[0]
+            if a0.is_string() || a0.is_fixnum() || jolt.vm.value.is_inline_f64_bits(a0.word) || a0.is_float32() || a0.is_bool() || a0.is_char() || a0.is_keyword() {
+                return jolt.rt.core_natives.res_to_step(jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args))
+            }
+        }
+        return dispatch_cli_host_leaf_resumable(cfg, mut vm, mut rt, host_fn_id, args)
+    }
+    if ctag == 3u8 {
+        return jolt.rt.core_natives.res_to_step(dispatch_cli_host(cfg, mut vm, mut rt, host_fn_id, args))
+    }
+    if ctag == 5u8 {
+        return dispatch_cli_host_leaf_resumable(cfg, mut vm, mut rt, host_fn_id, args)
+    }
+    let full: view str = vm.host_fns[hu].name
+    if ctag == 0u8 {
+        if full == "jolt.interop/invoke-method" {
+            rt.cli_dispatch_cache[hu] = 4u8
+            if !args.is_empty() {
+                let a0 = args[0]
+                if a0.is_string() || a0.is_fixnum() || jolt.vm.value.is_inline_f64_bits(a0.word) || a0.is_float32() || a0.is_bool() || a0.is_char() || a0.is_keyword() {
+                    return jolt.rt.core_natives.res_to_step(jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args))
+                }
+            }
+            return dispatch_cli_host_leaf_resumable(cfg, mut vm, mut rt, host_fn_id, args)
+        } else if full == "clojure.core/require"
+            || full == "clojure.core/use"
+            || full == "clojure.core/refer-clojure"
+            || full == "clojure.core/load-file"
+            || full == "clojure.core/load-string"
+            || full == "clojure.core/requiring-resolve"
+        {
+            rt.cli_dispatch_cache[hu] = 3u8
+            return jolt.rt.core_natives.res_to_step(dispatch_cli_host(cfg, mut vm, mut rt, host_fn_id, args))
+        } else if host_fn_needs_io(vm, host_fn_id) {
+            rt.cli_dispatch_cache[hu] = 5u8
+            return dispatch_cli_host_leaf_resumable(cfg, mut vm, mut rt, host_fn_id, args)
+        } else if jolt.rt.core_natives.is_resumable_host_name(full) {
+            rt.cli_dispatch_cache[hu] = 2u8
+            return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+        } else {
+            rt.cli_dispatch_cache[hu] = 1u8
+            return jolt.rt.core_natives.res_to_step(jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args))
+        }
+    }
+    dispatch_cli_host_leaf_resumable(cfg, mut vm, mut rt, host_fn_id, args)
+}
+
+priv fn load_ns_leaf(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    reload: bool,
+    reload_all: bool
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let saved_ns_root = vm.env.vars[vm.env.ns_var_id.to_u64()].root
+    jolt.vm.heap.push_root(mut vm.heap, saved_ns_root)
+    let res = if reload || reload_all {
+        jolt.comp.loader.load_ns_reload_with_gc(mut loader, mut vm, ns_name, reload_all) { mut vm2, is_gc, hid, args =>
+            if is_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, args)
+            }
+        }
+    } else {
+        jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, ns_name) { mut vm2, is_gc, hid, args =>
+            if is_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, args)
+            }
+        }
+    }
+    jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    move res
+}
+
+priv fn load_ns_cli(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    reload: bool,
+    reload_all: bool
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let res = if reload || reload_all {
+        jolt.comp.loader.load_ns_reload_with_gc(mut loader, mut vm, ns_name, reload_all) { mut vm2, is_gc, hid, args =>
+            if is_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                dispatch_cli_host(cfg, mut vm2, mut rt, hid, args)
+            }
+        }
+    } else {
+        jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, ns_name) { mut vm2, is_gc, hid, args =>
+            if is_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                dispatch_cli_host(cfg, mut vm2, mut rt, hid, args)
+            }
+        }
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    move res
+}
+
+priv fn is_head_sym(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        if nm != target { return false }
+        return match ns_o {
+            .None => true
+            .Some(n) => n == "clojure.core"
+        }
+    }
+    false
+}
+
+priv fn set_ns_var_root_cli(mut vm: jolt.vm.eval.Vm, rt: jolt.rt.core_natives.RuntimeHost, ns_id: u32, _ns_name: str) -> jolt.vm.value.JVal {
+    let ns_obj = jolt.rt.core_natives.make_ns_obj(mut vm, rt, ns_id)
+    let slot = vm.cur_fiber_slot
+    let updated_dyn = false
+    if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() {
+        vm.fibers[slot.to_u64()].current_ns_id = ns_id
+        if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+            if jolt.vm.eval.set_var_in_fiber(mut vm, slot, vm.env.ns_var_id, ns_obj).is_ok() {
+                updated_dyn = true
+            }
+        }
+    }
+    if !updated_dyn && vm.env.ns_var_id != jolt.vm.value.NO_ID {
+        jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, ns_obj)
+    }
+    ns_obj
+}
+
+priv fn unquote_cli(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if jolt.comp.form.is_list(heap, v) {
+        let sub = jolt.comp.form.seq_items(heap, v)
+        if sub.len() == 2 && is_bare_sym(heap, sub[0], "quote") {
+            return sub[1]
+        }
+    }
+    v
+}
+
+priv fn apply_refer_clojure_cli(mut env: jolt.vm.var_ns.VmEnv, caller_ns: str, args: [jolt.vm.value.JVal], heap: jolt.vm.heap.Heap) {
+    let .Some(caller_nid) = jolt.vm.var_ns.find_ns(env, caller_ns) else { return }
+    let nsu = caller_nid.to_u64()
+    let exclude: Set<str> = Set.new()
+    let only_opt: Option<Set<str>> = .None
+    let rename: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < args.len() {
+        if is_kw_named(heap, args[i], "exclude") && i + 1 < args.len() {
+            let nms = read_name_list(heap, unquote_cli(heap, args[i + 1]))
+            for nm in nms { let _ = exclude.insert(nm.clone()) }
+            i += 2
+        } else if is_kw_named(heap, args[i], "only") && i + 1 < args.len() {
+            let only_set: Set<str> = Set.new()
+            let nms = read_name_list(heap, unquote_cli(heap, args[i + 1]))
+            for nm in nms { let _ = only_set.insert(nm.clone()) }
+            only_opt = .Some(move only_set)
+            i += 2
+        } else if is_kw_named(heap, args[i], "rename") && i + 1 < args.len() {
+            rename = read_rename_map(heap, unquote_cli(heap, args[i + 1]))
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let core_nid = env.core_ns_id.to_u64()
+    if only_opt is .Some(only_set) && core_nid < env.namespaces.len() {
+        let ckeys: Vec<str> = []
+        for ck in env.namespaces[core_nid].mappings.keys_view() {
+            ckeys.push(ck.clone())
+        }
+        for ck in ckeys {
+            if !only_set.contains(ck) {
+                let _ = env.namespaces[nsu].exclusions.insert(ck.clone())
+                let from_core = match env.namespaces[nsu].refers.get_view(ck) {
+                    .Some(vid_v) => {
+                        let vi = vid_v.to_u64()
+                        vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
+                    }
+                    .None => false
+                }
+                if from_core {
+                    let _ = env.namespaces[nsu].refers.remove(ck)
+                }
+            }
+        }
+    }
+    for ex in exclude.items_view() {
+        let _ = env.namespaces[nsu].exclusions.insert(ex.clone())
+        let from_core = match env.namespaces[nsu].refers.get_view(ex) {
+            .Some(vid_v) => {
+                let vi = vid_v.to_u64()
+                vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
+            }
+            .None => false
+        }
+        if from_core {
+            let _ = env.namespaces[nsu].refers.remove(ex)
+        }
+    }
+    if core_nid < env.namespaces.len() {
+        for k in rename.keys_view() {
+            if rename.get_view(k) is .Some(rn) {
+                let _ = env.namespaces[nsu].exclusions.insert(k.clone())
+                let from_core = match env.namespaces[nsu].refers.get_view(k) {
+                    .Some(vid_v) => {
+                        let vi = vid_v.to_u64()
+                        vi < env.vars.len() && env.vars[vi].ns_name == "clojure.core"
+                    }
+                    .None => false
+                }
+                if from_core {
+                    let _ = env.namespaces[nsu].refers.remove(k)
+                }
+                if env.namespaces[core_nid].mappings.get_view(k) is .Some(vid) {
+                    let v = vid
+                    env.namespaces[nsu].refers.insert(rn.to_owned(), v)
+                }
+            }
+        }
+    }
+}
+
+priv fn eval_libspec_with_prefix_cli(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    caller_ns: str,
+    prefix: str,
+    spec: jolt.vm.value.JVal,
+    is_use: bool,
+    top_reload: bool,
+    top_reload_all: bool
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    if sym_or_str_name(vm.heap, spec) is .Some(raw_ns) {
+        let ns_name = if prefix.is_empty() { raw_ns } else { "$prefix.$raw_ns" }
+        load_ns_leaf(cfg, mut loader, mut vm, mut rt, ns_name, top_reload, top_reload_all)?
+        if is_use {
+            let empty_ex: Set<str> = Set.new()
+            let empty_rn: Map<str, str> = Map.new()
+            apply_refer_all(mut vm.env, caller_ns, ns_name, empty_ex, empty_rn)
+        }
+        return .Ok(())
+    }
+    if jolt.comp.form.is_vector(vm.heap, spec) || jolt.comp.form.is_list(vm.heap, spec) {
+        let items = jolt.comp.form.seq_items(vm.heap, spec)
+        if items.is_empty() {
+            return .Ok(())
+        }
+        // Prefix list: (foo.bar [baz :as b] qux) or [foo.bar [baz :as b]]
+        if items.len() >= 2 && (jolt.comp.form.is_vector(vm.heap, items[1]) || jolt.comp.form.is_list(vm.heap, items[1])) {
+            if sym_or_str_name(vm.heap, items[0]) is .Some(pfx) {
+                let next_pfx = if prefix.is_empty() { pfx } else { "$prefix.$pfx" }
+                for si in 1..items.len() {
+                    eval_libspec_with_prefix_cli(cfg, mut loader, mut vm, mut rt, caller_ns, next_pfx, items[si], is_use, top_reload, top_reload_all)?
+                }
+                return .Ok(())
+            }
+        }
+        let .Some(raw_target) = sym_or_str_name(vm.heap, items[0]) else {
+            return .Err(jolt.comp.compiler.CompileDiag {
+                message: "invalid libspec namespace"
+                file: ""
+                line: 0
+                col: 0
+            })
+        }
+        let target_ns = if prefix.is_empty() { raw_target } else { "$prefix.$raw_target" }
+        let alias_opt: Option<str> = .None
+        let as_alias_opt: Option<str> = .None
+        let refer_all = is_use
+        let refer_names: Vec<str> = []
+        let has_explicit_refer = false
+        let exclude: Set<str> = Set.new()
+        let rename: Map<str, str> = Map.new()
+        let reload = top_reload
+        let reload_all = top_reload_all
+        let has_load_opts = false
+
+        let j: u64 = 1
+        while j < items.len() {
+            if is_kw_named(vm.heap, items[j], "as") && j + 1 < items.len() {
+                alias_opt = sym_or_str_name(vm.heap, items[j + 1])
+                has_load_opts = true
+                j += 2
+            } else if is_kw_named(vm.heap, items[j], "as-alias") && j + 1 < items.len() {
+                as_alias_opt = sym_or_str_name(vm.heap, items[j + 1])
+                j += 2
+            } else if (is_kw_named(vm.heap, items[j], "refer") || is_kw_named(vm.heap, items[j], "only")) && j + 1 < items.len() {
+                has_explicit_refer = true
+                has_load_opts = true
+                if is_kw_named(vm.heap, items[j + 1], "all") {
+                    refer_all = true
+                } else {
+                    refer_all = false
+                    let nms = read_name_list(vm.heap, items[j + 1])
+                    for nm in nms { refer_names.push(nm.clone()) }
+                }
+                j += 2
+            } else if is_kw_named(vm.heap, items[j], "exclude") && j + 1 < items.len() {
+                has_load_opts = true
+                let nms = read_name_list(vm.heap, items[j + 1])
+                for nm in nms { let _ = exclude.insert(nm.clone()) }
+                j += 2
+            } else if is_kw_named(vm.heap, items[j], "rename") && j + 1 < items.len() {
+                has_load_opts = true
+                rename = read_rename_map(vm.heap, items[j + 1])
+                j += 2
+            } else if is_kw_named(vm.heap, items[j], "reload") {
+                has_load_opts = true
+                reload = true
+                j += 1
+            } else if is_kw_named(vm.heap, items[j], "reload-all") {
+                has_load_opts = true
+                reload_all = true
+                j += 1
+            } else {
+                j += 1
+            }
+        }
+        if as_alias_opt is .Some(aa) && !has_load_opts && !is_use {
+            apply_alias(mut vm.env, caller_ns, aa, target_ns)
+            return .Ok(())
+        }
+        load_ns_leaf(cfg, mut loader, mut vm, mut rt, target_ns, reload, reload_all)?
+        if alias_opt is .Some(an) {
+            apply_alias(mut vm.env, caller_ns, an, target_ns)
+        }
+        if as_alias_opt is .Some(aa) {
+            apply_alias(mut vm.env, caller_ns, aa, target_ns)
+        }
+        if has_explicit_refer {
+            if refer_all {
+                apply_refer_all(mut vm.env, caller_ns, target_ns, exclude, rename)
+            } else {
+                apply_refer_subset(mut vm.env, caller_ns, target_ns, refer_names.view_of(), rename)
+            }
+        } else if is_use {
+            apply_refer_all(mut vm.env, caller_ns, target_ns, exclude, rename)
+        }
+        return .Ok(())
+    }
+    .Err(jolt.comp.compiler.CompileDiag {
+        message: "unsupported libspec in require/use"
+        file: ""
+        line: 0
+        col: 0
+    })
+}
+
+priv fn eval_libspec_cli(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    caller_ns: str,
+    spec: jolt.vm.value.JVal,
+    is_use: bool,
+    top_reload: bool,
+    top_reload_all: bool
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    eval_libspec_with_prefix_cli(cfg, mut loader, mut vm, mut rt, caller_ns, "", spec, is_use, top_reload, top_reload_all)
+}
+
+priv fn eval_require_args_cli(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    caller_ns: str,
+    args: [jolt.vm.value.JVal],
+    is_use: bool
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let reload = false
+    let reload_all = false
+    let specs: Vec<jolt.vm.value.JVal> = []
+    for a in args {
+        if is_kw_named(vm.heap, a, "reload") {
+            reload = true
+        } else if is_kw_named(vm.heap, a, "reload-all") {
+            reload_all = true
+        } else if is_kw_named(vm.heap, a, "verbose") {
+            loader.verbose = true
+        } else {
+            specs.push(a)
+        }
+    }
+    for sp in specs {
+        eval_libspec_cli(cfg, mut loader, mut vm, mut rt, caller_ns, sp, is_use, reload, reload_all)?
+    }
+    .Ok(jolt.vm.value.JVal.nil())
+}
+
+priv fn read_binding_frame_var_cli(
+    heap: jolt.vm.heap.Heap,
+    bf_oid: u32,
+    var_id: u32
+) -> Option<jolt.vm.value.JVal> {
+    let bfu = bf_oid.to_u64()
+    if bfu >= heap.objs.len() || !heap.objs[bfu].alive {
+        return .None
+    }
+    if heap.objs[bfu].obj is .BindingFrame { entries, .. } {
+        for pair in entries {
+            if pair.0 == var_id {
+                let cu = pair.1.to_u64()
+                if cu < heap.objs.len() && heap.objs[cu].alive {
+                    if heap.objs[cu].obj is .BindingCell { val, .. } {
+                        return .Some(val)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn exec_proto_cli(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    proto_id: u32,
+    args: [jolt.vm.value.JVal],
+    ns_id: u32
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let saved_cur = vm.cur_fiber_slot
+    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
+        && saved_cur.to_u64() < vm.fibers.len()
+        && vm.fibers[saved_cur.to_u64()].alive
+        && (vm.fibers[saved_cur.to_u64()].state is .Running)
+    let saved_ready = std.mem.take(mut vm.ready_queue)
+    let saved_head = vm.ready_head
+    vm.ready_head = 0
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
+        mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true
+    )
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+
+    let pu = proto_id.to_u64()
+    let ar_opt: Option<u64> = .None
+    let var_opt: Option<u64> = .None
+    for i in 0..vm.protos[pu].arities.len() {
+        let ar = vm.protos[pu].arities[i]
+        if ar.is_variadic {
+            if args.len().to_u16() >= ar.param_count { var_opt = .Some(i) }
+        } else if ar.param_count == args.len().to_u16() {
+            ar_opt = .Some(i)
+        }
+    }
+    let chosen = if ar_opt.is_some() { ar_opt } else { var_opt }
+    let .Some(arity_idx) = chosen else {
+        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+        vm.ready_queue = move saved_ready
+        vm.ready_head = saved_head
+        jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
+        return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args (${args.len()})"))
+    }
+    let ar = vm.protos[pu].arities[arity_idx]
+    let max_r = vm.protos[pu].max_regs.to_u64()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let rest_val = if ar.is_variadic && ar.param_count.to_u64() < args.len() {
+        let rmark = jolt.vm.heap.root_mark(vm.heap)
+        for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+        let tail: Vec<jolt.vm.value.JVal> = []
+        for i in ar.param_count.to_u64()..args.len() { tail.push(args[i]) }
+        let lv = jolt.vm.ops.list_from_slice(mut vm.heap, tail)
+        jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+        lv
+    } else {
+        nil_v
+    }
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
+    for i in 0..max_r {
+        if i < ar.param_count.to_u64() { regs.push(args[i]) }
+        else if ar.is_variadic && i == ar.param_count.to_u64() { regs.push(rest_val) }
+        else { regs.push(nil_v) }
+    }
+    let su = slot.to_u64()
+    let top_warn_vid: Option<u32> = .None
+    let top_bf_oid: Option<u32> = .None
+    if saved_cur != jolt.vm.value.NO_ID && saved_cur.to_u64() < vm.fibers.len() {
+        vm.fibers[su].binding_frame_obj = vm.fibers[saved_cur.to_u64()].binding_frame_obj
+    } else {
+        let bind_pairs: Vec<(u32, jolt.vm.value.JVal)> = []
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*warn-on-reflection*") is .Some(wvid) {
+            if vm.env.vars[wvid.to_u64()].is_dynamic {
+                let wval = vm.env.vars[wvid.to_u64()].root
+                bind_pairs.push((wvid, wval))
+                top_warn_vid = .Some(wvid)
+            }
+        }
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*file*") is .Some(fvid) {
+            if vm.env.vars[fvid.to_u64()].is_dynamic {
+                let fval = vm.env.vars[fvid.to_u64()].root
+                bind_pairs.push((fvid, fval))
+            }
+        }
+        if !bind_pairs.is_empty() {
+            if jolt.vm.eval.push_binding_pairs(mut vm, slot, 0u32, bind_pairs.view_of()) is .Ok(bf_oid) {
+                jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(bf_oid))
+                top_bf_oid = .Some(bf_oid)
+            }
+        }
+    }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: nil_v
+        pc: ar.entry_pc
+        base: 0
+        ret_reg: 0
+        argc: args.len().to_u16()
+        extent_base: 0
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    let suspended_slots: Vec<u32> = []
+    if saved_cur != jolt.vm.value.NO_ID {
+        suspended_slots.push(saved_cur)
+    }
+    for i in saved_head..saved_ready.len() {
+        suspended_slots.push(saved_ready[i])
+    }
+    let saved_queue = !suspended_slots.is_empty()
+    if saved_queue { vm.saved_ready_queues.push(move suspended_slots) }
+
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    let prev_auto = vm.auto_advance_manual_clock
+    vm.auto_advance_manual_clock = true
+    let cli_synced_ep: u64 = 0u64
+    jolt.jit.runtime.jit_run_scheduler_resumable(mut jit_engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm2, pool_h)
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            if vm2.multicore_active { jolt.rt.domain_pool.collect_shared_if_idle(mut vm2, pool_h) }
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            if !vm2.multicore_active && jolt.rt.domain_pool.is_parallel_trigger_host(vm2, rt, hid, hargs) {
+                vm2.multicore_active = true
+                jolt.rt.domain_pool.transfer_active_local_monitors(mut vm2, pool_h)
+                jolt.rt.domain_pool.migrate_stm_clock_to_shared(rt, pool_h.world)
+            }
+            if vm2.multicore_active {
+                let intercepted = jolt.rt.domain_pool.try_intercept_multicore_host(
+                    mut vm2, mut rt, mut pool_h, task_ch, false, 0u32, mut cli_synced_ep, hid, hargs
+                )
+                match move intercepted {
+                    .Some(hs) => move hs
+                    .None => dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
+                }
+            } else {
+                dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
+            }
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.domain_pool.wait_events(mut vm2, pool_h, mut cli_synced_ep)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, pool_h)
+    vm.auto_advance_manual_clock = prev_auto
+
+    let sq_len = vm.saved_ready_queues.len()
+    if saved_queue && sq_len > 0 {
+        vm.saved_ready_queues.truncate(sq_len - 1)
+    }
+    if top_warn_vid is .Some(wvid) {
+        if top_bf_oid is .Some(bf_oid) {
+            if read_binding_frame_var_cli(vm.heap, bf_oid, wvid) is .Some(new_warn) {
+                jolt.vm.var_ns.set_var_root(mut vm.env, wvid, new_warn)
+            }
+        }
+    }
+    let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "fiber did not terminate"))
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    vm.ready_queue = move saved_ready
+    vm.ready_head = saved_head
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
+    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
+        vm.fibers[saved_cur.to_u64()].state = .Running
+    }
+    move out
+}
+
+priv fn exec_proto_leaf(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    proto_id: u32,
+    args: [jolt.vm.value.JVal],
+    ns_id: u32
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    let saved_cur = vm.cur_fiber_slot
+    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
+        && saved_cur.to_u64() < vm.fibers.len()
+        && vm.fibers[saved_cur.to_u64()].alive
+        && (vm.fibers[saved_cur.to_u64()].state is .Running)
+    let saved_ready = std.mem.take(mut vm.ready_queue)
+    let saved_head = vm.ready_head
+    vm.ready_head = 0
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
+        mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true
+    )
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+
+    let pu = proto_id.to_u64()
+    let ar_opt: Option<u64> = .None
+    let var_opt: Option<u64> = .None
+    for i in 0..vm.protos[pu].arities.len() {
+        let ar = vm.protos[pu].arities[i]
+        if ar.is_variadic {
+            if args.len().to_u16() >= ar.param_count { var_opt = .Some(i) }
+        } else if ar.param_count == args.len().to_u16() {
+            ar_opt = .Some(i)
+        }
+    }
+    let chosen = if ar_opt.is_some() { ar_opt } else { var_opt }
+    let .Some(arity_idx) = chosen else {
+        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+        vm.ready_queue = move saved_ready
+        vm.ready_head = saved_head
+        jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
+        return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args (${args.len()})"))
+    }
+    let ar = vm.protos[pu].arities[arity_idx]
+    let max_r = vm.protos[pu].max_regs.to_u64()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let rest_val = if ar.is_variadic && ar.param_count.to_u64() < args.len() {
+        let rmark = jolt.vm.heap.root_mark(vm.heap)
+        for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+        let tail: Vec<jolt.vm.value.JVal> = []
+        for i in ar.param_count.to_u64()..args.len() { tail.push(args[i]) }
+        let lv = jolt.vm.ops.list_from_slice(mut vm.heap, tail)
+        jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+        lv
+    } else {
+        nil_v
+    }
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
+    for i in 0..max_r {
+        if i < ar.param_count.to_u64() { regs.push(args[i]) }
+        else if ar.is_variadic && i == ar.param_count.to_u64() { regs.push(rest_val) }
+        else { regs.push(nil_v) }
+    }
+    let su = slot.to_u64()
+    let top_warn_vid: Option<u32> = .None
+    let top_bf_oid: Option<u32> = .None
+    if saved_cur != jolt.vm.value.NO_ID && saved_cur.to_u64() < vm.fibers.len() {
+        vm.fibers[su].binding_frame_obj = vm.fibers[saved_cur.to_u64()].binding_frame_obj
+    } else {
+        let bind_pairs: Vec<(u32, jolt.vm.value.JVal)> = []
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*warn-on-reflection*") is .Some(wvid) {
+            if vm.env.vars[wvid.to_u64()].is_dynamic {
+                let wval = vm.env.vars[wvid.to_u64()].root
+                bind_pairs.push((wvid, wval))
+                top_warn_vid = .Some(wvid)
+            }
+        }
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*file*") is .Some(fvid) {
+            if vm.env.vars[fvid.to_u64()].is_dynamic {
+                let fval = vm.env.vars[fvid.to_u64()].root
+                bind_pairs.push((fvid, fval))
+            }
+        }
+        if !bind_pairs.is_empty() {
+            if jolt.vm.eval.push_binding_pairs(mut vm, slot, 0u32, bind_pairs.view_of()) is .Ok(bf_oid) {
+                jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(bf_oid))
+                top_bf_oid = .Some(bf_oid)
+            }
+        }
+    }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: nil_v
+        pc: ar.entry_pc
+        base: 0
+        ret_reg: 0
+        argc: args.len().to_u16()
+        extent_base: 0
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    let suspended_slots: Vec<u32> = []
+    if saved_cur != jolt.vm.value.NO_ID {
+        suspended_slots.push(saved_cur)
+    }
+    for i in saved_head..saved_ready.len() {
+        suspended_slots.push(saved_ready[i])
+    }
+    vm.saved_ready_queues.push(move suspended_slots)
+
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    let prev_auto = vm.auto_advance_manual_clock
+    vm.auto_advance_manual_clock = true
+    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            dispatch_cli_host_leaf_resumable(cfg, mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    vm.auto_advance_manual_clock = prev_auto
+
+    let sq_len = vm.saved_ready_queues.len()
+    if sq_len > 0 {
+        vm.saved_ready_queues.truncate(sq_len - 1)
+    }
+    if top_warn_vid is .Some(wvid) {
+        if top_bf_oid is .Some(bf_oid) {
+            if read_binding_frame_var_cli(vm.heap, bf_oid, wvid) is .Some(new_warn) {
+                jolt.vm.var_ns.set_var_root(mut vm.env, wvid, new_warn)
+            }
+        }
+    }
+    let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "fiber did not terminate"))
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    vm.ready_queue = move saved_ready
+    vm.ready_head = saved_head
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
+    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
+        vm.fibers[saved_cur.to_u64()].state = .Running
+    }
+    move out
+}
+
+priv fn eval_top_form_leaf(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut cur_ns: str,
+    form_in: jolt.vm.value.JVal,
+    file: str
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, form_in)
+
+    let form_cur = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        let ns_id_r = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+        vm.gc_inhibit += 1u32
+        let r_res = jolt.comp.expander.realize_list_spine(mut vm, ns_id_r, form_in) { mut vm2, hid, hargs =>
+            dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+        }
+        vm.gc_inhibit -= 1u32
+        match r_res {
+            .Ok(f) => f
+            .Err(msg) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.comp.compiler.CompileDiag { message: move msg, file: file.clone(), line: 0, col: 0 })
+            }
+        }
+    } else {
+        form_in
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
+    if jolt.comp.form.is_list(vm.heap, form_cur) {
+        let items = jolt.comp.form.seq_items(vm.heap, form_cur)
+        if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
+            let last_v = jolt.vm.value.JVal.nil()
+            for i in 1..items.len() {
+                match eval_top_form_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, items[i], file) {
+                    .Ok(v) => last_v = v
+                    .Err(d) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Err(move d)
+                    }
+                }
+            }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(last_v)
+        }
+    }
+    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_cur)
+    match move dir1 {
+        .Ok(.Some(v)) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(v)
+        }
+        .Ok(.None) => ()
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(jolt.comp.compiler.CompileDiag {
+                message: d.message.clone()
+                file: d.file.clone()
+                line: d.line
+                col: d.col
+            })
+        }
+    }
+
+    let exp_ctx = jolt.comp.expander.ExpandCtx.new(cur_ns)
+    vm.gc_inhibit += 1u32
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_cur) { mut vm2, hid, hargs =>
+        dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+    }
+    vm.gc_inhibit -= 1u32
+    let form = match exp_res {
+        .Ok(f) => f
+        .Err(msg) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(jolt.comp.compiler.CompileDiag { message: move msg, file: file.clone(), line: 0, col: 0 })
+        }
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form)
+    if form.word != form_cur.word {
+        if jolt.comp.form.is_list(vm.heap, form) {
+            let items = jolt.comp.form.seq_items(vm.heap, form)
+            if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
+                let last_v = jolt.vm.value.JVal.nil()
+                for i in 1..items.len() {
+                    match eval_top_form_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, items[i], file) {
+                        .Ok(v) => last_v = v
+                        .Err(d) => {
+                            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                            return .Err(move d)
+                        }
+                    }
+                }
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(last_v)
+            }
+        }
+        let dir2 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form)
+        match move dir2 {
+            .Ok(.Some(v)) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(v)
+            }
+            .Ok(.None) => ()
+            .Err(d) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.comp.compiler.CompileDiag {
+                    message: d.message.clone()
+                    file: d.file.clone()
+                    line: d.line
+                    col: d.col
+                })
+            }
+        }
+    }
+    let t_comp = std.perf.now_ns()
+    let pid_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, cur_ns, form, "__cli_eval_leaf__") { mut vm2, hid, hargs =>
+        dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+    }
+    loader.stats.compile_ns += (std.perf.now_ns() - t_comp)
+    loader.stats.compile_ms = loader.stats.compile_ns / 1_000_000u64
+    let pid = match move pid_res {
+        .Ok(p) => p
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(move d)
+        }
+    }
+    let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+    let t_init = std.perf.now_ns()
+    let run_res = exec_proto_leaf(cfg, mut vm, mut rt, pid, [], ns_id)
+    loader.stats.init_ns += (std.perf.now_ns() - t_init)
+    loader.stats.init_ms = loader.stats.init_ns / 1_000_000u64
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    match move run_res {
+        .Ok(v) => {
+            cur_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
+            .Ok(v)
+        }
+        .Err(err_v) => {
+            let msg = jolt.rt.print_read.str_val(vm.heap, err_v)
+            .Err(jolt.comp.compiler.CompileDiag { message: move msg, file: file.clone(), line: 0, col: 0 })
+        }
+    }
+}
+
+priv fn eval_top_form_leaf_jval(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut cur_ns: str,
+    form_in: jolt.vm.value.JVal,
+    file: str
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, form_in)
+
+    let form_cur = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        let ns_id_r = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+        vm.gc_inhibit += 1u32
+        let r_res = jolt.comp.expander.realize_list_spine(mut vm, ns_id_r, form_in) { mut vm2, hid, hargs =>
+            dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+        }
+        vm.gc_inhibit -= 1u32
+        match r_res {
+            .Ok(f) => f
+            .Err(msg) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, msg))
+            }
+        }
+    } else {
+        form_in
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
+    if jolt.comp.form.is_list(vm.heap, form_cur) {
+        let items = jolt.comp.form.seq_items(vm.heap, form_cur)
+        if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
+            let last_v = jolt.vm.value.JVal.nil()
+            for i in 1..items.len() {
+                match eval_top_form_leaf_jval(cfg, mut loader, mut vm, mut rt, mut cur_ns, items[i], file) {
+                    .Ok(v) => last_v = v
+                    .Err(ev) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Err(ev)
+                    }
+                }
+            }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(last_v)
+        }
+    }
+    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_cur)
+    match move dir1 {
+        .Ok(.Some(v)) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(v)
+        }
+        .Ok(.None) => ()
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
+        }
+    }
+
+    let exp_ctx = jolt.comp.expander.ExpandCtx.new(cur_ns)
+    vm.gc_inhibit += 1u32
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_cur) { mut vm2, hid, hargs =>
+        dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+    }
+    vm.gc_inhibit -= 1u32
+    let form = match exp_res {
+        .Ok(f) => f
+        .Err(msg) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, msg))
+        }
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form)
+    if form.word != form_cur.word {
+        if jolt.comp.form.is_list(vm.heap, form) {
+            let items = jolt.comp.form.seq_items(vm.heap, form)
+            if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
+                let last_v = jolt.vm.value.JVal.nil()
+                for i in 1..items.len() {
+                    match eval_top_form_leaf_jval(cfg, mut loader, mut vm, mut rt, mut cur_ns, items[i], file) {
+                        .Ok(v) => last_v = v
+                        .Err(ev) => {
+                            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                            return .Err(ev)
+                        }
+                    }
+                }
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(last_v)
+            }
+        }
+        let dir2 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form)
+        match move dir2 {
+            .Ok(.Some(v)) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(v)
+            }
+            .Ok(.None) => ()
+            .Err(d) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
+            }
+        }
+    }
+    let pid_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, cur_ns, form, "__cli_eval_leaf__") { mut vm2, hid, hargs =>
+        dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+    }
+    let pid = match move pid_res {
+        .Ok(p) => p
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
+        }
+    }
+    let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+    let run_res = exec_proto_leaf(cfg, mut vm, mut rt, pid, [], ns_id)
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    match move run_res {
+        .Ok(v) => {
+            cur_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
+            .Ok(v)
+        }
+        .Err(err_v) => .Err(err_v)
+    }
+}
+
+priv fn eval_source_leaf(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut cur_ns: str,
+    source: str,
+    file: str
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let sbytes: [u8] = source
+    let tree = jolt.parser.parse_bytes(sbytes) catch {
+        perr => {
+            let rctx = jolt.comp.form.ReadContext.for_file(cur_ns, file)
+            rctx.set_source(source)
+            let (line, col) = rctx.line_col(perr.span.start)
+            return .Err(jolt.comp.compiler.CompileDiag { message: perr.message(), file: file.clone(), line, col })
+        }
+    }
+    let last_v = jolt.vm.value.JVal.nil()
+    let has_sq = jolt.comp.form.tree_has_syntax_quote(tree)
+    let rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
+    rctx.set_source(source)
+    let prev_ns = cur_ns.clone()
+    let rctx_dirty = false
+    for i in 0..tree.roots.len() {
+        if has_sq || cur_ns != prev_ns || rctx_dirty {
+            let line_starts = std.mem.take(mut rctx.line_starts)
+            let source_bytes = std.mem.take(mut rctx.source_bytes)
+            rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
+            rctx.line_starts = move line_starts
+            rctx.source_bytes = move source_bytes
+            prev_ns = cur_ns.clone()
+            rctx_dirty = false
+        }
+        let root_id = tree.roots[i]
+        let rr = jolt.comp.form.convert_root(mut vm.heap, mut rctx, tree, root_id, sbytes)
+        if !rr.diags.is_empty() {
+            let d = rr.diags[0]
+            return .Err(jolt.comp.compiler.CompileDiag { message: d.message.clone(), file: d.file.clone(), line: d.line, col: d.col })
+        }
+        if rr.forms.is_empty() {
+            continue
+        }
+        if jolt.comp.form.list_first_head(vm.heap, rr.forms[0]) is .Some(hd) {
+            if is_head_sym(vm.heap, hd, "ns") || is_head_sym(vm.heap, hd, "refer-clojure")
+                || is_head_sym(vm.heap, hd, "require") || is_head_sym(vm.heap, hd, "use")
+                || is_head_sym(vm.heap, hd, "alias") || is_head_sym(vm.heap, hd, "in-ns")
+            {
+                rctx_dirty = true
+            }
+        }
+        last_v = eval_top_form_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, rr.forms[0], file)?
+        loader.stats.form_count += 1
+    }
+    .Ok(last_v)
+}
+
+pub fn dispatch_cli_host(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() {
+        return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
+    }
+    let full: view str = vm.host_fns[hu].name
+    if !full.starts_with("clojure.core/") {
+        return dispatch_cli_host_leaf(cfg, mut vm, mut rt, host_fn_id, args)
+    }
+
+    if full == "clojure.core/require" || full == "clojure.core/use" {
+        let is_use = full == "clojure.core/use"
+        let caller_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
+        let loader = make_cli_loader(cfg)
+        return match eval_require_args_cli(cfg, mut loader, mut vm, mut rt, caller_ns, args, is_use) {
+            .Ok(v) => .Ok(v)
+            .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
+        }
+    }
+    if full == "clojure.core/refer-clojure" {
+        let caller_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
+        apply_refer_clojure_cli(mut vm.env, caller_ns, args, vm.heap)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if full == "clojure.core/load-file" {
+        if args.len() != 1 || !args[0].is_string() {
+            return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "load-file expects a file path string"))
+        }
+        let path = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+        let loader = make_cli_loader(cfg)
+        let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+        let res = jolt.comp.loader.load_file_with_gc(mut loader, mut vm, path) { mut vm2, is_gc, hid, hargs =>
+            if is_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+            }
+        }
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        return match move res {
+            .Ok(v) => .Ok(v)
+            .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
+        }
+    }
+    if full == "clojure.core/load-string" {
+        if args.len() != 1 || !args[0].is_string() {
+            return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "load-string expects a string"))
+        }
+        let src = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+        let loader = make_cli_loader(cfg)
+        let cur_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
+        let saved_slot = vm.cur_fiber_slot
+        let saved_ns_id = if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
+            vm.fibers[saved_slot.to_u64()].current_ns_id
+        } else {
+            vm.env.user_ns_id
+        }
+        let saved_ns_root = if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+            vm.env.vars[vm.env.ns_var_id.to_u64()].root
+        } else {
+            jolt.vm.value.JVal.nil()
+        }
+        let saved_ns_dyn = if vm.env.ns_var_id != jolt.vm.value.NO_ID && saved_slot != jolt.vm.value.NO_ID {
+            jolt.vm.eval.resolve_var_value(vm, saved_slot, vm.env.ns_var_id)
+        } else {
+            saved_ns_root
+        }
+        let ns_rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, saved_ns_root)
+        jolt.vm.heap.push_root(mut vm.heap, saved_ns_dyn)
+        let res = eval_source_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, src, "<load-string>")
+        jolt.vm.heap.pop_roots(mut vm.heap, ns_rm)
+        if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+            let restored_dyn = saved_slot != jolt.vm.value.NO_ID
+                && jolt.vm.eval.set_var_in_fiber(mut vm, saved_slot, vm.env.ns_var_id, saved_ns_dyn).is_ok()
+            if !restored_dyn {
+                jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
+            }
+        }
+        if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
+            vm.fibers[saved_slot.to_u64()].current_ns_id = saved_ns_id
+        }
+        return match move res {
+            .Ok(v) => .Ok(v)
+            .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
+        }
+    }
+    if full == "clojure.core/requiring-resolve" {
+        if args.len() != 1 {
+            return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "requiring-resolve expects 1 qualified symbol"))
+        }
+        let .Some(qsym) = sym_or_str_name(vm.heap, args[0]) else {
+            return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "requiring-resolve expects a qualified symbol"))
+        }
+        let loader = make_cli_loader(cfg)
+        let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+        let res = jolt.comp.loader.requiring_resolve_with_gc(mut loader, mut vm, qsym) { mut vm2, is_gc, hid, hargs =>
+            if is_gc {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+            }
+        }
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        return match move res {
+            .Ok(.Some(vid)) => .Ok(jolt.vm.value.JVal.var_id(vid))
+            .Ok(.None) => .Ok(jolt.vm.value.JVal.nil())
+            .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
+        }
+    }
+    if full == "clojure.core/eval" {
+        if args.len() != 1 {
+            return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "eval expects 1 form"))
+        }
+        let loader = make_cli_loader(cfg)
+        let cur_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
+        return eval_top_form_leaf_jval(cfg, mut loader, mut vm, mut rt, mut cur_ns, args[0], "<eval>")
+    }
+
+    dispatch_cli_host_leaf(cfg, mut vm, mut rt, host_fn_id, args)
+}
+
+priv fn try_eval_cli_directive(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut cur_ns: str,
+    form_in: jolt.vm.value.JVal
+) -> Result<Option<jolt.vm.value.JVal>, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    if !jolt.comp.form.is_list(vm.heap, form_in) {
+        return .Ok(.None)
+    }
+    let items = jolt.comp.form.seq_items(vm.heap, form_in)
+    if items.is_empty() {
+        return .Ok(.None)
+    }
+    if is_head_sym(vm.heap, items[0], "ns") && items.len() >= 2 {
+        let spec = match jolt.comp.loader.parse_ns_form(vm.env, vm.heap, form_in) {
+            .Ok(s) => move s
+            .Err(msg) => return .Err(jolt.comp.compiler.CompileDiag { message: move msg, file: "<cli>", line: 0, col: 0 })
+        }
+        for i in 0..spec.r#requires.len() {
+            let req = spec.r#requires[i]
+            if jolt.comp.loader.should_load_require(req) {
+                load_ns_leaf(cfg, mut loader, mut vm, mut rt, req.ns_name, req.reload, req.reload_all)?
+            }
+        }
+        let nid = jolt.comp.loader.apply_ns_spec_wiring(mut vm, spec, "<cli>")?
+        jolt.rt.core_natives.init_default_java_lang_imports(mut vm.env, nid)
+        let ns_name = vm.env.namespaces[nid.to_u64()].name.clone()
+        cur_ns = ns_name.clone()
+        set_ns_var_root_cli(mut vm, rt, nid, ns_name)
+        return .Ok(.Some(jolt.vm.value.JVal.nil()))
+    }
+    if is_head_sym(vm.heap, items[0], "require") || is_head_sym(vm.heap, items[0], "use") {
+        let is_use = is_head_sym(vm.heap, items[0], "use")
+        let specs: Vec<jolt.vm.value.JVal> = []
+        for i in 1..items.len() {
+            specs.push(unquote_cli(vm.heap, items[i]))
+        }
+        let r = eval_require_args_cli(cfg, mut loader, mut vm, mut rt, cur_ns, specs.view_of(), is_use)?
+        return .Ok(.Some(r))
+    }
+    if is_head_sym(vm.heap, items[0], "refer-clojure") {
+        let rargs: Vec<jolt.vm.value.JVal> = []
+        for i in 1..items.len() {
+            rargs.push(items[i])
+        }
+        apply_refer_clojure_cli(mut vm.env, cur_ns, rargs.view_of(), vm.heap)
+        return .Ok(.Some(jolt.vm.value.JVal.nil()))
+    }
+    if is_head_sym(vm.heap, items[0], "in-ns") && items.len() == 2 {
+        let unquoted = unquote_cli(vm.heap, items[1])
+        if sym_or_str_name(vm.heap, unquoted) is .Some(ns_nm) {
+            let nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns_nm)
+            jolt.rt.core_natives.init_default_java_lang_imports(mut vm.env, nid)
+            cur_ns = ns_nm.clone()
+            let ns_obj = set_ns_var_root_cli(mut vm, rt, nid, ns_nm)
+            return .Ok(.Some(ns_obj))
+        }
+    }
+    if is_head_sym(vm.heap, items[0], "alias") && items.len() == 3 {
+        let a_v = unquote_cli(vm.heap, items[1])
+        let t_v = unquote_cli(vm.heap, items[2])
+        if sym_or_str_name(vm.heap, a_v) is .Some(an) {
+            if sym_or_str_name(vm.heap, t_v) is .Some(tn) {
+                apply_alias(mut vm.env, cur_ns, an, tn)
+                return .Ok(.Some(jolt.vm.value.JVal.nil()))
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn eval_top_form_cli(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    mut cur_ns: str,
+    form_in: jolt.vm.value.JVal,
+    file: str
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, form_in)
+
+    let form_cur = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        let ns_id_r = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+        vm.gc_inhibit += 1u32
+        let r_res = jolt.comp.expander.realize_list_spine(mut vm, ns_id_r, form_in) { mut vm2, hid, hargs =>
+            dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+        }
+        vm.gc_inhibit -= 1u32
+        match r_res {
+            .Ok(f) => f
+            .Err(msg) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.comp.compiler.CompileDiag {
+                    message: move msg
+                    file: file.clone()
+                    line: 0
+                    col: 0
+                })
+            }
+        }
+    } else {
+        form_in
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
+    // Fast top-level directives handled on the primary loader (preserves BootTimingStats).
+    if jolt.comp.form.is_list(vm.heap, form_cur) {
+        let items = jolt.comp.form.seq_items(vm.heap, form_cur)
+        if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
+            let last_v = jolt.vm.value.JVal.nil()
+            for i in 1..items.len() {
+                match eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, mut cur_ns, items[i], file) {
+                    .Ok(v) => last_v = v
+                    .Err(d) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Err(move d)
+                    }
+                }
+            }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(last_v)
+        }
+    }
+    let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_cur)
+    match move dir1 {
+        .Ok(.Some(v)) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(v)
+        }
+        .Ok(.None) => ()
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(jolt.comp.compiler.CompileDiag {
+                message: d.message.clone()
+                file: d.file.clone()
+                line: d.line
+                col: d.col
+            })
+        }
+    }
+
+    // Macroexpand with auto-GC inhibited around AST expansion.
+    let exp_ctx = jolt.comp.expander.ExpandCtx.new(cur_ns)
+    vm.gc_inhibit += 1u32
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_cur) { mut vm2, hid, hargs =>
+        dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+    }
+    vm.gc_inhibit -= 1u32
+    let form = match exp_res {
+        .Ok(f) => f
+        .Err(msg) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(jolt.comp.compiler.CompileDiag {
+                message: move msg
+                file: file.clone()
+                line: 0
+                col: 0
+            })
+        }
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form)
+
+    // Macro output may be `(do ...)` or emit a loader directive.
+    if form.word != form_cur.word {
+        if jolt.comp.form.is_list(vm.heap, form) {
+            let items = jolt.comp.form.seq_items(vm.heap, form)
+            if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
+                let last_v = jolt.vm.value.JVal.nil()
+                for i in 1..items.len() {
+                    match eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, mut cur_ns, items[i], file) {
+                        .Ok(v) => last_v = v
+                        .Err(d) => {
+                            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                            return .Err(move d)
+                        }
+                    }
+                }
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(last_v)
+            }
+        }
+        let dir2 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form)
+        match move dir2 {
+            .Ok(.Some(v)) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(v)
+            }
+            .Ok(.None) => ()
+            .Err(d) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.comp.compiler.CompileDiag {
+                    message: d.message.clone()
+                    file: d.file.clone()
+                    line: d.line
+                    col: d.col
+                })
+            }
+        }
+    }
+
+    let t_comp = std.perf.now_ns()
+    let pid_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, cur_ns, form, "__cli_eval__") { mut vm2, hid, hargs =>
+        dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
+    }
+    loader.stats.compile_ns += (std.perf.now_ns() - t_comp)
+    loader.stats.compile_ms = loader.stats.compile_ns / 1_000_000u64
+    let pid = match move pid_res {
+        .Ok(p) => p
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(move d)
+        }
+    }
+
+    let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
+    let t_init = std.perf.now_ns()
+    let run_res = exec_proto_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, pid, [], ns_id)
+    loader.stats.init_ns += (std.perf.now_ns() - t_init)
+    loader.stats.init_ms = loader.stats.init_ns / 1_000_000u64
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    match move run_res {
+        .Ok(v) => {
+            cur_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
+            .Ok(v)
+        }
+        .Err(err_v) => {
+            let msg = jolt.rt.print_read.str_val(vm.heap, err_v)
+            .Err(jolt.comp.compiler.CompileDiag {
+                message: move msg
+                file: file.clone()
+                line: 0
+                col: 0
+            })
+        }
+    }
+}
+
+pub fn eval_source_cli(
+    cfg: CliLoaderConfig,
+    mut loader: jolt.comp.loader.Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    mut cur_ns: str,
+    source: str,
+    file: str
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let sbytes: [u8] = source
+    let tree = jolt.parser.parse_bytes(sbytes) catch {
+        perr => {
+            let rctx = jolt.comp.form.ReadContext.for_file(cur_ns, file)
+            rctx.set_source(source)
+            let (line, col) = rctx.line_col(perr.span.start)
+            return .Err(jolt.comp.compiler.CompileDiag {
+                message: perr.message()
+                file: file.clone()
+                line
+                col
+            })
+        }
+    }
+    let last_v = jolt.vm.value.JVal.nil()
+    let has_sq = jolt.comp.form.tree_has_syntax_quote(tree)
+    let rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
+    rctx.set_source(source)
+    let prev_ns = cur_ns.clone()
+    let rctx_dirty = false
+    for i in 0..tree.roots.len() {
+        if has_sq || cur_ns != prev_ns || rctx_dirty {
+            let line_starts = std.mem.take(mut rctx.line_starts)
+            let source_bytes = std.mem.take(mut rctx.source_bytes)
+            rctx = jolt.comp.compiler.read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
+            rctx.line_starts = move line_starts
+            rctx.source_bytes = move source_bytes
+            prev_ns = cur_ns.clone()
+            rctx_dirty = false
+        }
+        let root_id = tree.roots[i]
+        let rr = jolt.comp.form.convert_root(mut vm.heap, mut rctx, tree, root_id, sbytes)
+        if !rr.diags.is_empty() {
+            let d = rr.diags[0]
+            return .Err(jolt.comp.compiler.CompileDiag {
+                message: d.message.clone()
+                file: d.file.clone()
+                line: d.line
+                col: d.col
+            })
+        }
+        if rr.forms.is_empty() {
+            continue
+        }
+        if jolt.comp.form.list_first_head(vm.heap, rr.forms[0]) is .Some(hd) {
+            if is_head_sym(vm.heap, hd, "ns") || is_head_sym(vm.heap, hd, "refer-clojure")
+                || is_head_sym(vm.heap, hd, "require") || is_head_sym(vm.heap, hd, "use")
+                || is_head_sym(vm.heap, hd, "alias") || is_head_sym(vm.heap, hd, "in-ns")
+            {
+                rctx_dirty = true
+            }
+        }
+        last_v = eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, mut cur_ns, rr.forms[0], file)?
+        loader.stats.form_count += 1
+        if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+            let lv_rm = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, last_v)
+            let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+            jolt.vm.heap.pop_roots(mut vm.heap, lv_rm)
+        }
+    }
+    .Ok(last_v)
+}
+
+priv fn call_main_cli(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
+    ns_name: str,
+    script_args: [str]
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, "-main") else {
+        return .Err(jolt.comp.compiler.CompileDiag {
+            message: "namespace '$ns_name' does not define -main"
+            file: ""
+            line: 0
+            col: 0
+        })
+    }
+    let main_fn = vm.env.vars[vid.to_u64()].root
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, main_fn)
+    let arg_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(script_args.len())
+    for a in script_args {
+        let sv = jolt.vm.heap.alloc_string(mut vm.heap, a)
+        jolt.vm.heap.push_root(mut vm.heap, sv)
+        arg_vals.push(sv)
+    }
+    let args_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, arg_vals)
+    jolt.vm.heap.push_root(mut vm.heap, args_vec)
+    let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
+    let run_res = exec_proto_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, rt.tramp_proto_id, [main_fn, args_vec], ns_id)
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    match move run_res {
+        .Ok(v) => .Ok(v)
+        .Err(err_v) => {
+            let msg = jolt.rt.print_read.str_val(vm.heap, err_v)
+            .Err(jolt.comp.compiler.CompileDiag {
+                message: move msg
+                file: ""
+                line: 0
+                col: 0
+            })
+        }
+    }
+}
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 1)
+    b.push_str(text)
+    b.push_byte(10u8)
+    let _ok: bool = try {
+        std.sys.Stdio.write_out(b.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_stdout_raw(text: str) needs { std.sys.Stdio } {
+    let _ok: bool = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn set_file_var(mut vm: jolt.vm.eval.Vm, path: str) {
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "*file*") is .Some(vid) {
+        let sv = jolt.vm.heap.alloc_string(mut vm.heap, path)
+        jolt.vm.var_ns.set_var_root(mut vm.env, vid, sv)
+    }
+}
+
+priv fn is_incomplete_source(src: str) -> bool {
+    let sbytes: [u8] = src
+    let t = jolt.tokenizer.Tokenizer.new()
+    let depth: i64 = 0
+    let unterminated = false
+    while t.next(sbytes) is .Some(tok) {
+        match tok.kind {
+            .OpenParen | .OpenBracket | .OpenBrace | .SetStart | .AnonymousFnStart => depth += 1
+            .CloseParen | .CloseBracket | .CloseBrace => {
+                if depth > 0 { depth -= 1 }
+            }
+            .ErrUnterminatedString | .ErrUnterminatedRegex => unterminated = true
+            _ => ()
+        }
+    }
+    depth > 0 || unterminated
+}
+
+priv fn format_diag(d: jolt.comp.compiler.CompileDiag) -> str {
+    if !d.file.is_empty() && d.line > 0 {
+        return "${d.file}:${d.line}:${d.col}: ${d.message}"
+    }
+    if !d.file.is_empty() {
+        return "${d.file}: ${d.message}"
+    }
+    d.message.clone()
+}
+
+priv fn print_profile_boot(
+    boot_ms: u64,
+    stats: jolt.comp.loader.BootTimingStats,
+    core_img_status: str,
+    heap: jolt.vm.heap.Heap,
+    jit_stats: jolt.jit.runtime.JitStats,
+    gc_prof: jolt.vm.gc.GcProfileStats
+) needs { std.sys.Stdio } {
+    let conv_ms = stats.convert_ns / 1_000_000u64
+    let exp_ms = stats.expand_ns / 1_000_000u64
+    let comp_ms = stats.compile_ns / 1_000_000u64
+    let init_ms = stats.init_ns / 1_000_000u64
+    let wc_ms = stats.write_cache_ns / 1_000_000u64
+    let live = jolt.vm.heap.total_live_count(heap)
+    std.sys.Stdio.eprintln(
+        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
+    )
+    if heap.gc_collections > 0u64 || gc_prof.total_gc_ns > 0u64 {
+        let pre_us = gc_prof.pre_telemetry_ns / 1_000u64
+        let ic_us = gc_prof.ic_inval_ns / 1_000u64
+        let root_us = gc_prof.root_mark_ns / 1_000u64
+        let trace_us = gc_prof.trace_ns / 1_000u64
+        let weak_us = gc_prof.weak_ns / 1_000u64
+        let side_us = gc_prof.vm_side_sweep_ns / 1_000u64
+        let sweep_us = gc_prof.heap_sweep_ns / 1_000u64
+        let jvm_us = gc_prof.jvm_sweep_ns / 1_000u64
+        let post_us = gc_prof.post_telemetry_ns / 1_000u64
+        let tot_us = gc_prof.total_gc_ns / 1_000u64
+        let max_us = gc_prof.max_gc_ns / 1_000u64
+        std.sys.Stdio.eprintln(
+            "gc_prof(us): total=$tot_us max=$max_us pre_tel=$pre_us ic_inval=$ic_us root_mark=$root_us trace=$trace_us weak=$weak_us side_sweep=$side_us heap_sweep=$sweep_us jvm_sweep=$jvm_us post_tel=$post_us objs_len=${heap.objs.len()} str_len=${heap.intern.strings.entries.len()} vec_len=${heap.vec_nodes.len()} hamt_len=${heap.hamt_nodes.len()}"
+        )
+    }
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+pub fn run_jolt_cli_in_dir(
+    args: Vec<str>,
+    project_dir: str,
+    env_cfg: CliEnvConfig
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let parsed = parse_cli_args(args.view_of())
+    match parsed.mode {
+        .Help => {
+            print_help()
+            return 0
+        }
+        .Version => {
+            write_stdout_line(JOLT_VERSION)
+            return 0
+        }
+        .Error { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 2
+        }
+        .PrintPath => {
+            let roots = resolve_roots_for_cli(project_dir, parsed)
+            write_stdout_line(format_path_output(roots.view_of()))
+            return 0
+        }
+        _ => ()
+    }
+
+    let roots = resolve_roots_for_cli(project_dir, parsed)
+    let cache_cfg = make_cache_cfg(env_cfg)
+    let env_map = std.sys.Env.snapshot()
+    let cfg = CliLoaderConfig {
+        roots: move roots
+        cache: move cache_cfg
+        env_map: move env_map
+    }
+    let boot = boot_vm(env_cfg)
+    let vm = move boot.vm
+    let rt = move boot.rt
+    vm.gc_profile_enabled = env_cfg.profile_boot
+    vm.min_gc_threshold = 0u64
+    vm.heap.gc_adaptive = true
+    // Allow about 12 MiB of new 64-byte slots on interactive heaps.
+    // Larger live sets scale up within the allocation budget below.
+    vm.heap.gc_headroom_min = 192u64 * 1024u64
+    let init_live = jolt.vm.heap.total_live_count(vm.heap)
+    vm.heap.next_gc_threshold = init_live + vm.heap.gc_headroom_min
+    vm.heap.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
+    let loader = make_cli_loader(cfg)
+    let cur_ns = "user"
+    let exit_code: u8 = 0
+    let jit_engine = if env_cfg.no_jit {
+        jolt.jit.runtime.JitEngine.disabled()
+    } else {
+        jolt.jit.runtime.JitEngine.new()
+    }
+    jit_engine.profile_timing = env_cfg.profile_boot
+    if !env_cfg.no_jit {
+        jit_engine.hot_threshold = 1
+        jit_engine.immutable_protos = true
+        vm.proto_roots.enabled = true
+        jit_engine.sparkplug_enabled = true
+    }
+    defer {
+        jit_engine.destroy()
+        jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+    }
+
+    // Blood 0.0.22 rejects returning the supervisor from a host-call scope
+    // (live_view). Fork it in the scope that joins it. On this macOS host an
+    // idle CLI had 3 OS threads vs 1 with this fork omitted (ps -M). Median
+    // fork cost was 42,792 ns across 11 runs. Worker VMs start on demand.
+    vm.heap.domain_id = 0u32
+    vm.multicore_active = false
+    let mc_world = jolt.vm.shared_world.SharedWorld.new()
+    let mc_task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask> = std.sync.Channel.unbounded()
+    let mc_task_sink = mc_task_ch.sink()
+    let mc_start_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let mc_start_sink = mc_start_ch.sink()
+    let mc_booted = std.sync.Shared.new_atomic(false)
+    let mc_sub = std.sync.Shared.new_atomic(0u64)
+    let mc_comp = std.sync.Shared.new_atomic(0u64)
+    let mc_disc = std.sync.Shared.new_atomic(0u64)
+    let mc_base_ns = std.sys.Clock.now()
+    let pool_h = jolt.rt.domain_pool.DomainPoolHandle.new_from_parts(
+        jolt.vm.shared_world.SharedWorld.share(mc_world),
+        std.sync.Sink.share(mc_task_sink),
+        std.sync.Sink.share(mc_start_sink),
+        mc_booted.share(),
+        0u32,
+        false,
+        rt.ref_type_id,
+        rt.agent_type_id,
+        rt.future_type_id,
+        mc_sub.share(),
+        mc_comp.share(),
+        mc_disc.share(),
+        mc_base_ns
+    )
+    let sw_imm = mc_world.imm.share()
+    let sw_code = mc_world.code.share()
+    let sw_code_ep = mc_world.code_epoch.share()
+    let sw_txn_clk = mc_world.txn_clock.share()
+    let sw_next_txn = mc_world.next_txn_id.share()
+    let sw_gc_ep = mc_world.gc_epoch.share()
+    let sw_wn = mc_world.wait_notify.share()
+    let sw_mn = mc_world.monitor_notify.share()
+    let sw_sink = std.sync.Sink.share(mc_task_sink)
+    let sw_start_sink = std.sync.Sink.share(mc_start_sink)
+    let sw_booted = mc_booted.share()
+    let sw_sub = mc_sub.share()
+    let sw_comp = mc_comp.share()
+    let sw_disc = mc_disc.share()
+    let sw_ref_tid = rt.ref_type_id
+    let sw_agent_tid = rt.agent_type_id
+    let sw_fut_tid = rt.future_type_id
+    let sw_use_jit = !env_cfg.no_jit
+
+    scope {
+        let sup_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let supervisor_start = if env_cfg.profile_boot { std.sys.Clock.now() } else { 0u64 }
+        sup_tasks.push_linear(fork {
+            jolt.rt.domain_pool.run_lazy_worker_supervisor(
+                mc_start_ch,
+                mc_task_ch,
+                sw_imm.share(),
+                sw_code.share(),
+                sw_code_ep.share(),
+                sw_txn_clk.share(),
+                sw_next_txn.share(),
+                sw_gc_ep.share(),
+                sw_wn.share(),
+                sw_mn.share(),
+                std.sync.Sink.share(sw_sink),
+                std.sync.Sink.share(sw_start_sink),
+                sw_booted.share(),
+                sw_sub.share(),
+                sw_comp.share(),
+                sw_disc.share(),
+                sw_ref_tid,
+                sw_agent_tid,
+                sw_fut_tid,
+                mc_base_ns,
+                sw_use_jit
+            )
+        })
+        if env_cfg.profile_boot {
+            let elapsed = std.sys.Clock.now() - supervisor_start
+            std.sys.Stdio.eprintln("supervisor_fork_ns=$elapsed")
+        }
+
+    match parsed.mode {
+        .EvalExpr { expr, script_args } => {
+            jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
+            set_file_var(mut vm, "NO_SOURCE_PATH")
+            match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, expr, "<expr>") {
+                .Ok(val) => {
+                    if !val.is_nil() {
+                        match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
+                            .Ok(s) => write_stdout_line(s)
+                            .Err(err_v) => {
+                                std.sys.Stdio.eprintln(jolt.rt.print_read.str_val(vm.heap, err_v))
+                                exit_code = 1
+                            }
+                        }
+                    }
+                }
+                .Err(d) => {
+                    if rt.exit_code is .Some(code) {
+                        exit_code = code
+                    } else {
+                        std.sys.Stdio.eprintln(format_diag(d))
+                        exit_code = 1
+                    }
+                }
+            }
+        }
+        .RunFile { path, script_args } => {
+            jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
+            set_file_var(mut vm, path)
+            let read_res: Result<Vec<u8>, jolt.comp.compiler.CompileDiag> = try {
+                .Ok(std.sys.Fs.read(path)?)
+            } catch {
+                err => .Err(jolt.comp.compiler.CompileDiag {
+                    message: "failed to read ${err.path}"
+                    file: path.clone()
+                    line: 0
+                    col: 0
+                })
+            }
+            match move read_res {
+                .Err(d) => {
+                    if rt.exit_code is .Some(code) {
+                        exit_code = code
+                    } else {
+                        std.sys.Stdio.eprintln(format_diag(d))
+                        exit_code = 1
+                    }
+                }
+                .Ok(raw_bytes) => {
+                    let utf_res: Result<str, jolt.comp.compiler.CompileDiag> = try {
+                        .Ok(std.text.from_utf8_slice(raw_bytes.view_of())?)
+                    } catch {
+                        std.Malformed { .. } => .Err(jolt.comp.compiler.CompileDiag {
+                            message: "invalid UTF-8 source file"
+                            file: path.clone()
+                            line: 1
+                            col: 1
+                        })
+                    }
+                    match move utf_res {
+                        .Err(d) => {
+                            std.sys.Stdio.eprintln(format_diag(d))
+                            exit_code = 1
+                        }
+                        .Ok(src) => {
+                            if eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, path) is .Err(d) {
+                                if rt.exit_code is .Some(code) {
+                                    exit_code = code
+                                } else {
+                                    std.sys.Stdio.eprintln(format_diag(d))
+                                    exit_code = 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .RunMain { ns_name, script_args } => {
+            jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
+            match load_ns_cli(cfg, mut loader, mut vm, mut rt, ns_name, false, false) {
+                .Ok(()) => {
+                    if call_main_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, ns_name, script_args.view_of()) is .Err(d) {
+                        if rt.exit_code is .Some(code) {
+                            exit_code = code
+                        } else {
+                            std.sys.Stdio.eprintln(format_diag(d))
+                            exit_code = 1
+                        }
+                    }
+                }
+                .Err(d) => {
+                    if rt.exit_code is .Some(code) {
+                        exit_code = code
+                    } else {
+                        std.sys.Stdio.eprintln(format_diag(d))
+                        exit_code = 1
+                    }
+                }
+            }
+        }
+        .RunStdin { script_args } => {
+            jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
+            set_file_var(mut vm, "<stdin>")
+            let input = try std.sys.Stdio.read_all_bytes(64u64 * 1024u64 * 1024u64)
+            match move input {
+                .Err(err) => {
+                    if err.kind is .Invalid {
+                        std.sys.Stdio.eprintln("<stdin>: script exceeds 64 MiB")
+                    } else {
+                        std.sys.Stdio.eprintln("<stdin>: failed to read script")
+                    }
+                    exit_code = 1
+                }
+                .Ok(bytes) => {
+                    let src = std.bytes.Bytes.into_str_lossy(move bytes)
+                    if eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>") is .Err(d) {
+                        if rt.exit_code is .Some(code) {
+                            exit_code = code
+                        } else {
+                            std.sys.Stdio.eprintln(format_diag(d))
+                            exit_code = 1
+                        }
+                    }
+                }
+            }
+        }
+        .Repl => {
+            let is_tty = std.sys.Stdio.is_tty(0)
+            let pending = ""
+            loop {
+                if is_tty {
+                    if pending.is_empty() { write_stdout_raw("$cur_ns=> ") } else { write_stdout_raw("#_=> ") }
+                }
+                let .Some(line) = jolt.rt.core_natives.read_stdin_line(mut rt) else {
+                    if !pending.trim().is_empty() {
+                        match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, pending, "<repl>") {
+                            .Ok(val) => {
+                                match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
+                                    .Ok(s) => write_stdout_line(s)
+                                    .Err(err_v) => {
+                                        std.sys.Stdio.eprintln(jolt.rt.print_read.str_val(vm.heap, err_v))
+                                        exit_code = 1
+                                    }
+                                }
+                            }
+                            .Err(d) => {
+                                std.sys.Stdio.eprintln(format_diag(d))
+                                exit_code = 1
+                            }
+                        }
+                    }
+                    break
+                }
+                let trimmed = line.trim()
+                if pending.is_empty() && trimmed.is_empty() {
+                    continue
+                }
+                if pending.is_empty() && (trimmed == ":repl/quit" || trimmed == "(quit)" || trimmed == "(exit)") {
+                    break
+                }
+                if !pending.is_empty() { pending.push("\n") }
+                pending.push(line)
+                if is_incomplete_source(pending) {
+                    continue
+                }
+                let form_src = std.mem.take(mut pending)
+                match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, form_src, "<repl>") {
+                    .Ok(val) => {
+                        match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
+                            .Ok(s) => write_stdout_line(s)
+                            .Err(err_v) => std.sys.Stdio.eprintln(jolt.rt.print_read.str_val(vm.heap, err_v))
+                        }
+                    }
+                    .Err(d) => {
+                        std.sys.Stdio.eprintln(format_diag(d))
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+
+        jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, pool_h)
+        jolt.rt.domain_pool.drain_domain_pool_for_shutdown(pool_h, 2u64)
+        std.sync.Sink.close(mc_start_sink)
+        std.sync.Channel.close(mc_start_ch)
+        std.sync.Sink.close(mc_task_sink)
+        std.sync.Channel.close(mc_task_ch)
+        sup_tasks.drain_with { move st => std.tasks.Task.join_ok(move st) }
+    }
+
+    jolt.rt.domain_pool.DomainPoolHandle.release(move pool_h)
+    std.sync.Shared.release_mutex(move sw_imm)
+    std.sync.Shared.release_mutex(move sw_code)
+    std.sync.Shared.release_atomic(move sw_code_ep)
+    std.sync.Shared.release_atomic(move sw_txn_clk)
+    std.sync.Shared.release_atomic(move sw_next_txn)
+    std.sync.Shared.release_atomic(move sw_gc_ep)
+    std.sync.Shared.release_with(move sw_wn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Shared.release_with(move sw_mn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Sink.release(move sw_sink)
+    std.sync.Sink.release(move sw_start_sink)
+    std.sync.Shared.release_atomic(move sw_booted)
+    std.sync.Shared.release_atomic(move sw_sub)
+    std.sync.Shared.release_atomic(move sw_comp)
+    std.sync.Shared.release_atomic(move sw_disc)
+    std.sync.Sink.release(move mc_start_sink)
+    std.sync.Channel.release(move mc_start_ch)
+    std.sync.Sink.release(move mc_task_sink)
+    std.sync.Channel.release(move mc_task_ch)
+    std.sync.Shared.release_atomic(move mc_booted)
+    std.sync.Shared.release_atomic(move mc_sub)
+    std.sync.Shared.release_atomic(move mc_comp)
+    std.sync.Shared.release_atomic(move mc_disc)
+    jolt.vm.shared_world.SharedWorld.release(move mc_world)
+
+    if env_cfg.profile_boot {
+        print_profile_boot(boot.boot_ms, loader.stats, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
+    }
+    if rt.exit_code is .Some(code) { return code }
+    exit_code
+}
+
+pub fn run_jolt_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let env_cfg = CliEnvConfig.from_env()
+    run_jolt_cli_in_dir(args, ".", env_cfg)
+}
