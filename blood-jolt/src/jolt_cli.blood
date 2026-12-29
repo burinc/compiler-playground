@@ -2676,11 +2676,12 @@ pub fn run_jolt_cli_in_dir(
     vm.gc_profile_enabled = env_cfg.profile_boot
     vm.min_gc_threshold = 0u64
     vm.heap.gc_adaptive = true
-    // Allow about 12 MiB of new 64-byte slots on interactive heaps.
-    // Larger live sets scale up within the allocation budget below.
-    vm.heap.gc_headroom_min = 192u64 * 1024u64
+    // Start with a 12 MiB window of 64-byte slots. Once we have a
+    // survivor count, small heaps can reduce that window to 6 MiB.
+    vm.heap.gc_headroom_min = 96u64 * 1024u64
+    vm.heap.gc_burst_limit = 192u64 * 1024u64
     let init_live = jolt.vm.heap.total_live_count(vm.heap)
-    vm.heap.next_gc_threshold = init_live + vm.heap.gc_headroom_min
+    vm.heap.next_gc_threshold = init_live + vm.heap.gc_burst_limit
     vm.heap.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
     // Reserve room for a full allocation window plus surviving objects.
     // Growing the slot vector repeatedly during load keeps old buffers

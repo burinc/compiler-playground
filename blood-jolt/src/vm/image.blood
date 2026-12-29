@@ -4000,6 +4000,7 @@ priv fn thaw_vm_inner(
         gc_byte_threshold: 0u64
         gc_adaptive: false
         gc_headroom_min: 0u64
+        gc_burst_limit: 0u64
         gc_last_pause_ns: 0u64
         tx_recording: false
         tx_depth: 0u32

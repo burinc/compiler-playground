@@ -2329,6 +2329,16 @@ test "jolt_vm_gc_adaptive_slot_allowance_respects_the_byte_budget" {
     heap.gc_adaptive = true
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
     assert heap.next_gc_threshold == 4 * live
+    heap.gc_burst_limit = 32 * live
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.next_gc_threshold == 25 * live
+    heap.gc_burst_limit = 16 * live
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.next_gc_threshold == 17 * live
+    heap.gc_burst_limit = live
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.next_gc_threshold == 4 * live
+    heap.gc_burst_limit = 32 * live
     heap.gc_byte_threshold = 128 * 400
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
     assert heap.next_gc_threshold == live + 400

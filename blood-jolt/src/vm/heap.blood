@@ -584,6 +584,8 @@ pub struct Heap {
     pub gc_byte_threshold: u64
     pub gc_adaptive: bool
     pub gc_headroom_min: u64
+    // Optional ceiling on the additional allowance for small live sets.
+    pub gc_burst_limit: u64
     pub gc_last_pause_ns: u64
 
     pub tx_recording: bool
@@ -682,6 +684,7 @@ pub fn Heap.new() -> Heap {
         gc_byte_threshold: 0u64
         gc_adaptive: false
         gc_headroom_min: 0u64
+        gc_burst_limit: 0u64
         gc_last_pause_ns: 0u64
         tx_recording: false
         tx_depth: 0u32
