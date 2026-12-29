@@ -58,4 +58,5 @@
   "long-array-scan" 142080000
   "bigint-remainder" 50421037
   "atom-swap" 20000500000
+  "gc live object arrays 100k" 200015
   "metadata-roundtrip" 11249925000}}

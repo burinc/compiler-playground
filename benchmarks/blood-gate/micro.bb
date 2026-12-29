@@ -17,10 +17,10 @@
                                            names (filterv #{only} names))]
                               :when (seq keep)]
                           [group keep]))]
-    (policy/ensure! (and (= 44 (count labels) (count checksums))
+    (policy/ensure! (and (= 45 (count labels) (count checksums))
                          (= (set labels) (set (keys checksums)))
                          (every? integer? (vals checksums)))
-                    "Microbenchmark inventory differs from the 44 checksums" {:groups groups})
+                    "Microbenchmark inventory differs from the checksum manifest" {:groups groups})
     (policy/ensure! (seq subset) "Unknown microbenchmark" {:case only})
     subset))
 

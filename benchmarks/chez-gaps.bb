@@ -71,7 +71,7 @@
     :body '(:id (meta (with-meta v {:id i})))}])
 
 (defn usage []
-  (println "Usage: bb benchmarks/chez-gaps.bb [all | cli | warm | gaps | CASE | --list | --help]")
+  (println "Usage: bb benchmarks/chez-gaps.bb [all | cli | warm | gaps | threaded | CASE | --list | --help]")
   (println "BLOOD_JOLT defaults to target/blood-jolt/jolt. CHEZ_JOLT defaults to jolt on PATH.")
   (println "cli includes startup, warm times expressions in-process, gaps includes a final GC.")
   (println "Use an exact name from --list to run one case."))
@@ -245,6 +245,30 @@
 (def suite-path
   (str (fs/path (fs/parent (fs/canonicalize *file*)) "blood-jolt-expr" "suite.clj")))
 
+(def threaded-cases [["threaded request throughput" "rps"]
+                     ["threaded request latency" "latency"]
+                     ["threaded request periodic GC" "periodic"]])
+
+(defn run-threaded [blood chez only]
+  (let [script (str (fs/path (fs/parent suite-path) "threaded-gc.clj"))
+        modes [["Chez" chez "plain"] ["Blood" blood "plain"] ["Blood arena" blood "arena"]]
+        rng (java.util.Random. 731)]
+    (doseq [[label selection] threaded-cases :when (or (nil? only) (= only label))]
+      (println label "(medians across five fresh processes)")
+      (let [samples (for [_ (range 5)
+                          :let [order (java.util.ArrayList. modes)
+                                _ (java.util.Collections/shuffle order rng)]
+                          [runtime binary arena] order]
+                      (let [output (run-checked [binary script selection arena])
+                            [_ rate p99] (re-matches #"RESULT ([^ ]+) ([^ ]+)" (str/trim output))]
+                        [runtime (Double/parseDouble rate) (Double/parseDouble p99)]))
+            results (group-by first samples)]
+        (doseq [[runtime] modes]
+          (let [rows (results runtime)]
+            (println (str (format "%-12s %.0f req/s" runtime (median (map second rows)))
+                          (when-not (= selection "rps")
+                            (format "  p99 %.3f ms" (median (map last rows))))))))))))
+
 (defn warm-labels []
   (with-open [reader (java.io.PushbackReader. (io/reader suite-path))]
     (vec (for [form (take-while #(not= ::end %) (repeatedly #(read {:eof ::end} reader)))
@@ -259,7 +283,8 @@
       (let [selection (or arg "all")
             groups [["cli" (mapv first cli-exprs)]
                     ["warm" (warm-labels)]
-                    ["gaps" (mapv :id cases)]]]
+                    ["gaps" (mapv :id cases)]
+                    ["threaded" (mapv first threaded-cases)]]]
         (if (= selection "--list")
           (doseq [[group labels] groups]
             (println (str "[" group "]"))
@@ -274,6 +299,7 @@
               (doseq [[group labels] matches]
                 (let [label (some #{selection} labels)]
                   (case group
+                    "threaded" (run-threaded blood chez label)
                     "cli" (run-cli chez blood label)
                     "warm" (run-warm chez blood suite-path label)
                     "gaps" (run-suite blood chez (if label (filter #(= label (:id %)) cases) cases))))))))))
