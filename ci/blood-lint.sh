@@ -1,19 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../blood-jolt"
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root/blood-jolt"
 
-# CI runs on x86-64 Ubuntu. Keep its toolchain local to this
-# gate. Developers running make bloodlint use the Blood installation on PATH.
-if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-  version=0.0.26
-  sha256=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
-  dir=$(mktemp -d "$RUNNER_TEMP/blood-lint.XXXXXXXX")
-  archive="blood-$version-linux-x86_64.tar.gz"
-  curl -fsSL --retry 3 -o "$dir/$archive" \
-    "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
-  echo "$sha256  $dir/$archive" | sha256sum -c -
-  tar -xzf "$dir/$archive" -C "$dir"
-  rm "$dir/$archive"
+# On GitHub Actions, reuse Blood on PATH when installed by the workflow job;
+# otherwise install the pinned toolchain locally for this gate. Developers
+# running make bloodlint locally use the Blood installation on PATH.
+if [[ ${GITHUB_ACTIONS:-} == true ]] && ! command -v blood >/dev/null 2>&1; then
+  dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/blood-lint.XXXXXXXX")
+  "$root/ci/install-blood.sh" --no-github-path "$dir"
   export PATH="$dir:$PATH"
 fi
 

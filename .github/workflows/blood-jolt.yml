@@ -5,6 +5,7 @@ on:
     paths:
       - 'blood-jolt/**'
       - 'ci/blood-lint.sh'
+      - 'ci/install-blood.sh'
       - 'Makefile'
       - '.github/workflows/blood-jolt.yml'
   push:
@@ -16,12 +17,21 @@ permissions:
   contents: read
 
 jobs:
-  lint:
-    name: Blood Jolt lint
+  blood-jolt:
+    name: Blood Jolt
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: make bloodlint
+      - name: Install Blood 0.0.26
+        run: ci/install-blood.sh
+      - name: Lint
+        run: make bloodlint
+      - name: Test
+        run: make bloodtest
+      - name: Build
+        run: make bloodbuild
+      - name: Smoke test
+        run: test "$(./target/blood-jolt/jolt -e '(+ 1 (* 2 3))')" = "7"

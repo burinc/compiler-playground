@@ -11,7 +11,7 @@ You can leave an existing 0.0.22 store in place.
 Run `make bloodlint` from the repository root to reproduce the
 [lint gate](../ci/blood-lint.sh). It uses `jq` to fail on advisories as
 well as warnings. The Blood Jolt workflow runs on pushes to main, merge groups,
-manual runs and PRs that change Blood Jolt or its lint setup. CI downloads Blood 0.0.26 and checks the archive's SHA-256 digest.
+manual runs and PRs that change Blood Jolt or its CI setup. CI downloads Blood 0.0.26 via [install-blood.sh](../ci/install-blood.sh), checks the archive's SHA-256 digest, and runs `make bloodlint`, `make bloodtest`, `make bloodbuild`, and a release smoke test.
 
 ```sh
 blood pkg fetch
