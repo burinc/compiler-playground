@@ -23,11 +23,11 @@ Run `bb bench/chez-gaps.bb "gc live object arrays 100k"` to measure explicit col
 
 ## Sustained requests per second
 
-Run `python3 bench/blood-jolt-expr/threaded-gc.py --rps` for natural-GC throughput. Four warmed workers serve 8,192 requests each. A single wall clock spans barrier release through the last join. The hot loop accumulates a checked scalar and leaves GC scheduling to the runtime throughout the run. The runner prints each round and the five-process median for Chez, ordinary Blood, and Blood with a request arena.
+Run `bb bench/blood-jolt-expr/threaded-gc.bb --rps` for natural-GC throughput. Four warmed workers serve 8,192 requests each. A single wall clock spans barrier release through the last join. The hot loop accumulates a checked scalar and leaves GC scheduling to the runtime throughout the run. The runner prints each round and the five-process median for Chez, ordinary Blood, and Blood with a request arena.
 
 ## Threaded request throughput and p99
 
-Run `python3 bench/blood-jolt-expr/threaded-gc.py` from the repository root. Four persistent futures each retain 4,096 reference arrays, warm up, meet at a start barrier, and serve 1,024 requests back to back. Each request constructs 64 small arrays and returns a checked scalar. The Blood arena variant wraps the request in `jolt.arena/call-with-arena`. The ordinary Blood mode uses the runtime’s default worker policy.
+Run `bb bench/blood-jolt-expr/threaded-gc.bb` from the repository root. Four persistent futures each retain 4,096 reference arrays, warm up, meet at a start barrier, and serve 1,024 requests back to back. Each request constructs 64 small arrays and returns a checked scalar. The Blood arena variant wraps the request in `jolt.arena/call-with-arena`. The ordinary Blood mode uses the runtime’s default worker policy.
 
 The runner compares normal collection with an explicit worker-side `System/gc` every 32 requests, staggered by worker. Throughput includes worker completion, result transfer, and a final coordinator GC call. Request p99 uses the nearest rank over all 4,096 service times, including any collection inside the request interval. It excludes queueing, result transfer, and the final coordinator call. Runs use fresh processes in shuffled order and report medians across five rounds. Explicit GC has runtime-specific scope; these measurements describe application-visible behavior under each policy.
 
