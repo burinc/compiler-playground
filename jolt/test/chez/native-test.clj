@@ -8,7 +8,9 @@
 ;; region's own C: the body run as plain Clojure (rows marked :raw, where Jolt
 ;; means the same thing), and test/native/golden.edn, which holds what each row
 ;; answered when regions still had a Jolt fallback (overflow, the JVM's
-;; exceptions, and the rest Jolt's own arithmetic does differently).
+;; exceptions, and the rest Jolt's own arithmetic does differently). Programs
+;; over longs are also checked against an interpreter over exact integers (see
+;; check-ref), which knows what neither oracle can say for a random program.
 ;; Rejected programs must fail to compile with the expected message.
 ;; Needs cc and the JIT (make mirlib). Run: bin/jolt run test/chez/native-test.clj
 ;; NATIVE_GOLDEN=write adds the cc answers of rows golden.edn lacks (after
@@ -535,8 +537,9 @@
 ;; symbolic bounds: an index bounded by a long parameter, by another array's
 ;; length, or by a length minus a constant (scriptc's bytes-loop-versions). The
 ;; guard compares the bound with the array's length once, at the entry.
-(defn- fast-of [params body]
-  (fast-copy (emit/emit-region (mem/check-region (ast/analyze-region params body)) "jn_x")))
+(defn- c-of [params body]
+  (emit/emit-region (mem/check-region (ast/analyze-region params body)) "jn_x"))
+(defn- fast-of [params body] (fast-copy (c-of params body)))
 (defn- no-checks [label params body]
   (let [fast (fast-of params body)]
     (check-eq (str label ": a guard picks a fast copy") (some? fast) true)
@@ -638,6 +641,84 @@
            '((sum3 xs))
            [[(da 1 2 3)] [(da 1 2)] [(da 1 2 3 4)]])
 
+;; Compile time grows with a region's size, not with how deep it nests (#2441).
+;; An analysis that repeats a level's work multiplies per level, so at these
+;; depths it would run for years: a row that finishes at all is linear enough,
+;; and no time ratio is measured. Each shape repeats through its own path.
+(defn- nested [k leaf level] (reduce (fn [in i] (level in i)) leaf (range k)))
+(defn- jn [i] (symbol (str "j" i)))
+(def nested-params '[^long n ^doubles a ^bytes b])
+(def nested-shapes
+  {"dotimes" (fn [k] (nested k '(aset a (+ (* j0 n) (rem j1 n)) 1.0)
+                             (fn [in i] (list 'dotimes [(jn i) 'n] in))))
+   "a long accumulator per level"
+   (fn [k] (nested k '(aget b (rem j0 7))
+                   (fn [in i] (list 'loop [(jn i) 0 's 0]
+                                    (list 'if (list '< (jn i) 'n)
+                                          (list 'recur (list 'inc (jn i)) (list '+ 's in)) 's)))))
+   "one long accumulator through triangular loops"
+   (fn [k] (nested k '(+ s (aget b (rem j0 7)))
+                   (fn [in i] (let [top (= i (dec k))]
+                                (list 'loop [(jn i) (if top 0 (list 'inc (jn (inc i)))) 's (if top 0 's)]
+                                      (list 'if (list '< (jn i) 'n)
+                                            (list 'recur (list 'inc (jn i)) in) 's))))))
+   "a loop on another's exit path"
+   (fn [k] (nested k 1 (fn [in i] (list 'loop [(jn i) 0]
+                                        (list 'if (list '< (jn i) 'n) (list 'recur (list 'inc (jn i))) in)))))
+   "a loop in a loop's init"
+   (fn [k] (nested k 1 (fn [in i] (list 'loop [(jn i) in]
+                                        (list 'if (list '< (jn i) 'n) (list 'recur (list 'inc (jn i))) (jn i))))))
+   "quot of quot" (fn [k] (nested k 'n (fn [in _] (list 'quot in 3))))
+   "max and abs of each other" (fn [k] (nested k 'n (fn [in _] (list 'max (list 'abs (list 'quot in 3)) 1))))
+   "let in a let's init" (fn [k] (nested k 'n (fn [in _] (list 'let ['x in] '(bit-xor x 1)))))})
+(doseq [[label shape] nested-shapes]
+  (check-eq (str "nested 40 deep compiles: " label)
+            (deref (future (string? (c-of nested-params [(shape 40)]))) 60000 :timed-out)
+            true))
+
+;; skipping the inner loops while an outer one settles loses no fact
+(no-checks "five nested loops over a parameter's length" '[^doubles xs]
+           '((let [n (alength xs)]
+               (dotimes [i n] (dotimes [j n] (dotimes [k n] (dotimes [l n] (dotimes [m n]
+                 (aset xs i (+ (aget xs j) (* (aget xs k) (aget xs l) (aget xs m)))))))))
+               0.0)))
+(no-checks "a byte sum over three nested loops" '[^bytes bs]
+           '((loop [i 0 s 0]
+               (if (< i 10)
+                 (recur (inc i) (+ s (loop [j 0 t 0]
+                                       (if (< j 10)
+                                         (recur (inc j) (+ t (loop [k 0 u 0]
+                                                               (if (< k (alength bs)) (recur (inc k) (+ u (aget bs k))) u))))
+                                         t))))
+                 (double s)))))
+;; the code in a loop variable's init has facts too, whatever its type
+(no-checks "a loop inside a double loop variable's init" '[^doubles xs]
+           '((loop [i 0 t (loop [j 0 s 0.0] (if (< j (alength xs)) (recur (inc j) (+ s (aget xs j))) s))]
+               (if (< i 3) (recur (inc i) (* t 2.0)) t))))
+;; past the depth the analysis follows a loop's value, it assumes any long
+(let [body '((loop [i 0 s 0]
+               (if (< i n)
+                 (recur (inc i)
+                        (loop [j i s s]
+                          (if (< j n)
+                            (recur (inc j)
+                                   (loop [k j s s]
+                                     (if (< k n)
+                                       (recur (inc k)
+                                              (loop [l k s s]
+                                                (if (< l n)
+                                                  (recur (inc l)
+                                                         (loop [m l s s]
+                                                           (if (< m n)
+                                                             (recur (inc m) (+ s (* m x)))
+                                                             s)))
+                                                  s)))
+                                       s)))
+                            s)))
+                 s)))]
+  (check-run "one accumulator through five triangular loops" '[^long n ^long x] body
+             [[0 1] [4 3] [6 1] [5 4611686018427387904]]))
+
 ;; a user macro expands inside the region; its syntax-quoted output names
 ;; clojure.core/let and clojure.core/* which the region reads unqualified
 (defmacro sq [x] `(let [v# ~x] (* v# v#)))
@@ -715,6 +796,20 @@
            '((let [if 2] (if (pos? n) if 0)))
            [[1] [-1]] :raw true)
 
+;; A namespace that excludes a builtin's clojure.core name and defines its own
+;; means its own: a helper is called, a plain fn refused.
+(ns native-own-names
+  (:refer-clojure :exclude [max min])
+  (:require [jolt.native :refer [defnative]]))
+(defnative max [a b] (+ a b))
+(defn min [a b] (- a b))
+(ns native-test)
+(binding [*ns* (the-ns 'native-own-names)]
+  (check-run "a helper named like a builtin is the helper" '[^long a ^long b]
+             '((max a (clojure.core/max a b))) [[2 3] [5 1]] :raw true)
+  (check-reject "a fn named like a builtin is not the builtin" '[^long a ^long b]
+                '((min a b)) #"not allowed in a native region: native-own-names/min"))
+
 ;; The region registry is keyed by a hash of the C: a second region that
 ;; arrives with the name and different C raises instead of running the first.
 (check-eq "a region name registered with other C raises"
@@ -728,6 +823,107 @@
 (defnative even-steps [n] (if (zero? n) 0 (odd-steps (dec n))))
 (defnative odd-steps [n] (if (zero? n) 1 (even-steps (dec n))))
 (check-run "a hinted recursive helper still checks" '[^double x] '((halve-to x 1.0)) [[10.0] [0.5]] :raw true)
+;; each helper's result type is solved by re-analyzing its body; the helpers it
+;; calls are not redone with it, or a chain of these would double per link (#2441)
+(defnative chain0 [n] (if (< n 2) n (chain0 (- n 1))))
+(defmacro def-chain [k]
+  `(do ~@(for [i (range 1 (inc k))]
+           (let [self (symbol (str "chain" i)) below (symbol (str "chain" (dec i)))]
+             (list `defnative self '[n]
+                   (list 'if '(< n 1) 1 (list '+ (list self '(- n 1)) (list below '(- n 1)))))))))
+(def-chain 40)
+(check-eq "a chain of 40 recursive helpers compiles"
+          (deref (future (string? (c-of '[^long n] '((chain40 n))))) 60000 :timed-out) true)
+(check-run "a chain of recursive helpers" '[^long n] '((chain3 n)) [[0] [1] [5]] :raw true)
+;; a helper typed while its caller's type was still a guess is redone with it
+(declare ring-b ring-c)
+(defnative ring-a [n] (if (zero? n) 0.5 (ring-b (dec n))))
+(defnative ring-b [n] (if (zero? n) 1.5 (+ (ring-c (dec n)) (chain0 n))))
+(defnative ring-c [n] (if (< n 1) 2.5 (if (= 0 (rem n 2)) (ring-a (dec n)) (ring-b (dec n)))))
+(check-run "a ring of helpers beside a chain" '[^long n]
+           '((+ (ring-a n) (ring-c (+ n 1)) (chain2 n))) [[0] [1] [6]] :raw true)
+
+;; what needs the value of a call whose type is not solved yet has none itself:
+;; it is not typed, checked or passed on until the type is known
+(defnative self-plus [n] (if (< n 1) 1.5 (+ 1 (self-plus (- n 1)))))
+(defnative self-not [n] (if (= n 0) true (not (self-not (- n 1)))))
+(defnative self-test [n] (if (= n 0) true (if (self-test (- n 1)) false true)))
+(defnative self-recur [n]
+  (if (= n 0) 7 (loop [i 0 s 0] (if (< i 3) (recur (inc i) (self-recur (- n 1))) s))))
+(defnative self-init [n]
+  (if (= n 0) 7 (loop [i 0 s (self-init (- n 1))] (if (< i 3) (recur (inc i) (+ s 1)) s))))
+(defnative self-count [n]
+  (if (< n 1) 2 (loop [i 0 s 0] (if (< i (self-count (- n 1))) (recur (inc i) (+ s 2)) s))))
+(defnative self-dotimes [n]
+  (if (< n 1) 2 (let [a (long-array 1)]
+                  (dotimes [i (self-dotimes (- n 1))] (aset a 0 (+ i (aget a 0))))
+                  (+ 1 (aget a 0)))))
+(defnative self-array [n]
+  (if (= n 0) (double-array 3) (let [a (self-array (- n 1))] (aset a 0 (+ 1.0 (aget a 0))) a)))
+(defnative self-mc [n] (if (> n 100) (- n 10) (self-mc (self-mc (+ n 11)))))
+(doseq [[label body] '{"an operand" (self-plus n)
+                       "not's argument" (if (self-not n) 1 0)
+                       "a test" (if (self-test n) 1 0)
+                       "a recur argument" (self-recur n)
+                       "a loop init" (self-init n)
+                       "a loop's bound" (self-count n)
+                       "a dotimes count" (self-dotimes n)
+                       "an array" (aget (self-array n) 0)
+                       "its own argument" (self-mc n)}]
+  (check-run (str "a recursive helper's call as " label) '[^long n] [body] [[0] [1] [4]] :raw true))
+;; a helper with no base case of its own, typed while its caller's is a guess
+(declare self-b)
+(defnative self-a [n] (if (< n 1) 1 (self-b (- n 1))))
+(defnative self-b [n] (if (= 0 (rem n 2)) (self-b (- n 1)) (self-a (- n 1))))
+(check-run "a helper whose only base case is its caller's" '[^long n] '((self-a n)) [[0] [2] [5]] :raw true)
+(defnative self-never [n] (if (< n 0) (+ 1 (self-never n)) (self-never n)))
+(check-reject "a helper whose every path calls itself" '[^long n] '((self-never n)) #"never returns")
+;; an attempt that guessed wrong leaves no instance behind
+(defnative twice [x] (+ x x))
+(defnative self-twice [n] (if (< n 1) 1.5 (twice (self-twice (- n 1)))))
+(check-eq "only the instances a region calls are emitted"
+          (sort (map (juxt :sym :types) (:instances (ast/analyze-region '[^long n] '((self-twice n))))))
+          '([native-test/self-twice [:long]] [native-test/twice [:double]]))
+(check-run "a recursive helper's call passed to a helper" '[^long n] '((self-twice n)) [[0] [3]] :raw true)
+;; code after a call that never returns is dropped, whatever types it has
+(defnative spin [n] (loop [i n] (recur (rem (+ i 1) 7))))
+(check-run "the values of a call that never returns" '[^long n]
+           '((if (< n 0) (aget (double-array 1) (spin n)) 1.0)
+             (if (< n 0) (loop [a (double-array 1)] (recur (spin n))) 1.0)
+             (if (< n 0) (alength (spin n)) 2)) [[3]])
+;; a group of mutually recursive helpers: re-solving each from scratch at every
+;; attempt of the one before it would take 2^30 analyses
+(defmacro def-ring [k]
+  (let [nm (fn [i] (symbol (str "loop" i)))]
+    `(do (declare ~@(map nm (range k)))
+         ~@(for [i (range k)]
+             (list `defnative (nm i) '[n]
+                   (list 'if '(< n 1) i (list '+ (list (nm i) '(- n 1)) (list (nm (mod (inc i) k)) '(- n 1))
+                                              '(loop0 (- n 2)))))))))
+(def-ring 30)
+(check-eq "30 mutually recursive helpers compile"
+          (deref (future (string? (c-of '[^long n] '((loop0 n))))) 60000 :timed-out) true)
+(check-run "mutually recursive helpers that also call themselves" '[^long n] '((loop0 n)) [[0] [4]] :raw true)
+;; an array handed down more helpers than the ownership pass once had rounds
+(defnative take0 [a] a)
+(defmacro def-takes [k]
+  `(do ~@(for [i (range 1 (inc k))]
+           (list `defnative (symbol (str "take" i)) '[a] (list (symbol (str "take" (dec i))) 'a)))))
+(def-takes 80)
+;; a docstring before the parameters, as defn takes one
+(defnative ^double doc-half "Half of x." [x] (/ x 2.0))
+(defnative doc-on "One body per platform." [x] (on :default (* x 3)))
+(defnative no-doc [x y] "a string body is not a docstring" (+ x y))
+(check-eq "defnative's docstring and arglists are the var's"
+          (mapv (comp (juxt :doc :arglists) meta) [#'doc-half #'doc-on #'no-doc])
+          '[["Half of x." ([x])] ["One body per platform." ([x])] [nil ([x y])]])
+(check-run "documented helpers" '[^double x ^long n] '((+ (doc-half x) (doc-on n))) [[3.0 2]] :raw true)
+(check-eq "defnative without a parameter vector is refused"
+          (try (macroexpand-1 '(jolt.native/defnative nope "Doc only.")) :accepted
+               (catch Throwable e (boolean (re-find #"nope: expected a parameter vector" (str (.getMessage e) (some-> (.getCause e) .getMessage))))))
+          true)
+(check-run "an array taken through 80 helpers" '[^long n] '((alength (take80 (double-array n)))) [[4]] :raw true)
+
 (check-run "mutual recursion between helpers is inferred" '[^long n] '((+ (even-steps n) (odd-steps n))) [[0] [7]] :raw true)
 
 ;; recursion deeper than the thread's C stack raises StackOverflowError, as the
@@ -952,6 +1148,52 @@
   (let [f (checked (:region c) (:call c))]
     (check-eq "C Math/pow 1.0 ##NaN" (Double/isNaN (f 1.0 ##NaN)) true)
     (check-eq "C Math/pow -1.0 ##Inf" (Double/isNaN (f -1.0 ##Inf)) true)))
+;; max, min and abs (#2427), in both spellings, over one type. Each answers as
+;; the same call outside a region, signed zeros and NaN included: max and min
+;; over ^double as Chez's flmax and flmin, Math/max and Math/min as Java's. The
+;; one exception is (abs Long/MIN_VALUE), a bignum outside a region, which
+;; overflows here as (- Long/MIN_VALUE) does.
+(check-run "max, min and abs over longs" '[^long a ^long b ^long c]
+           '((+ (* 1000000 (max a b c)) (* 1000 (min a b)) (abs c)))
+           [[1 5 3] [9 -5 -3] [-7 -7 0] [0 0 -400]] :raw true)
+(check-run "Math/max, Math/min and Math/abs over longs" '[^long a ^long b]
+           '((- (* 1000 (Math/max a b)) (* 10 (Math/min a b)) (Math/abs b)))
+           [[1 5] [9 -5] [-7 -7]] :raw true)
+(check-run "max, min and abs over doubles" '[^double a ^double b]
+           '((+ (max a b) (min a b 4.0) (abs a)))
+           [[1.5 2.5] [2.5 -1.5] [##NaN 1.0] [1.0 ##NaN] [##-Inf 3.0] [-0.0 7.0]] :raw true)
+(check-run "Math/max, Math/min and Math/abs over doubles" '[^double a ^double b]
+           '((* (Math/max a b) (Math/min a b) (Math/abs a)))
+           [[1.5 2.5] [-2.5 -1.5] [##NaN 1.0] [1.0 ##NaN] [##Inf 3.0]] :raw true)
+(check-run "a clamped index and an abs index are in bounds" '[^doubles xs ^long i]
+           '((+ (aget xs (max 0 (min i 2))) (aget xs (abs (rem i 3)))))
+           [[(da 1.0 2.0 4.0) -5] [(da 1.0 2.0 4.0) 1] [(da 1.0 2.0 4.0) 7] [(da 1.0 2.0 4.0) Long/MIN_VALUE]]
+           :raw true)
+(def signed-zeros [[0.0 -0.0] [-0.0 0.0] [-0.0 -0.0] [0.0 0.0] [##NaN -0.0] [-0.0 ##NaN]])
+(check-run "max of signed zeros" '[^double a ^double b] '((max a b)) signed-zeros :raw true)
+(check-run "min of signed zeros" '[^double a ^double b] '((min a b)) signed-zeros :raw true)
+(check-run "max of three with a signed zero" '[^double a ^double b ^double c]
+           '((max a b c)) [[-0.0 0.0 -0.0] [0.0 -0.0 0.0] [-1.0 -0.0 0.0]] :raw true)
+(check-run "Math/max of signed zeros" '[^double a ^double b] '((Math/max a b)) signed-zeros :raw true)
+(check-run "Math/min of signed zeros" '[^double a ^double b] '((Math/min a b)) signed-zeros :raw true)
+(check-run "abs of a signed zero" '[^double a] '((abs a)) [[-0.0] [0.0]] :raw true)
+(check-run "Math/abs of Long/MIN_VALUE wraps" '[^long a] '((Math/abs a)) [[Long/MIN_VALUE] [-3]] :raw true)
+(when-let [c (check-run "abs of Long/MIN_VALUE overflows" '[^long a] '((abs a)) [[Long/MIN_VALUE] [-3]])]
+  (let [f (checked (:region c) (:call c))]
+    (check-eq "C abs Long/MIN_VALUE" (try (f Long/MIN_VALUE) :no-throw
+                                          (catch ArithmeticException e (.getMessage e)))
+              "integer overflow")
+    (check-eq "C abs -3" (f -3) 3)))
+(check-run "abs of literals and of a nested abs" '[^long a]
+           '((+ (abs -5) (abs (abs a)) (Math/abs (Math/abs (Math/abs a))) (bit-and 7 (Math/abs -9223372036854775807))))
+           [[-3] [4]] :raw true)
+(check-run "abs of the least long, a literal" '[^long a] '((+ a (abs -9223372036854775808))) [[1]])
+(check-run "Math/abs of signed zeros and NaN" '[^double a] '((Math/abs a)) [[-0.0] [0.0] [##NaN] [##-Inf]] :raw true)
+(check-reject "max over a long and a double" '[^long a ^double b] '((max a b)) #"all longs or all doubles")
+(check-reject "Math/min over a long and a double" '[^long a ^double b] '((Math/min a b)) #"all longs or all doubles")
+(check-reject "Math/max takes two" '[^double a] '((Math/max a)) #"takes two arguments")
+(check-reject "abs takes one" '[^long a ^long b] '((abs a b)) #"takes one argument")
+(check-reject "max needs an argument" '[^long a] '((max)) #"needs at least one argument")
 ;; quot and rem over longs are Java's / and %, "/ by zero"; mod is a Clojure fn
 ;; over Objects, "Divide by zero", as the same body outside a region says
 (check-run "quot by zero is / by zero" '[^long a ^long b] '((quot a b)) [[7 0] [7 2]] :raw true)
@@ -1009,9 +1251,6 @@
 ;; (jolt.native.stack) live in a frame buffer: no calloc, no free. The tracker
 ;; would count a free of one as a bad free.
 
-(defn- c-of [params body]
-  (emit/emit-region (mem/check-region (ast/analyze-region params body)) "jn_x"))
-
 (defn- stack-arrays [src] (count (re-seq #"_buf\[" src)))
 
 (check-eq "a temporary per iteration is not heap-allocated"
@@ -1038,6 +1277,18 @@
           (stack-arrays (c-of '[^doubles xs ^boolean c]
                               '((let [a (if c (double-array 3) (aclone xs))] (aget a 0)))))
           0)
+;; the frees a failing check owes are written once per array, at the function's
+;; end: inlined at each check they made the C of a real kernel 1.3 MB (#2441)
+(let [names (mapv #(symbol (str "a" %)) (range 30))
+      body [(list 'let (vec (mapcat (fn [a] [a '(double-array n)]) names))
+                  (cons 'do (map (fn [a] (list 'aset a 'k 1.0)) names))
+                  (list '+ (list 'aget 'a0 'k) (list 'aget 'a29 'k)))]
+      entry (let [src (c-of '[^long n ^long k] body)] (subs src (str/index-of src "double jn_x(")))]
+  ;; the frees on the way out, and one shared exit per array
+  (check-eq "thirty arrays and their checks share their failure exits"
+            (count (re-seq #"JN_FREE\(" entry)) 60)
+  (check-run "a failure frees the arrays made so far" '[^long n ^long k] body
+             [[3 1] [3 3] [3 -1] [-1 0] [0 0]]))
 (check-eq "a size past the cap stays on the heap"
           (stack-arrays (c-of '[] '((let [a (double-array 300)] (aget a 0))))) 0)
 
@@ -1941,6 +2192,291 @@
 
 (fuzz!)
 
+;; --- the reference interpreter --------------------------------------------------
+;; What a region over longs means, written a second time as plain Clojure over
+;; exact integers: each operation is the exact one (+' and the rest) and then a
+;; range check, so nothing here shares the C's overflow builtins, the range
+;; facts or either compiler. ref-xl rewrites a body to call these; an outcome is
+;; compared by value, exception class and what the borrowed arrays hold after.
+
+(def ^:dynamic *ref-borrowed* "The arrays the caller lent, whose elements are fixnums." nil)
+(defn- arith [msg] (throw (ArithmeticException. ^String msg)))
+(defn ref-long [x] (if (<= Long/MIN_VALUE x Long/MAX_VALUE) x (arith "integer overflow")))
+(defn ref-add [& xs] (reduce #(ref-long (+' %1 %2)) xs))
+(defn ref-sub ([a] (ref-long (-' a))) ([a & xs] (reduce #(ref-long (-' %1 %2)) a xs)))
+(defn ref-mul [& xs] (reduce #(ref-long (*' %1 %2)) xs))
+(defn ref-inc [a] (ref-add a 1))
+(defn ref-dec [a] (ref-sub a 1))
+(defn ref-quot [a b]
+  (cond (zero? b) (arith "/ by zero")
+        (= b -1) (if (= a Long/MIN_VALUE) a (- a))
+        :else (quot a b)))
+(defn ref-rem [a b] (cond (zero? b) (arith "/ by zero") (= b -1) 0 :else (rem a b)))
+(defn ref-mod [a b] (cond (zero? b) (arith "Divide by zero") (= b -1) 0 :else (mod a b)))
+(defn ref-abs [a] (if (neg? a) (ref-sub a) a))
+(defn ref-math-abs [a] (if (= a Long/MIN_VALUE) a (ref-abs a)))
+(defn- ref-index [a i]
+  (when-not (<= Integer/MIN_VALUE i Integer/MAX_VALUE) (arith "integer overflow"))
+  (when-not (< -1 i (alength a))
+    (throw (ArrayIndexOutOfBoundsException. (str "Index " i " out of bounds for length " (alength a)))))
+  i)
+(defn ref-aget [a i] (aget a (ref-index a i)))
+(defn ref-aset
+  "I is cast to an int before V runs, and checked against the length after."
+  [a i v-thunk]
+  (when-not (<= Integer/MIN_VALUE i Integer/MAX_VALUE) (arith "integer overflow"))
+  (let [v (v-thunk) i (ref-index a i)]
+    (when (and (some #(identical? a %) *ref-borrowed*)
+               (not (<= -1152921504606846976 v 1152921504606846975)))
+      (throw (IllegalArgumentException. "not a fixnum")))
+    (aset a i v)
+    v))
+(defn ref-long-array [n] (if (neg? n) (throw (NegativeArraySizeException. (str n))) (long-array n)))
+
+(def ref-ops
+  '{+ native-test/ref-add, - native-test/ref-sub, * native-test/ref-mul
+    inc native-test/ref-inc, dec native-test/ref-dec
+    quot native-test/ref-quot, rem native-test/ref-rem, mod native-test/ref-mod
+    abs native-test/ref-abs, Math/abs native-test/ref-math-abs
+    Math/max max, Math/min min
+    aget native-test/ref-aget, long-array native-test/ref-long-array
+    gen-get native-test/ref-gen-get, gen-put native-test/ref-gen-put
+    gen-put-at native-test/ref-gen-put-at, gen-sum native-test/ref-gen-sum
+    gen-gcd native-test/ref-gen-gcd, gen-ramp native-test/ref-gen-ramp})
+(defn ref-xl [f]
+  (cond
+    (and (seq? f) (= 'aset (first f)))
+    (let [[_ a i v] f] (list 'native-test/ref-aset (ref-xl a) (ref-xl i) (list 'fn [] (ref-xl v))))
+    (seq? f) (apply list (map ref-xl f))
+    (vector? f) (mapv ref-xl f)
+    :else (get ref-ops f f)))
+
+(defmacro def-gen-helper
+  "NM as a defnative and ref-NM as the same body for the interpreter."
+  [nm ps & body]
+  `(do (defnative ~nm ~ps ~@body)
+       (defn ~(symbol (str "ref-" nm)) ~ps ~@(map ref-xl body))))
+(def-gen-helper gen-get [a i] (aget a i))
+;; the two aset helpers fail with the array still its caller's to free: on the
+;; bounds check, and before that on the index's cast to an int
+(def-gen-helper gen-put [a i v] (do (aset a (+ i 1) v) (alength a)))
+(def-gen-helper gen-put-at [a i v] (do (aset a i v) i))
+(def-gen-helper gen-sum [a i] (if (< i (alength a)) (+ (aget a i) (gen-sum a (inc i))) 0))
+(def-gen-helper gen-gcd [a b] (if (zero? b) a (gen-gcd b (rem a b))))
+(def-gen-helper gen-ramp [n x] (let [a (long-array n)] (dotimes [j (alength a)] (aset a j (+ x j))) a))
+
+(def ref-count (atom {:value 0 :throw 0}))
+(defn check-ref
+  "Run a region over longs as the JIT's C, and as cc's too unless :jit-only, and
+  compare each with the interpreter; no live block or bad free may be left.
+  :verify puts back every check a range fact dropped (JN_VERIFY_FACTS), which
+  the cc build otherwise does only under make nativesan."
+  [label params body arg-vecs & {:keys [jit-only verify]}]
+  (try
+    (let [r (mem/check-region (ast/analyze-region params body))
+          sym (str "jn_t" (swap! counter inc))
+          src (str (when verify "#define JN_VERIFY_FACTS 1\n") (tracker sym) (emit/emit-region r sym))
+          _ (dump-emit! params body src)
+          hows (cond-> [["JIT" (caller r sym (jit-compile sym src))]]
+                 (not jit-only) (conj ["cc" (caller r sym (cc-compile sym src))]))
+          ref-f (eval (list* 'fn (vec params) (map ref-xl body)))]
+      (doseq [args arg-vecs]
+        (let [ra (copy-args args)
+              label (str label " " (pr-str (mapv #(if (instance? longs-class %) (list 'long-array (vec %)) %) args)))
+              want (binding [*ref-borrowed* (vec (filter #(instance? longs-class %) ra))]
+                     (outcome #(apply ref-f %) ra))]
+          (swap! ref-count update (if (:throw want) :throw :value) inc)
+          (doseq [[how h] hows]
+            (let [ca (copy-args args)
+                  got (outcome #(apply (checked r (:call h)) %) ca)
+                  live ((:live h)) bad ((:bad h))]
+              (when-not (and (= (:throw got) (:throw want)) (same? (:value got) (:value want)))
+                (fail! (str label ": " how " " (pr-str got) " vs the interpreter " (pr-str want))))
+              (when-not (every? true? (map same? ca ra))
+                (fail! (str label ": inputs after " how " and the interpreter differ")))
+              (when-not (zero? live) (fail! (str label ": " how " leaked " live " block(s)")))
+              (when-not (zero? bad) (fail! (str label ": " how " bad free"))))))))
+    (catch Throwable e (fail! (str label ": " (.getMessage e))))))
+
+(def edge-longs [0 1 -1 3 5 4294967296 -4294967296 4611686018427387904
+                 9223372036854775806 Long/MAX_VALUE (inc Long/MIN_VALUE) Long/MIN_VALUE])
+
+;; MIR hoisted an overflow-checking insn out of its loop and left the branch
+;; that reads its flags behind (host/chez/mir-patches/0001)
+(doseq [e '[(* n n) (+ n 1) (- n 5) (- n) (* n 3) (abs n)]]
+  (check-ref (str "an overflow check on a loop-invariant " (pr-str e)) '[^long n ^long k]
+             [(list 'loop '[i 0 s 0] (list 'if '(< i k) (list 'recur '(inc i) (list 'bit-xor 's e)) 's))]
+             (for [n edge-longs k [0 1 3]] [n k])))
+
+;; MIR turned an overflow-checking multiply by 1 into a move, which sets no
+;; flags (0002)
+(check-ref "a multiply by 1 never overflows" '[^longs ls ^long n ^long m]
+           '((if (not (= n 6)) (aset ls (bit-and (* m 1) 7) 1) n))
+           (for [n [0 6 Long/MIN_VALUE] m edge-longs] [(long-array 7) n m]))
+(check-ref "a multiply by 1 after a compare" '[^long n ^long m]
+           '((if (< n m) (* n 1) (* 1 m))) (for [n edge-longs m edge-longs] [n m]))
+
+;; On AArch64 a checked multiply whose result got the register its pattern keeps
+;; the high half in tested the wrong value (0003): enough values live at once
+;; reach every allocatable register
+(defn many-live [k e]
+  (let [vs (map #(symbol (str "w" %)) (range k))]
+    (list 'let (into (vec (mapcat (fn [v i] [v (list 'bit-xor 'n i)]) vs (range))) ['p e])
+          (list* 'bit-xor 'p vs))))
+(doseq [k (range 2 36)]
+  (check-ref (str "a checked multiply with " k " values live") '[^long n ^long m] [(many-live k '(* n m))]
+             [[5 -3] [4294967296 4294967296] [Long/MAX_VALUE 1] [Long/MIN_VALUE -1] [-7 0] [3037000500 3037000500]]
+             :jit-only true))
+
+;; A helper's aset that fails on its index, before or after the cast to an int,
+;; freed the array its caller had only lent it
+(doseq [helper '[gen-put gen-put-at]]
+  (check-ref (str "an aset in " helper " that fails leaves the array to its caller") '[^long i]
+             [(list 'let '[a (long-array 100)] (list helper 'a 'i 7) '(aget a 1))]
+             (map vector (concat [99 100 2147483647 3000000000] edge-longs)))
+  (check-ref (str "an aset in " helper " on a borrowed array") '[^longs ls ^long i]
+             [(list helper 'ls 'i 7)] (map #(vector (long-array [1 2 3]) %) (concat [2 3000000000] edge-longs))))
+
+;; --- random programs over longs, against the interpreter --------------------------
+;; The generator above checks ownership; this one arithmetic. It reaches for
+;; what broke a compiler: overflow checks on loop invariants, multiplies by 1,
+;; bit operations, several loop variables stepped by different amounts, many
+;; values live at once, and arrays written through a helper at any index.
+;; NATIVE_REF_SEED and NATIVE_REF_N reproduce or widen a run.
+
+(def ref-seed (or (some-> (System/getenv "NATIVE_REF_SEED") parse-long) 20261223))
+(def ref-n (or (some-> (System/getenv "NATIVE_REF_N") parse-long) 400))
+(def ref-names (atom 0))
+(defn- ref-name [p] (symbol (str p (swap! ref-names inc))))
+(declare gen-rl gen-rb)
+
+(defn- gen-const []
+  (if (chance 80)
+    (- (rnd 12) 3)
+    (pick [100 255 2147483647 -2147483648 2147483648 4294967296 1152921504606846975
+           4611686018427387904 9223372036854775800 Long/MAX_VALUE Long/MIN_VALUE])))
+
+;; e: {:ls the longs in scope, :arrs the arrays}
+(defn- gen-place
+  "[array index], the index in bounds more often than not."
+  [e d]
+  (let [a (pick (:arrs e)) v (pick (:ls e))]
+    [a (case (rnd 9)
+         (0 1) v
+         2 (list '+ v (gen-const))
+         3 (list 'bit-and (gen-rl e (dec d)) (pick [1 3 7]))
+         4 (list '- (list 'alength a) (rnd 4))
+         5 (list 'mod (gen-rl e (dec d)) (list 'alength a))
+         6 (list '- v (rnd 3))
+         7 (rnd 5)
+         (gen-rl e (dec d)))]))
+
+(defn- gen-step [e d v]
+  (case (rnd 8)
+    0 (list 'inc v)
+    1 (list '+ v (rnd 5))
+    2 (list 'dec v)
+    3 v
+    4 (list '- v (gen-const))
+    5 (list '+ v (gen-rl e (dec d)))
+    6 (list 'bit-xor v (gen-rl e (dec d)))
+    (gen-rl e (dec d))))
+
+(defn- gen-tail
+  "A loop body's tail: recur, an exit, or a form with tails of its own."
+  [e d {:keys [vars counter] :as lp}]
+  (case (if (<= d 0) (rnd 3) (rnd 8))
+    (0 1) (list* 'recur counter (mapv #(gen-step e d %) vars))
+    2 (gen-rl e (dec d))
+    (3 4 5) (list 'if (gen-rb e (dec d)) (gen-tail e (dec d) lp) (gen-tail e (dec d) lp))
+    6 (let [v (ref-name "v")]
+        (list 'let [v (gen-rl e (dec d))] (gen-tail (update e :ls conj v) (dec d) lp)))
+    7 (let [[a i] (gen-place e d)]
+        (list 'do (list 'aset a i (gen-rl e (dec d))) (gen-tail e (dec d) lp)))))
+
+(defn- gen-rloop
+  "A loop of one to three variables beside a counter that ends it."
+  [e d]
+  (let [k (ref-name "k") up (chance 50) n (inc (rnd 9))
+        vs (vec (repeatedly (inc (rnd 3)) #(ref-name "i")))
+        inits (mapv (fn [_] (if (chance 60) (gen-const) (gen-rl e (dec d)))) vs)
+        in (update e :ls into (if up (conj vs k) vs))
+        v (first vs)
+        test (case (rnd 6)
+               0 (list '< v (list 'alength (pick (:arrs e))))
+               1 (list '<= v (gen-rl in 1))
+               2 (list '< v (pick (:ls e)))
+               3 (list '>= v (gen-const))
+               4 true
+               (gen-rb in 1))]
+    (list 'loop (into [k (if up 0 n)] (interleave vs inits))
+          (list 'if (list 'and (if up (list '< k n) (list '> k 0)) test)
+                (gen-tail in (dec d) {:vars vs :counter (list (if up 'inc 'dec) k)})
+                (gen-rl in (dec d))))))
+
+(defn- gen-rl [e d]
+  (if (<= d 0)
+    (if (chance 30) (gen-const) (pick (:ls e)))
+    (let [sub #(gen-rl e (dec d))]
+      (case (rnd 26)
+        (0 1 2) (list (pick '[+ - *]) (sub) (sub))
+        3 (list (pick '[+ - *]) (sub) (gen-const))
+        4 (list (pick '[quot rem mod]) (sub) (if (chance 60) (pick [1 2 3 -1 -7 16 1024]) (sub)))
+        5 (list (pick '[inc dec - abs Math/abs]) (sub))
+        6 (list (pick '[max min Math/max Math/min]) (sub) (sub))
+        7 (list (pick '[bit-and bit-or bit-xor]) (sub) (if (chance 60) (pick [1 7 255 4095 -8]) (sub)))
+        8 (list (pick '[bit-shift-left bit-shift-right unsigned-bit-shift-right])
+                (sub) (if (chance 70) (pick [0 1 2 31 32 58 62 63 64 65 -1]) (sub)))
+        9 (list 'alength (pick (:arrs e)))
+        (10 11) (let [[a i] (gen-place e d)] (list (pick '[aget aget gen-get]) a i))
+        12 (list 'if (gen-rb e (dec d)) (sub) (sub))
+        (13 14) (let [v (ref-name "v")] (list 'let [v (sub)] (gen-rl (update e :ls conj v) (dec d))))
+        15 (let [v (ref-name "a")]
+             (list 'let [v (case (rnd 4)
+                             0 (list 'long-array (list 'bit-and (sub) 7))
+                             1 (list 'aclone (pick (:arrs e)))
+                             2 (list 'gen-ramp (rnd 6) (sub))
+                             (list 'long-array (rnd 6)))]
+                   (gen-rl (update e :arrs conj v) (dec d))))
+        (16 17 18 19) (gen-rloop e d)
+        20 (let [[a i] (gen-place e d)] (list 'do (list 'aset a i (sub)) (sub)))
+        21 (let [[a i] (gen-place e d)] (list (pick '[gen-put gen-put-at]) a i (sub)))
+        22 (list 'gen-sum (pick (:arrs e)) (rnd 3))
+        23 (list 'gen-gcd (sub) (sub))
+        24 (list '* (pick (:ls e)) 1)
+        ;; many values live across one more expression
+        25 (let [vs (vec (repeatedly (+ 6 (rnd 14)) #(ref-name "w")))]
+             (list 'let (vec (mapcat (fn [v] [v (list (pick '[bit-xor bit-and bit-or]) (pick (:ls e)) (rnd 64))]) vs))
+                   (list* 'bit-xor (gen-rl (update e :ls conj (first vs)) (dec d)) vs)))))))
+
+(defn- gen-rb [e d]
+  (if (or (<= d 0) (chance 70))
+    (list (pick '[< <= > >= = == not=]) (pick (:ls e)) (if (chance 40) (gen-const) (gen-rl e (dec d))))
+    (case (rnd 4)
+      0 (list 'not (gen-rb e (dec d)))
+      (1 2) (list (pick '[and or]) (gen-rb e (dec d)) (gen-rb e (dec d)))
+      (list (pick '[zero? pos? neg?]) (gen-rl e (dec d))))))
+
+(def ref-inputs [[(la 1 2 3 4 5) (la 9 -8 7) 2 3]
+                 [(la) (la 1152921504606846975 -3) 0 -1]
+                 [(la 5 5 -5 100 7 8 9) (la 1) Long/MAX_VALUE 7]
+                 [(la 1 0 1) (la 2 4 6 8 10) Long/MIN_VALUE 9223372036854775806]
+                 [(la 3 2) (la 2 4 6 8 10 1 1 1) 4294967296 4294967296]])
+
+(defn ref-fuzz! []
+  (doseq [k (range ref-n)]
+    (let [seed (+ ref-seed (* 7919 k))
+          before (count @failures)
+          _ (reset! ref-names 0)
+          body (binding [*rng* (atom seed)] (gen-rl '{:ls [n m] :arrs [ls lt]} 4))]
+      (when (System/getenv "NATIVE_FUZZ_TRACE")
+        (binding [*out* *err*] (println "ref seed" seed (pr-str body)) (flush)))
+      ;; the JIT for each, cc for one in ten (a cc run costs 20 of the JIT's)
+      (check-ref (str "ref fuzz seed=" seed) '[^longs ls ^longs lt ^long n ^long m] [body] ref-inputs
+                 :jit-only (pos? (mod k 10)) :verify (odd? k))
+      (when (> (count @failures) before) (println "  program:" (pr-str body)))))
+  (println "ref fuzz:" ref-n "programs from seed" ref-seed "-- outcomes" (pr-str @ref-count)))
+(ref-fuzz!)
 
 (def golden-unseen
   ;; only meaningful for the default fuzz run, which is what golden.edn records

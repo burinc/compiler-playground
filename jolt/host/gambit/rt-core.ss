@@ -120,7 +120,7 @@
   (cond ((flonum? x) x)
         ((number? x) (exact->inexact x))
         ((jfloat? x) (jfloat-fl x))
-        (else (jolt-num-cast-throw x))))
+        (else (jolt-double-slow x))))
 ;; jolt `not`: only nil and false are falsey.
 ;; Mirrors rt.ss's spliced jolt-not (see values.ss jolt-nil? for why these are
 ;; macros); rt-core.ss is the Gambit port of rt.ss's kernel, so the shape has to
@@ -174,7 +174,8 @@
 ;; Cleared after a catch handler completes normally so the parked continuation
 ;; (and its captured frames) does not root live data until the next throw.
 (define (jolt-catch-complete!)
-  (jolt-throw-cont #f) (jolt-throw-sitep #f))
+  (when (jolt-throw-cont) (jolt-throw-cont #f))
+  (when (jolt-throw-sitep) (jolt-throw-sitep #f)))
 
 ;; --- tail-frame recovery: compile-time tables + one vreg store (R4) ----------
 ;; TCO erases tail-called frames from the native continuation, so an uncaught
@@ -261,6 +262,9 @@
 ;; tail call whose chain is still running. Consumers read the THROW-TIME snapshot
 ;; (jolt-throw-sitep), and the reporter still validates it against the callsite
 ;; table before splicing: code compiled untraced (the seed) restores nothing.
+;; A procedure here, where rt.ss has syntax: code the Gambit boot evals at run
+;; time cannot see the unit's macros (eval-fns.ss), and the emitter writes this
+;; call into every traced tail site.
 (define (jolt-site! p) (set-virtual-register! jolt-vreg-site p))
 ;; A non-tail call moves the slot's pair to jolt-vreg-outer-site and clears the
 ;; slot while it runs (backend_scheme site-restore); a throw keeps the slot's
@@ -419,7 +423,12 @@
       (let ((m (jolt-ex-info-record-message v)))
         (if (string? m) m "jolt error"))
       "jolt error"))
-(define (jolt-throw v)
+(define (jolt-throw v0)
+  ;; as rt.ss jolt-raise-thrown: athrow of null raises the NullPointerException it is
+  (define v (if (jolt-nil? v0)
+                (jolt-host-throwable "java.lang.NullPointerException"
+                                     "Cannot throw exception because \"null\" is null")
+                v0))
   (call/cc (lambda (k)
              (jolt-throw-cont (cons v k))
              (jolt-throw-sitep (let ((s (virtual-register jolt-vreg-site)))
@@ -607,6 +616,9 @@
                   b))))
     (hashtable-set! b (var-cell-name c) c)))
 (define (ns-cells-list ns)
+  ;; a namespace whose code loads on demand has no bucket until it does: load
+  ;; it first (var-table-miss-hook, below; no lock held here)
+  (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -620,9 +632,27 @@
 (define (var-table-entries)
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
+;; The miss hook mirrors host/chez/rt.ss: lazy namespace units and lazy host
+;; files set it. Gambit registers neither, so it stays #f.
+(define var-table-miss-hook #f)
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
+;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
+;; Hooks chain, newest first: a miss stops at the first that loads, a listing
+;; asks them all.
+(define (add-var-table-miss-hook! f)
+  (let ((prev var-table-miss-hook))
+    (set! var-table-miss-hook
+          (if prev
+              (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
+              f))))
+(define (var-table-miss! ns k)
+  (and var-table-miss-hook
+       (var-table-miss-hook ns k)
+       (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
     (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -631,7 +661,10 @@
                 c))))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k))))
 (define (var-deref ns name) (var-cell-root (jolt-var ns name)))
 ;; def-var! / declare-var! return the VAR CELL, not the value — Clojure's `def`
 ;; evaluates to #'ns/name (a first-class var), so (var? (def x 1)) is true and
@@ -687,14 +720,49 @@
         (jolt-with-mutex site-const-mu
           (or (hashtable-ref site-const-tbl id #f)
               (begin (hashtable-set! site-const-tbl id v) v))))))
+;; Direct-linked return-type stamps (chez rt.ss jolt-dl-mark!, jolt-dl-mark-of).
+;; Gambit records none: host-contract.ss's hc-dl-mark then types no call by a
+;; stamp, so no call is linked through jolt-dl-root, and a def the back end
+;; stamped anyway still loads.
+(define (jolt-dl-mark! c token type) c)
+(define (jolt-dl-mark-of c) #f)
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))      ; ns.ss's remove-ns sweep takes it
 ;; the root-write hook host-contract.ss installs (chez rt.ss var-root-write-hook)
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
+;; the namespace cache's notes (chez rt.ss var-edit-hook); no cache here
+(define var-edit-hook #f)
+(define compile-input-hook #f)
+(define (note-var-edit! ns kind) (when var-edit-hook (var-edit-hook ns kind)))
+(define (note-compile-input! ns) (when compile-input-hook (compile-input-hook ns)))
 ;; chez rt.ss jolt-resolve-epoch: ns.ss bumps it; only the Chez specializer reads it
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
+;; chez rt.ss's per-namespace part: a refer or unmap moves only its namespace's
+;; box; host-contract.ss's resolution cache keys on the sum
+(define jolt-ns-epochs (make-hashtable string-hash string=?))
+(define jolt-ns-epochs-mu (make-mutex))
+(define (jolt-ns-epoch-box ns)
+  (or (hashtable-ref jolt-ns-epochs ns #f)
+      (jolt-with-mutex jolt-ns-epochs-mu
+        (or (hashtable-ref jolt-ns-epochs ns #f)
+            (let ((b (box 0)))
+              (hashtable-set! jolt-ns-epochs ns b)
+              b)))))
+(define (jolt-ns-resolve-bump! ns)
+  (if (string? ns)
+      (let ((b (jolt-ns-epoch-box ns)))
+        (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
+      (jolt-resolve-epoch-bump!)))
+;; Mirror the Chez macro counter. Gambit never advances it.
+(define jolt-macro-epoch 0)
+(define (jolt-resolve-epoch-in/names ns)
+  (if (string? ns)
+      (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
+      jolt-resolve-epoch))
+(define (jolt-resolve-epoch-in ns)
+  (fx+ jolt-macro-epoch (jolt-resolve-epoch-in/names ns)))
 (define (var-root-set! c v)
   (if var-root-write-hook (var-root-write-hook c))
   (var-cell-root-set! c v)
@@ -788,9 +856,10 @@
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
     c))
+(define kw-dynamic (keyword #f "dynamic"))
 (define (var-meta-dynamic? m)
   (and m (not (jolt-nil? m))
-       (jolt-truthy? (jolt-get m (keyword #f "dynamic")))))
+       (jolt-truthy? (jolt-get m kw-dynamic))))
 ;; A runtime-defined DYNAMIC var (the *earmuffed* core vars): tagged :dynamic so
 ;; push-thread-bindings accepts it — with no meta entry a var is non-dynamic and
 ;; binding throws, like the JVM.
@@ -810,9 +879,14 @@
 ;; followed by (mark-macro! ns name). The flag is the cell's macro? FIELD —
 ;; shared ns.ss (alter-meta! :macro sync) writes it directly, so a side table
 ;; here would miss those writes. The field survives a later (def name ...) that
-;; replaces the expander but keeps the same cell, matching Clojure.
+;; replaces the expander but keeps the same cell; the JVM's bindRoot clears it
+;; there instead (jolt-sn8l).
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro?-set! c #t) c))
+  (let ((c (jolt-var ns name))) (var-cell-macro-flag! c #t) c))
+;; chez rt.ss's one writer of the flag, which moves the resolve epoch when a var
+;; that held a value turns into a macro or back; Gambit has no recompile from
+;; source to protect, so here it only writes the flag
+(define (var-cell-macro-flag! c on?) (var-cell-macro?-set! c (and on? #t)))
 (define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber
@@ -933,7 +1007,7 @@
     (let loop ((s s) (i 0) (acc '()))
       (cond ((jolt-nil? s) (reverse acc))
             ((and lim (fx>=? i lim)) (reverse (cons "..." acc)))
-            (else (loop (jolt-seq (seq-more s)) (fx+ i 1) (cons (render-one (seq-first s)) acc)))))))
+            (else (loop (seq-step s) (fx+ i 1) (cons (render-one (seq-first s)) acc)))))))
 ;; Truncate an already-collected element-string list (set / map, finite) to
 ;; *print-length*, appending "..." when more remain.
 (define (jolt-limited-list-strs strs)
@@ -1031,12 +1105,14 @@
 ;; value-host-tags (records-gambit.ss, from host/chez/protocols.ss) leaves it a
 ;; plain Object — the same outcomes the guarded call used to reach by raising.
 (define (jolt-class-name x) #f)
+(define (jolt-class-label x) #f)
 ;; alength in call position (the op registry's native, natives-array.ss on
 ;; Chez): the count of any array-like, nil 0 as on Chez — post-prelude names it.
 (define (jolt-alength a)
   (if (jolt-nil? a) 0 (jolt-count a)))
-;; the hinted alength the numeric pass emits (natives-array.ss)
-(define (jolt-valength a) (jolt-alength a))
+;; the hinted alength the numeric pass emits (natives-array.ss), with the hint
+;; it casts to on Chez (array-hints.ss). Gambit has no arrays to cast.
+(define (jolt-valength a h) (jolt-alength a))
 ;; natives-array.ss's typed reference array, for the shared interop files that
 ;; answer one (records-interop, dot-forms, class-model). No arrays on this
 ;; target, so it is the vector those answered before.
@@ -1100,7 +1176,7 @@
 ;; double/gensym — host-coupled seed natives def-var!'d into clojure.core. Loaded
 ;; LAST because `str` reuses jolt-pr-str (defined just above).
 
-;; transients: copy-on-write transient collections + persistent disj;
+;; transients: transient collections + persistent disj;
 ;; extends get/count/contains? to see through a transient. After collections.ss
 ;; (the persistent ops it delegates to).
 
@@ -1554,6 +1630,9 @@
 (define jolt-form-ordinal (make-parameter #f))
 (define (var-def-ordinal ns name) 0)
 (define (var-def-visible-in-outer-frames? ns name) #t)
+;; The macro half (host/chez/rt.ss jolt-macro-log): no build walk, so a macro's
+;; expander is always the one its var holds.
+(define (var-macro-version c) 'live)
 
 ;; A file path the way a report shows it (compile-eval.ss's diagnostics);
 ;; mirrors host/chez/rt.ss jolt-display-path.
@@ -1618,6 +1697,9 @@
 ;; ...and a literal's class with no form to register (no code names to key it
 ;; by on this target, so fns keep the AFunction stand-in)
 (define (image-register-fn-class! . _) #f)
+;; ...so whether an eval's literals register weakly is no question here
+(define fn-forms-transient? (make-thread-parameter #f))
+(define (jolt-with-fn-forms-transient on? thunk) (thunk))
 ;; the source text a registration carries is (image-fn-form-src "..."): a
 ;; bytevector constant on chez, an inert argument here
 (define (image-fn-form-src s) s)
@@ -1712,6 +1794,14 @@
 ;; or the throwable ctors host-vars.ss derives); nothing here has statics.
 (define (host-class-registered? nm) (and (hashtable-ref class-ctors-tbl nm #f) #t))
 (define (host-class-has-statics? nm) #f)
+;; The Chez host autoloads a lazy class shim or library provider here
+;; (host-static.ss); Gambit has neither, so an unknown class stays unknown.
+(define (lib-try-autoload! name) #f)
+(define (lib-provider-declares? name) #f)
+;; ...and a library's claim on a member of a runtime class (records-gambit.ss
+;; dispatch-miss), so a missing member stays missing.
+(define (lib-method-autoload-key obj method-name) #f)
+(define lib-member-retrying (make-parameter #f))
 ;; On Chez the two differ in whether the class is also recorded as one the host
 ;; provides (java/host-static.ss); there is no such registry here, so a deftype's
 ;; ctor takes the same write under the name protocols.ss calls.

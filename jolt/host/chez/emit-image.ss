@@ -212,10 +212,6 @@
 ;; through emit-def-cached, which is unaffected by this flag.
 (let ((ssr (var-deref "jolt.backend-scheme" "set-source-reg!")))
   (when (procedure? ssr) (ssr #f)))
-;; And deferred fn compiles (compile-eval.ss): the mint's output is compiled as a
-;; file, where the mark would only be text the seed did not have before.
-(let ((sdf (var-deref "jolt.backend-scheme" "set-defer-fns!")))
-  (when (procedure? sdf) (sdf #f)))
 ;; The per-compilation inference/pass context run-passes threads (jolt.passes.types/
 ;; new-unit) instead of module-global state. Created LAZILY: the first re-mint off an
 ;; older seed has no new-unit var yet, but the mint never optimizes so it never
@@ -515,6 +511,11 @@
       (loop (cdr forms) (fx+ ord 1)))))
 
 (define (ei-for-each-form ns-name src proc)
+  ;; Register the namespace before walking its forms: pass 1 of a seed remint
+  ;; runs on the previous seed where a newly-added compiler namespace does not
+  ;; exist yet, and analyzer/hints.clj calls find-var on local-binding inits
+  ;; (such as when-let / if-let) which raises "No such namespace" otherwise.
+  (intern-ns! ns-name)
   (set-chez-ns! ns-name)               ; ::kw resolves against this ns
   (let ((hook (ei-emit-form-hook)))
     ;; The same thread binding the loader and a built binary use, so a flag set!
@@ -591,7 +592,10 @@
       "<top-level-form>"))
 
 (define (ei-emit-ns* ns-name src optimize? guard?)
-  (let ((acc '()))
+  (let ((acc '()) (counts (make-hashtable string-hash string=?)))
+    (define (compile-form ns form fnsrc-def)
+      (parameterize ((jolt-form-occurrences counts))
+        (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def)))
     (ei-for-each-form ns-name src
       (lambda (ns kind nm f)
         (let* ((form (if (eq? kind 'macro) (car f) f))
@@ -610,8 +614,8 @@
                                                      (apply format (condition-message e) (if (irritants-condition? e) (condition-irritants e) '()))
                                                      (guard (_ (#t "?")) (jolt-repl-str (jolt-unwrap-throw e))))))
                                       #f))
-                          (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def))
-                        (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def))))
+                          (compile-form ns form fnsrc-def))
+                        (compile-form ns form fnsrc-def))))
           (if (and guard? (not scm))
               ;; a form the guard swallowed — report it so the drop isn't silent
               (begin
@@ -638,31 +642,75 @@
 ;; runtime in an AOT build. Refs come from dce-app-refs (IR walk UNIONED with a text
 ;; scan of the emitted Scheme) so a var-deref the back end emits outside a :var node
 ;; still roots its target.
+;;
+;; In two steps: analyze every form, then emit what the analyzer made of them. The
+;; build puts its cache between the two (ei-emit-cache, emit-cache.ss).
+
+;; An analyzed form: its node, the name when it is a macro's expander, the macro's
+;; derived metadata or #f, its analyze ctx, and the source position errors about it
+;; are reported at.
+(define-record-type ei-form
+  (fields node macro meta ctx source) (nongenerative jolt-ei-form-v1))
+;; (ns-name forms emit) -> records, where EMIT is a thunk that makes them.
+(define ei-emit-cache (make-parameter (lambda (ns-name forms emit) (emit))))
+
 (define (ei-emit-ns-records ns-name src)
   (ei-publish-unit!)
+  (let ((forms (ei-analyze-ns ns-name src)))
+    ((ei-emit-cache) ns-name forms (lambda () (ei-emit-forms ns-name forms)))))
+
+;; The build's success-type check and its warnings run here: every app form passes
+;; on every build (compile-eval.ss). A form that is broken does not hide an error
+;; in emitting one before it.
+(define (ei-analyze-ns ns-name src)
   (let ((acc '()))
-    (ei-for-each-form ns-name src
-      (lambda (ns kind nm f)
-        (let* ((form (if (eq? kind 'macro) (car f) f))
-               (ctx (make-analyze-ctx ns))
-               (cached (ei-next-cached ns))
-               (analyzed (or cached
+    (with-exception-handler
+      (lambda (e)
+        (unless (and (condition? e) (not (serious-condition? e)))
+          (let ((source (jolt-current-source)) (before (reverse acc)))
+            (set! acc '())
+            (ei-emit-forms ns-name before)
+            (jolt-current-source source)))
+        (raise-continuable e))
+      (lambda ()
+        (ei-for-each-form ns-name src
+          (lambda (ns kind nm f)
+            (let* ((macro? (eq? kind 'macro))
+                   (ctx (make-analyze-ctx ns))
+                   (node (or (ei-next-cached ns)
                              (ei-timed "emit: analyze (uncached)"
-                               (lambda () (jolt-ce-analyze ctx form)))))
-               ;; the build's success-type check and its warnings: every app
-               ;; form passes here on every build (compile-eval.ss)
-               (_ (jolt-check-build-node! analyzed))
-               (ir (ei-timed "emit: run-passes"
-                     (lambda () (jolt-ce-run-passes analyzed ctx (ei-unit)))))
-               (str (if (eq? kind 'macro)
-                        (ei-macro-string ns nm
-                          (ei-timed "emit: emit-macro" (lambda () (ei-emit-top ir nm)))
-                          (ei-emit-meta ns (cdr f) #f) #f)
-                        (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
-               (fqn (if (eq? kind 'macro) (string-append ns "/" nm) (dce-def-fqn ir)))
-               (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
-          (set! acc (cons (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec-kept-in refs str ns)) acc)))))
+                               (lambda () (jolt-ce-analyze ctx (if macro? (car f) f)))))))
+              (jolt-check-build-node! node)
+              (set! acc (cons (make-ei-form node (and macro? nm) (and macro? (cdr f)) ctx
+                                            (jolt-current-source))
+                              acc)))))))
     (reverse acc)))
+
+(define (ei-emit-forms ns-name forms)
+  (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
+    (ei-emit-forms* ns-name forms)))
+(define (ei-emit-forms* ns-name forms)
+  (let loop ((forms forms) (acc '()))
+    (if (null? forms)
+        (reverse acc)
+        (loop (cdr forms) (cons (ei-form-record ns-name (car forms)) acc)))))
+(define (ei-form-record ns f)
+  (jolt-current-source (ei-form-source f))
+  (let* ((macro (ei-form-macro f))
+         (ir (ei-timed "emit: run-passes"
+               (lambda () (jolt-ce-run-passes (ei-form-node f) (ei-form-ctx f) (ei-unit)))))
+         (str (if macro
+                  (ei-macro-string ns macro
+                    (ei-timed "emit: emit-macro" (lambda () (ei-emit-top ir macro)))
+                    (ei-emit-meta ns (ei-form-meta f) #f) #f)
+                  (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
+         (fqn (if macro (string-append ns "/" macro) (dce-def-fqn ir)))
+         (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
+    (dce-rec-with-sites
+      (if fqn
+          (dce-rec #f fqn refs str (dce-def-init-runs? ir))
+          (dce-rec-kept-in refs str ns))
+      (dce-diagnostic-sites ir refs))))
 
 ;; Scheme string literal for a ns/name — uses the runtime's own writer
 ;; (printable ASCII identifiers only here).
@@ -696,18 +744,29 @@
         (cons "jolt.passes.transducers" "jolt-core/jolt/passes/transducers.clj")
         (cons "jolt.passes.inline" "jolt-core/jolt/passes/inline.clj")
         (cons "jolt.passes.loop-maps" "jolt-core/jolt/passes/loop_maps.clj")
+        (cons "jolt.passes.string-loops" "jolt-core/jolt/passes/string_loops.clj")
         (cons "jolt.passes.edit-chains" "jolt-core/jolt/passes/edit_chains.clj")
         (cons "jolt.passes.types.lattice" "jolt-core/jolt/passes/types/lattice.clj")
+        (cons "jolt.passes.types.constraint" "jolt-core/jolt/passes/types/constraint.clj")
+        (cons "jolt.passes.types.annotations" "jolt-core/jolt/passes/types/annotations.clj")
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
         (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
+        (cons "jolt.passes.types.params" "jolt-core/jolt/passes/types/params.clj")
+        (cons "jolt.passes.types.program" "jolt-core/jolt/passes/types/program.clj")
+        (cons "jolt.passes.types.impls" "jolt-core/jolt/passes/types/impls.clj")
+        (cons "jolt.passes.types.fields" "jolt-core/jolt/passes/types/fields.clj")
+        (cons "jolt.passes.types.explain" "jolt-core/jolt/passes/types/explain.clj")
         (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")
+        (cons "jolt.passes.types.summary" "jolt-core/jolt/passes/types/summary.clj")
         (cons "jolt.passes.types" "jolt-core/jolt/passes/types.clj")
+        (cons "jolt.passes.returns" "jolt-core/jolt/passes/returns.clj")
         (cons "jolt.passes" "jolt-core/jolt/passes.clj")
         (cons "jolt.backend-scheme.names" "jolt-core/jolt/backend_scheme/names.clj")
         (cons "jolt.backend-scheme.session" "jolt-core/jolt/backend_scheme/session.clj")
         (cons "jolt.backend-scheme.hoist" "jolt-core/jolt/backend_scheme/hoist.clj")
         (cons "jolt.backend-scheme.calls" "jolt-core/jolt/backend_scheme/calls.clj")
         (cons "jolt.backend-scheme.literals" "jolt-core/jolt/backend_scheme/literals.clj")
+        (cons "jolt.backend-scheme.dl" "jolt-core/jolt/backend_scheme/dl.clj")
         (cons "jolt.backend-scheme.once" "jolt-core/jolt/backend_scheme/once.clj")
         (cons "jolt.backend-scheme.fnsrc" "jolt-core/jolt/backend_scheme/fnsrc.clj")
         (cons "jolt.backend-scheme.ffi" "jolt-core/jolt/backend_scheme/ffi.clj")
@@ -716,6 +775,7 @@
         (cons "jolt.backend-scheme.fused" "jolt-core/jolt/backend_scheme/fused.clj")
         (cons "jolt.backend-scheme.slots" "jolt-core/jolt/backend_scheme/slots.clj")
         (cons "jolt.backend-scheme.specialize" "jolt-core/jolt/backend_scheme/specialize.clj")
+        (cons "jolt.backend-scheme.sentinel" "jolt-core/jolt/backend_scheme/sentinel.clj")
         (cons "jolt.backend-scheme" "jolt-core/jolt/backend_scheme.clj")))
 
 ;; The clojure.core tiers + stdlib namespaces, in load order.
@@ -728,7 +788,8 @@
   (append
     (map (lambda (tf) (cons "clojure.core" (string-append "jolt-core/clojure/core/" tf ".clj")))
          '("00-syntax" "00-kernel" "10-seq" "20-coll" "21-coll" "22-coll" "25-sorted" "30-macros" "40-lazy" "50-io" "60-gvec"))
-    (list (cons "clojure.string" "stdlib/clojure/string.clj")
+    (list (cons "clojure.core.protocols" "stdlib/clojure/core/protocols.clj")
+          (cons "clojure.string" "stdlib/clojure/string.clj")
           (cons "clojure.walk" "stdlib/clojure/walk.clj")
           (cons "clojure.template" "stdlib/clojure/template.clj")
           (cons "clojure.edn" "stdlib/clojure/edn.clj")

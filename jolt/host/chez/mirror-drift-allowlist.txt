@@ -13,7 +13,8 @@ host/chez/hasheq.ss::compute-keyword-hasheq
 host/chez/hasheq.ss::compute-symbol-hasheq
 host/chez/hasheq.ss::double-hasheq
 host/chez/hasheq.ss::double-to-raw-bits
-host/chez/hasheq.ss::entry-hasheq
+host/chez/hasheq.ss::entry-hasheq/kpart
+host/chez/hasheq.ss::entry-key-part
 host/chez/hasheq.ss::hash-combine
 host/chez/hasheq.ss::hash-ordered
 host/chez/hasheq.ss::hash-unordered
@@ -43,6 +44,8 @@ host/chez/rt.ss::jolt->fx
 host/chez/rt.ss::jolt-available-processors
 host/chez/rt.ss::jolt-capture-fault!
 host/chez/rt.ss::jolt-capture-throwable!
+host/chez/rt.ss::jolt-dl-mark!
+host/chez/rt.ss::jolt-dl-mark-of
 host/chez/rt.ss::jolt-eval-top-form
 host/chez/rt.ss::jolt-host-call
 host/chez/rt.ss::jolt-object-repr
@@ -55,10 +58,13 @@ host/chez/rt.ss::jolt-str-join-sep
 host/chez/rt.ss::jolt-table-add!
 host/chez/rt.ss::jolt-throw
 host/chez/rt.ss::jolt-unwrap-throw
+host/chez/rt.ss::mark-macro!
 host/chez/rt.ss::register-code-value!
 host/chez/rt.ss::register-proc-name!
+host/chez/rt.ss::var-cell-macro-flag!
 host/chez/rt.ss::var-def-ordinal
 host/chez/rt.ss::var-def-visible-in-outer-frames?
+host/chez/rt.ss::var-macro-version
 host/chez/rt.ss::var-redefined-clear!
 host/chez/rt.ss::var-redefined?
 host/chez/rt.ss::var-root-set!

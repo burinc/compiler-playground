@@ -33,21 +33,24 @@
 ;; drift.
 (def ^:private string-direct-forms
   {"length"              {0 (fn [t] (str "(string-length " t ")"))}
-   "toString"            {0 (fn [t] t)}
+   "toString"            {0 (fn [t] (str "(jolt-str-self " t ")"))}
    "isEmpty"             {0 (fn [t] (str "(fx=? (string-length " t ") 0)"))}
-   "toUpperCase"         {0 (fn [t] (str "(string-upcase " t ")"))}
-   "toLowerCase"         {0 (fn [t] (str "(string-downcase " t ")"))}
+   "toUpperCase"         {0 (fn [t] (str "(string-upcase " t ")"))
+                          1 (fn [t a] (str "(jolt-str-upcase-in " t " " a ")"))}
+   "toLowerCase"         {0 (fn [t] (str "(string-downcase " t ")"))
+                          1 (fn [t a] (str "(jolt-str-downcase-in " t " " a ")"))}
    "trim"                {0 (fn [t] (str "(str-trim " t ")"))}
    "hashCode"            {0 (fn [t] (str "(java-string-hash " t ")"))}
    "charAt"              {1 (fn [t a] (str "(jolt-char-at " t " " a ")"))}
    ;; a literal target becomes a case over its characters (rt.ss str-index-of-any/i)
    "indexOf"             {1 (fn [t a] (str "(str-index-of-any/i " t " " a ")"))
                           2 (fn [t a from] (str "(str-index-of-any " t " " a " (jolt->idx " from "))"))}
-   "startsWith"          {1 (fn [t a] (str "(str-starts-with? " t " " a ")"))}
-   "endsWith"            {1 (fn [t a] (str "(str-ends-with? " t " " a ")"))}
+   "startsWith"          {1 (fn [t a] (str "(str-starts-with? (jolt-str-self " t ") " a ")"))}
+   "endsWith"            {1 (fn [t a] (str "(str-ends-with? (jolt-str-self " t ") " a ")"))}
    "contains"            {1 (fn [t a] (str "(fx>=? (str-index-of " t " (str-needle " a ") 0) 0)"))}
    "concat"              {1 (fn [t a] (str "(string-append " t " " a ")"))}
-   "substring"           {2 (fn [t a b] (str "(jolt-substr " t " (jolt->idx " a ") (jolt->idx " b "))"))}
+   "substring"           {1 (fn [t a] (str "(jolt-str-substring-from " t " " a ")"))
+                          2 (fn [t a b] (str "(jolt-substr " t " (jolt->idx " a ") (jolt->idx " b "))"))}
    "replace"             {2 (fn [t a b] (str "(str-replace-literal " t " (str-needle " a ") (str-needle " b "))"))}
    "equals"              {1 (fn [t a] (str "(jolt-str-equals? " t " " a ")"))}
    "equalsIgnoreCase"    {1 (fn [t a] (str "(jolt-str-equals-ci? " t " " a ")"))}
@@ -66,12 +69,23 @@
    "matches"             {1 (fn [t a] (str "(jolt-str-matches? " t " " a ")"))}
    "replaceAll"          {2 (fn [t a b] (str "(jolt-str-replace-all " t " " a " " b ")"))}
    "replaceFirst"        {2 (fn [t a b] (str "(jolt-str-replace-first " t " " a " " b ")"))}
-   "split"               {1 (fn [t a] (str "(jolt-str-split " t " " a " 0)"))
-                          2 (fn [t a b] (str "(jolt-str-split " t " " a " " b ")"))}
+   "split"               {1 (fn [t a] (str "(jolt-str-split (jolt-str-self " t ") " a " 0)"))
+                          2 (fn [t a b] (str "(jolt-str-split (jolt-str-self " t ") " a " " b ")"))}
    "subSequence"         {2 (fn [t a b] (str "(jolt-str-sub-sequence " t " " a " " b ")"))}
    "intern"              {0 (fn [t] (str "(jolt-str-intern " t ")"))}
    "regionMatches"       {4 (fn [t a b c d] (str "(jolt-str-region-matches4 " t " " a " " b " " c " " d ")"))
                           5 (fn [t a b c d e] (str "(jolt-str-region-matches5 " t " " a " " b " " c " " d " " e ")"))}})
+
+;; The String methods with no form above, by argument count: a call through the
+;; method's name, for the cast of the receiver a proven call makes.
+(def ^:private string-named-methods
+  {"chars" #{0} "codePoints" #{0} "lines" #{0}
+   "startsWith" #{2} "lastIndexOf" #{2} "formatted" #{1} "contentEquals" #{1}
+   "codePointBefore" #{1} "codePointCount" #{2} "offsetByCodePoints" #{2} "getChars" #{4}})
+(defn- string-named-emit [m t args]
+  (when (contains? (get string-named-methods m) (count args))
+    (str "(jolt-str-call " t " " (chez-str-lit m)
+         (apply str (map (fn [a] (str " " a)) args)) ")")))
 
 ;; The emitted form for method m applied to target t and the emitted args, from
 ;; one of the tables above; nil when the table has no form for that arity.
@@ -108,7 +122,7 @@
    "getNamespace" {0 (fn [t] (str "(or (keyword-t-ns " t ") jolt-nil)"))}
    "toString"     {0 (fn [t] (str "(string-append \":\" (if (keyword-t-ns " t ") (string-append (keyword-t-ns " t ") \"/\") \"\") (keyword-t-name " t "))"))}
    "hashCode"     {0 (fn [t] (str "(jolt-s32 (+ (java-symbol-hash (keyword-t-name " t ") (keyword-t-ns " t ")) #x9e3779b9))"))}
-   "equals"       {1 (fn [t a] (str "(eq? " t " " a ")"))}})
+   "equals"       {1 (fn [t a] (str "(jolt-kw-equals? " t " " a ")"))}})
 
 (defn- keyword-direct-emit [m t args]
   (direct-form keyword-direct-forms m t args))
@@ -174,7 +188,7 @@
 ;; builder or string buffer (:target-type), or nil.
 (defn- proven-receiver-emit [node m t args]
   (case (:target-type node)
-    :str (string-direct-emit m t args)
+    :str (or (string-direct-emit m t args) (string-named-emit m t args))
     :kw (keyword-direct-emit m t args)
     :sb (sb-direct-emit m (count args) t args false)
     :sbuf (sb-direct-emit m (count args) t args true)
@@ -254,10 +268,11 @@
 ;; the arguments cast. The JVM casts them left to right after evaluating the
 ;; receiver, so with two or more casts, which one fails first is fixed by binding
 ;; the receiver and the cast arguments in order rather than leaving them to
-;; operand order.
+;; operand order. A node marked :order? (its operands' effects are observable)
+;; is bound in order the same way, with or without casts.
 (defn cast-call [node t args k]
   (let [cs (cast-args node args)]
-    (if (< (count (filter true? (map not= cs args))) 2)
+    (if (and (not (:order? node)) (< (count (filter true? (map not= cs args))) 2))
       (k t cs)
       (let [tt (when t (fresh-label "_ct$"))
             as (mapv (fn [_] (fresh-label "_ca$")) cs)]

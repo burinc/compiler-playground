@@ -71,13 +71,14 @@
     ((keyword? x) (keyword-t-name x))
     ((symbol-t? x) (symbol-t-name x))
     ((string? x) x)
-    (else (jolt-cast-throw x "clojure.lang.Named"))))
+    (else (jolt-cast-throw x "clojure.lang.Named" (jolt-null-invoke "clojure.lang.Named.getName()" "x")))))
 
 ;; (namespace x): keyword/symbol ns string, or nil when unqualified.
 (define (jolt-namespace x)
   (let ((ns (cond ((keyword? x) (keyword-t-ns x))
                   ((symbol-t? x) (symbol-t-ns x))
-                  (else (jolt-cast-throw x "clojure.lang.Named")))))
+                  (else (jolt-cast-throw x "clojure.lang.Named"
+                                         (jolt-null-invoke "clojure.lang.Named.getNamespace()" "x"))))))
     (if (or (jolt-nil? ns) (not ns) (eq? ns '())) jolt-nil ns)))
 
 (def-var! "clojure.core" "nil?" jolt-nil?-fn)
@@ -126,7 +127,7 @@
     ;; to the same double. Chez = would promote the double to exact instead.
     ((or (inexact? a) (inexact? b)) (= (exact->inexact a) (exact->inexact b)))
     (else (= a b))))
-(define (jolt-num-equiv x0 . more)
+(define (jolt-num-equiv-n x0 more)
   ;; 1-arity short-circuits to true for ANY value (Clojure's == 1-arg returns true
   ;; before the number check). More than one: pairwise, left to right, stopping
   ;; at the first unequal pair as the reference's variadic arity does, so
@@ -136,12 +137,18 @@
     (cond ((null? ys) #t)
           ((jolt-num-equiv-pair a (car ys)) (loop (car ys) (cdr ys)))
           (else #f))))
+;; Two operands take the pair compare directly: (condp == x ...) holds == as a
+;; value and calls it so per clause, and the rest list was most of that call.
+(define jolt-num-equiv
+  (case-lambda
+    ((a b) (jolt-num-equiv2 a b))
+    ((x0 . more) (jolt-num-equiv-n x0 more))))
 ;; Two-arg == when operand types aren't proven: fixnum and flonum pairs answer
 ;; directly, everything else goes to jolt-num-equiv above.
 (define (jolt-num-equiv2 a b)
   (cond ((and (fixnum? a) (fixnum? b)) (fx=? a b))
         ((and (flonum? a) (flonum? b)) (fl=? a b))
-        (else (jolt-num-equiv a b))))
+        (else (jolt-num-equiv-pair a b))))
 (def-var! "clojure.core" "==" jolt-num-equiv)
 (def-var! "clojure.core" "symbol?" jolt-symbol?)
 (def-var! "clojure.core" "keyword?" keyword?)

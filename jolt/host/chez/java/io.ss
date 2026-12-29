@@ -156,7 +156,7 @@
 (define (jolt-file? x) (jfile? x))
 
 ;; path string of any value: a jfile -> its path, else its str rendering.
-(define (file-path-of x) (if (jfile? x) (jfile-path x) (jolt-str-render-one x)))
+(define (file-path-of x) (if (jfile? x) (jfile-path x) (jolt-str-piece x)))
 
 ;; Resources baked into a standalone binary by `jolt build` (deps.edn
 ;; :jolt/build :embed). The build emits a register-public-embedded-resource! per
@@ -1860,10 +1860,16 @@
                          jfile-realpath jfile-realpath-ancestor abs)))
 
 ;; --- file metadata over Chez filesystem ops ---------------------------------
-;; byte size of a regular file (0 for a directory or a missing file).
+;; File.length is a stat, installed by nio-file.ss once its struct-stat layout
+;; is available: it needs no read permission and does not open devices or FIFOs.
+;; Without it, fall back to an open (never throwing, answering 0 on failure).
+(define file-stat-size #f)
 (define (file-byte-size p)
-  (if (or (not (file-exists? p)) (file-directory? p)) 0
-      (let ((port (open-file-input-port p))) (let ((n (file-length port))) (close-port port) n))))
+  (if file-stat-size
+      (file-stat-size p)
+      (guard (e (#t 0))
+        (if (file-directory? p) 0
+            (let ((port (open-file-input-port p))) (let ((n (file-length port))) (close-port port) n))))))
 ;; last-modified as epoch milliseconds (0 if the file is absent).
 (define (file-mtime-millis p)
   (if (file-exists? p) (sa-file-mtime-ms p) 0))
@@ -2155,7 +2161,7 @@
       (let* ((base (cond ((url-jhost? context) (url-spec context))
                          ((embedded-res? context) (embedded-res-url context))
                          (else (throw-jvm 'ClassCastException
-                                          (string-append "class " (jolt-class-name context)
+                                          (string-append "class " (jolt-class-label context)
                                                          " cannot be cast to class java.net.URL")))))
              (hash (url-char-index spec #\# 0))
              (ref (and hash (substring spec (+ hash 1) (string-length spec))))
@@ -2303,19 +2309,19 @@
     ((null? args) (throw-jvm (quote IllegalArgumentException) "URL: no arguments"))
     ;; (URL. protocol host file) — first arg a string means the protocol form
     ((and (= (length args) 3) (string? (car args)) (not (url-jhost? (car args))))
-     (let ((proto (jolt-str-render-one (car args)))
-           (host (jolt-str-render-one (cadr args)))
-           (file (jolt-str-render-one (caddr args))))
+     (let ((proto (jolt-str-piece (car args)))
+           (host (jolt-str-piece (cadr args)))
+           (file (jolt-str-piece (caddr args))))
        (make-url (url-canonical (string-append proto "://" host file)))))
     ((= (length args) 1)
-     (let ((spec (jolt-str-render-one (car args))))
+     (let ((spec (jolt-str-piece (car args))))
        ;; a URL into the image's own archive is the resource it names
        (or (embedded-jar-path-res spec)
            (make-url (url-canonical spec)))))
     ;; (URL. context spec [handler])
     (else
      (let* ((context (car args))
-            (spec (jolt-str-render-one (cadr args)))
+            (spec (jolt-str-piece (cadr args)))
             (handler (and (>= (length args) 3) (caddr args)))
             (resolved (url-resolve-spec context spec)))
        ;; a URL into the image's own archive is the resource it names, as the
@@ -2431,6 +2437,66 @@
       (guard (e (#t jolt-nil)) (produce))
       jolt-nil))
 
+;; The filter argument of File.list(FilenameFilter) and of listFiles(FileFilter)
+;; / listFiles(FilenameFilter): a procedure of a child's name and its File, #f
+;; for no filter (no argument, or the null that accepts everything), or 'none
+;; when X fits no overload. A Clojure fn is adapted to the interface, and to
+;; FileFilter where both overloads would take it, as the JVM's reflector picks.
+;; DIR is the receiver itself, which is what the JDK hands accept.
+(define (jfile-list-filter dir name args)
+  (define (by-name f) (lambda (nm child) (jfile-filter-accepts? f dir nm)))
+  (define (by-file f) (lambda (nm child) (jfile-filter-accepts? f child)))
+  (cond
+    ((null? args) #f)
+    ((pair? (cdr args)) 'none)
+    ((jolt-nil? (car args)) #f)
+    ((string=? name "list")
+     (let ((x (car args)))
+       (if (or (rd-instance-of? "java.io.FilenameFilter" x) (rd-ifn? x))
+           (by-name x)
+           (jolt-reflect-cast-fail x "java.io.FilenameFilter"))))
+    (else
+     (let ((x (car args)))
+       (cond ((rd-instance-of? "java.io.FileFilter" x) (by-file x))
+             ((rd-instance-of? "java.io.FilenameFilter" x) (by-name x))
+             ((rd-ifn? x) (by-file x))
+             (else 'none))))))
+;; accept's answer counts by truthiness, as a reify's does and as the reflector's
+;; adapter around a plain fn converts it (RT.booleanCast). A call the JVM compiles
+;; against a hinted receiver unboxes a fn's answer instead and throws on a
+;; non-boolean; the runtime cannot see the hint, and takes the wider rule.
+(define (jfile-filter-accepts? f . args)
+  (jolt-truthy? (apply jolt-fi-call f "accept" args)))
+;; list and listFiles with their optional filter -> boxed result, or #f when the
+;; arguments fit no overload. The filter runs outside jfile-listing's guard: what
+;; it throws is the caller's, not an unreadable directory.
+(define (jfile-filtered-listing f p fp name args)
+  (let ((keep? (jfile-list-filter f name args))
+        (files? (string=? name "listFiles")))
+    (and (not (eq? keep? 'none))
+         ;; a File's children are built from the path AS GIVEN (new File(this,
+         ;; name) on the JVM), so a relative path lists relative children
+         (let ((all (jfile-listing fp (lambda ()
+                                        (if files?
+                                            (map make-jfile (jolt-list-dir p))
+                                            (os-directory-list fp))))))
+           (list (if (jolt-nil? all)
+                     jolt-nil
+                     (jolt-ref-array
+                       (if keep?
+                           (let loop ((xs all) (acc '()))
+                             (if (null? xs)
+                                 (reverse acc)
+                                 (let ((x (car xs)))
+                                   (loop (cdr xs)
+                                         (if (if files?
+                                                 (keep? (path-last-segment (jfile-path x)) x)
+                                                 (keep? x #f))
+                                             (cons x acc)
+                                             acc)))))
+                           all)
+                       (if files? "java.io.File" "java.lang.String"))))))))
+
 ;; File.setReadable/setWritable/setExecutable(enable [, ownerOnly]) and
 ;; setReadOnly, as the JDK's UnixFileSystem.setPermission does them: BIT is the
 ;; permission's "other" bit, widened to the owner's alone (ownerOnly, the
@@ -2477,9 +2543,9 @@
        (list (->num (jfile-compare-for (win32?) p (jfile-path (car args))))))
       ((string=? name "equals")         (list (and (jfile? (car args)) (string=? p (jfile-path (car args))))))
       ((string=? name "hashCode")       (list (jfile-hashcode f)))
-      (else (jfile-resolved-method p name args)))))
+      (else (jfile-resolved-method f p name args)))))
 
-(define (jfile-resolved-method p name args)
+(define (jfile-resolved-method f p name args)
   (let ((fp (project-relative p)))
     (cond
       ((string=? name "getAbsolutePath")(list (path-native (jolt-path-normalize (jfile-abs fp)))))
@@ -2491,16 +2557,10 @@
        (list (hashtable-ref jfile-invalid-answers name #f)))
       ((string=? name "exists")         (list (if (file-exists? fp) #t #f)))
       ((string=? name "isDirectory")    (list (if (file-directory? fp) #t #f)))
-      ((string=? name "isFile")         (list (if (and (file-exists? fp) (not (file-directory? fp))) #t #f)))
-      ;; listFiles builds each child from the path AS GIVEN (new File(this, name)
-      ;; on the JVM), so a File made from a relative path lists relative children.
-      ((string=? name "listFiles")
-       (list (jfile-listing fp (lambda () (jolt-ref-array (map make-jfile (jolt-list-dir p))
-                                                           "java.io.File")))))
-      ;; .list -> the child NAMES (a String[]), nil if not a readable directory.
-      ((string=? name "list")
-       (list (jfile-listing fp (lambda () (jolt-ref-array (os-directory-list fp)
-                                                           "java.lang.String")))))
+      ((string=? name "isFile")         (list (if (file-regular? fp) #t #f)))
+      ;; nil if not a readable directory; .list -> the child NAMES (a String[])
+      ((or (string=? name "listFiles") (string=? name "list"))
+       (jfile-filtered-listing f p fp name args))
       ((string=? name "length")         (list (->num (file-byte-size fp))))
       ((string=? name "lastModified")   (list (->num (file-mtime-millis fp))))
       ((string=? name "canRead")        (list (file-accessible? fp access-r-ok)))
@@ -3187,7 +3247,7 @@
 (define (chez-line-seq rdr)
   (cond ((string? rdr) (list->cseq (chez-lines rdr)))
         ((reader-jhost? rdr) (chez-line-seq-lazy rdr))
-        (else (list->cseq (chez-lines (jolt-str-render-one rdr))))))
+        (else (list->cseq (chez-lines (jolt-str-piece rdr))))))
 
 ;; The keyword options slurp, spit and the clojure.java.io openers take:
 ;; (io/writer f :append true :encoding "UTF-8"). Clojure reads them as
@@ -3200,7 +3260,7 @@
     (when (odd? n)
       (throw-jvm (quote IllegalArgumentException)
                  (string-append "No value supplied for key: "
-                                (jolt-str-render-one (list-ref opts (- n 1))))))))
+                                (jolt-str-piece (list-ref opts (- n 1))))))))
 (define (io-opt opts kw)   ; the value under KW, or nil
   (let loop ((o opts) (hit jolt-nil))
     (cond ((or (null? o) (null? (cdr o))) hit)
@@ -3276,7 +3336,7 @@
              (user-in-stream? s))
          (utf8-bytes->string (na-bytearray->bv
                               (record-method-dispatch s "readAllBytes" jolt-nil))))
-        (else (jolt-str-render-one s))))
+        (else (jolt-str-piece s))))
 ;; slurp over a clojure.core/IReader (what *in* and with-in-str hand out). The
 ;; protocol is line-based — -read-line, -read-form, -read+string, no char read —
 ;; and -read-line drops the delimiter, so whether the input ended with a newline
@@ -3300,7 +3360,7 @@
 ;; and (spit {} "x") say "as an InputStream." / "as an OutputStream.".
 (define (io-cannot-open x reader?)
   (throw-jvm (quote IllegalArgumentException)
-             (string-append "Cannot open <" (jolt-pr-str x) "> as "
+             (string-append "Cannot open <" (jolt-pr-readable x) "> as "
                             (cond ((and reader? (jolt-nil? x)) "a Reader.")
                                   (reader? "an InputStream.")
                                   ((jolt-nil? x) "a Writer.")
@@ -3370,7 +3430,7 @@
                                           (file-options no-fail))
                                       (buffer-mode none)))))
                     (io-check-encoding! enc))
-                  (charset-encode-bv (jolt-str-render-one content) enc))))
+                  (charset-encode-bv (jolt-str-piece content) enc))))
     ;; The JVM opens the TARGET, so a target it cannot open fails here and names
     ;; itself. This wrote its temp file first and only discovered the target at
     ;; the rename, which came back as Chez's "cannot rename ..." inside a plain
@@ -3478,7 +3538,8 @@
      (let ((closef (jolt-get x io-kw-close jolt-nil)))
        (if (and (not (jolt-nil? closef)) (procedure? closef))
            (begin (jolt-invoke closef) jolt-nil)
-           (throw-jvm (quote IllegalArgumentException) "with-open: no .close method on value"))))))
+           (throw-jvm (quote IllegalArgumentException)
+                      (string-append "No matching field found: close for class " (jolt-class-label x))))))))
 (def-var! "clojure.core" "__close" jolt-close)
 
 ;; --- clojure.java.io/reader: an in-memory java.io.Reader over the source. An
@@ -3486,7 +3547,7 @@
 ;; any seq) becomes a reader over (apply str …). Mirrors io.clj's reader. Returns
 ;; a StringReader (host-static.ss jhost) so .read/.mark/.reset and slurp work.
 (define (seq-source->string x)
-  (apply string-append (map jolt-str-render-one (seq->list x))))
+  (strings-append (map-flat jolt-str-piece (seq->list x))))
 ;; io/reader returns an in-memory StringReader (the full Reader contract incl.
 ;; (read), mark/reset and pushback). The streaming java.io.FileReader /
 ;; BufferedReader classes (io-streams.ss) read a Chez port directly when a caller
@@ -3648,7 +3709,7 @@
 ;; resource name from ClassLoader.getResource / getResources /
 ;; getResourceAsStream and Class.getResource alike (probed directly), and
 ;; clojure.java.io/resource is a bare .getResource, so it throws too. jolt sent
-;; the name through jolt-str-render-one, the `str` coercion, which renders nil as
+;; the name through jolt-str-piece, the `str` coercion, which renders nil as
 ;; "" — and "" is a DIFFERENT question with a real answer, since the empty name is
 ;; the classpath root. (io/resource nil) therefore handed back a URL for the first
 ;; source root: a caller whose name came from a missing config key or an absent
@@ -3658,7 +3719,7 @@
 (define (resource-name-arg name)
   (if (jolt-nil? name)
       (throw-jvm (quote NullPointerException) "resource name is nil")
-      (jolt-str-render-one name)))
+      (jolt-str-piece name)))
 
 ;; This is THE resource resolver: clojure.java.io/resource and every ClassLoader
 ;; method in the java.lang.ClassLoader section below (getResource / getResources /
@@ -3751,7 +3812,7 @@
   (lambda (x)
     (cond ((and (jhost? x) (string=? (jhost-tag x) "url")) x)
           ((htable? x) x)
-          (else (let ((spec (if (jfile? x) (jfile->uri-spec (jfile-fs x)) (jolt-str-render-one x)))
+          (else (let ((spec (if (jfile? x) (jfile->uri-spec (jfile-fs x)) (jolt-str-piece x)))
                       (ctor (lookup-class class-ctors-tbl "URL")))
                   (if ctor (ctor spec) (make-url spec)))))))
 
@@ -3879,9 +3940,13 @@
 ;;
 ;; State (concurrency.ss reads the same slots):
 ;;   #(thunk done? mutex cond interrupt-box started? name-box thread-id daemon
-;;     priority java-id uncaught-handler thread-group fiber)
+;;     priority java-id uncaught-handler thread-group fiber proxy)
 ;; fiber is the fiber a VIRTUAL thread's object stands for, #f for a platform
-;; thread's (virtual-thread-object below).
+;; thread's (virtual-thread-object below). proxy is the (proxy [Thread] ...)
+;; standing over this object, #f when there is none: the tables below keep this
+;; object, and what Java code is handed (currentThread, getAllStackTraces, an
+;; uncaught handler's argument) is jthread-visible-object, the proxy when there
+;; is one, so a call on it reaches the proxy's overrides.
 ;; thread-id is the runtime's (get-thread-id) of the running thread, #f before
 ;; start; java-id is getId/threadId, assigned at construction as the JVM assigns
 ;; it, 1 for the boot thread as the JVM's main is. Once a thread runs, its name,
@@ -3892,12 +3957,15 @@
 (define (next-java-thread-id!)
   (jolt-with-mutex java-thread-id-mu
     (let ((n java-thread-id-next)) (set! java-thread-id-next (+ n 1)) n)))
+(define jthread-proxy-slot 14)
+(define (jthread-visible-object t)
+  (or (vector-ref (jhost-state t) jthread-proxy-slot) t))
 (define (make-thread-object thunk name started? tid daemon priority ibox)
   (make-jhost "user-thread"
               (vector thunk #f (make-mutex) (jolt-make-cv) ibox started? (box name) tid
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
-                      #f #f #f)))
+                      #f #f #f #f)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
@@ -4057,9 +4125,9 @@
     (cond ((null? ids) m)
           ((memv (car ids) seen) (loop (cdr ids) seen m))
           (else (loop (cdr ids) (cons (car ids) seen)
-                      (jolt-assoc m (thread-handle-for-id (car ids))
+                      (jolt-assoc m (jthread-visible-object (thread-handle-for-id (car ids)))
                                   (jolt-ref-array '() "java.lang.StackTraceElement")))))))
-(let ((statics (list (cons "currentThread" current-thread-handle)
+(let ((statics (list (cons "currentThread" (lambda () (jthread-visible-object (current-thread-handle))))
                      (cons "getAllStackTraces" all-stack-traces))))
   (register-class-statics! "Thread" statics)
   (register-class-statics! "java.lang.Thread" statics))
@@ -4137,7 +4205,8 @@
   (cond ((pair? rest) (jolt-make-file (jolt-file-join a (car rest))))
         ((jolt-nil? a) (throw-jvm (quote NullPointerException) jolt-nil))
         ((uri-jhost? a) (make-jfile (uri->file-path a)))
-        (else (jolt-make-file a))))
+        ((or (string? a) (jfile? a)) (jolt-make-file a))
+        (else (throw-no-ctor "java.io.File"))))
 (register-class-ctor! "File" jolt-file-ctor)
 ;; File statics: the platform separators plus createTempFile / listRoots.
 (define (file-create-temp prefix suffix . dir)
@@ -4145,19 +4214,20 @@
     (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"prefix\" is null"))
   ;; the JVM rejects a prefix under three characters, so a caller that works here
   ;; works there too
-  (when (< (string-length (jolt-str-render-one prefix)) 3)
+  (when (< (string-length (jolt-str-piece prefix)) 3)
     (throw-jvm (quote IllegalArgumentException)
-               (string-append "Prefix string \"" (jolt-str-render-one prefix)
+               (string-append "Prefix string \"" (jolt-str-piece prefix)
                               "\" too short: length must be at least 3")))
-  (let* ((d (cond ((pair? dir) (file-path-of (car dir)))
+  ;; a nil directory is the default temporary directory, as on the JVM
+  (let* ((d (cond ((and (pair? dir) (not (jolt-nil? (car dir)))) (file-path-of (car dir)))
                   (else (host-temp-dir))))
-         (sfx (if (or (null? (list suffix)) (jolt-nil? suffix)) ".tmp" (jolt-str-render-one suffix))))
+         (sfx (if (or (null? (list suffix)) (jolt-nil? suffix)) ".tmp" (jolt-str-piece suffix))))
     ;; an exclusive create: the truncating open this replaced handed two
     ;; processes that drew the same name one shared file, and told neither. The
     ;; mode is the JDK's here too, 0666 under the umask: only Files/createTemp*
     ;; is owner-only. The prefix is only its last segment, as TempDirectory has it.
     (make-jfile (io-create-temp (string-append d "/")
-                                (path-last-segment (jolt-str-render-one prefix)) sfx
+                                (path-last-segment (jolt-str-piece prefix)) sfx
                                 (lambda (p) (io-create-exclusive p #o666))
                                 (lambda (p err)
                                   (throw-jvm 'IOException (or (and c-strerror (c-strerror err))
@@ -4267,56 +4337,68 @@
   (let ((h (md5-bytes (na-bytearray->bv arr))))
     (bytevector-u8-set! h 6 (bitwise-ior (bitwise-and (bytevector-u8-ref h 6) #x0f) #x30))
     (bytevector-u8-set! h 8 (bitwise-ior (bitwise-and (bytevector-u8-ref h 8) #x3f) #x80))
-    (uuid-from-halves (bytevector-u64-ref h 0 (endianness big)) (bytevector-u64-ref h 8 (endianness big)))))
+    (make-juuid (bytevector-s64-ref h 0 (endianness big))
+                (bytevector-s64-ref h 8 (endianness big))
+                #f)))
 (register-class-statics! "java.util.UUID"
   (list (cons "randomUUID" (lambda () (jolt-random-uuid)))
         (cons "fromString" uuid-from-string-jvm)
         (cons "nameUUIDFromBytes" uuid-name-from-bytes)))
 ;; (UUID. msb lsb): build from the most/least-significant 64-bit halves (the JVM's
 ;; 2-long ctor), the form test.check's uuid generator uses. (UUID. s) parses a
-;; string. The 128 bits format as the canonical 8-4-4-4-12 lowercase hex string.
-(define (uuid-ctor . args)
-  (if (= (length args) 2)
-      (uuid-from-halves (car args) (cadr args))
-      (uuid-from-string-jvm (car args))))
+;; string. The 128 bits format lazily to the canonical 8-4-4-4-12 lowercase hex string.
+(define uuid-ctor
+  (case-lambda
+    ((s) (uuid-from-string-jvm s))
+    ((msb lsb) (uuid-from-halves msb lsb))))
 (register-class-ctor! "UUID" uuid-ctor)
 (register-class-ctor! "java.util.UUID" uuid-ctor)
 ;; a uuid's java.util.UUID method surface (record-method-dispatch arm; shares
 ;; the date tier — disjoint receiver types). The bit accessors answer SIGNED
 ;; longs (natives-misc.ss); timestamp/clockSequence/node are v1-only, like the
 ;; JVM. Unknown names 'pass so the base still answers toString/equals/getClass.
-(define (uuid-version-of u) (uuid-hexv (string-ref (juuid-s u) 14)))
+(define (uuid-version-of u)
+  (bitwise-and (bitwise-arithmetic-shift-right (juuid-msb u) 12) #xF))
+(define (uuid-need-v1! u)
+  (unless (= 1 (uuid-version-of u))
+    (throw-jvm (quote UnsupportedOperationException) "Not a time-based UUID")))
+(define (uuid-variant-of u)
+  ;; top 3 bits of the lsb: 0xx -> 0 (NCS), 10x -> 2 (RFC 4122), 110 -> 6
+  ;; (Microsoft), 111 -> 7 (reserved) — UUID.variant's decoding.
+  (let ((top (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 61) 7)))
+    (cond ((fx<? top 4) 0) ((fx<? top 6) 2) ((fx=? top 6) 6) (else 7))))
+(define (uuid-timestamp-of u)
+  (uuid-need-v1! u)
+  (let ((msb (juuid-msb u)))
+    (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and msb #xFFF) 48)
+                 (bitwise-arithmetic-shift-left
+                  (bitwise-and (bitwise-arithmetic-shift-right msb 16) #xFFFF) 32)
+                 (bitwise-and (bitwise-arithmetic-shift-right msb 32) #xFFFFFFFF))))
+(define (uuid-clock-sequence-of u)
+  (uuid-need-v1! u)
+  (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 48) #x3FFF))
+(define (uuid-node-of u)
+  (uuid-need-v1! u)
+  (bitwise-and (juuid-lsb u) #xFFFFFFFFFFFF))
+(define (uuid-compare-to u o)
+  (if (juuid? o)
+      (uuid-cmp u o)
+      (jolt-compare-to-fail o "java.util.UUID")))
+(define (uuid-equals? u o)
+  (or (eq? u o)
+      (and (juuid? o)
+           (= (juuid-msb u) (juuid-msb o))
+           (= (juuid-lsb u) (juuid-lsb o)))))
 (define (uuid-method u m args)
-  (define (need-v1!)
-    (unless (= 1 (uuid-version-of u))
-      (throw-jvm (quote UnsupportedOperationException) "Not a time-based UUID")))
   (cond
-    ((string=? m "getMostSignificantBits") (uuid-u64->s64 (uuid-msb-u u)))
-    ((string=? m "getLeastSignificantBits") (uuid-u64->s64 (uuid-lsb-u u)))
+    ((string=? m "getMostSignificantBits") (juuid-msb u))
+    ((string=? m "getLeastSignificantBits") (juuid-lsb u))
     ((string=? m "version") (uuid-version-of u))
-    ((string=? m "variant")
-     ;; top 3 bits of the lsb: 0xx -> 0 (NCS), 10x -> 2 (RFC 4122), 110 -> 6
-     ;; (Microsoft), 111 -> 7 (reserved) — UUID.variant's decoding.
-     (let ((top (fxarithmetic-shift-right (uuid-hexv (string-ref (juuid-s u) 19)) 1)))
-       (cond ((fx<? top 4) 0) ((fx<? top 6) 2) ((fx=? top 6) 6) (else 7))))
-    ((string=? m "timestamp")
-     (need-v1!)
-     (let ((msb (uuid-msb-u u)))
-       (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and msb #xFFF) 48)
-                    (bitwise-arithmetic-shift-left
-                     (bitwise-and (bitwise-arithmetic-shift-right msb 16) #xFFFF) 32)
-                    (bitwise-arithmetic-shift-right msb 32))))
-    ((string=? m "clockSequence")
-     (need-v1!)
-     (bitwise-and (bitwise-arithmetic-shift-right (uuid-lsb-u u) 48) #x3FFF))
-    ((string=? m "node")
-     (need-v1!)
-     (bitwise-and (uuid-lsb-u u) #xFFFFFFFFFFFF))
-    ((string=? m "compareTo")
-     (let ((o (if (pair? args) (car args) jolt-nil)))
-       (if (juuid? o)
-           (uuid-cmp u o)
-           (jolt-compare-to-fail o "java.util.UUID"))))
+    ((string=? m "variant") (uuid-variant-of u))
+    ((string=? m "timestamp") (uuid-timestamp-of u))
+    ((string=? m "clockSequence") (uuid-clock-sequence-of u))
+    ((string=? m "node") (uuid-node-of u))
+    ((string=? m "compareTo") (uuid-compare-to u (if (pair? args) (car args) jolt-nil)))
     ;; (int)(hilo >> 32) ^ (int)hilo where hilo = msb ^ lsb — the JVM fold.
     ((string=? m "hashCode") (uuid-hashcode u))
     (else 'pass)))
@@ -4325,6 +4407,23 @@
     (if (juuid? obj)
         (uuid-method obj method-name (method-rest-args->list rest-args))
         'pass)))
+;; Record call-site resolver for java.util.UUID (host-static.ss rec-site-miss):
+;; no arm ahead of arm-priority-date claims a juuid, arm-priority-user-override
+;; disables the resolver, and toString/equals match record-method-dispatch-base.
+(register-record-method-resolver! (record-type-descriptor juuid)
+  (lambda (name n)
+    (cond ((string=? name "getMostSignificantBits")  (and (fx=? n 0) juuid-msb))
+          ((string=? name "getLeastSignificantBits") (and (fx=? n 0) juuid-lsb))
+          ((string=? name "toString")                (and (fx=? n 0) juuid-s))
+          ((string=? name "hashCode")                (and (fx=? n 0) uuid-hashcode))
+          ((string=? name "compareTo")               (and (fx=? n 1) uuid-compare-to))
+          ((string=? name "equals")                  (and (fx=? n 1) uuid-equals?))
+          ((string=? name "version")                 (and (fx=? n 0) uuid-version-of))
+          ((string=? name "variant")                 (and (fx=? n 0) uuid-variant-of))
+          ((string=? name "timestamp")               (and (fx=? n 0) uuid-timestamp-of))
+          ((string=? name "clockSequence")           (and (fx=? n 0) uuid-clock-sequence-of))
+          ((string=? name "node")                    (and (fx=? n 0) uuid-node-of))
+          (else #f))))
 ;; (Long. n) / (Long. "n"): a Long is just jolt's integer; return it (parse a string).
 (register-class-ctor! "Long" (lambda (x) (if (string? x) (parse-int-or-throw x 10 "long") (->num (jnum->exact x)))))
 (register-class-ctor! "java.lang.Long" (lambda (x) (if (string? x) (parse-int-or-throw x 10 "long") (->num (jnum->exact x)))))
@@ -4336,8 +4435,9 @@
 ;; (Double. x) / (Double. "x"): jolt's double. The string arity is
 ;; Double.parseDouble, so it takes that grammar rather than a string->number of
 ;; its own — which read (Double. "#xff") as 255.0 and (Double. "1/2") as 0.5.
+;; A new box each time, as on the JVM (jvm-new-double, java-parse.ss).
 (define (double-ctor x)
-  (if (string? x) (parse-double-or-throw x) (jolt-double x)))
+  (jvm-new-double (if (string? x) (parse-double-or-throw x) (jolt-double x))))
 (register-class-ctor! "Double" double-ctor)
 (register-class-ctor! "java.lang.Double" double-ctor)
 
@@ -4453,7 +4553,7 @@
           (and (char=? (string-ref x i) #\%) (not (and in? keep-scope-id?))))
         (let loop ((i 0) (in? #f))
           (cond
-            ((>= i n) (apply string-append (reverse out)))
+            ((>= i n) (strings-append (reverse out)))
             ;; a RUN of escapes is one UTF-8 sequence, so it decodes as one
             ((escape-at? i in?)
              (let run ((j i) (bytes '()))
@@ -4775,7 +4875,7 @@
   (let ((n (string-length s)))
     (let loop ((i 0) (acc '()))
       (if (>= i n)
-          (apply string-append (reverse acc))
+          (strings-append (reverse acc))
           (let ((c (string-ref s i)))
             (loop (+ i 1)
                   (cons (if (or (ok? c)
@@ -4839,7 +4939,7 @@
           (when path (emit! (uri-quote path uri-path-char?)))
           (when query (emit! "?" (uri-quote query uri-uric?)))))
     (when fragment (emit! "#" (uri-quote fragment uri-uric?)))
-    (apply string-append (reverse out))))
+    (strings-append (reverse out))))
 ;; A scheme makes the URI absolute, and an absolute URI's path must be rooted —
 ;; the JDK's checkPath, which catches (URI. "https" "x.example" "a" nil) before
 ;; the parser turns the missing "/" into a nonsense authority.
@@ -4849,7 +4949,7 @@
                   (string-append "Relative path in absolute URI: " composed)
                   (vector composed "Relative path in absolute URI" -1)))))
 ;; a nil component is absent, not the string "nil"
-(define (uri-arg x) (if (or (jolt-nil? x) (not x)) #f (jolt-str-render-one x)))
+(define (uri-arg x) (if (or (jolt-nil? x) (not x)) #f (jolt-str-piece x)))
 (define (uri-port-arg x) (if (jolt-nil? x) -1 (jnum->exact x)))
 ;; (scheme ssp fragment)
 (define (uri-of-ssp scheme ssp fragment)
@@ -4870,7 +4970,7 @@
 (define (uri-ctor . args)
   (let ((a (lambda (i) (uri-arg (list-ref args i)))))
     (case (length args)
-      ((1) (uri-parse (jolt-str-render-one (car args))))
+      ((1) (uri-parse (jolt-str-piece (car args))))
       ((3) (uri-of-ssp (a 0) (a 1) (a 2)))
       ((4) (uri-of-host (a 0) #f (a 1) -1 (a 2) #f (a 3)))
       ((5) (uri-of-authority (a 0) (a 1) (a 2) (a 3) (a 4)))
@@ -4891,7 +4991,7 @@
   (list (cons "create" (lambda (s)
                          (when (jolt-nil? s)
                            (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"this.input\" is null"))
-                         (uri-create (jolt-str-render-one s))))))
+                         (uri-create (jolt-str-piece s))))))
 (register-host-methods! "uri"
   ;; The getX / getRawX pairs answer DIFFERENT strings: raw is the substring the
   ;; parse produced, getX is that percent-decoded. They used to share one field,
@@ -4940,7 +5040,7 @@
        (let ((ssp (uri-field u 'ssp)))
          (or (= (string-length ssp) 0) (not (char=? (string-ref ssp 0) #\/))))))
 (define (uri-nil->f x) (if (jolt-nil? x) #f x))
-(define (uri-arg->uri x) (if (uri-jhost? x) x (uri-create (jolt-str-render-one x))))
+(define (uri-arg->uri x) (if (uri-jhost? x) x (uri-create (jolt-str-piece x))))
 (define (uri-from-parts scheme authority path query fragment)
   (uri-parse (string-append (if scheme (string-append scheme ":") "")
                             (if authority (string-append "//" authority) "")

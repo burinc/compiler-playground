@@ -40,6 +40,17 @@
       (let ((ns (dce-rec-origin-ns r)))
         (if ns (string-append "<a top-level form in " ns ">") "<form>"))))
 (define (dce-rec-gate-ns r) (vector-ref r 5))
+;; R with SITES, where its form makes the refs a diagnostic names: an alist of
+;; ref to "file:line:col" (dce-diagnostic-sites).
+(define (dce-rec-with-sites r sites)
+  (if (null? sites)
+      r
+      (vector (dce-rec-keep? r) (dce-rec-fqn r) (dce-rec-refs r) (dce-rec-str r)
+              (dce-rec-init-runs? r) (dce-rec-gate-ns r) (dce-rec-origin-ns r) sites)))
+;; REF as a diagnostic about R shows it, with its position when that is known.
+(define (dce-rec-show-ref r ref)
+  (let ((site (and (fx> (vector-length r) 7) (assoc ref (vector-ref r 7)))))
+    (if site (string-append ref " (" (cdr site) ")") ref)))
 (define (dce-rec-init-runs? r) (vector-ref r 4))
 (define (dce-rec-keep? r) (vector-ref r 0))
 (define (dce-rec-fqn r)   (vector-ref r 1))
@@ -151,6 +162,35 @@
         (if (jolt-nil? s)
             acc
             (fold-left (lambda (a x) (dce-record-refs x a)) acc (seq->list s))))))
+;; The JVM spellings of a call by name reach the same vars and the same compiler
+;; as the clojure.core fn they stand for, so each counts as that fn:
+;; (Compiler/eval form), (Var/find sym), (Var/intern ns sym) and
+;; (.findInternedVar ns sym). The class is matched on its simple name.
+(define dce-kw-host-static (keyword #f "host-static"))
+(define dce-kw-host-call   (keyword #f "host-call"))
+(define dce-kw-class       (keyword #f "class"))
+(define dce-kw-member      (keyword #f "member"))
+(define dce-kw-method      (keyword #f "method"))
+(define dce-host-by-name
+  '(("Compiler/eval" . "clojure.core/eval")
+    ("Var/find" . "clojure.core/find-var")
+    ("Var/intern" . "clojure.core/intern")
+    (".findInternedVar" . "clojure.core/ns-resolve")))
+(define (dce-simple-class c)
+  (let loop ((i (fx- (string-length c) 1)))
+    (cond ((fx< i 0) c)
+          ((char=? (string-ref c i) #\.) (substring c (fx+ i 1) (string-length c)))
+          (else (loop (fx- i 1))))))
+(define (dce-host-fqn node)
+  (let* ((op (jolt-get node dce-kw-op))
+         (k (cond ((eq? op dce-kw-host-static)
+                   (string-append (dce-simple-class (jolt-get node dce-kw-class)) "/"
+                                  (jolt-get node dce-kw-member)))
+                  ((eq? op dce-kw-host-call)
+                   (string-append "." (jolt-get node dce-kw-method)))
+                  (else #f)))
+         (e (and k (assoc k dce-host-by-name))))
+    (and e (cdr e))))
 (define (dce-collect-refs acc node)
   (let ((op (jolt-get node dce-kw-op)))
     (cond ((or (eq? op dce-kw-var) (eq? op dce-kw-the-var))
@@ -176,6 +216,8 @@
                                              acc (seq->list args)))))
                      (fold-left dce-collect-refs acc (seq->list args)))))))
           ((eq? op dce-kw-quote) (dce-record-refs (jolt-get node dce-kw-form) acc))
+          ((dce-host-fqn node)
+           => (lambda (fqn) (dce-reduce-children dce-collect-refs (cons fqn acc) node)))
           (else (dce-reduce-children dce-collect-refs acc node)))))
 
 ;; The fqn of a bare top-level def (the only prunable IR form), else #f.
@@ -189,16 +231,33 @@
 ;; it is a root of the compiler verdict (dce-needs-compiler?): what it calls,
 ;; and what it creates and may call later, are scanned. A defn whose BODY
 ;; evals is not one -- nothing runs until it is called, and the graph answers
-;; whether it is.
+;; whether it is. Evaluated metadata (^{:v (f)}) runs with the def, fn literal or
+;; not; a fn in it (deftest's :test) only binds.
 (define dce-kw-init  (keyword #f "init"))
 (define dce-kw-fn    (keyword #f "fn"))
 (define dce-kw-const (keyword #f "const"))
 (define (dce-def-init-runs? node)
   (and (eq? (jolt-get node dce-kw-op) dce-kw-def)
-       (let ((init (jolt-get node dce-kw-init)))
-         (and (not (jolt-nil? init))
-              (let ((op (jolt-get init dce-kw-op)))
-                (not (or (eq? op dce-kw-fn) (eq? op dce-kw-const))))))))
+       (let ((init (jolt-get node dce-kw-init))
+             (meta (jolt-get node dce-kw-meta-expr)))
+         (or (and (not (jolt-nil? init))
+                  (let ((op (jolt-get init dce-kw-op)))
+                    (not (or (eq? op dce-kw-fn) (eq? op dce-kw-const)))))
+             (and (not (jolt-nil? meta)) (dce-runs-code? meta))))))
+(define dce-kw-meta-expr (keyword #f "meta-expr"))
+(define dce-inert-ops
+  (map (lambda (n) (keyword #f n)) '("fn" "const" "quote" "var" "the-var" "regex")))
+(define dce-literal-ops (map (lambda (n) (keyword #f n)) '("map" "vector" "set")))
+(define (dce-runs-code? node)
+  (let ((op (jolt-get node dce-kw-op)))
+    (cond ((memq op dce-inert-ops) #f)
+          ;; a ^String tag, resolved to its Class
+          ((and (eq? op dce-kw-invoke)
+                (equal? (dce-invoke-fqn node) "jolt.host/jolt-class-for"))
+           #f)
+          ((memq op dce-literal-ops)
+           (dce-reduce-children (lambda (acc c) (or acc (dce-runs-code? c))) #f node))
+          (else #t))))
 
 ;; --- reference sets that gate the analysis ----------------------------------
 ;; A reference whose presence in reachable code forces keep-everything (the static
@@ -207,7 +266,7 @@
   '("clojure.core/eval" "clojure.core/resolve" "clojure.core/ns-resolve"
     "clojure.core/requiring-resolve" "clojure.core/find-var" "clojure.core/intern"
     "clojure.core/load-string" "clojure.core/load-file" "clojure.core/load-reader"
-    "clojure.core/load" "jolt.host/eval-string"
+    "clojure.core/load" "jolt.host/eval-string" "jolt.host/load-string"
     ;; Reflective enumeration — a program that walks a namespace's var table at
     ;; runtime via ns-publics/ns-interns/&c finds vars invisible to the static
     ;; IR graph, so any such reference bails the shake.
@@ -258,8 +317,9 @@
 (define dce-compile-refs
   '("clojure.core/eval" "clojure.core/load-string" "clojure.core/load-file"
     "clojure.core/load-reader" "clojure.core/load"
-    ;; load-string without its *ns* binding, for a REPL's own entries
-    "jolt.host/eval-string"
+    ;; load-string without its *ns* binding, for a REPL's own entries, and
+    ;; load-string itself by its host name
+    "jolt.host/eval-string" "jolt.host/load-string"
     ;; Images. Restoring one compiles the fn SOURCES it carries (state-image.ss
     ;; image-compile-eval-seam), so a program that reads one back needs the
     ;; compiler as surely as one that evals; and WRITING one goes through the
@@ -305,6 +365,9 @@
      ;; …and its native counted? does the same for sorted colls, records and
      ;; deftypes that declare clojure.lang.Counted
      "clojure.core/counted?"
+    ;; the on-demand evaluator (ondemand.ss) calls these by name for a catch of
+    ;; a host class and a deftype's set! of a mutable field
+    "clojure.core/__catch-broad?" "clojure.core/__deftype-slot-set!"
     ;; the fn print form wraps the overlay __print1
     "clojure.core/__print1"
     ;; load-reader (compile-eval.ss) drains its reader through slurp
@@ -333,6 +396,41 @@
     ;; FileTime.from(Instant) (nio-file.ss) reads the Instant's epoch millis
     ;; through inst-ms, so fs/set-last-modified-time with an Instant needs it
     "clojure.core/inst-ms"))
+
+;; Defs of other namespaces that the runtime .ss shims call by name, per
+;; namespace. Such a namespace is not in every program, so its defs are not
+;; roots of every shake: dce-build-graph gates them on the namespace, and once
+;; it is live (dce-reach) they are roots. A shake that pruned one made the shim's
+;; call raise "Attempting to call unbound fn": process.ss closing a child's pipe
+;; with cancel!, >!! on a port of the program's own. run-dce-refs.ss checks that
+;; every shim reference outside clojure.core is listed here or exempt there.
+;; The fixpoint does not see these calls either, so dce-wp-by-name leaves their
+;; params untyped.
+(define dce-runtime-gated-roots
+  '(;; process.ss takes the poller as loaded once wait-ready is bound
+    ("jolt.io-poller"
+     "jolt.io-poller/wait-ready" "jolt.io-poller/cancel!" "jolt.io-poller/forget!")
+    ;; async.ss: a port or Handler that is not a native channel's
+    ("clojure.core.async"
+     "clojure.core.async/__custom-put!" "clojure.core.async/__custom-put!!"
+     "clojure.core.async/__custom-take!" "clojure.core.async/__custom-take!!"
+     "clojure.core.async/__custom-offer!" "clojure.core.async/__custom-poll!")
+    ("clojure.core.async.impl.protocols"
+     "clojure.core.async.impl.protocols/close!"
+     "clojure.core.async.impl.protocols/active?"
+     "clojure.core.async.impl.protocols/blockable?"
+     "clojure.core.async.impl.protocols/__claim-handler"
+     "clojure.core.async.impl.protocols/__claim-handler-pair"
+     "clojure.core.async.impl.protocols/__same-handler-lock?")
+    ;; nio-file.ss: FileTime/from of an Instant
+    ("jolt.time.instant" "jolt.time.instant/inst?" "jolt.time.instant/inst-nanos")
+    ;; clojure.edn/read over a host reader (post-prelude.ss, io.ss)
+    ("clojure.edn"
+     "clojure.edn/read" "clojure.edn/read-string" "clojure.edn/edn->value")
+    ;; a PrintWriter over pprint's own writer (host-static-classes.ss)
+    ("clojure.pprint" "clojure.pprint/-write")
+    ;; post-prelude-str.ss wraps the overlay version
+    ("clojure.string" "clojure.string/replace")))
 
 ;; --- reading a minted blob (prelude.ss) into records ------------------------
 ;; The prelude is a flat list of (guard CLAUSE (def-var! "ns" "name" V)) forms (+ the
@@ -643,17 +741,20 @@
 ;; pass had spliced — core.async's go-macro walkers, which call `resolve` while
 ;; expanding a go body — bailed the shake of a program that never expands a go
 ;; form. dce-build-graph therefore returns the spliced set apart from the roots:
-;; dce-shake closes over roots alone for the bail scan, and over roots plus the
-;; spliced set for what the binary keeps, so a kept callee's load-time var
-;; lookups still find every def they name.
+;; dce-live-sets closes over roots for what runs, the bail scan's question, and
+;; over roots plus the spliced set for what the binary keeps, so a kept callee's
+;; load-time var lookups still find every def they name.
 ;; inline-spliced-fqns is host-contract.ss; loaded well before build.ss loads this.
 ;; A gated record's refs are not roots here: they go into GATED, ns -> refs,
-;; for dce-reach to add once the namespace is live.
+;; for dce-reach to add once the namespace is live. dce-runtime-gated-roots
+;; start GATED the same way.
 (define (dce-build-graph records entry-main)
   (let ((edges (make-hashtable string-hash string=?))
         (gated (make-hashtable string-hash string=?))
         (roots (append (dce-data-reader-roots)
                        (cons entry-main dce-runtime-core-roots))))
+    (for-each (lambda (e) (hashtable-set! gated (car e) (cdr e)))
+              dce-runtime-gated-roots)
     (for-each (lambda (r)
                 (cond
                   ((dce-rec-gate-ns r)
@@ -714,6 +815,22 @@
             reached)
           (loop (fold-left (lambda (rs ns) (append (hashtable-ref gated ns '()) rs)) roots new)
                 (append new live))))))
+
+;; What RECORDS run and what a shaken binary keeps, as (values runs kept). KEPT
+;; is RUNS plus the spliced callees, closed over what they reference. Such a
+;; callee is never called, but a def it references is emitted with it, and an
+;; init that runs code runs at load like any other: those inits are in RUNS too.
+(define (dce-live-sets records entry-main)
+  (let*-values (((edges roots spliced gated) (dce-build-graph records entry-main))
+                ((reached) (dce-reach edges roots gated)))
+    (if (null? spliced)
+        (values reached reached)
+        (let* ((kept (dce-reach edges (append spliced roots) gated))
+               (inits (filter (lambda (fqn) (and (hashtable-ref kept fqn #f)
+                                                 (not (hashtable-ref reached fqn #f))))
+                              (dce-app-init-roots records))))
+          (values (if (null? inits) reached (dce-reach edges (append inits roots) gated))
+                  kept)))))
 
 (define (dce-rec-reached? r reached)
   (cond ((dce-rec-gate-ns r) => (lambda (ns) (hashtable-ref reached (dce-ns-ref ns) #f)))
@@ -778,7 +895,7 @@
                           (when (and (hashtable-ref bail-ht ref #f)
                                      (or (not allowed?) (blocks? ref)))
                             (set! bail #t)
-                            (let ((pair (cons (dce-rec-label r) ref)))
+                            (let ((pair (cons (dce-rec-label r) (dce-rec-show-ref r ref))))
                               (when (and (< (length why) 6) (not (member pair why)))
                                 (set! why (cons pair why))))
                             (when (and hintable? (not (member fqn hint)))
@@ -792,12 +909,256 @@
                                      (not (and allowed? (string=? ref dce-dynamic-load-ref))))
                             (set! needs-compiler #t)
                             ;; named in the shake's diagnostic, like a bail's why
-                            (let ((pair (cons (dce-rec-label r) ref)))
+                            (let ((pair (cons (dce-rec-label r) (dce-rec-show-ref r ref))))
                               (when (and (< (length compile-why) 6) (not (member pair compile-why)))
                                 (set! compile-why (cons pair compile-why))))))
                         refs)))))
       records)
     (values bail (reverse why) (reverse hint) needs-compiler (reverse compile-why))))
+
+;; Where NODE references REF: the position of the innermost node around the first
+;; reference that has one, as "file:line:col", else OUTER.
+(define dce-kw-pos    (keyword #f "pos"))
+(define dce-kw-file   (keyword #f "file"))
+(define dce-kw-line   (keyword #f "line"))
+(define dce-kw-column (keyword #f "column"))
+(define (dce-show-pos pos)
+  (let ((line (jolt-get pos dce-kw-line)) (col (jolt-get pos dce-kw-column))
+        (file (jolt-get pos dce-kw-file)))
+    (and (number? line) (string? file)
+         (string-append file ":" (number->string line)
+                        (if (number? col) (string-append ":" (number->string col)) "")))))
+(define (dce-ref-site node ref outer)
+  (let ((here (or (dce-show-pos (jolt-get node dce-kw-pos)) outer))
+        (child (dce-reduce-children
+                 (lambda (found c)
+                   (or found (and (member ref (dce-collect-refs '() c)) c)))
+                 #f node)))
+    (if child (dce-ref-site child ref here) here)))
+;; The sites of the refs a diagnostic can name, among REFS of the form NODE.
+(define dce-diagnostic-refs
+  (let ((ht (make-hashtable string-hash string=?)))
+    (for-each (lambda (r) (hashtable-set! ht r #t)) (append dce-bail-refs dce-compile-refs))
+    ht))
+(define (dce-diagnostic-sites node refs)
+  (fold-left (lambda (acc ref)
+               (let ((site (and (hashtable-ref dce-diagnostic-refs ref #f)
+                                (not (assoc ref acc))
+                                (dce-ref-site node ref #f))))
+                 (if site (cons (cons ref site) acc) acc)))
+             '() refs))
+
+;; --- whole-program inference input -------------------------------------------
+;; A --tree-shake build drops the defs nothing reaches, so their calls must not
+;; type the params and record fields of the code it keeps. The input is chosen
+;; from the analyzed IR, before anything is emitted: inlining and folding remove
+;; references or move them to a caller, so this reach normally contains the
+;; final one. Where it does not (a reference only the back end writes, an inline
+;; that pulls a dead fn's callee back in), dce-wp-covers? sees it in the emitted
+;; records and the build emits again with every node.
+
+;; The nodes the program can run, of NODES (the analyzed top-level forms): the
+;; non-def forms, and the defs reached by the graph dce-shake walks. NODES itself
+;; when that code resolves vars at run time. NS-RECORDS carry the namespaces' own
+;; requires.
+(define (dce-wp-node-records nodes)
+  (map (lambda (n)
+         (let ((fqn (dce-def-fqn n)))
+           (dce-rec (not fqn) fqn (dce-collect-refs '() n) "" (dce-def-init-runs? n))))
+       nodes))
+(define (dce-wp-reachable-nodes nodes ns-records core-records entry-main allow)
+  (let* ((records (dce-wp-node-records nodes))
+         (all (append core-records ns-records records)))
+    (let*-values (((runs kept) (dce-live-sets all entry-main))
+                  ((bail why hint needs-compiler compile-why) (dce-bail-scan all runs allow)))
+      (if bail
+          nodes
+          (fold-right (lambda (n r acc) (if (dce-rec-reached? r runs) (cons n acc) acc))
+                      '() nodes records)))))
+
+;; --- calls by name, for whole-program inference (jolt#2365) -------------------
+;; The fixpoint types a fn's params from the calls it can see. A call through a
+;; name it cannot read, ((resolve (symbol "app.core" "hot")) 3), passed a long to
+;; a fn the build had compiled for doubles. So each call that hands out a var or
+;; runs code is decided where it is made, by what the fn does with its arguments:
+;;   last, second   a var by the symbol in that argument
+;;   ns             a map of every var of the namespace its argument names
+;;   open           runs code, or hands out vars the call does not name
+;;   none           hands out no var the program could not already call: all-ns
+;;                  and ns-aliases answer namespaces, and jolt.image restores
+;;                  code only into the build that wrote it, whose calls the
+;;                  fixpoint has seen
+;; A literal symbol leaves the fns it can name untyped (they escape). A computed
+;; one, an `open` call, and any of these fns as a value, (map resolve syms),
+;; could reach any fn: nothing is seeded at all, as for a form the build could
+;; not analyze. That includes literal code, (eval '(app/hot 3)): what it calls
+;; depends on its macros, aliases and lookups, which only compiling it decides.
+;; Every dce-bail-ref has an entry (run-wp-dead.ss checks).
+;; Not covered: a #= form in text the program reads at run time.
+(define dce-wp-by-name-fns
+  '(("clojure.core/resolve" . last) ("clojure.core/ns-resolve" . last)
+    ("clojure.core/requiring-resolve" . last) ("clojure.core/find-var" . last)
+    ("clojure.core/intern" . second)
+    ("clojure.core/ns-publics" . ns) ("clojure.core/ns-interns" . ns)
+    ("clojure.core/ns-map" . open) ("clojure.core/ns-refers" . open)
+    ("clojure.core/eval" . open) ("clojure.core/load-string" . open)
+    ("clojure.core/load-file" . open) ("clojure.core/load-reader" . open)
+    ("clojure.core/load" . open) ("jolt.host/eval-string" . open)
+    ("jolt.host/load-string" . open) ("jolt.host/load-namespace" . open)
+    ("clojure.core/all-ns" . none) ("clojure.core/ns-aliases" . none)
+    ("jolt.host/image-read" . none) ("jolt.host/image-restore-world!" . none)))
+(define (dce-wp-by-name-kind fqn)
+  (cond ((assoc fqn dce-wp-by-name-fns) => cdr) (else #f)))
+;; What NAME maps to in each namespace of an alias or refer table (ns.ss). The
+;; build has loaded the program, so they hold every alias and refer it declares.
+(define (dce-ns-mappings outer name)
+  (let ((v (hashtable-keys outer)))
+    (let loop ((i 0) (acc '()))
+      (if (fx= i (vector-length v))
+          acc
+          (loop (fx+ i 1)
+                (let ((x (ns-sub-ref outer (vector-ref v i) name))) (if x (cons x acc) acc)))))))
+;; A predicate on a def's namespace and name: can the symbol V resolve to it?
+;; A qualifier is a namespace or an alias, in whichever namespace *ns* is when the
+;; call runs; one the build knows as neither may be an alias made at run time, so
+;; it matches on the name alone. An unqualified name is that name in any
+;; namespace, or what a :rename calls by it.
+(define (dce-sym-matcher v)
+  (let ((q (symbol-t-ns v)) (nm (symbol-t-name v)))
+    (if (string? q)
+        (let* ((aliased (dce-ns-mappings ns-alias-table q))
+               (known? (or (pair? aliased) (chez-ns-exists? q))))
+          (lambda (ns name)
+            (and (string=? name nm)
+                 (or (not known?) (string=? ns q) (and (member ns aliased) #t)))))
+        (let ((referred (filter pair? (dce-ns-mappings ns-refer-table nm))))
+          (lambda (ns name)
+            (or (string=? name nm) (and (member (cons ns name) referred) #t)))))))
+;; One call's verdict: a matcher of the defs it can reach, #f when that is any.
+(define (dce-wp-site-matcher kind args)
+  (let ((sym (lambda (i)
+               (and (< -1 i (length args))
+                    (let ((a (list-ref args i)))
+                      (and (eq? (jolt-get a dce-kw-op) dce-kw-quote)
+                           (let ((v (jolt-get a dce-kw-form))) (and (symbol-t? v) v))))))))
+    (case kind
+      ((last)   (let ((v (sym (- (length args) 1)))) (and v (dce-sym-matcher v))))
+      ((second) (let ((v (sym 1))) (and v (dce-sym-matcher v))))
+      ((ns)     (let ((v (sym 0)))
+                  (and v (lambda (ns name) (string=? ns (symbol-t-name v))))))
+      (else #f))))
+;; The calls by name in NODE, folded into (OPEN . MATCHERS): OPEN the first fqn
+;; that can reach any fn, or #f.
+(define (dce-wp-sites acc node)
+  (define (opened fqn acc) (if (car acc) acc (cons fqn (cdr acc))))
+  (define (named n)
+    (if (memq (jolt-get n dce-kw-op) (list dce-kw-var dce-kw-the-var))
+        (string-append (jolt-get n dce-kw-ns) "/" (jolt-get n dce-kw-name))
+        (dce-host-fqn n)))
+  (define (node-args)
+    (let ((s (jolt-seq (jolt-get node dce-kw-args)))) (if (jolt-nil? s) '() (seq->list s))))
+  (define (site fqn kind acc)
+    (if (eq? kind 'none)
+        acc
+        (let ((m (dce-wp-site-matcher kind (node-args))))
+          (if m (cons (car acc) (cons m (cdr acc))) (opened fqn acc)))))
+  (let* ((op (jolt-get node dce-kw-op))
+         (f (and (eq? op dce-kw-invoke) (jolt-get node dce-kw-fn)))
+         ;; ((.findInternedVar ns 'x) 3): what the outer call calls is what the
+         ;; host call answers, so its arguments name nothing
+         (fqn (cond ((not f) (named node))
+                    ((or (jolt-nil? f) (eq? (jolt-get f dce-kw-op) dce-kw-host-call)) #f)
+                    (else (named f))))
+         (kind (and fqn (dce-wp-by-name-kind fqn))))
+    (cond
+      ;; the callee is judged with its arguments, so only they are walked
+      ((and f fqn (or kind (dce-loader-fqn? fqn)))
+       (fold-left dce-wp-sites
+                  (cond (kind (site fqn kind acc))
+                        ((and (dce-invoke-fqn node) (not (dce-dynamic-load? node))) acc)
+                        (else (opened fqn acc)))
+                  (node-args)))
+      ((and kind (eq? op dce-kw-host-call))
+       (dce-reduce-children dce-wp-sites (site fqn kind acc) node))
+      ((and fqn (not f) (or (and kind (not (eq? kind 'none))) (dce-loader-fqn? fqn)))
+       (opened fqn acc))
+      (else (dce-reduce-children dce-wp-sites acc node)))))
+;; The key of every def in NODE, one inside a do or a let too.
+(define (dce-def-keys acc node)
+  (dce-reduce-children dce-def-keys
+                       (let ((k (dce-def-fqn node))) (if k (cons k acc) acc))
+                       node))
+(define dce-shim-called
+  (let ((ht (make-hashtable string-hash string=?)))
+    (for-each (lambda (e) (for-each (lambda (k) (hashtable-set! ht k #t)) (cdr e)))
+              dce-runtime-gated-roots)
+    ht))
+;; What the calls by name the program can run mean for inference: (values OPEN
+;; ESCAPES). OPEN is (def . fqn) for the first call that can reach any fn, or #f;
+;; ESCAPES the defs of NODES called where the fixpoint cannot see it: by a literal
+;; name, by a runtime shim, or, ENTRY-MAIN, by the launcher with the argv. A def only a literal name reaches runs as well, so
+;; its own calls count, to a fixpoint; a def nothing reaches counts for nothing. A
+;; prelude def is opaque here: one that runs code (clojure.main/repl) is open, and
+;; those that only look a name up (clojure.repl/dir-fn) call nothing they find.
+(define (dce-wp-by-name nodes ns-records core-records entry-main)
+  (let* ((records (dce-wp-node-records nodes))
+         (all (append core-records ns-records records))
+         (keys (fold-left dce-def-keys '() nodes)))
+    (define (scan runs)
+      (let ((core (find (lambda (r) (and (dce-rec-fqn r) (dce-rec-reached? r runs)
+                                         (find dce-wp-opens? (dce-rec-refs r))))
+                        core-records)))
+        (if core
+            (values (cons (dce-rec-label core) (find dce-wp-opens? (dce-rec-refs core))) '())
+            (let loop ((ns nodes) (rs records) (matchers '()))
+              (cond ((null? ns) (values #f matchers))
+                    ((dce-rec-reached? (car rs) runs)
+                     (let ((v (dce-wp-sites (cons #f matchers) (car ns))))
+                       (if (car v)
+                           (values (cons (dce-rec-label (car rs))
+                                         (dce-rec-show-ref
+                                           (dce-rec-with-sites (car rs)
+                                             (dce-diagnostic-sites (car ns) (list (car v))))
+                                           (car v)))
+                                   '())
+                           (loop (cdr ns) (cdr rs) (cdr v)))))
+                    (else (loop (cdr ns) (cdr rs) matchers)))))))
+    (let loop ((named '()))
+      (let*-values (((runs kept) (dce-live-sets (cons (dce-rec #t #f named "") all) entry-main))
+                    ((open matchers) (scan runs)))
+        (if open
+            (values open '())
+            (let ((now (filter (lambda (k)
+                                 (let* ((ns (dce-fqn-ns k))
+                                        (name (substring k (+ (string-length ns) 1) (string-length k))))
+                                   (exists (lambda (m) (m ns name)) matchers)))
+                               keys)))
+              (if (= (length now) (length named))
+                  (values #f (append (filter (lambda (k) (or (equal? k entry-main)
+                                                             (hashtable-ref dce-shim-called k #f)))
+                                             keys)
+                                     now))
+                  (loop now))))))))
+(define (dce-wp-opens? fqn) (eq? (dce-wp-by-name-kind fqn) 'open))
+
+;; Did WP-NODES, a filtered input, hold every app def the emitted program can
+;; run? Every non-def form is always in it.
+(define (dce-wp-covers? wp-nodes core-records app-records entry-main allow)
+  (let ((all (append core-records app-records))
+        (typed (make-hashtable string-hash string=?)))
+    (for-each (lambda (n)
+                (let ((fqn (dce-def-fqn n)))
+                  (when fqn (hashtable-set! typed fqn #t))))
+              wp-nodes)
+    (let*-values (((runs kept) (dce-live-sets all entry-main))
+                  ((bail why hint needs-compiler compile-why) (dce-bail-scan all runs allow)))
+      (and (not bail)
+           (for-all (lambda (r)
+                      (let ((fqn (dce-rec-fqn r)))
+                        (or (not fqn)
+                            (not (hashtable-ref runs fqn #f))
+                            (hashtable-contains? typed fqn))))
+                    app-records)))))
 
 ;; Kept records -> (values kept-strings n-defs n-kept-defs).
 (define (dce-partition records reached)
@@ -843,16 +1204,10 @@
 ;; deps.edn key that would allow every def it named, so the path from
 ;; "skipped" to "kept" is one paste.
 (define (dce-shake core-records app-records entry-main allow)
-  (let-values (((edges roots spliced gated)
-                (dce-build-graph (append core-records app-records) entry-main)))
-    (let* ((reached (dce-reach edges roots gated))
-           ;; what the binary keeps: the reachable code, plus the spliced
-           ;; callees kept for frame identity closed over what they reference
-           (kept (if (null? spliced)
-                     reached
-                     (dce-reach edges (append spliced roots) gated))))
+  (let ((all (append core-records app-records)))
+    (let-values (((runs kept) (dce-live-sets all entry-main)))
       (let-values (((bail why hint needs-compiler compile-why)
-                    (dce-bail-scan (append core-records app-records) reached allow)))
+                    (dce-bail-scan all runs allow)))
         (let ((drop-compiler? (and (not bail) (not needs-compiler))))
           (cond
             (bail

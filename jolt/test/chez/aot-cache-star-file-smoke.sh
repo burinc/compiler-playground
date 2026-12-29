@@ -35,14 +35,12 @@ cat > "$tmp/proj/q.clj" <<'EOF'
 (println mylib.here/spath)
 EOF
 
-# JOLT_AOT_ASYNC=0: the miss compiles in-process, so the next run is a hit
-# rather than racing a detached worker.
 run() {
-  (cd "$tmp/proj" && JOLT_AOT_CACHE="$1" JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
+  (cd "$tmp/proj" && JOLT_AOT_CACHE="$1" JOLT_CACHE_DIR="$cache" \
      JOLT_QUIET=1 "$jolt" q.clj 2>&1) || true
 }
 hits() {
-  (cd "$tmp/proj" && JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
+  (cd "$tmp/proj" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache" \
      JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" q.clj 2>&1 >/dev/null) \
     | grep -c '\[jolt.aot\] hit mylib.here' || true
 }

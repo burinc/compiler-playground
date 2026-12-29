@@ -156,6 +156,10 @@
 ;; #|l<k>|# marker, which the marker table resolves against the base the unit
 ;; registered with (source-registry.ss).
 (def ^:dynamic *unit-line-base* nil)
+;; true while emit-top-form is on the stack: a compile that starts then is
+;; nested in another form's emit, and takes fresh emit state
+;; (jolt.backend-scheme with-fresh-emit-state).
+(def ^:dynamic *in-emit?* false)
 (def line-rel-flag 1099511627776)
 ;; true inside a fn body: code there runs when the fn is called, after the load
 ;; that supplied the base
@@ -183,19 +187,6 @@
 ;; baking this machine's paths into prelude.ss would break the byte-fixpoint
 ;; everywhere else.
 (defn source-reg? [] @(:source-reg? (cur)))
-;; Deferred compilation of top-level fn defs. Most fns a cold load compiles are
-;; never called in that run, yet each one costs Chez a full compile as it loads.
-;; With this on, a top-level def whose init is a fn literal wraps that init in
-;; (jolt-deferrable-fn MASK VFIXED INIT): an identity macro (rt.ss) wherever the
-;; text is compiled as a file, and to the runtime's in-process eval a mark that
-;; INIT may be compiled on its first call instead (rt.ss jolt-eval-top-form).
-;; On for runtime eval (compile-eval.ss). Off for the seed mint (emit-image.ss)
-;; and for `jolt build`, whose fresh unit starts with it off. See lambda.clj emit-def-fn-init.
-(defn defer-fns? [] @(:defer-fns? (cur)))
-;; The node emit-top-form is emitting, so a def can tell it is the ROOT of its
-;; top-level form — nothing lexical encloses it — rather than one nested in a
-;; let or a fn body. Only a root def's init can be deferred (defer-fns?).
-(def ^:dynamic *top-level-node* nil)
 ;; Debug locals (jolt.profile/instrument! :debug, #1464). Code compiled while it
 ;; is on keeps every fn's params and let-locals visible to its frame, so
 ;; jolt.debug/frames can read them off a throwable's captured continuation. Chez
@@ -238,6 +229,15 @@
 ;; this fn yet while it compiles (unbound, or the previous definition), so a
 ;; call to it from its body is checked against the arities it declares.
 (def ^:dynamic *dl-self* nil)
+;; While a defn's fn emits: {:ns :name :proc :me :used :arities}, the var it is
+;; the root of, the Scheme name its letrec binds it under, and :me, a variable
+;; bound beside it holding what the var's root is while it still holds this fn
+;; (the fn, or the stand-in or arity wrapper around it), learned on the first
+;; call. A call through that var compares the root with :me and calls :proc
+;; directly when they agree, so self-recursion keeps a direct call and still
+;; sees with-redefs, alter-var-root and a re-def. :used says a call did.
+;; Nil for a ^:dynamic defn, whose self-call reads the var as any call does.
+(def ^:dynamic *defn-self* nil)
 (defn direct-linkable? [ns nm]
   (and (direct-link?) (contains? @(:direct-link-defined (cur)) (dl-fqn ns nm))
        ;; A form the runtime spine compiles direct-linked (the unit flag is off)
@@ -273,6 +273,10 @@
 ;; carries: ns/name for a def's direct init, the registry label for a nested
 ;; literal), so a call site inside it records the same name the frame reports.
 (def ^:dynamic *recur-target* nil)
+;; Lexical sentinel-catch targets (jolt.backend-scheme.sentinel): maps
+;; [:var ns name] or [:local name] -> {:k scheme-cont :catch-class class-or-nil}.
+;; Cleared on entering a fn boundary (lambda.clj) or an opaque catch block.
+(def ^:dynamic *sentinel-catches* {})
 (def ^:dynamic *known-procs* {})
 ;; munged local name -> the Scheme name holding its backing flvector, for the
 ;; ^doubles PARAMS of the arities being emitted. emit-arity-clause binds one per
@@ -283,6 +287,16 @@
 ;; nested arity's params, a catch binding) drops the name for its scope, so an
 ;; inner `a` bound to some other array never reads the outer one's vector.
 (def ^:dynamic *array-vecs* {})
+;; An array hint as the runtime takes it: the element kind it fits, spelled as
+;; an array's kind is, quoted: :doubles -> 'double, :objects -> 'object. Every
+;; hinted array access hands its hint to the runtime this way
+;; (host/chez/java/array-hints.ss), which casts to it where the body uses the
+;; array: the helpers' last argument, an inline read's jolt-fl-backing, and a
+;; hoisted backing's jolt-array-vec-of.
+(def ^:private akind-elems
+  {:doubles "double" :floats "float" :longs "long" :ints "int" :shorts "short"
+   :bytes "byte" :chars "char" :booleans "boolean" :objects "object"})
+(defn akind-lit [akind] (str "'" (akind-elems akind)))
 ;; A deftype method's receiver, checked once (lambda.clj self-receiver): the
 ;; munged param name -> the Scheme local holding whether it is a record of the
 ;; type the method's field reads were written for. Each read of a field off it is
@@ -300,7 +314,7 @@
 (def ^:dynamic *psite-owner* nil)
 ;; Locals a specialized site's guard proved to be a record of one exact type
 ;; (jolt.passes.specialize, backend emit-specialized-then): munged name ->
-;; {:fields [field keys in slot order] :dbl [^double flags] or nil}. A field read
+;; {:fields [field keys in slot order] :casts [a hint casts it?] or nil}. A field read
 ;; or write the layout puts where the deftype macro put it is a bare slot access.
 (def ^:dynamic *proven-recs* {})
 ;; When set (in the :def emit path), the def's direct named init is emitted with
@@ -352,6 +366,27 @@
 ;; :self while only self-calls have (their restore is decided per fn, after the
 ;; body, see *self-wrap*).
 (def ^:dynamic *site-call* nil)
+;; The site slot (vreg 2, rt.ss jolt-vreg-site) holds a tail site's BOXED pair,
+;; #&(fn . line), while the call that site made is the innermost erased frame,
+;; and the bare pair once that pair is only the nearest erased caller further
+;; out (rt.ss jolt-site-snapshot). A fn clause with sites reads the slot ONCE,
+;; at entry, and unboxes it there: from then on nothing the clause runs is the
+;; tail call the pair describes. Each non-tail site then costs one store after
+;; it returns, of that entry value, and a nested call in another call's
+;; arguments restores to the same value, so the order the operands run in does
+;; not matter.
+;;
+;; This replaced a save and restore of two slots at every site (#1645): with
+;; 20k sites in honeysql's suite Chez spent 40% longer compiling traced code
+;; than untraced, most of it there. Spelled in Chez primitives so a cached fasl
+;; compiles from text that needs nothing of the runtime (the AOT cache gate
+;; recompiles one with a bare Chez); small, since with inspector information
+;; on (jolt build's release mode) Chez keeps every lambda's expanded body as
+;; data, and a large inline restore made a 4,000-fn app's binary 32% bigger
+;; (#1423).
+(def site-entry
+  (str "(let ((_s$ (virtual-register 2)))"
+       " (if (box? _s$) (let ((_p$ (unbox _s$))) (set-virtual-register! 2 _p$) _p$) _s$))"))
 ;; A tail call that may run a jolt fn disqualifies the enclosing fn.
 (defn note-tail-call! [tail?]
   (when (and tail? *self-wrap*) (reset! (:unsafe *self-wrap*) true)))

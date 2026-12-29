@@ -402,7 +402,7 @@
   ;; (k . v) pairs of any map value
   (if (hm-hashmap? x)
       (hm-pairs-ordered x)
-      (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq x)))))
+      (map-flat (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq x)))))
 (define (map-value? x) (or (hm-hashmap? x) (jolt-map? x) (eq? (jutil-coll-kind x) 'map)))
 (define (ihm-equals? m o)
   (or (eq? m o)
@@ -546,7 +546,7 @@
 (define wv-key-remove (lambda (m k) (not (jolt-nil? (hmv-remove-key! m k)))))
 (define wv-value-remove (lambda (m v) (let loop ((kvs (hm-pairs-ordered m)))
                                         (cond ((null? kvs) #f)
-                                              ((and (jolt=2 v (cdar kvs)) (jx-call m "remove" (list (caar kvs) (cdar kvs)))) #t)
+                                              ((and (objects-equals? v (cdar kvs)) (jx-call m "remove" (list (caar kvs) (cdar kvs)))) #t)
                                               (else (loop (cdr kvs)))))))
 (define wv-entry-remove (lambda (m e) (let ((kv (hmv-entry-kv e)))
                                         (and kv (not (jolt-nil? (car kv))) (jx-call m "remove" (list (car kv) (cdr kv))) #t))))
@@ -640,10 +640,10 @@
   (list name argc (lambda (self . _) (throw-jvm 'UnsupportedOperationException name))))
 (define (abs-elems self) (seq->list (jolt-seq (record-method-dispatch self "iterator" jolt-nil))))
 (define (abs-elem-str self x map?)
-  (cond ((eq? x self) (if map? "(this Map)" "(this Collection)")) ((jolt-nil? x) "null") (else (jolt-str-render-one x))))
+  (cond ((eq? x self) (if map? "(this Map)" "(this Collection)")) (else (java-string-of x))))
 (define (abs-coll-string self)
   (let loop ((xs (abs-elems self)) (acc '()))
-    (if (null? xs) (string-append "[" (apply string-append (reverse acc)) "]")
+    (if (null? xs) (string-append "[" (strings-append (reverse acc)) "]")
         (loop (cdr xs) (cons (string-append (if (null? acc) "" ", ") (abs-elem-str self (car xs) #f)) acc)))))
 (define (abs-remove-first! self x)
   (let ((it (record-method-dispatch self "iterator" jolt-nil)))
@@ -678,11 +678,11 @@
                                    (if (and (fixnum? x) (not (jfloat? x)))
                                        (throw-jvm 'UnsupportedOperationException jolt-nil)
                                        (abs-remove-first! self x))))
-                (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt=2 (abs-as-list self) o))))
+                (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt-dot-equals (abs-as-list self) o))))
                 (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (abs-as-list self))))))
           abs-collection-rows))
 (define abs-set-rows
-  (append (list (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt=2 (abs-as-set self) o))))
+  (append (list (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt-dot-equals (abs-as-set self) o))))
                 (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (abs-as-set self))))))
           abs-collection-rows))
 (define abs-map-rows
@@ -707,11 +707,11 @@
           ;; snapshots of the keys and values (AbstractMap's are live views over entrySet)
           (list "keySet" 0 (lambda (self) (apply jolt-hash-set (map (lambda (e) (jolt-nth e 0)) (abs-map-entries self)))))
           (list "values" 0 (lambda (self) (list->cseq (map (lambda (e) (jolt-nth e 1)) (abs-map-entries self)))))
-          (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt=2 (abs-as-map self) o))))
+          (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt-dot-equals (abs-as-map self) o))))
           (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (abs-as-map self)))))
           (list "toString" 0 (lambda (self)
                                (let loop ((es (abs-map-entries self)) (acc '()))
-                                 (if (null? es) (string-append "{" (apply string-append (reverse acc)) "}")
+                                 (if (null? es) (string-append "{" (strings-append (reverse acc)) "}")
                                      (loop (cdr es) (cons (string-append (if (null? acc) "" ", ")
                                                                          (abs-elem-str self (jolt-nth (car es) 0) #t) "="
                                                                          (abs-elem-str self (jolt-nth (car es) 1) #t))
@@ -796,7 +796,7 @@
     "java.util.AbstractList$RandomAccessSpliterator" "java.util.concurrent.ConcurrentLinkedQueue$CLQSpliterator"
     "java.util.concurrent.ConcurrentLinkedDeque$CLDSpliterator" "java.util.concurrent.ConcurrentSkipListMap$KeySpliterator"
     "java.util.concurrent.ConcurrentSkipListMap$ValueSpliterator" "java.util.concurrent.ConcurrentSkipListMap$EntrySpliterator"
-    "java.util.PriorityQueue$PriorityQueueSpliterator" "java.util.Vector$VectorSpliterator" "clojure.lang.PersistentVector$3"
+    "java.util.PriorityQueue$PriorityQueueSpliterator" "java.util.concurrent.PriorityBlockingQueue$PBQSpliterator" "java.util.Vector$VectorSpliterator" "clojure.lang.PersistentVector$3"
     "java.util.ArrayList$SubList$2" "java.util.Spliterators$EmptySpliterator$OfRef"
     "java.util.concurrent.ConcurrentHashMap$KeySpliterator" "java.util.concurrent.ConcurrentHashMap$ValueSpliterator"
     "java.util.concurrent.ConcurrentHashMap$EntrySpliterator"

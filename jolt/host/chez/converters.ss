@@ -86,6 +86,8 @@
       (lambda () (set-virtual-register! jolt-vreg-print-readably #f))
       (jolt-masked-body (lambda () (jolt-pr-readable v)))
       (jolt-masked-after lv (set-virtual-register! jolt-vreg-print-readably prev)))))
+;; seq.ss jolt-cast-throw for core fns written in Clojure: (cast-throw x "java.lang.Class" npe).
+(def-var! "jolt.host" "cast-throw" jolt-cast-throw)
 (def-var! "clojure.core" "__print1" jolt-print-one)
 
 ;; str: a top-level string/scalar renders as jolt-str-render-one (raw string,
@@ -93,7 +95,7 @@
 ;; are QUOTED ((str ["x"]) => "[\"x\"]"), matching the JVM (a collection's
 ;; toString is readable). jolt-pr-readable resolves at call time.
 ;; A host type whose own toString must win over the rendering below — set by
-;; records.ss for a deftype/record that declares one. Returns the string, or #f to
+;; records-dispatch.ss for a deftype/record that declares one. Returns the string, or #f to
 ;; fall through. Kept as one hook rather than a registry arm because the arms are
 ;; only reached for values no branch here claims, and a record is claimed.
 (define str-tostring-hook #f)
@@ -110,9 +112,15 @@
        (str-coll-render v))
       (else (jolt-str-render-one v)))))
 ;; A string renders as itself. jolt-str-one asks the toString hook first, but
-;; that hook only ever answers for a record (protocols.ss), so a string can skip
+;; that hook only ever answers for a record, so a string can skip
 ;; it and the type cond behind it: strings are most of what str is handed.
 (define (jolt-str-piece v) (if (string? v) v (jolt-str-one v)))
+;; String.valueOf(Object): "null" for nil, else its toString. The java layer
+;; renders a value through this or jolt-str-piece ("" for nil), never through
+;; jolt-str-render-one, whose collections print as print does, strings bare
+;; (the strrender gate).
+(define (java-string-of v)
+  (cond ((string? v) v) ((fixnum? v) (jolt-fixnum->string v)) ((jolt-nil? v) "null") (else (jolt-str-one v))))
 ;; Fixed entries for two and three arguments — the arities library code
 ;; actually writes — build the result in one string-append with no rest list,
 ;; no accumulator and no reverse. The variadic entry keeps its shape. Measured
@@ -121,6 +129,21 @@
 ;; answers with one inline type test.
 (define-syntax str-unit?
   (syntax-rules () ((_ x) (let ((v x)) (and (not (string? v)) (jsurr? v))))))
+;; The strings of a list as one. string-append takes them as arguments, on the
+;; stack, and works through them recursively: a few million, from (apply str xs) or
+;; a str/replace with as many matches, passed the stack limit (rt.ss
+;; jolt-install-stack-limit!). A long list is copied piece by piece instead.
+(define (strings-append strs)
+  (let count ((l strs) (n 0) (len 0))
+    (cond ((pair? l) (count (cdr l) (fx+ n 1) (fx+ len (string-length (car l)))))
+          ((fx<? n 1000) (apply string-append strs))
+          (else (let ((out (make-string len)))
+                  (let copy ((l strs) (at 0))
+                    (if (null? l)
+                        out
+                        (let ((m (string-length (car l))))
+                          (sa-string-copy-range! out at (car l) 0 m)
+                          (copy (cdr l) (fx+ at m))))))))))
 (define jolt-str
   (case-lambda
     (() "")
@@ -143,7 +166,7 @@
          (jolt-str-units (cons a (cons b (cons c rest))))
          (let loop ((xs rest) (acc (list (jolt-str-piece c) (jolt-str-piece b) (jolt-str-piece a))))
            (cond
-             ((null? xs) (apply string-append (reverse acc)))
+             ((null? xs) (strings-append (reverse acc)))
              ((str-unit? (car xs)) (jolt-str-units (cons a (cons b (cons c rest)))))
              (else (loop (cdr xs) (cons (jolt-str-piece (car xs)) acc)))))))))
 ;; str over arguments among which are surrogate units: a high unit directly
@@ -152,7 +175,7 @@
 (define (jolt-str-units xs)
   (let loop ((xs xs) (acc '()))
     (cond
-      ((null? xs) (apply string-append (reverse acc)))
+      ((null? xs) (strings-append (reverse acc)))
       ((and (jsurr-high? (car xs)) (pair? (cdr xs)) (jsurr-low? (cadr xs)))
        (loop (cddr xs)
              (cons (string (surrogates->char (jsurr-unit (car xs)) (jsurr-unit (cadr xs)))) acc)))
@@ -175,6 +198,20 @@
              (string-append "Index " (number->string i) " out of bounds for length "
                             (number->string n))))
 
+;; The bounds every (offset, len) region shares, reported the way the JVM reports
+;; them: the half-open range that was asked for, against the length there was.
+;; WHO is the exception class, which the JDK picks per call site and jolt follows
+;; — StringBuilder.append(char[],off,len) raises the plain IndexOutOfBounds,
+;; .insert and String.valueOf the StringIndexOutOfBounds that extends it.
+(define (jvm-range-check who len off end)
+  ;; generic comparisons, not fx: an offset a caller got wrong can be any integer,
+  ;; and a bignum must report as the out-of-range index it is rather than fault
+  ;; inside a fixnum primitive
+  (when (or (< off 0) (> off end) (> end len))
+    (throw-jvm who
+               (string-append "Range [" (number->string off) ", " (number->string end)
+                              ") out of bounds for length " (number->string len)))))
+
 ;; An in-range fixnum index -- every (.charAt s i) a scanner makes -- reads
 ;; before the jolt->idx coercion, which is an out-of-line call (7.6 -> ~3 ns).
 (define (jolt-char-at s i)
@@ -192,18 +229,22 @@
 ;; or a splitter cuts. Measured on Chez 10.4.1 / x86_64, 2048 chars out of 4300:
 ;; `substring` 4.27us, `(make-string n)` + `string-copy!` 1.17us — and the
 ;; make-string alone is 1.29us of that, so the copy itself is free and what the
-;; primitive spends is the per-character loop. Out-of-range falls through to
-;; `substring` so the range error stays the one host-faults.ss classifies. The
-;; copy goes through the adapter's sa-string-copy-range! rather than a raw
-;; string-copy!: this file is shared with the Gambit host, whose R7RS
-;; string-copy! takes the same five arguments in the opposite direction.
+;; primitive spends is the per-character loop. Out of range is String.substring's
+;; StringIndexOutOfBoundsException, with its message. The copy goes through the
+;; adapter's sa-string-copy-range! rather than a raw string-copy!: this file is
+;; shared with the Gambit host, whose R7RS string-copy! takes the same five
+;; arguments in the opposite direction.
 (define (jolt-substr s start end)
   (if (and (fixnum? start) (fixnum? end)
            (fx>=? start 0) (fx<=? start end) (fx<=? end (string-length s)))
       (let ((d (make-string (fx- end start))))
         (sa-string-copy-range! d 0 s start end)
         d)
-      (begin (index-int-check! start) (index-int-check! end) (substring s start end))))
+      (begin
+        (index-int-check! start)
+        (index-int-check! end)
+        (jvm-range-check 'StringIndexOutOfBoundsException (string-length s) start end)
+        (substring s start end))))
 
 ;; clojure.string/escape. Invoke cmap once per character, but keep each run
 ;; of unchanged text as one piece. Joining the raw replacements with str's
@@ -217,7 +258,7 @@
           (if (null? pieces)
               (string-copy s)
               (let ((parts (reverse (save-span start n pieces))))
-                (if (for-all string? parts) (apply string-append parts) (jolt-str-units parts))))
+                (if (for-all string? parts) (strings-append parts) (jolt-str-units parts))))
           (let ((rep (jolt-invoke1 cmap (string-ref s i))) (next (fx+ i 1)))
             (if (jolt-truthy? rep)
                 (loop next next (cons rep (save-span start i pieces)))
@@ -230,18 +271,27 @@
 ;; A nil s answers nil, as clojure.string's fns do (nil-punning; the JVM
 ;; throws NullPointerException, a :permissive divergence). The indices are not
 ;; looked at then, as (get nil k) does not look at k.
+;; An int parameter of a String method, which RT.intCast reads.
+(define (subs-idx n)
+  (cond ((fixnum? n) n)
+        ((or (number? n) (jfloat? n) (jolt-num-slow? n)) (jolt->idx n))
+        (else (jolt-nth-index-throw n))))
 (define jolt-subs
   (case-lambda
     ((s start)
      (if (jolt-nil? s)
          jolt-nil
          (let ((s (jolt-need-string s)))
-           (jolt-substr s (jolt->idx start) (string-length s)))))
+           (jolt-substr s (subs-idx start) (string-length s)))))
     ((s start end)
      (if (jolt-nil? s)
          jolt-nil
          (let ((s (jolt-need-string s)))
-           (jolt-substr s (jolt->idx start) (jolt->idx end)))))))
+           (jolt-substr s (subs-idx start) (subs-idx end)))))))
+
+;; natives-array.ss supplies the backing vector of a reference array for vec
+;; and sort. Hosts without that shim take the usual seq path.
+(define ref-array-backing (lambda (coll) #f))
 
 ;; vec: a pvec from any seqable. A vector comes back as itself minus its
 ;; metadata — clojure.core/vec's (with-meta coll nil) — so it is a copy only when
@@ -260,16 +310,41 @@
            ((eq? (pvec-meta coll) jolt-nil) coll)
            (else (coll-with-meta coll jolt-nil))))
     ((string? coll) (make-pvec (list->vector (string->list coll))))
+    ;; JVM vec can share a short Object[] as its tail. Keep jolt's snapshot
+    ;; semantics by copying before make-pvec retains that tail. For longer
+    ;; arrays pv-build-trie already copies every chunk.
+    ((ref-array-backing coll)
+     => (lambda (v)
+          (make-pvec (if (fx<=? (vector-length v) pv-width) (sa-vector-copy v) v))))
     ;; a source that drives its own reduce (IReduce/IReduceInit deftype or
     ;; reify) builds the vector by reduction, like LazilyPersistentVector. As
     ;; PersistentVector.create(IReduceInit) does, the vector is the transient the
     ;; reduction conjoined into, whatever the reduce answers: an eduction ending
     ;; in halt-when answers the halting value, and vec still gets the elements.
+    ;; The reduce is user code, which is handed the accumulator and can capture
+    ;; a continuation, so it is a fun transient (seq.ss), which every op leaves
+    ;; as it was: resuming sees the elements as they were. The last one the fold
+    ;; built stands in for the JVM's transient when the reduce answers something
+    ;; else.
     ((iface-method coll "reduce" 3)
-     (let ((t (jolt-transient-new (make-pvec (vector)))))
-       (into-fold (lambda (acc x) (jolt-conj! acc x)) t coll)
-       (jolt-persistent! t)))
-    (else (make-pvec (list->vector (seq->list coll))))))
+     (let* ((fm (make-fun-mat fun-items->pvec empty-pvec #f #f))
+            (step (fun-step fm into-fun-identity jolt-conj!))
+            (init (make-fun-pending fm))
+            (last init)
+            (r (jolt-reduce (lambda (acc x) (let ((a (step acc x))) (set! last a) a)) init coll)))
+       (jolt-persistent!
+        (cond ((fun-transient? r) r)
+              ((and (jolt-reduced? r) (fun-transient? (jolt-reduced-val r))) (jolt-reduced-val r))
+              (else last)))))
+    ((cseqn? coll) (make-pvec (cseqn->vector coll)))
+    ((or (cseq? coll) (jolt-lazyseq? coll)) (runs->pvec (seq-gather-runs (jolt-seq coll))))
+    (else (check-to-array coll) (make-pvec (list->vector (seq->list coll))))))
+;; RT.toArray's refusal, which vec and to-array make of a value they cannot walk.
+(define (check-to-array coll)
+  (unless (or (pvec? coll) (cseq? coll) (jolt-lazyseq? coll) (pmap? coll) (pset? coll) (string? coll)
+              (jolt-nil? coll) (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "seqable?") coll)))
+    (throw-jvm (quote RuntimeException)
+               (string-append "Unable to convert: class " (jolt-class-label coll) " to Object[]"))))
 
 ;; The one-argument string spelling splits on the FIRST slash, except at
 ;; either end: this is that slash's index, or #f. A macro, and each caller
@@ -306,8 +381,14 @@
           (let ((ns (symbol-t-ns a)))
             (keyword (if (or (jolt-nil? ns) (not ns) (eq? ns '())) #f ns) (symbol-t-name a))))
          (else jolt-nil)))
+    ;; #f is the runtime's own "no namespace" (what keyword-t-ns and symbol-t-ns
+    ;; hold), so host callers pass it straight through, as the one-arg arm does.
     ((ns name)
-     (keyword (if (jolt-nil? ns) #f ns) (jolt-need-string name)))
+     (keyword (cond ((string? ns) ns)
+                    ((or (jolt-nil? ns) (not ns)) #f)
+                    (else (jolt-cast-throw ns "java.lang.String")))
+              (if (string? name) name
+                  (jolt-cast-throw name "java.lang.String" (jolt-null-invoke "String.hashCode()" "this.name")))))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
 
 ;; A case-lambda, not (. args): symbol is called per token by tools.reader and
@@ -336,18 +417,14 @@
          ((keyword? a) (jolt-symbol (keyword-t-ns a) (keyword-t-name a)))
          ;; (symbol a-var) -> the var's qualified symbol (clojure.spec.alpha/->sym).
          ((var-cell? a) (jolt-symbol (var-cell-ns a) (var-cell-name a)))
-         (else (throw-jvm (quote IllegalArgumentException) (string-append "no conversion to symbol: " (jolt-final-str a))))))
+         (else (throw-jvm (quote IllegalArgumentException) "no conversion to symbol"))))
     ;; (symbol ns name): a nil namespace is the no-ns sentinel #f (NOT jolt-nil),
     ;; so (symbol nil "x") equals (symbol "x") and the reader literal 'x — jolt=
     ;; compares ns with strict equal?, so a jolt-nil ns would differ from #f.
     ((ns nm)
      (begin
-       (unless (or (jolt-nil? ns) (string? ns))
-         (throw-jvm (quote ClassCastException)
-                    (string-append (jolt-final-str ns) " cannot be cast to java.lang.String")))
-       (unless (string? nm)
-         (throw-jvm (quote ClassCastException)
-                    (string-append (jolt-final-str nm) " cannot be cast to java.lang.String")))
+       (unless (or (jolt-nil? ns) (string? ns)) (jolt-cast-throw ns "java.lang.String"))
+       (unless (string? nm) (jolt-cast-throw nm "java.lang.String"))
        (jolt-symbol/unpooled (if (jolt-nil? ns) #f ns) nm)))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
 
@@ -411,6 +488,14 @@
            (vector-set! f slot n)
            n))))
 
+;; The number of the next fn literal in the def KEY ("ns/name"), or #f where
+;; nothing counts them (compile-eval.ss installs the count). A def evaluated again
+;; in one load goes on from the earlier one's numbers: a registration is keyed by
+;; the literal's name, so a second literal of the same name took the first one's
+;; class, and its source in a saved image.
+(define jolt-def-literal-next! (lambda (key) #f))
+(define (set-jolt-def-literal-next! f) (set! jolt-def-literal-next! f))
+
 ;; gensym: per-process counter. The bump and the read are ONE step — a bare
 ;; (set! c (+ c 1)) followed by a read of c is a read-modify-write, and two
 ;; threads that interleave in it draw the same number, which is the one thing
@@ -436,10 +521,15 @@
         ((number? x) (exact->inexact x))
         ((jsurr? x) (exact->inexact (jsurr-unit x)))
         ((jfloat? x) (jfloat-fl x))
+        ((jolt-nil? x)
+         (jolt-cast-throw x "java.lang.Number" (jolt-null-invoke "java.lang.Number.doubleValue()" "x")))
         (else (jolt-double-slow x))))
 
 ;; compare: 3-way, returns an EXACT integer (= JVM compare -> int).
-(define (jolt-cmp3 x y) (cond ((< x y) -1) ((> x y) 1) (else 0)))
+;; A long, BigInt or Ratio meeting a double compares as two doubles, as
+;; Numbers.compare does (seq.ss jolt-real-cmp-args, #2282).
+(define (jolt-cmp3* x y) (cond ((< x y) -1) ((> x y) 1) (else 0)))
+(define (jolt-cmp3 x y) (jolt-real-cmp-args x y jolt-cmp3*))
 ;; String.compareTo: the difference of the first UTF-16 units that differ, else
 ;; the difference of the lengths in UTF-16 units -- a magnitude, which compare
 ;; hands back as is ((compare "ab" "abcd") is -2). A Chez char is a code point,
@@ -502,7 +592,20 @@
 ;; model whether the value is Comparable (it installs that answer here, over
 ;; jolt-compare-incomparable, which stays the refusal it falls back to).
 (define (jolt-compare-incomparable a b)
-  (throw-jvm (quote ClassCastException) (string-append (jolt-final-str a) " cannot be compared to " (jolt-final-str b))))
+  (cond
+    ;; Util.compare takes a Number pair through Numbers.compare, so the second
+    ;; is cast to Number; everything else is ((Comparable) a).compareTo(b),
+    ;; which casts b to the class a compares itself with
+    ((or (number? a) (jfloat? a) (jolt-num-slow? a)) (jolt-cast-throw b "java.lang.Number"))
+    ((pvec? a) (jolt-cast-throw b "clojure.lang.IPersistentVector"))
+    ((or (string? a) (keyword? a) (symbol-t? a) (char? a) (boolean? a) (comparable-class? a))
+     (jolt-cast-throw b (compare-to-class a)))
+    (else (jolt-cast-throw a "java.lang.Comparable"))))
+;; The same refusal for a comparison a library registers (jolt.time's).
+(def-var! "jolt.host" "compare-refuse" (lambda (a b) (jolt-compare-incomparable a b)))
+;; Both answered by the class model (java/host-class.ss).
+(define (comparable-class? x) #f)
+(define (compare-to-class x) (jolt-class-label x))
 (define jolt-compare-miss jolt-compare-incomparable)
 (define (register-compare-arm! pred handler)
   (compare-arm-reject-fast-type! 'register-compare-arm! pred)
@@ -671,6 +774,12 @@
                  ((char? x) (char->integer x))
                  ((jsurr? x) (jsurr-unit x))
                  ((and (number? x) (exact? x)) (truncate x))
+                 ((jolt-nil? x)
+                  (jolt-cast-throw x "java.lang.Number"
+                                   (jolt-null-invoke (if (string=? name "char")
+                                                         "java.lang.Number.longValue()"
+                                                         "java.lang.Number.doubleValue()")
+                                                     "x")))
                  (else (jolt-cast-truncate-slow x)))))
     (cond ((and (>= n lo) (<= n hi)) n)
           ;; RT.longCast takes a Ratio through its BigInteger, so the refusal
@@ -724,7 +833,10 @@
                     ((char? x) (char->integer x))
                     ((jsurr? x) (jsurr-unit x))
                     ((and (number? x) (exact? x)) (truncate x))
-                    (else (jolt-cast-truncate-slow x)))))
+                    ;; a number outside the tower has the hook; anything else is cast
+                    ;; to Character
+                    ((jolt-num-slow? x) (jolt-cast-truncate-slow x))
+                    (else (jolt-int-cast-throw x)))))
        ;; RT.intCast(Object) narrows through longCast first, so a value past
        ;; the long range (a BigInt, a ratio truncating past it) is longCast's
        ;; IllegalArgumentException naming the truncated value, not the overflow.
@@ -798,6 +910,8 @@
         ;; idiom, and it still works. jolt used to answer 97 here (found by the
         ;; JVM certification of the new corpus rows).
         ((char? x) (jolt-num-cast-throw x))
+        ((jolt-nil? x)
+         (jolt-cast-throw x "java.lang.Number" (jolt-null-invoke "java.lang.Number.longValue()" "x")))
         ;; an exact integer wraps (long narrowing); a double SATURATES (Java's
         ;; double->long conversion clamps at the bounds, NaN is 0).
         ((and (number? x) (exact? x)) (jolt-wrap64 (truncate x)))
@@ -833,6 +947,7 @@
              ((>= x 2147483648.0) 2147483647)
              ((<= x -2147483648.0) -2147483648)
              (else (jolt-flonum->integer x)))))
+    ((not (or (number? x) (jolt-num-slow? x))) (jolt-int-cast-throw x))
     (else
      (let ((i (bitwise-and (jolt-unchecked-long x) #xffffffff)))
        (if (>= i #x80000000) (- i #x100000000) i)))))
@@ -861,7 +976,10 @@
 ;; unchecked-float: the same rounding without the range check, so a double past
 ;; Float/MAX_VALUE is an infinity, like the JVM's (float) primitive conversion.
 (define (jolt-unchecked-float->flonum x)
-  (if (jfloat? x) (jfloat-fl x) (flsingle (jolt-double x))))
+  (cond ((jfloat? x) (jfloat-fl x))
+        ((jolt-nil? x)
+         (jolt-cast-throw x "java.lang.Number" (jolt-null-invoke "java.lang.Number.floatValue()" "x")))
+        (else (flsingle (jolt-double x)))))
 (define (jolt-unchecked-float x)
   (if (jfloat? x) x (make-jfloat (jolt-unchecked-float->flonum x))))
 (def-var! "clojure.core" "unchecked-float" jolt-unchecked-float)
@@ -871,10 +989,8 @@
   (lambda (x)
     (if (and (number? x) (exact? x) (rational? x) (not (integer? x)))
         (f x)
-        (jolt-throw (jolt-host-throwable
-                     "java.lang.ClassCastException"
-                     (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
-                                    " cannot be cast to class clojure.lang.Ratio"))))))
+        (jolt-cast-throw x "clojure.lang.Ratio"
+                         (string-append "Cannot read field \"" name "\" because \"r\" is null")))))
 (def-var! "clojure.core" "numerator" (jolt-ratio-part "numerator" numerator))
 (def-var! "clojure.core" "denominator" (jolt-ratio-part "denominator" denominator))
 (def-var! "clojure.core" "compare" jolt-compare)

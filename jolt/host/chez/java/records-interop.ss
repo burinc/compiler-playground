@@ -127,12 +127,29 @@
                  ans)
                hit)))
         ((and (jreify? val) (not (jreify-delegate val)))
-         (or (reify-declares-class? (jreify-protos val) tname) (reify-class-isa? val tname)))
+         (reify-isa? val tname))
         (else #f)))
-;; a reify form's or proxy's generated class and what the class graph puts above
-;; it (a proxy is an IProxy, and is its abstract superclass)
+;; A reify's generated class and its ancestors. Keep both yes and no answers
+;; per class name and graph epoch: a failed test can still reach live instance
+;; checks, which must run for each value, but the ancestry walk is shared.
+(define reify-class-isa-memo (make-weak-eq-hashtable))
 (define (reify-class-isa? val tname)
-  (let ((c (reify-class-name val))) (and c (jch-isa? c tname) #t)))
+  (let ((c (reify-class-name val)))
+    (and c
+         (let* ((epoch jch-graph-epoch)
+                (inner (hashtable-ref reify-class-isa-memo c #f))
+                (entry (and inner (hashtable-ref inner tname #f))))
+           (if (and entry (fx= (car entry) epoch))
+               (cdr entry)
+               (let ((answer (jch-isa? c tname)))
+                 (jolt-with-mutex jch-cache-mutex
+                   (when (fx= epoch jch-graph-epoch)
+                     (let ((t (or (hashtable-ref reify-class-isa-memo c #f)
+                                  (let ((t (make-weak-eq-hashtable)))
+                                    (hashtable-set! reify-class-isa-memo c t)
+                                    t))))
+                       (hashtable-set! t tname (cons epoch answer)))))
+                 answer))))))
 
 (define (instance-check-base type-sym val)
   ;; every arm passed on a type arg that is no class name: a var whose deftype
@@ -148,13 +165,14 @@
              ;; the class graph: a declared interface's own ancestry answers too
              ;; (IPersistentMap is an Associative is an IPersistentCollection).
              (and (not (retired-own-class? tname val)) (jch-isa? tag tname)))))
-      ((jreify? val) (or (reify-declares-class? (jreify-protos val) tname) (reify-class-isa? val tname)))
+      ((jreify? val) (reify-isa? val tname))
       ((ex-info-map? val) (exception-isa? (ex-info-class val) tname))
       (else (case-string tname val)))))
 
 ;; Does a reify declaring PROTOS answer instance? for class name TNAME? Every
-;; Clojure reify implements IObj/IMeta (it carries metadata); otherwise one of
-;; its declared protocols/interfaces must name the class. A pure function of the
+;; Clojure reify implements IObj/IMeta (it carries metadata), which a proxy does
+;; not, so the answer for those two is 'reify (reify-isa? tells them apart);
+;; otherwise one of its declared protocols/interfaces must name the class. A pure function of the
 ;; two, memoized per interned protocol list (make-reified-delegating) and then
 ;; eq? on the name object (the interned symbol's string, the same each call) — each
 ;; proto-class-match? munges both names, and a reify of seven protocols paid
@@ -165,8 +183,8 @@
          (hit (if inner (hashtable-ref inner tname 'none) 'none)))
     (if (not (eq? hit 'none))
         hit
-        (let ((ans (or (and (member (last-dot tname) '("IObj" "IMeta")) #t)
-                       (and (memp (lambda (p) (proto-class-match? p tname)) protos) #t))))
+        (let ((ans (or (and (memp (lambda (p) (proto-class-match? p tname)) protos) #t)
+                       (and (member (last-dot tname) '("IObj" "IMeta")) 'reify))))
           (jolt-with-mutex jch-cache-mutex
             (let ((t (or (hashtable-ref reify-class-memo protos #f)
                          (let ((t (make-weak-eq-hashtable)))
@@ -189,13 +207,16 @@
 ;; (host-class.ss class-arm-reject-fast-type!). The kinds, and the key each is
 ;; memoized under:
 ;;   - a record: its descriptor (a redefinition is a new descriptor)
-;;   - a plain reify: its interned protocol list (make-reified-delegating)
+;;   - a plain reify: its site's method layout, shared by every instance of
+;;     the site. Different generated classes can declare the same protocol list.
 ;;   - a scalar, collection or seq: its class name — the fast path's own string
 ;;     constant for that class, so one object per class
 ;;   - a reference or deferred value (atom, var, ref, volatile, delay, promise,
 ;;     future, agent): its class name, from ref-kind-key below. Their classes
 ;;     come from class arms, not the (class x) fast path, so a library class arm
 ;;     is refused for these too (host-class.ss ref-kind-probes)
+;;   - a transient: its class name, one string per class
+;;   - a throwable: its class name, as one string per name (throwable-kind-key)
 ;; A proxy is excluded: its answer consults the delegate.
 ;;
 ;; The LIBRARY arm is never memoized. The chain is split at it: the builtin arms
@@ -203,14 +224,44 @@
 ;; taxonomy — the same order, and so the same answer, as the walk. The verdict is
 ;; stamped with instance-kind-epoch, read BEFORE it is computed so a racing
 ;; registration can only understamp.
+;; A transient's class, which the class arm answers too (host-static-classes.ss).
+(define (transient-class-name x)
+  (case (jolt-transient-shape x)
+    ((vec) "clojure.lang.PersistentVector$TransientVector")
+    ;; a transient over an array-mode map carries its insertion order
+    ((map) (if (jolt-transient-array-map? x)
+               "clojure.lang.PersistentArrayMap$TransientArrayMap"
+               "clojure.lang.PersistentHashMap$TransientHashMap"))
+    ((set) "clojure.lang.PersistentHashSet$TransientHashSet")
+    (else "clojure.lang.ATransientCollection")))
+;; The memo is keyed by eq, and a throwable's class name is nearly always one of
+;; a few literals; one built at run time or read back from an image is an equal
+;; string of its own. throwable-kind-names holds one string per name, and
+;; throwable-kind-keys finds it from the string a throwable carries without
+;; hashing the characters. Read unlocked, written under the memo's lock.
+(define throwable-kind-names (make-hashtable string-hash string=?))
+(define throwable-kind-keys (make-weak-eq-hashtable))
+(define (throwable-kind-key val)
+  (let ((cn (jolt-ex-info-record-class-name val)))
+    (and (string? cn)
+         (or (hashtable-ref throwable-kind-keys cn #f)
+             (jolt-with-mutex instance-kind-mu
+               (let ((key (or (hashtable-ref throwable-kind-names cn #f)
+                              ;; a copy: an entry must not hold its own weak key
+                              (let ((key (string-copy cn)))
+                                (hashtable-set! throwable-kind-names key key)
+                                key))))
+                 (hashtable-set! throwable-kind-keys cn key)
+                 key))))))
 (define (instance-kind-key val)
   (cond ((jrec? val) (jrec-desc val))
-        ;; a reify whose site lost a protocol answers apart from the sites that
-        ;; share its protocol list, so it is not memoized under that list
+        ;; Protocol retirement has its own verdict path (retired-own-class?).
         ((jreify? val) (and (not (jreify-delegate val))
                             (or (not (unbox reify-retired-box)) (null? (reify-retired-protos val)))
-                            (jreify-protos val)))
+                            (car (jreify-methods val))))
+        ((jolt-transient? val) (transient-class-name val))
         ((class-fast-name val))
+        ((jolt-ex-info-record? val) (throwable-kind-key val))
         ((ref-kind-key val))
         (else (instance-kind-extra-key val))))
 ;; Arrays and a bare (Object.) live in Chez-only files that load after this one,
@@ -238,6 +289,8 @@
 ;; core.async): ~0.4 us and 32 B where the site cache answers in ~10 ns (#2175).
 ;; Keywords and symbols still reach the checks: a library may use one as a
 ;; token of its class, and the seam's contract lets it claim one.
+;; A library can also claim an individual transient (smoke.sh). Cache only
+;; the builtin verdict for these once a library has registered a check.
 (define (library-instance-exempt? val)
   (or (and (class-fast-value? val) (not (keyword? val)) (not (symbol-t? val)))
       (instance-kind-extra? val)))
@@ -306,19 +359,21 @@
 
 ;; ---- the (instance? T x) call site's inline cache -----------------------------
 ;; The back end gives each 2-argument (instance-check T x) call a site object
-;; (backend_scheme.clj emit-invoke), hoisted once per site. It holds ONE state,
-;; #(t ts tname kind answer epoch), replaced whole and never edited in place, so a
-;; racing reader sees one consistent state or the other:
+;; (backend_scheme.clj emit-invoke). Its state is replaced whole so a racing
+;; reader sees one consistent snapshot:
 ;;   - t: the type argument last seen, compared by identity. For a literal (a
 ;;     protocol key, a quoted class name) it is the same object every call; for a
 ;;     deftype it is the type's ctor value, which a redefinition replaces — a new
 ;;     object, so the site re-normalizes.
 ;;   - ts/tname: t normalized exactly as instance-check normalizes it.
-;;   - kind/answer/epoch: the last receiver kind and its answer.
-;; A call with the same t, a receiver of the cached kind and the current epoch
-;; answers with two eq?s and a fixnum compare — against the symbol intern, the
-;; type-argument cascade and two memo tables of the full path (37-54 ns, where the
-;; JVM inlines instanceof). An answer is cached only when the LIBRARY arm cannot
+;;   - kind/answer: the first receiver kind and its answer.
+;;   - epoch/others: the current generation and an alist of up to seven other
+;;     kinds at this site. Edamame tests numbers, symbols, keywords, vectors and
+;;     seqs at the same sites in parse-next. A single entry made each kind evict
+;;     the previous one, so mixed forms repeatedly rebuilt the cache.
+;; A monomorphic hit still takes two eq?s and a fixnum compare. Once full, the
+;; site keeps its entries and answers other kinds via the existing memo without
+;; allocating another state. An answer is cached only when the LIBRARY arm cannot
 ;; have changed it: the value's own type declared the class, or the builtin arms
 ;; ahead of it decided, or no library arm is registered, or the value is one no
 ;; library check is asked about (library-instance-exempt?) — and a library arm
@@ -347,9 +402,11 @@
 (define (jolt-instance-site site t val)
   (let ((st (vector-ref site 0))
         (k (instance-kind-key val)))
-    (if (and st k (eq? k (vector-ref st 3)) (instance-site-same-t? t (vector-ref st 0))
-             (fx= (vector-ref st 5) (instance-kind-epoch)))
-        (vector-ref st 4)
+    (if (and st k (instance-site-same-t? t (vector-ref st 0))
+             (fx=? (vector-ref st 5) (instance-kind-epoch)))
+        (cond ((eq? k (vector-ref st 3)) (vector-ref st 4))
+              ((assq k (vector-ref st 6)) => cdr)
+              (else (instance-site-miss site st t val k)))
         (instance-site-miss site st t val k))))
 (define (instance-site-miss site st t val k)
   (let* ((same-t (and st (instance-site-same-t? t (vector-ref st 0))))
@@ -376,9 +433,20 @@
     ;; (ARM64) another thread could otherwise see the new entry before its slots
     (if (eq? ans 'uncached)
         (begin
-          (unless same-t (memory-order-release) (vector-set! site 0 (vector t ts tname #f #f -1)))
+          (unless same-t (memory-order-release) (vector-set! site 0 (vector t ts tname #f #f -1 '())))
           (if (instance-check ts val) #t #f))
-        (begin (memory-order-release) (vector-set! site 0 (vector t ts tname k ans epoch)) ans))))
+        (begin
+          (if (and same-t (fx=? epoch (vector-ref st 5)))
+              (let ((others (vector-ref st 6)))
+                (when (fx<? (length others) 7)
+                  (let ((next (vector t ts tname (vector-ref st 3) (vector-ref st 4)
+                                      epoch (cons (cons k ans) others))))
+                    (memory-order-release)
+                    (vector-set! site 0 next))))
+              (let ((next (vector t ts tname k ans epoch '())))
+                (memory-order-release)
+                (vector-set! site 0 next)))
+          ans))))
 
 ;; The plain walk, which the memo must always agree with (the dispatch-caches
 ;; unit rows compare the two).
@@ -476,32 +544,54 @@
 ;; reached only by an unresolved call and fails with jolt-reflect-cast-fail. A
 ;; method that casts INSIDE its body (Keyword.compareTo(Object)) raises the
 ;; checkcast wording whatever the call, with jolt-checkcast-fail.
-(define (jvm-base-class-name? n)
-  (and (fx>? (string-length n) 0)
-       (or (char=? (string-ref n 0) #\[)
-           (and (fx>? (string-length n) 5) (string=? (substring n 0 5) "java.")))))
+;; The module and loader a JDK class lives in (JDK 21), by package: most of
+;; java.* and javax.crypto/net/security are java.base, the rest name their own
+;; module, and java.sql and java.net.http load through the platform loader. A
+;; class outside the JDK is in the unnamed module of the app loader.
+(define jvm-package-modules
+  '(("java.sql." "java.sql" . "platform") ("javax.sql." "java.sql" . "platform")
+    ("java.net.http." "java.net.http" . "platform")
+    ("java.util.logging." "java.logging" . "bootstrap")
+    ("java.util.prefs." "java.prefs" . "bootstrap")
+    ("java.lang.management." "java.management" . "bootstrap")
+    ("java.awt." "java.desktop" . "bootstrap") ("java.beans." "java.desktop" . "bootstrap")
+    ("javax.swing." "java.desktop" . "bootstrap")
+    ("java.rmi." "java.rmi" . "bootstrap") ("javax.naming." "java.naming" . "bootstrap")
+    ("javax.xml." "java.xml" . "bootstrap")
+    ("javax.crypto." "java.base" . "bootstrap") ("javax.net." "java.base" . "bootstrap")
+    ("javax.security." "java.base" . "bootstrap")
+    ("java." "java.base" . "bootstrap") ("[" "java.base" . "bootstrap")))
+(define (jvm-class-module n)
+  (let loop ((ms jvm-package-modules))
+    (cond ((null? ms) "unnamed module of loader 'app'")
+          ((let ((p (caar ms)))
+             (and (fx>? (string-length n) (string-length p))
+                  (string=? (substring n 0 (string-length p)) p)))
+           (string-append "module " (cadar ms) " of loader '" (cddar ms) "'"))
+          (else (loop (cdr ms))))))
 (define (jvm-checkcast-message from to)
-  (let ((fb (jvm-base-class-name? from)) (tb (jvm-base-class-name? to)))
+  (let ((fm (jvm-class-module from)) (tm (jvm-class-module to)))
     (string-append
      "class " from " cannot be cast to class " to " ("
-     (cond ((and fb tb) (string-append from " and " to " are in module java.base of loader 'bootstrap'"))
-           ((and (not fb) (not tb)) (string-append from " and " to " are in unnamed module of loader 'app'"))
-           (else (string-append from (if fb " is in module java.base of loader 'bootstrap'; "
-                                         " is in unnamed module of loader 'app'; ")
-                                to (if tb " is in module java.base of loader 'bootstrap'"
-                                       " is in unnamed module of loader 'app'"))))
+     (if (string=? fm tm)
+         (string-append from " and " to " are in " fm)
+         (string-append from " is in " fm "; " to " is in " tm))
      ")")))
 (define (jolt-cast-class-name x)
   (let ((n (guard (e (#t #f)) (jolt-class-name x)))) (if (string? n) n "java.lang.Object")))
+(define (jolt-cast-class-label x) ; as a message spells it (jolt-class-label)
+  (let ((n (guard (e (#t #f)) (jolt-class-label x)))) (if (string? n) n "java.lang.Object")))
 (define (jvm-cast-fail-named from to)
   (throw-jvm 'ClassCastException (jvm-checkcast-message from to)))
+(define (throw-no-ctor fqn)
+  (throw-jvm 'IllegalArgumentException (string-append "No matching ctor found for class " fqn)))
 (define (jolt-checkcast-fail x to)
-  (throw-jvm 'ClassCastException (jvm-checkcast-message (jolt-cast-class-name x) to)))
+  (throw-jvm 'ClassCastException (jvm-checkcast-message (jolt-cast-class-label x) to)))
 (define (jolt-reflect-cast-fail x to . npe)
   (if (and (pair? npe) (jolt-nil? x))
       (throw-jvm 'NullPointerException (car npe))
       (throw-jvm 'ClassCastException
-                 (string-append "Cannot cast " (jolt-cast-class-name x) " to " to))))
+                 (string-append "Cannot cast " (jolt-cast-class-label x) " to " to))))
 ;; ...and the NullPointerException a nil argument gets instead: Class.cast lets
 ;; nil through, so it is the method body that fails, in the JDK's helpful-NPE
 ;; words (JDK 21). The compareTo of each Comparable here reads a field of its
@@ -586,7 +676,7 @@
                          (jolt-int-overflow-throw))
                         (else (throw-jvm 'IllegalArgumentException
                                          (string-append "Value out of range for long: "
-                                                        (jolt-str-render-one x)))))))))
+                                                        (jolt-str-piece x)))))))))
         ((or (number? x) (jfloat? x) (jbigdec? x)) (jolt-int-cast x))
         (else (jolt-checkcast-fail x "java.lang.Number"))))
 (define (jolt-unbox-char x)
@@ -628,7 +718,7 @@
         ((or (number? x) (jfloat? x) (jbigdec? x)) (jvm-number-value x bits))
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "Unexpected param type, expected: " kind
-                                        ", given: " (jolt-cast-class-name x))))))
+                                        ", given: " (jolt-cast-class-label x))))))
 (define (jolt-box-int x) (jolt-box-arg x "int" 32))
 (define (jolt-box-long x) (jolt-box-arg x "long" 64))
 
@@ -760,8 +850,8 @@
          x)
         (else (jolt-reflect-no-method "valueOf" 1))))
 (define (jolt-reflect-double-value-of x)
-  (cond ((or (string? x) (jolt-nil? x)) (->double x))
-        ((flonum? x) x)
+  (cond ((or (string? x) (jolt-nil? x)) (jvm-new-double (->double x)))
+        ((flonum? x) (jvm-new-double x))
         ((jfloat? x) (jfloat-fl x))
         (else (jolt-reflect-no-method "valueOf" 1))))
 (def-var! "jolt.host" "method-overload-entry" method-overload-entry)
@@ -978,6 +1068,30 @@
   (let ((m (method-sig-pick cls method (jolt-truthy? static?) arg-classes)))
     (if (and (vector? m) (vector-ref m 3)) (vector-ref m 3) jolt-nil)))
 (def-var! "jolt.host" "method-return-class" method-return-class)
+;; The public no-arg methods every class has, whether or not the signature table
+;; lists them.
+(define object-nullary-methods '("getClass" "hashCode" "notify" "notifyAll" "toString" "wait"))
+(define (class-nullary-method? cls nm)
+  (or (and (member nm object-nullary-methods) #t)
+      (method-sig-registered? cls nm #f 0)))
+;; The primitive a (.f x) or (.-f x) read of a deftype's or defrecord's own field
+;; is typed as, or nil. A no-arg method the class has wins over the field in (.f x),
+;; one it inherits (java.util.Map.size) included.
+(define (field-read-prim cls member)
+  (let* ((cls (or (hc-deftype-dotted-tag cls) cls)) ; my_ns.T, as the JVM spells it
+         (p (chez-field-read-prim cls member)))
+    (if (and p (or (char=? (string-ref member 0) #\-)
+                   (not (class-nullary-method? cls member))))
+        p jolt-nil)))
+(def-var! "jolt.host" "field-read-prim" field-read-prim)
+;; Is MEMBER a field of CLS that set! refuses?
+(define (final-field? cls member)
+  (chez-final-field? (or (hc-deftype-dotted-tag cls) cls) member))
+(def-var! "jolt.host" "final-field?" final-field?)
+(def-var! "jolt.host" "declare-type-fields!"
+  (lambda (tag kws tags muts methods)
+    (declare-type-fields! tag (seq->list kws) (seq->list tags) (seq->list muts) (seq->list methods))
+    jolt-nil))
 
 ;; Comparable.compareTo on a number: -1/0/1, a double by Double.compare (NaN
 ;; above everything, -0.0 below 0.0). Long, Double and Float compare only to
@@ -1023,31 +1137,54 @@
   (if (jolt-nil? cause)
       (jolt-host-throwable/nil-cause canonical msg)
       (jolt-host-throwable canonical msg cause)))
+;; The cause parameter's cast: a Throwable, or nil.
+(define exc-throwable-sym (jolt-symbol #f "java.lang.Throwable"))
+(define (exc-cause x)
+  (if (or (jolt-nil? x) (ex-info-map? x) (jolt-truthy? (instance-check exc-throwable-sym x)))
+      x
+      (jolt-checkcast-fail x "java.lang.Throwable")))
+(define exc-data-sym (jolt-symbol #f "clojure.lang.IPersistentMap"))
+(define (exc-data x)
+  (if (or (jolt-nil? x) (pmap? x) (jolt-truthy? (instance-check exc-data-sym x)))
+      x
+      (jolt-checkcast-fail x "clojure.lang.IPersistentMap")))
 (define (make-exc-ctor canonical)
-  (lambda args
-    (let* ((a0 (if (pair? args) (car args) jolt-nil))
-           (rest (if (pair? args) (cdr args) '()))
-           (cause (if (pair? rest) (car rest) jolt-nil)))
-      (cond
-        ;; (E. msg cause enableSuppression writableStackTrace)
-        ((and (pair? rest) (pair? (cdr rest)))
-         (let ((t (throwable-given canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-render-one a0)) cause)))
-           (when (and (pair? (cddr rest)) (null? (cdddr rest)) (not (jolt-truthy? (cadr rest))))
-             (throwable-disable-suppression! t))
-           t))
-        ((string? a0) (if (pair? rest)
-                          (throwable-given canonical a0 cause)
-                          (jolt-host-throwable canonical a0)))
-        ((jolt-nil? a0) (if (pair? rest)
-                            (throwable-given canonical jolt-nil cause)
-                            (jolt-host-throwable canonical jolt-nil)))
-        ;; (E. cause): a lone throwable arg is the cause, and the message is the
-        ;; cause's toString, as Throwable(Throwable) sets it on the JVM —
-        ;; (ExecutionException. (IllegalStateException. "bad")) has the message
-        ;; "java.lang.IllegalStateException: bad", not nil.
-        ((and (null? rest) (ex-info-map? a0))
-         (jolt-host-throwable canonical (jolt-str-render-one a0) a0))
-        (else (jolt-host-throwable canonical (jolt-str-render-one a0) cause))))))
+  (if (string=? canonical "clojure.lang.ExceptionInfo")
+      ;; ExceptionInfo(String msg, IPersistentMap data[, Throwable cause]):
+      ;; the second argument is the data map, not a cause.
+      (lambda args
+        (let* ((a0 (if (pair? args) (car args) jolt-nil))
+               (rest (if (pair? args) (cdr args) '()))
+               (data (if (pair? rest) (exc-data (car rest)) (throw-no-ctor canonical)))
+               (cause (if (and (pair? rest) (pair? (cdr rest))) (exc-cause (cadr rest)) jolt-nil))
+               (msg (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-piece a0))))
+          (if (jolt-nil? cause)
+              (jolt-ex-info msg data)
+              (jolt-ex-info msg data cause))))
+      (lambda args
+        (let* ((a0 (if (pair? args) (car args) jolt-nil))
+               (rest (if (pair? args) (cdr args) '()))
+               (cause (if (pair? rest) (exc-cause (car rest)) jolt-nil)))
+          (cond
+            ;; (E. msg cause enableSuppression writableStackTrace)
+            ((and (pair? rest) (pair? (cdr rest)))
+             (let ((t (throwable-given canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-piece a0)) cause)))
+               (when (and (pair? (cddr rest)) (null? (cdddr rest)) (not (jolt-truthy? (cadr rest))))
+                 (throwable-disable-suppression! t))
+               t))
+            ((string? a0) (if (pair? rest)
+                              (throwable-given canonical a0 cause)
+                              (jolt-host-throwable canonical a0)))
+            ((jolt-nil? a0) (if (pair? rest)
+                                (throwable-given canonical jolt-nil cause)
+                                (jolt-host-throwable canonical jolt-nil)))
+            ;; (E. cause): a lone throwable arg is the cause, and the message is the
+            ;; cause's toString, as Throwable(Throwable) sets it on the JVM —
+            ;; (ExecutionException. (IllegalStateException. "bad")) has the message
+            ;; "java.lang.IllegalStateException: bad", not nil.
+            ((and (null? rest) (ex-info-map? a0))
+             (jolt-host-throwable canonical (jolt-str-piece a0) a0))
+            (else (jolt-host-throwable canonical (jolt-str-piece a0) cause)))))))
 
 ;; toString (str/print) for throwable records: Throwable's "ClassName: message",
 ;; the ": message" dropped when there is none. Only ExceptionInfo's own toString
@@ -1064,18 +1201,18 @@
            (data (jolt-ex-info-record-data x)))
       (if (equal? class-name "clojure.lang.Compiler$CompilerException")
           (let ((c (jolt-ex-info-record-cause x)))
-            (string-append (if (jolt-nil? msg) "" (jolt-str-render-one msg))
+            (string-append (if (jolt-nil? msg) "" (jolt-str-piece msg))
                            (if (and (jolt-ex-info-record? c)
                                     (member (jolt-ex-info-record-class-name c)
                                             '("clojure.lang.ExceptionInfo" "clojure.lang.Compiler$CompilerException")))
                                (string-append "\n" (let ((m (jolt-ex-info-record-message c)))
-                                                      (if (jolt-nil? m) "null" (jolt-str-render-one m))))
+                                                      (java-string-of m)))
                                "")))
       (string-append class-name
-                     (if (jolt-nil? msg) "" (string-append ": " (jolt-str-render-one msg)))
+                     (if (jolt-nil? msg) "" (string-append ": " (jolt-str-piece msg)))
                      (if (or (jolt-nil? data) (not (equal? class-name "clojure.lang.ExceptionInfo")))
                          ""
-                         (string-append " " (jolt-pr-str data))))))))
+                         (string-append " " (jolt-str-piece data))))))))
 
 ;; ---- java.lang.Throwable: the surface EVERY throwable inherits ---------------
 ;; On the JVM these are declared on Throwable itself, so every exception class has
@@ -1098,11 +1235,11 @@
         ((condition? v) (condition->message-string v))
         (else jolt-nil)))
 
-;; "class: message", the JVM Throwable.toString. jolt-str-render-one already
+;; "class: message", the JVM Throwable.toString. jolt-str-piece already
 ;; renders an ex-info record that way (source-registry.ss); a raw condition has no
 ;; class of its own, so its message stands alone.
 (define (jolt-throwable-tostring v)
-  (if (condition? v) (condition->message-string v) (jolt-str-render-one v)))
+  (if (condition? v) (condition->message-string v) (jolt-str-piece v)))
 
 ;; Suppressed throwables live beside the throwable, not in it: a table from the
 ;; throwable to its list, newest first. The record has no slot for them, and a
@@ -1294,6 +1431,53 @@
                    (throwable-detail-default name obj)))))
            (else (loop (cdr cs)))))))
 
+;; SQLException.getNextException: the detail vector's fourth slot, nil when
+;; nothing was chained (or the exception has no detail vector).
+(define (sql-exception-next obj)
+  (let ((d (and (jolt-ex-info-record? obj) (jolt-ex-info-record-error-offset obj))))
+    (if (and (vector? d) (fx>= (vector-length d) 4) (vector-ref d 3))
+        (vector-ref d 3)
+        jolt-nil)))
+;; SQLException.setNextException adds ex at the end of the chain, as the JDK
+;; does, after Class.cast's check of its argument (nil passes and chains
+;; nothing). An exception raised without a detail vector gets one, with the
+;; defaults its accessors answered (no SQLState, vendor code 0); an
+;; initCause(nil) mark the slot held moves to throwable-cause-tbl, where
+;; initCause looks for a cause set on a throwable with no room for the mark.
+(define (sql-exception? x)
+  (and (jolt-ex-info-record? x)
+       (exception-isa? (jolt-ex-info-record-class-name x) "java.sql.SQLException")))
+(define (sql-exception-append-next! obj ex)
+  (unless (or (jolt-nil? ex) (sql-exception? ex))
+    (jolt-reflect-cast-fail ex "java.sql.SQLException"))
+  (let loop ((cur obj))
+    (let ((n (sql-exception-next cur)))
+      (if (jolt-nil? n)
+          (let ((d (jolt-ex-info-record-error-offset cur)))
+            (cond ((and (vector? d) (fx>= (vector-length d) 4)) (vector-set! d 3 ex))
+                  ((vector? d)
+                   (let ((v (make-vector 4 jolt-nil)))
+                     (do ((i 0 (fx+ i 1))) ((fx= i (vector-length d))) (vector-set! v i (vector-ref d i)))
+                     (vector-set! v 3 ex)
+                     (jolt-ex-info-record-error-offset-set! cur v)))
+                  (else
+                   (when (eq? d jolt-cause-given-nil)
+                     (jolt-with-mutex throwable-suppressed-mu
+                       (hashtable-set! throwable-cause-tbl cur (list jolt-nil))))
+                   (jolt-ex-info-record-error-offset-set! cur (vector jolt-nil 0 jolt-nil ex)))))
+          (loop n)))))
+
+;; SQLException is Iterable: each exception of the next chain, followed by the
+;; causes under it.
+(define (sql-exception-throwables obj)
+  (let loop ((e obj) (acc '()))
+    (if (jolt-nil? e)
+        (reverse acc)
+        (loop (sql-exception-next e)
+              (let causes ((c (throwable-cause e)) (acc (cons e acc)))
+                (if (jolt-nil? c) acc (causes (throwable-cause c) (cons c acc))))))))
+(register-seq-arm-last! sql-exception? (lambda (x) (list->cseq (sql-exception-throwables x))))
+
 (define (throwable-method obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))
@@ -1306,8 +1490,12 @@
      (list (jolt-ex-info-record-data obj)))
     ((and (string=? name "initCause") (pair? args) (null? (cdr args)))
      (list (throwable-init-cause! obj (car args))))
-    ;; java.sql.SQLException chaining — jolt throwables don't chain.
-    ((string=? name "getNextException") (list jolt-nil))
+    ;; java.sql.SQLException chaining: the next exception is the detail
+    ;; vector's fourth slot (host-static-classes.ss make-sql-exc-ctor).
+    ((string=? name "getNextException") (list (sql-exception-next obj)))
+    ((and (string=? name "setNextException") (pair? args) (null? (cdr args)) (sql-exception? obj))
+     (sql-exception-append-next! obj (car args))
+     (list jolt-nil))
     ;; java.text.ParseException.getErrorOffset — the int its ctor stashed.
     ((string=? name "getErrorOffset")
      (list (if (and (jolt-ex-info-record? obj) (fixnum? (jolt-ex-info-record-error-offset obj)))
@@ -1388,6 +1576,9 @@
 (register-method-params! "java.lang.Throwable" "addSuppressed" '("java.lang.Throwable"))
 (register-method-params! "java.lang.Throwable" "initCause" '("java.lang.Throwable") "java.lang.Throwable")
 (register-method-params! "java.lang.Object" "toString" '() "java.lang.String")
+;; SQLException
+(register-method-params! "java.sql.SQLException" "setNextException" '("java.sql.SQLException"))
+(register-method-params! "java.sql.SQLException" "getNextException" '() "java.sql.SQLException")
 ;; StringBuilder/StringBuffer append, every overload JDK 21 has, so a call the
 ;; JVM compiler finds ambiguous ((.append sb (byte 97)) fits int and long) is
 ;; refused here too
@@ -1651,10 +1842,15 @@
 (register-method-sig! "java.util.Collection" "toArray" #f '() "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("[Ljava.lang.Object;") "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("java.util.function.IntFunction") "[Ljava.lang.Object;")
-;; Objects.checkIndex: the long overload behaves differently (no wrap), so a
-;; call resolved to it takes its own member
+;; Objects.checkIndex, checkFromToIndex and checkFromIndexSize: the long
+;; overloads behave differently (no wrap), so a call resolved to one takes its
+;; own member
 (register-static-method! "java.util.Objects" "checkIndex" '("int" "int") "int")
 (register-static-method! "java.util.Objects" "checkIndex" '("long" "long") "long" "checkIndex(long)")
+(register-static-method! "java.util.Objects" "checkFromToIndex" '("int" "int" "int") "int")
+(register-static-method! "java.util.Objects" "checkFromToIndex" '("long" "long" "long") "long" "checkFromToIndex(long)")
+(register-static-method! "java.util.Objects" "checkFromIndexSize" '("int" "int" "int") "int")
+(register-static-method! "java.util.Objects" "checkFromIndexSize" '("long" "long" "long") "long" "checkFromIndexSize(long)")
 ;; UUID, URI, File
 (register-static-method! "java.util.UUID" "randomUUID" '() "java.util.UUID")
 (register-static-method! "java.util.UUID" "fromString" '("java.lang.String") "java.util.UUID")

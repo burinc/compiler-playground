@@ -5,9 +5,938 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.37] - 2026-12-25
+
+`jolt.gpu` runs numeric kernels on the GPU. `jolt script` compiles hot functions
+in full, and protocol calls, JSON, CSV, `core.match` and exceptions are faster. A
+C callback can be made from a var, and a `reify` of a collection interface behaves
+as the collection it declares.
+
+### Added
+
+- **`jolt.gpu` runs numeric code on the GPU**, through Metal on macOS and Vulkan
+  1.2 on Linux. `(gpu/kernel [^floats xs ^floats ys] [i (alength xs)] ...)` is the
+  body of a `dotimes`, written in the native region subset and checked when it is
+  compiled: a kernel in which two iterations could touch the same cell does not
+  compile, and an index out of bounds or a long overflow raises as in a region.
+  `gpu/buffer` memory is shared by the CPU and the GPU, `gpu/batch` sends many
+  kernels at once, and `gpu/fold` reduces a range to a number. On an M1 Max an
+  n-body step over 16384 bodies ran 55x faster than a native region (which is one
+  thread, in doubles) with the steps in a batch, and 30 to 40x one at a time.
+  Kernels compile into a `jolt build` binary and need no shader compiler.
 
 ### Changed
+
+- **`jolt script` runs hot code 2-3x faster.** A function called 64 times is
+  compiled in full and replaces its on-demand closure
+  (`JOLT_OD_TIER_THRESHOLD` sets the count, 0 turns it off). A function whose
+  recompile could be observed stays as it was: one that would run a macro again
+  or resolve a name to another var. Collection constants keep their identity,
+  and a recursive `defn` calls itself as directly as compiled code does.
+  Appending to a `StringBuilder` and `String/valueOf` no longer send the function
+  to the compiler.
+- **Protocol calls on built-in types** look their class tags up once instead of
+  hashing the class name per call. hiccup renders in a third less time.
+- **A built binary starts 3-5 ms sooner and is 0.6 MB smaller.** It carried two
+  copies of the host adapter and three of the lock and fiber code. Also,
+  `java.text.Normalizer`, `java.lang.ref`, `Cleaner` and `call-cc` now load on
+  first use.
+- **Reading through a `PushbackReader` is 5x faster**, and `clojure.data.csv`'s
+  `read-csv` 3.7x. The reader under it was looked up by name for every
+  character. `==` held as a value, as `(condp == x ...)` holds it, no longer
+  builds an argument list per call.
+- **`clojure.data.json/write-str` with a `:value-fn` is 4x faster**, and 13x on
+  lazy seqs, which are now written natively too. A fn compared with a number, a
+  string or a collection answers at once.
+- **`core.match` backtracks in under half the time**, and throwing and catching an
+  exception takes half as long.
+- **`instance?` on a transient or a throwable** caches builtin answers while
+  still consulting registered library checks. `find` on transient maps and
+  vectors does one lookup, including when the stored value is nil.
+- **Malli builds schemas faster** because each `reify` now stores its own
+  metadata.
+- **Writing CSV** allocates less per cell. Small set literals like the
+  delimiters in `data.csv` can now build their entries in a single array.
+- **A gate run builds the gate boot image first (contributors only).** 104 of
+  the `make ci` gates are Chez scripts that boot the runtime, and each loaded
+  it from source: 12.7 s a boot where the precompiled `target/dev/gate.so`
+  takes 0.8 s. Nothing built that image unless the run happened to hold
+  `gatebootsmoke`, so in a four-shard CI run those gates had a median of 1 s
+  in one shard and 19-22 s in the other three. `make test`, `make ci` and
+  `make ci-shard` now build it before their gates start. `make gateboot`
+  leaves an image alone when its inputs still have the content it was built
+  from (`JOLT_FORCE_GATEBOOT=1` rebuilds), and `gatebootsmoke` no longer
+  deletes and rebuilds it in the middle of a run. A gate run by hand is
+  unchanged: it uses an image if `make gateboot` built one. A shard also
+  stops building the dev boot cache a second time for the timing gates it
+  runs last, which took 30-46 s at the end of three of those four shards.
+- **The unit gate loads `jolt.deps` and `clojure.core.async` once
+  (contributors only).** The reset between rows prunes a namespace a row
+  loaded, so each of the 32 rows that require `jolt.deps` compiled it from
+  source again, 3.8 s a time, and each of the 126 core.async rows did the same
+  for it. They are part of the gate's base world now, as jolt.time already
+  was. The rows take 95 s where they took 249 s, and the gate runs three
+  times a run (`unit`, `unittraced`, `unituncached`).
+
+### Fixed
+
+- **`jolt.ffi/callback`, `foreign-callable` and `export!` take a var.**
+  `(ffi/callback arena #'f [:int] :int)` built a pointer and then failed with
+  `attempt to apply non-procedure` when C called it. C now calls whatever `f`
+  is at that moment, so it sees a redefinition (#2462).
+  Passing something that cannot be called, or an option other than
+  `:collect-safe`, now raises when the callback is made.
+- **A process that keeps calling `eval` on generated code no longer grows without
+  bound.** Every symbol name it made, and every fn literal it compiled along with
+  its code, stayed in the runtime's tables for good. They are collected now once
+  nothing holds them (#2453).
+- **`MonthDay/from` and `YearMonth/from` check the fields they read.** From a
+  temporal of another library's, or a `reify`, February 30 was taken and month
+  13 rolled into the next year. Both are a `DateTimeException`, as on the JVM.
+- **`conj`, `assoc`, `dissoc`, `disj`, `contains?`, `find`, `peek`, `pop` and
+  `rseq` work on a `reify` or `proxy` of a persistent collection interface.**
+  They call its methods, as on the JVM. All were refused with a cast error.
+- **`meta` and `with-meta` on a `proxy` call the methods it writes.** `meta` was
+  nil, and a proxy that is no `IObj` took metadata where the JVM throws a
+  `ClassCastException`.
+- The "Duplicate key" error of a set literal, or of a map literal large enough to
+  be a hash map, names the element the JVM names.
+- **Each `reify` and `fn` form is a class of its own under `jolt run` and at the
+  REPL.** Two in different top-level forms at the same line and column of their form,
+  such as `(def a (reify ...))` and `(def b (reify ...))`, got one class name, so
+  they were `=` by `class` and the second answered `instance?` for what the first
+  implements. Two forms with the same text, and one form evaluated twice, have a
+  class each as well.
+- **`(defn ^long f ...)` inside a `let` or a function no longer coerces what `f`
+  returns**, and nor does a plain `(def ^long f (fn ...))`: the JVM coerces only
+  for a `defn` at the top level.
+- **A method called through a `^String` hint on something that is no string is a
+  `ClassCastException` for every `String` method.** `.substring` with one
+  argument, `.chars` and a few others raised `IllegalArgumentException`.
+- **`String.lines`** is there, and `BufferedReader.lines` answers a stream.
+- **A `reify` of a persistent collection interface is that collection to
+  `vector?`, `map?`, `set?`, `list?`, `sorted?`, `reversible?`, `indexed?`,
+  `counted?`, `associative?` and the printer**, and one that is `Sequential` is
+  `=` to a vector or seq with the same elements. A set or map is `=` to a
+  reified `java.util.Set` or `Map` holding the same.
+- **A `proxy` of `APersistentVector` or `APersistentSet` inherits its methods.** One
+  that writes only `count` and `nth` can be called, reduced, reversed, hashed,
+  printed and compared, as on the JVM.
+- **Calling a dynamic var object calls the thread's binding.**
+  `(binding [*f* dec] (#'*f* 1))` called the root value, and so did
+  `(apply #'*f* [1])`.
+- **`ifn?` of a record is false.** It is a map, and not a function.
+- **Under `jolt script`, `(let [y (long x)] (* y y))` overflows as a long does.**
+  It answered a bigger integer. A `recur` in the expansion of a macro given to
+  `->` compiles, a set literal's elements run in the order `jolt run` runs them
+  in, and a throw in the value of a `def` that `eval` or `load-string` runs is a
+  `CompilerException` naming the call.
+- **A method called on nil through a `^String` hint raises
+  `NullPointerException` in all cases.** `.toString` and `.intern` answered nil.
+- **`(get x k nil)` and `(:k x nil)` call `valAt` with the nil.** They called the
+  arity without a default. `(get p k)` of a proxy over `APersistentMap` calls the
+  arity without one; it passed nil.
+- `(.repeat "" n)` answers at once. It copied nothing `n` times, so a count of
+  a billion took 7 s.
+
+## [0.8.36] - 2026-12-24
+
+`jolt run` and the REPL compile code the first time it loads instead of
+interpreting it, and rebuilding a changed project is much faster. A runaway
+recursion stops sooner, and edits to large Java collections no longer slow down
+with the square of their size. java.time, `SimpleDateFormat` and the core
+functions refuse more of what the JVM refuses.
+
+### Added
+
+- **A library can claim members it adds to a class jolt already provides
+  (#2421).** A `:jolt/provides` entry written `"java.util.TimeZone#getDisplayName"`
+  makes a miss on that method load the library and look again, and a static is
+  claimed the same way. A claim on the class itself is dropped, so a program
+  that only named `TimeZone` never loaded jolt-lang/time, and
+  `.getDisplayName` was missing. An older jolt reads the entry as a class name
+  nothing refers to, so a library can declare one without raising its minimum
+  jolt.
+- **`defnative` takes a docstring** before its parameters, as `defn` does, and
+  sets the var's `:arglists`, so `doc` shows both.
+- **Return types for direct-linked code compiled at runtime (#2401).** A form compiled
+  under `(binding [*compiler-options* {:direct-linking true}] ...)` now knows the
+  return type an earlier direct-linked fn's body proves, so `(* 2.0 (area r))`
+  multiplies unboxed. A call typed this way stays on the fn it was compiled
+  against, as a JVM direct-linked caller that has run does: a later `defn`,
+  `with-redefs` or `alter-var-root` of the callee reaches only callers compiled
+  after it. `^:redef` and `^:dynamic` vars are excluded. A namespace loaded from
+  the cache records the types again.
+- **`:inline` var metadata expands direct calls, as the JVM compiler does.**
+  `definline` stores it, `:inline-arities` gates it, and `apply` or a value
+  reference still calls the fn (#2391).
+- `AtomicReferenceArray`, `Thread/holdsLock`, `Executors/newThreadPerTaskExecutor`,
+  `Properties.load` from a Reader or an InputStream, and `new clojure.lang.Cons`
+  (#2386-#2389).
+- Native regions take `max`, `min` and `abs`, and `Math/max`, `Math/min` and
+  `Math/abs`, over longs or over doubles. Each answers as the same call does
+  outside a region, signed zeros and NaN included. `(abs Long/MIN_VALUE)`, a
+  bignum outside a region, throws "integer overflow" in one, as `(-
+  Long/MIN_VALUE)` does there (#2427).
+- `clojure.java.basis` reports the basis jolt resolved from deps.edn, and
+  `clojure.repl.deps` loads, with `add-lib`/`add-libs`/`sync-deps` throwing that
+  runtime dependency addition is unsupported (#2390).
+- **`IsoFields`, `JulianFields` and `java.sql.Timestamp/from`.** The quarter,
+  week-based-year and Julian day fields and units work with `get`, `with`,
+  `plus`, `until` and `range` on every java.time type that has them, so
+  clojure.java-time loads (#2359).
+- `clojure.instant` has the `thread-local-utc-date-format` and
+  `thread-local-utc-timestamp-format` vars that puget reads.
+- `Year` takes `plus`, `minus`, `until`, `with` and `range`. `ChronoField` has
+  `range`, `getBaseUnit`, `getRangeUnit`, `checkValidValue` and
+  `rangeRefinedBy`, `ChronoUnit` has `getDuration`, and `Month` has
+  `firstDayOfYear`.
+- **`JOLT_WP_EXPLAIN=1 jolt build ...` says what whole-program inference typed.**
+  It lists each fn param and record field on stderr with its type, or with why it
+  has none: calls that pass conflicting types, each with its position, a fn used
+  as a value, or a write the inference cannot follow (#2333).
+
+- `(TimeZone/getAvailableIDs)` lists the JDK's 632 ids, and with a raw offset the
+  ids that have it.
+- **`set-agent-send-executor!`, `set-agent-send-off-executor!` and `send-via` use
+  the executor they are given (#591).** All three ignored it. With
+  `(Executors/newVirtualThreadPerTaskExecutor)` in both setters, `send`,
+  `send-off`, `future`, `pmap`, `pcalls` and `pvalues` run on virtual threads.
+  `clojure.lang.Agent/pooledExecutor` and `soloExecutor` answer the current ones,
+  to put back later.
+- The notes a build prints when `--tree-shake` is skipped, or inference is off,
+  say where each call is: `app.core/-main -> clojure.core/resolve
+  (app/core.clj:12:5)` (#590).
+- `Collections/newSetFromMap`, `ReentrantLock.newCondition` with `Condition`,
+  `FileChannel` from `getChannel` on file streams and `RandomAccessFile`, and
+  the range overloads of `Objects/checkIndex`'s family (#2371-#2381).
+- `jolt build` warns when whole-program inference stops before it settles.
+  `JOLT_WP_REQUIRE_CONVERGENCE=1` fails the build instead, and
+  `JOLT_WP_MAX_ROUNDS` sets the cap (#2334).
+
+### Changed
+
+- `into` with a transducer builds a vector, map or set target once, at the
+  end, instead of conj'ing persistently per element: 1.6x faster into a vector,
+  3.2x into a set, 2.3x into a map. The fold keeps the output so far immutable,
+  so resuming a continuation captured in a step still sees it as it was.
+- **A rebuild loads the stdlib namespaces it emits from the AOT cache.** A
+  build emits from source, so it skipped the binary's embedded fasls and
+  compiled jolt.time, jolt.socket and the rest from source every time; they
+  now come from the cache like the app's own namespaces. A warm rebuild of
+  jolt-lsp goes from 49s to 35s, and the binary is byte-identical (#2401).
+
+- **Whole-program inference re-walks a third as many nodes.** The fixpoint
+  keeps each node's walks, and what each one read, across its priming and main
+  phases and its field rounds, where it used to start every phase over. A
+  replay now stops at the nodes whose inputs changed: a self call, or a field
+  type the round changed. On jolt-lsp that's 7.7k walks instead of 23.4k, and
+  the fixpoint drops from 8.4s to 4.4s; the emitted code is byte-identical
+  (#2401).
+
+- **The optimizing passes run about 20% faster.** Bodies with fewer than two
+  map edits skip the edit-chain rewrite. A callee's inline size is weighed
+  only up to the budget. The IR walker patches changed children in place of
+  building a list of them. Escaping a long string literal copies the plain
+  stretches whole. On jolt-lsp the passes go from 9.6s to 7.7s, and the
+  emitted code is byte-identical.
+
+- **Compile on first load ([#2313](https://github.com/jolt-lang/jolt/issues/2313)).**
+  `jolt run`, the REPL, nREPL and watch compile each form before running it.
+  The first cacheable require publishes its compiled namespace before exit.
+  The compiler now lives in the boot image, outside the user heap limit, so
+  every `jolt` command starts about 17 ms later and holds 15 MB more memory
+  ([#2448](https://github.com/jolt-lang/jolt/issues/2448)).
+  Cold loads and large reloads can take substantially longer. Use `jolt script`
+  for startup-sensitive programs that can defer analysis. The Tier-0 interpreter,
+  background cache worker and per-form disk cache have been removed.
+  `JOLT_AOT_TWO_STAGE`, `JOLT_AOT_ASYNC`, `JOLT_TIERUP_THRESHOLD` and
+  `JOLT_FORM_CACHE` no longer affect execution.
+
+- **java.time values print as on the JVM.** `(pr-str (LocalDate/now))` is
+  `#object[java.time.LocalDate 0x… "2026-12-16"]` where it was the bare
+  `2026-12-16`. `str` is unchanged. Code that read dates back from `pr` output
+  should use `str`, or time-literals for a readable form.
+- **java.time refuses out-of-range values.** `(YearMonth/of 2026 13)`,
+  `(.withDayOfMonth d 32)`, `(.atDay ym 31)` in a short month, and arithmetic
+  past a type's limits throw the JDK's `DateTimeException`. They used to roll
+  over into the next month or year.
+- A `--tree-shake` build infers param and record field types from the code the
+  binary keeps. A call in a dropped def no longer keeps a live fn's arithmetic
+  generic (#2331).
+- A built binary keeps the type of a record field that holds a value or nil. In
+  the branch of a nil check, `(if v (* v 2.0) 0.0)`, the arithmetic is unboxed
+  and `count` of a string is direct (#2332).
+
+- **`SimpleDateFormat` parses what the JVM's does, and refuses the rest.** A
+  text that does not match is a `java.text.ParseException` with its error
+  offset, where it was a `DateTimeParseException`. `setLenient` is honoured, a
+  pattern with a letter `SimpleDateFormat` has no field for is refused when it
+  is built, spaces and `[` in a pattern are literal, and a two-digit year falls
+  in the 80 years before now or the 20 after. `java.sql.Date/valueOf` throws
+  `IllegalArgumentException` for a text that is no date.
+- **Core functions refuse a wrong-type argument as the JVM does.** Several took
+  one and went on:
+  - `with-meta` on a deftype without `IObj`, a map entry or a proxy, and
+    metadata that is no map.
+  - `transient` on a list, a seq or a record, which had copy-on-write
+    transients of jolt's own.
+  - A string, keyword or char in a numeric array, a number in a `char-array` or
+    `boolean-array`, and `aset` of either.
+  - A string where `re-find`, `re-matches`, `re-seq`, `re-matcher` and
+    `clojure.string/split` take a pattern. Use `#","`, or `re-pattern`.
+  - `String.`, `StringBuilder.`, `BigInteger.`, `File.`, `Date.`, `Thread.`, the
+    atomic arrays and the `java.util` collections with an argument no constructor
+    has.
+
+- `satisfies?` aside, a value that is no protocol is refused as the JVM does:
+  `extend` throws `IllegalArgumentException`, `extends?` a
+  `NullPointerException`, and `extenders` answers nil. `extends?` takes no
+  string for a type.
+
+### Performance
+
+- **`jolt build` keeps each namespace's emitted code (#2401).** A rebuild
+  analyzes every namespace as before, but runs the compiler's passes and back
+  end only over the ones an edit reaches: the changed namespace, and those that
+  inline from it or are typed by it. The entries are in the build cache, under
+  its size limit, and `JOLT_BUILD_CACHE=0` turns them off with the rest.
+  `JOLT_BUILD_CACHE_VERIFY=1` compiles everything anyway and fails the build if
+  an entry differs.
+- `clojure.data.json/write-str` with a `:key-fn` or `:value-fn` is about 4x
+  faster: 200 orders go from 838 to 220 µs with both (#2346).
+- `Double/parseDouble` of a short decimal takes 41 ns, from 214, and
+  `Long/parseLong` 24 ns, from 42 (#2347, #2343).
+- `str` of a deftype or reify that overrides `toString` is 2-3.5x faster (#2342).
+- `String.replace` of a single character is about 2x faster, and so is HTML
+  escaping with it (#2344).
+- `find` on a transient map is about 6x faster (#2335). Hashing a boolean no
+  longer walks the hash extensions, so a vector of nine hashes about 10x faster
+  (#2374).
+- `jolt build` types a call by the arguments it passes, so one helper used on
+  numbers in one place and strings in another keeps its result type in each
+  (#2341).
+
+### Fixed
+
+- **Large collections no longer take time in the square of their size**, or stack
+  for each element. Of a few hundred thousand elements these took seconds to
+  minutes: `ArrayList.addAll` at an index, `removeAll`, `retainAll` and `clear` of
+  a `subList`; `LinkedList.addFirst`, `removeIf`, and adding or removing through
+  its iterator; removing through a `LinkedBlockingQueue`'s iterator;
+  `Arrays/toString`; `Collectors/joining`; a `BitSet` filled or read a bit at a
+  time; `BigInteger` from a byte array; and the hash of a very large integer.
+- Making an array from a seq costs about the array's own size.
+  `(byte-array (repeat 8388608 b))` took 400MB more and a stack 8 million frames
+  deep.
+- `(long-array 3 (range))` takes three elements, as on the JVM. It never returned.
+- **An edit to code a macro calls reaches the namespaces that use the macro.**
+  The AOT cache skips recompiling a namespace when only a function body changed
+  below it. It did so even when a macro, an `:inline` fn, a data reader, an
+  `assert-expr` method or a `^:const` init had called that function while the
+  namespace compiled, so the old expansion ran until the namespace itself was
+  edited. Such a namespace now depends on everything it requires, directly or
+  not. Others still skip the recompile.
+- **A changed return hint reaches cached callers.** With `^double` removed from
+  `f`, a cached `(/ (f 1) 0)` still answered `##Inf` instead of throwing. The
+  same went for a var's own type hint, `^:dynamic` and `^:redef`, and for a
+  dependency whose macros defined other vars than before.
+- **Code compiled against a var redefined at the REPL is not cached.** After an
+  `alter-var-root`, a `def` or an `ns-unmap` from outside a file load, requiring
+  a namespace that could see the change wrote it to the AOT cache, or loaded a
+  file compiled without it, and a later run got the wrong one.
+- **A tagged literal is the value its reader returned wherever it appears.**
+  Under a quote, or as a macro's argument, a loaded file had the call that would
+  make the value instead: `'#my/t 5` was `(my.ns/read-t (quote 5))`. A symbol or
+  collection a reader returns is now compiled as code, as on the JVM, a value
+  such as a date is made once per literal rather than on each evaluation, and
+  readers apply inside metadata, where `(def ^{:x #my/t 1} y 2)` did not compile.
+- Processes in containers that share an AOT cache directory no longer write to the
+  same temporary file, and temporary files a killed process left there are
+  removed after a day.
+- Namespaces loaded on two threads at once no longer mix up which file and form
+  each is loading.
+- **A failed `aset` in a `defnative` helper no longer aborts the process.** When
+  its index did not fit an int, the helper freed the array its caller had lent
+  it, and the caller freed it again. It throws "integer overflow", as an `aset`
+  in the region itself did.
+- **Under `jolt run` and in the REPL, a native region checks every long
+  operation for overflow, as a built binary does.** The JIT dropped the check
+  from an operation a loop repeats on the same values, so `(* n n)` inside a
+  `loop` wrapped. On arm64 a `*` with about ten values live got the check wrong
+  both ways: `5 * -3` could throw and `2^32 * 2^32` could answer. And `(* x 1)`
+  could throw "integer overflow".
+- **Two kinds of loop no longer hang a native region's compile:** one whose
+  variable climbs and then steps back, `(recur (if (> x 100) (dec x) (+ x 10))
+  ...)`, under `jolt run` and `jolt build`, and one behind a test that is always
+  false, under `jolt run`, where a `:specialize` value can make it so.
+- **Native regions compile in time that follows their size, not their nesting.**
+  Each further level of nested loops made a `native` region take about five
+  times longer to compile, ten with a long accumulator per level; seven nested
+  `dotimes` took 9 s and now take 10 ms. `quot` of `quot`, a `let` inside a
+  `let`'s init and a chain of recursive `defnative` helpers doubled per level,
+  and no longer do. A region with many arrays also compiles faster and in less
+  memory: its checks share the code that frees them, where each had its own
+  copy. A 14,000 character kernel goes from 25 s to 1.1 s (#2441).
+- **Recursive `defnative` helpers are typed without guessing.** A helper that
+  used its own result before its type was known could be refused: in arithmetic
+  beside a double base case, `(if (< n 1) 1.5 (+ 1 (f (- n 1))))`, or in `not`,
+  a test, a `recur` argument, a loop's init, a `dotimes` count or an array op.
+  So was one whose only base case is in the helper that calls it. All of these
+  compile without a return hint. A group of mutually recursive helpers no longer
+  takes twice as long per member, and an array may be handed down through more
+  than 64 helpers (#2443).
+- **A literal of millions of elements compiles under the default stack limit.**
+  `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
+  constant collection literal, used stack for each element and threw
+  `StackOverflowError` past about a million (#2433).
+- A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
+  close to linear in its length, where it was quadratic.
+- `(in-ns 'x)` in a `future` or an agent action throws `Can't set!: *ns* from
+  non-binding thread`, as `set!` does. It changed the caller's namespace.
+- An agent action sees the bindings of the `send` it came from. One queued behind
+  another saw those of the send that had started the agent's worker.
+- `(File/createTempFile prefix suffix nil)` uses the default temp directory. It
+  threw "Permission denied" (#2382).
+- `File.isFile` is true only of a regular file, a class symbol nothing defines
+  is a `ClassNotFoundException`, and a proxy of `ExceptionInfo`,
+  `FilterInputStream` or `FilterOutputStream` keeps the base class's behaviour
+  (#2371-#2381).
+- `HexFormat.parseHex` accepts an odd-length text when the format has a prefix
+  or suffix, as `(.parseHex (.withPrefix (HexFormat/of) "%") "%20%2f%20")` does on
+  the JDK. Only a format with no delimiter, prefix or suffix needs an even
+  length; this one raised "string length not even".
+- **A `write(buf, off, len)` outside the buffer raises instead of writing part of
+  it.** Every Writer, `*out*` and `System/out` clamped the region, so a wrong
+  offset or length lost output, or wrote other characters, with no error. They
+  now throw `IndexOutOfBoundsException` (`StringIndexOutOfBoundsException` for a
+  String where the JDK's does) and write nothing, as on the JVM.
+- `PrintWriter-on` flushes on `close`, so text written after the last flush
+  reaches `flush-fn`; it no longer calls `flush-fn` with an empty string, or
+  `close-fn` twice.
+- Closing a writer or `PrintStream` whose last write was a lone high surrogate
+  writes the replacement character rather than dropping it.
+- **`clojure.data.json` refuses a callback resumed after the read moved on.**
+  A `key-fn` or `value-fn` that captured a continuation with `jolt.scheme`'s
+  `call/cc`, resumed after the read had gone on, parsed on from wherever the
+  input then was: it answered wrong data, or failed with an unrelated EOF or
+  "transient used after persistent!" error. `read` and `read-str` now throw an
+  `IllegalStateException` saying the continuation cannot be resumed. A read
+  that resumes nothing is unaffected, as is a fiber or go block parking inside a
+  callback. `jolt.scheme`'s docs now say what a multi-shot continuation can
+  replay: folds over values can, I/O can't, and a lazy seq whose realization
+  was escaped ends at that chunk, as the JVM's does after the fn throws.
+- **`into` and `vec` can be resumed by a continuation.** When a lazy seq's
+  mapping fn, or a source's own `reduce`, captured a continuation with
+  `jolt.scheme`'s `call/cc`, resuming it after `into` returned failed with
+  "transient used after persistent!". Resuming it partway through the same fold
+  could add duplicate elements without any error, for example an eduction into a
+  vector. `into` onto a vector, map, set or sorted collection, and `vec` of a
+  self-reducing source, now fold such a source onto an immutable list and build
+  the target at the end. A resumed continuation sees the output as it was when
+  it was captured. A realized source, such as a collection or a seq over a vector
+  or list, still folds straight onto a transient. `mapv`, `filterv`, `set`,
+  `group-by`, `frequencies`, `zipmap`, `update-vals`, `sort-by`'s key fn, a sorted
+  map's many-entry `conj` and `clojure.edn`'s `:readers` walk are now resumable
+  the same way. The rework makes `mapv` up to 1.7x faster and `group-by` up to
+  1.25x.
+- **A fn whose body calls lazytest's `expect` with one argument no longer runs
+  out of memory as it loads** (a regression in 0.8.35). `(expect x)` expands to
+  `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
+  call it came from. Tier-0 followed that cycle without end as it stored a
+  fn's expansions for a later compile. The compiler that replaced it does not.
+- **A tree-shaken binary no longer throws when it closes a child process's
+  pipe** (a regression in 0.8.35). A program that reached the IO poller's
+  `wait-ready`, as `jolt.socket` does, and started processes kept `wait-ready`
+  but dropped `cancel!`, which the process shim calls by name. So closing a
+  child's output, as `sh` does, threw "Attempting to call unbound fn:
+  #'jolt.io-poller/cancel!". The shake now keeps `cancel!` and `forget!`
+  whenever it keeps any of the poller (#2360). A `clojure.core.async` port of a
+  program's own had the same fault: `>!!`, `take!` and the other channel ops on
+  one threw in a tree-shaken binary.
+
+- **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
+  `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
+  dotted and dotless i as the JDK does, and a nil locale or one of another class
+  throws. The calls take the direct string path (#2355).
+- **Out-of-range string spans report as the JVM does.** `subs`, `.substring` and
+  a `CharSequence` range given to `append` or `insert` say `Range [1, 5) out of
+  bounds for length 3`, not Chez's `substring:` message. A `StringBuilder` or
+  `StringBuffer` raises the plain `IndexOutOfBoundsException`, a writer the
+  `StringIndexOutOfBoundsException`. A byte region outside its array given to
+  `OutputStream.write` is an `IndexOutOfBoundsException`, not a
+  `RuntimeException`.
+- `StringBuilder` and `StringBuffer` copy a `CharSequence` range as one block and
+  append characters without a temporary string (#2354, #2357).
+- **A `reduced` value passed into `reduce` is data, not a stop signal.** Only a
+  `reduced` that the reducing fn returns ends a reduction. `reduce` used to unwrap
+  a `reduced` init, or a `reduced` first element when there was no init, and stop
+  without calling f. So `(reduce f [(reduced :r) 1 2])` answered `:r` and skipped
+  the rest of the elements. Now f receives the box, and an empty collection hands
+  it back unchanged, as on the JVM. `transduce`, `into` and `cat` follow.
+  `reduce-kv` and `reductions` keep the same rule where the JVM does not: a hash
+  map's `reduce-kv` and `reductions` on the JVM stop at a `reduced` init.
+- `into` with a transducer no longer puts the target's metadata on a value
+  `halt-when` returns. `(into (with-meta [] m) (halt-when odd?) [2 1])` attached
+  `m` to `1` itself, so every `1` in the process then answered `(meta 1)` with
+  `m`. The target's meta now goes on in the completion step, as on the JVM, and
+  the runtime's internal meta carry refuses scalars. `into` from a source that
+  drives its own reduce now answers what that reduce answers, as `reduce` does.
+- **`reduce` and `reduce-kv` honor a type's own `clojure.core.protocols` impl.**
+  A record, deftype or reify that implements `CollReduce` or `IKVReduce`, in its
+  body or by `extend-protocol`, now reduces through that impl, in the JVM's order:
+  `reduce` takes `IReduceInit` (with an init) or `IReduce` (without) first, and
+  `reduce-kv` takes the type's `IKVReduce` impl first, then its `CollReduce`. Before,
+  `reduce` ignored them and threw or walked the fields. `coll-reduce`, `kv-reduce`
+  and `internal-reduce` called directly now answer for every value, as their JVM
+  defaults do, where they threw for anything that had not extended them. An
+  extension to a host class or interface is used too, `InternalReduce` is
+  honoured for a seq type, and `clojure.core.protocols` needs no require.
+- A no-init `reduce` over a type that implements only `IReduceInit` throws
+  ClassCastException, as on the JVM, instead of trying to seq it. `eduction` is
+  `Iterable`, as on the JVM, so a no-init `reduce` over one still works.
+- `Float/parseFloat`, `Float/valueOf`, `(Float. s)` and `Scanner.nextFloat` round
+  the decimal once, to single precision, as the JVM does. They used to round it to
+  a double first, which gave the wrong float whenever that double fell exactly
+  between two floats: `(Float/parseFloat "7.038531e-26")` was one ulp high.
+  `Double/parseDouble` of a hexadecimal string whose exponent is far past the
+  double range, such as `"0x1p999999999999"`, now answers `Infinity` or `0.0`.
+  It used to build the power of two as a bignum and abort the process when
+  memory ran out.
+
+- `clojure.data.json/read-str` checks for the `:` after an object key before it
+  calls `:key-fn`, so `{"a" 1}` raises the reader's missing-colon error rather
+  than whatever the callback throws, and a literal `true` `:key-fn` throws as it
+  does on the JVM instead of keywordizing keys (#2345).
+
+- **A deftype or reify that implements `ISeq` stays itself through `seq`, `rest`
+  and `next`.** Its own `first`/`next`/`more` drive every walk, so a type whose
+  `seq` answers a fresh view of itself no longer hangs (#2385, #2392).
+
+- **`clojure.pprint`'s writer is a `java.io.Writer`, as on the JVM.** A dispatch
+  fn or `print-method` that calls `(.write *out* s)` while pprint has `*out*`
+  threw "No matching method write". It now takes `write` with a string, char,
+  char code or char array, with or without an offset and length, `append`,
+  `flush` and `close` (#2406).
+
+- A built binary could type a fn's param from its outside callers alone and then
+  run unboxed arithmetic on what the fn passed itself. Missed were a self-call or
+  `recur` of a local that shares the param's name, a `(fn g [x] ...)` that calls
+  `g` or uses it as a value, and calls in a def's own metadata (#2333).
+- `await-for` refuses a value that is no agent, where it failed later and left the
+  process unable to exit. `(Date. y m)` and `(Date. y m d h)`, which the JVM does
+  not have, are an `IllegalArgumentException`.
+- **A built binary no longer crashes or answers garbage after a record field is
+  written under a computed key** onto a value it can't tell is a record, as a
+  helper `(defn put [m k v] (assoc m k v))` does. A program with such a write (or
+  `eval`, `read-string` or `clojure.walk`) now infers no field types; `^double`
+  fields keep theirs (#2367).
+- A `lazy-seq` or `delay` body that threw and is run again sees what the JVM's
+  does: a captured primitive is kept and any other finished capture is nil. A built
+  binary could compute with a cleared double as `0.0`, and `jolt run` threw (#2367).
+- A built binary no longer holds the head of a seq passed to an inlined fn that
+  returns a `lazy-seq` (#2367).
+- **A built binary no longer crashes or answers garbage when a record field is
+  written other than by `->R`.** Field types came from the constructor calls
+  alone, so `(assoc r :x "s")`, `update`, `merge`, `into`, `(R. ...)`, a `#R{...}`
+  literal or `map->R` passed as a value left a typed read over the wrong value
+  (#2332).
+- In a built binary, `first`, `second`, `last` and `peek` of a vector with no
+  such element, and `nth` with a default, are no longer taken for an element:
+  `nil?` on the result answered false and arithmetic on it read wild memory.
+- `(/ (:x r) 0)` in a built binary raises `ArithmeticException` as on the JVM when
+  the record or map is made in the same function. It answered `##Inf`.
+- A `^double` record field widens its value in a built binary when the record is
+  optimized away: `(:w (->R 1))` is `1.0`. It refuses the result of a comparison.
+- A `^long` local over a double is truncated at each use, and a `^double` one
+  divides as a primitive, after a type test or over a typed field.
+- **`SimpleDateFormat` read a zone's name as UTC.** Parsing `PST`, `EST`, `CET`
+  or any other name ignored it, so the instant was hours off. The name now
+  decides the offset, and one it does not know is a `ParseException`.
+- **`SimpleDateFormat` formats every pattern letter.** `G`, `Y`, `L`, `w`, `W`,
+  `D`, `F`, `u`, `k` and `K` printed as themselves, `y` and `yyy` as two digits,
+  and `a` was English in every locale. `zzzz` prints the zone's full name in the
+  format's locale when a library registers names through the new `:zone-names`
+  extension point, as jolt-lang/time does; `:date-names` takes `:am-pm`, `:eras`
+  and `:week`.
+- A local time that a daylight-saving change skips or repeats is the instant the
+  JVM takes it for, in `SimpleDateFormat`, `GregorianCalendar` and `Date`: the
+  later one when the clock went back, and moved on when it went forward.
+- **`Calendar` sets and reads its fields as the JVM's does.** Every field can be
+  set, where most did nothing, and the ones set last decide when they disagree.
+  `YEAR` counts in its era. Calendars compare, are equal by value and print as
+  `#inst`.
+- `TimeZone.inDaylightTime` is right for a zone whose standard offset changed,
+  and for Dublin and Casablanca, whose tz data counts winter as the change.
+- `(Date. y m d)` and `java.sql.Date` take a month outside 0-11 and carry it into
+  the year.
+- **`Period/between` with a negative or a borrowed day.** `2024-01-31` to
+  `2024-03-01` was `P1M-1D` for `P1M1D`, and a period of years going back mixed
+  signs. `Period.normalized` truncates toward zero.
+- **`LocalDateTime.toInstant`, `toEpochSecond` and `ofEpochSecond` use the offset
+  they are given.** They took every one for UTC, and `toInstant` dropped what is
+  below a millisecond.
+- **`Duration` and `Period` parse and print what the JDK's do.** A leading sign,
+  lower case, a comma and a fraction of up to nine digits are read, and a text
+  that does not match is a `DateTimeParseException`. `Duration.plus` and `minus`
+  take a unit, `dividedBy` takes a `Duration`, and a unit of estimated length is
+  refused.
+- `Duration/between` reads its end as the start's type and refuses a date.
+- **java.time arithmetic past a long or an int throws `ArithmeticException`**, as
+  `Instant.toEpochMilli` and `Date/from` do for an instant milliseconds cannot
+  hold. The results were BigInts.
+- `LocalDate/parse` and the other ISO parsers refuse the year `-0000`, and
+  `Instant.compareTo` a value that is no `Instant`.
+- `isBefore`, `isAfter`, `isEqual` and `compareTo` of the java.time types take a
+  value of their own class only: another is a `ClassCastException` and nil a
+  `NullPointerException`. A `LocalDate` compared itself with a `LocalDateTime`.
+- `Calendar/WEEK_OF_YEAR`, `WEEK_OF_MONTH` and `DAY_OF_WEEK_IN_MONTH` read as 0.
+- A zone that tzdata has no abbreviation for prints as `GMT+04:00`, not `+04`, in
+  `Date`'s string, `%tZ` and `z`.
+- A failed cast names the JVM's class and wording in `compare`, `nth`, `subvec`,
+  the ref, atom, agent and volatile functions, the array functions, `bigint`,
+  `bigdec`, `symbol`, `vec`, `shuffle`, `realized?`, `bases`, `supers` and the
+  struct functions. Some raised a plain `ExceptionInfo` or a Chez message such
+  as `x is not of type #<record type>`. A nil argument's
+  `NullPointerException` says which method was called on what.
+- `(throw nil)` is a `NullPointerException`; it threw nil, which no catch clause
+  could read. `(sort nil coll)` sorts in the natural order.
+- `slurp`, `spit` and `clojure.java.io` print the value they cannot open
+  readably, with its strings quoted.
+- `(seqable? x)` is true of a `StringBuilder` and a `DirectoryStream`.
+- `.with` accepts every `ChronoField` of its type and any adjuster: a `Month`,
+  `DayOfWeek`, `Year`, `YearMonth`, `MonthDay` or `LocalDate`. Many threw a plain
+  `ExceptionInfo`.
+- `.range` answers the JDK's range. Fields it did not know answered
+  `0 - 999999999999`, and a `LocalDateTime`'s `DAY_OF_MONTH` did too.
+- `.until` and `between` convert the end to the start's type, count
+  millennia and eras, and no longer count a day or month whose time of day is
+  not reached.
+- A unit or field a type lacks throws `UnsupportedTemporalTypeException` from
+  `plus`, `get`, `with` and `truncatedTo`, with the JDK's message. `truncatedTo` a
+  week or more returned the value untouched.
+- `ValueRange` checks its bounds and has `isValidIntValue`,
+  `checkValidValue` and `checkValidIntValue`. `Instant/MIN` and `Instant/MAX`
+  are the JDK's.
+- `SimpleDateFormat` formats milliseconds (`S`).
+- Threads that reach a provided class while its provider autoloads now also wait
+  for the registrations held against the provider's claim. With jolt-lang/time,
+  futures resolving `java.time.Instant` at once got one value and "No
+  dependency provides java.time.Instant" for the rest (#2429). They also wait
+  when a plain `require` loaded the install namespace first, and a thread that
+  finds the class before all its members are in waits for the rest rather than
+  failing with "No matching field or method".
+- In a release build, redefining a `^:redef` fn (or binding a `^:dynamic` one)
+  to return another type could crash its callers, which had been compiled for
+  the original's inferred return type (#2331).
+- A release build could answer a double for a long, or fail, when a fn its
+  plain calls pass doubles was also called through `#'f`, a resolved `'ns/f`, a
+  data reader's form, a macro's expander or namespace metadata (#2331).
+- A release build could answer a double for a long when a fn was also called
+  through `resolve`, `ns-resolve`, `ns-publics`, `eval` or `load-string`. Each
+  such call is now decided where it is made. A literal name, such as
+  `(resolve 'app.core/hot)` or `(ns-publics 'app.core)`, leaves the fns it can
+  name untyped, through an alias or a `:rename` too. A name built at run time,
+  code run from data (`eval`, `load-string`), or one of these fns passed as a
+  value, turns off param inference for the whole build, with a note saying
+  which call did it (#2365).
+- A built binary whose only `eval` was `clojure.lang.Compiler/eval` was built
+  without the compiler and died at the call. `--tree-shake` also missed
+  `Var/find`, `Var/intern` and `.findInternedVar`, which find a var by name as
+  `resolve` does.
+- A `:refer` with `:rename` or `:exclude` was registered in a built binary under
+  the original names, so `(resolve 'new-name)` answered nil there.
+- A native region took a call to a builtin's name for the builtin when the
+  namespace excluded it from clojure.core and defined its own: a `defnative max`
+  was never called.
+- A binary whose only `eval` was in a def's metadata, as in
+  `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
+  startup (#2331).
+- **`File.list` and `File.listFiles` apply their filter.** A `FilenameFilter`
+  or `FileFilter` argument was ignored and every entry returned, so
+  `tools.gitlibs` could pick the wrong checkout for a sha prefix or fail with
+  `Prefix not unique`. A fn works as the filter too, and an exception it
+  throws reaches the caller (#2361).
+- A deftype or record from a hyphenated namespace prints its class as the JVM
+  does, `my_ns.core.T`, in `str`, `pr`, `.toString` and error messages. They
+  said `my-ns.core.T`, though `(.getName (class x))` was right.
+- `(class (Clock/systemUTC))` is `java.time.Clock$SystemClock`, and the fixed,
+  offset and tick clocks have their classes too. All four answered
+  `java.time.Clock`. `Clock` is an `InstantSource`.
+- `(TimeZone/getTimeZone "PST")` and the JDK's other three-letter ids are their
+  regions; they read as UTC. An id nobody knows is `GMT` and `GMT+5` is
+  `GMT+05:00`, as on the JVM, where the id was kept as written. `TimeZone/SHORT`
+  and `TimeZone/LONG` are defined. A region `ZoneId`'s class is
+  `java.time.ZoneRegion`.
+- `with-meta` on a deftype that does not declare `IObj` throws
+  `ClassCastException`, and `(instance? IObj x)` is false for one. `vreset!`
+  and `send` on the wrong type name the class they wanted.
+- `US/Pacific`, `NZ`, `CET` and the tz database's other older names are found
+  where the host ships without them, as Debian and Ubuntu do; they read as `GMT`
+  there. The JDK's `SystemV/` zones are known everywhere, and `EST`, `MST` and
+  `HST` have one offset for all dates.
+- `getRawOffset` and `useDaylightTime` read a zone's last rules, as the JDK does,
+  so British Columbia's move to one offset at the end of 2026 shows.
+- `filterv` takes an `IReduceInit` that is no seq.
+- `into`, `vec`, `set`, `frequencies` and `group-by` from a lazy seq or a list use
+  a `CollReduce` impl a program extended to its class, as `reduce` does.
+- `(into {} xform from)` with 9 or more keyword-keyed entries orders the map as
+  `(into {} (map f from))` and the JVM do. It used to stay in insertion order.
+- `partition` with a step no larger than its size no longer reads one element
+  past a part, and `sequence` and `eduction` with a transducer realize nothing
+  past the element that filled the next one or ended the reduction.
+- `nth` and destructuring work on an eduction, a reify's own `nth`, and any
+  `Sequential` type that has none. They threw `UnsupportedOperationException`.
+  `sequential?` is true of a record that declares `clojure.lang.Sequential`.
+- `update-vals` of a vector is a vector, and of an array map with more than 8
+  entries keeps its order, as on the JVM.
+- `reduce-kv` works on a type that only implements `IReduceInit`. Over a map entry
+  it takes the key and the value as entries themselves, as the JVM does, where it
+  passed the indexes 0 and 1.
+- A multimethod whose dispatch fn takes no args can be called with none.
+- A transient vector called with a key out of range or no integer throws, as on
+  the JVM. It answered nil.
+- The wrong op on a transient, `(assoc! (transient #{}) :a 1)`, names both classes
+  in its `ClassCastException` when a source's own `reduce` is what calls it.
+- `partition` looks at its size when a partition is asked for, and 2.0 or 1.5 is
+  never a partition's count, as on the JVM.
+- `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
+  and `(unchecked-float nil)` names the method the JVM does.
+- **Runaway recursion stops at an eighth of the heap ceiling by default**, and at
+  no less than 64MB or more than 1GB: 1GB on a machine with 32GB or more. The
+  default was 80% of the ceiling, which grew with the machine: 6.8GB on a 32GB
+  one, for each thread. 64MB is up to about 8 million of the smallest frames, 2-3
+  million of a typical function's, or 20 thousand nested `try`s. A stack starts
+  small and grows as it is used. `JOLT_STACK_LIMIT` still sets the limit or turns
+  it off (#2408).
+- `apply list` and `list*`, reading a list, `apply str`, `str/replace` and
+  `String.repeat` no longer use stack for each element or match, which for a few million of them is more than the
+  limit. Nor does `jolt build --profile-use` reading a profile (#2408).
+- The stack limit counts all a deep stack holds. A recursion through `try`,
+  `binding` or a delay read as a small part of its size, so it met the heap
+  ceiling first, as an `OutOfMemoryError`, or ran on for minutes. The collector
+  also keeps its nursery small while a stack is deep, so a stack no longer passes
+  its limit by hundreds of megabytes unseen (#2408).
+- `bin/jolt` in source mode has a heap ceiling, as the built `jolt` does. It
+  ignored `JOLT_MAX_HEAP` and grew until the kernel killed it (#2408).
+- A caught `OutOfMemoryError` no longer keeps the stack it was thrown from, which
+  made the handler's next allocation run out again.
+- An exception caught under many open `try`s, `finally`s or forcing delays no
+  longer costs time in proportion to how many are open. A catch leaves only the
+  frames between the throw and itself, so a rethrow through 16,000 nested `try`s
+  takes under 20 ms where it took over 300 ms, and a delay that derefs itself
+  reaches its `StackOverflowError` far sooner (#2408).
+- `spit`, `StringBuilder`, writers, `PrintStream`, `String/valueOf`, `String/join`
+  and the other `java.*` classes show a collection as its `toString`, strings
+  quoted: `(spit f {:a "b"})` wrote `{:a b}`, which does not read back. A `nil`
+  is `null` where Java writes it so. The messages for a duplicate key and a key
+  with no value quote the key too.
+- `PrintStream`'s `print` and `println` of a number write its digits. They wrote
+  the character with that code.
+- A `PrintStream` never throws an `IOException`. A write after `close`, or one its
+  target fails, is dropped and `checkError` answers true, and a second `close` does
+  nothing. Writes after `close` still reached the target, and its exception came out
+  of `print`. One made with autoFlush flushes after every text and array write, not
+  only `println`.
+- A prompt written with `(.print System/out "name> ")`, or with `write`, `printf` or
+  `append`, shows before the program waits for the answer. On a terminal `System/out`
+  and `System/err` now show every write at once, and a read of standard input first
+  writes out what a pipe or a file has not been sent yet. The prompt stayed hidden
+  until a newline or a `flush`. Output to a pipe or a file is still buffered.
+- Reading from `System/in` or `*in*` after `System/in` is closed throws
+  `IOException` "Stream closed" from `read-line`, `slurp` and `io/copy` too. They
+  threw a `RuntimeException` with Chez Scheme's message.
+- `(PrintStream. file)` and `(PrintStream. name)` open the file, with a charset too,
+  and a `nil` or anything else that is no `OutputStream` is refused.
+- `spit`, `io/copy` of text, `io/writer` and `PrintWriter.` work on a `PrintStream`
+  over a stream of your own. They threw.
+- `(java.util.Date. 5.5)` is refused, as is a ratio or an integer past the long
+  range. `java.sql.Timestamp.` and `java.sql.Date.` cast any number to a long, so
+  5.5 is 5, not 6, and refuse an argument count they have no constructor for.
+- `Random` and `SecureRandom` honour the bound of `.nextInt(origin, bound)`, and
+  refuse one that is not above its origin.
+- `.read(buf, off, len)` on every reader and stream checks the region before it
+  reads, so one outside the array no longer writes part of it or takes input. A
+  length of 0 is `0` at the end of input, not `-1`.
+- `StringReader.skip` stops at the ends of the string, takes a negative count, and
+  answers how far it went.
+- `PushbackReader` holds as many characters as it was made for, one by default,
+  and an `unread` past that is an `IOException`, as is any use after `close`.
+- A `PrintWriter` written to after `close` reports it from `checkError`.
+- On macOS a character a charset lacks is written as `?`. The system's iconv
+  substituted a letter like it, so `(.getBytes "đ" "windows-1252")` was `d`.
+  `CharsetEncoder.canEncode` answers for these charsets too, where it was always
+  true.
+- `BigInteger.` has its `(byte[])`, `(byte[], off, len)`, `(signum, byte[], off,
+  len)`, `(numBits, Random)` and `(bitLength, certainty, Random)` constructors.
+- `(Thread. nil f)` and the longer forms with a `nil` group run `f`. They took the
+  `nil` for the target, and the thread did nothing.
+- An interrupt a `ThreadFactory` makes before the thread starts reaches the task of
+  a thread-per-task executor.
+- Constructor arguments the JVM refuses are refused: a negative capacity, a load
+  factor of 0, a `nil`, a map or a number where a collection goes, a cause that is
+  no `Throwable`, `ExceptionInfo` data that is no map, a `Cons` rest that is no
+  seq, an array of the wrong kind for an atomic array, a ratio or a `BigInt` for a
+  `StringBuilder`, and a `nil` thread name. `(.repeat s -1)` throws as well.
+- `Base64` decoders check the padding. `"aGVsbA="`, a lone character and text after
+  the padding decoded to something.
+- `Integer/parseInt` and the other integer parsers read any decimal digit, such as
+  Arabic-Indic, as `Character/digit` does.
+- `slurp` reads a `char[]`.
+- **A `^long` record or deftype field holds a long.** `(->R 1.5)`, `assoc`,
+  `into`, `map->R` and `set!` of such a field stored what they were given, and
+  now cast it as they do for a `^double` field: 1.5 is 1, and nil or a string
+  throws.
+- **`+`, `-` and `*` of three or more operands stay exact up to the first
+  double.** `(- 9007199254740993 9007199254740992 0.5)` was -0.5 when the types
+  were known, and is 0.5. `<` and the other comparisons compare two integers as
+  integers there too.
+- **A built program no longer trusts a type its code has changed.** `jolt build`
+  typed a closure passed to `mapv`, `reduce` and the like by the collection's
+  elements even when the closure called itself or `recur`red with something
+  else, or hinted the param `^long`; a protocol call by the impls written in
+  `defrecord` and `extend-type`, leaving out `reify`, `extend` and other
+  arities; a fn with a second `def` inside a `let` or `when` by the first one;
+  the params of `-main` by the program's own calls of it; and a record field
+  without counting `assoc` reached through `resolve` or `ns-publics`. Such a
+  program could give a wrong answer, hang or crash.
+- **A built program no longer drops an error from a field it doesn't read.**
+  `(let [p (->P (+ 1 x) 2)] (:b p))` gave 2 with a string for `x`, and
+  `(:b (->P x 2))` did where the first field is `^double`. Both throw, as they do
+  under `jolt run`.
+
+## [0.8.35] - 2026-12-16
+
+`jolt script` is new: it compiles code as it is first run, so a short program
+that loads a lot starts several times faster. `ProcessHandle`, `HexFormat`,
+`Cleaner`, `PriorityBlockingQueue` and `ThreadLocalRandom` are new too. A name,
+a hint or a literal that the JVM refuses is more often refused here. A
+`^double` record field now throws when given nil or a non-number, where it
+stored the value.
+
+### Added
+
+- **`jolt script` and the on-demand analyzer.** `jolt script FILE` (or `-m
+  NS`) runs like `jolt run`, but compiles each fn on its first call, each `if`
+  branch on first entry and each `catch` clause when it catches, instead of
+  everything at load. Code that never runs is never compiled, so a program
+  that calls little of what it loads starts several times faster: a cold
+  `(require 'sci.core)` drops from about 2 s to 0.3 s. `JOLT_ON_DEMAND=1` does
+  the same for any command. Either way the AOT cache is off. Compile errors in a fn
+  surface when it is first called, names resolve at that call, and its frames
+  are missing from stack traces. Analyzer by Isak Sky (#2155).
+
+- **`java.util.concurrent.PriorityBlockingQueue`.** PriorityQueue's heap
+  under a lock, unbounded: `add`, `offer` and `put` never wait, and
+  `remainingCapacity` is `Integer.MAX_VALUE`. `take` and the timed `poll` wait
+  as ArrayBlockingQueue's do, so a fiber parks instead of pinning its carrier
+  and an interrupt throws `InterruptedException`. It orders by the comparator
+  given to `(PriorityBlockingQueue. n cmp)`, a Clojure fn or a `Comparator`,
+  or by natural ordering. The comparator may park a fiber or call the queue
+  back. It also has `peek`, `element`, `remove`, `contains`,
+  `clear`, `drainTo`, `toArray`, `comparator`, `addAll`, `forEach` and
+  `removeIf`, and `seq` and `count` work on it. Iteration, `toArray`, `seq` and
+  `str` read a snapshot taken under the lock, as the JDK's iterator does.
+
+- **`java.lang.ref.Cleaner`.** `Cleaner/create`, `.register` and
+  `Cleanable.clean`. An action runs once, either from `clean` or on a daemon
+  thread after its referent is collected, and stays registered while the
+  referent is reachable even if the `Cleanable` is dropped. Every Cleaner
+  shares one daemon, so a blocked action delays the others;
+  `Cleaner.create(ThreadFactory)` throws `UnsupportedOperationException`.
+
+- **Binding frames and reachability fences.**
+  `Var/getThreadBindingFrame` and `Var/resetThreadBindingFrame` save and
+  install a thread's whole binding stack. A restored stack shares its bindings
+  with the original, so a `set!` under it is visible in both. Writes are still
+  refused from any thread or fiber except the one that bound the var.
+  `jolt.host/capture-binding-frame-without` captures the visible bindings minus
+  one var and leaves the installed stack alone.
+  `Reference/reachabilityFence` keeps its argument reachable up to the call.
+
+- **Switches for hunting intermittent memory faults** (#2259, #2266). When
+  jolt hits an `invalid memory reference`, it now writes to stderr what it was
+  doing: the faulting address and pc, the thread, how many collections had
+  run, the procedure the pc is in (or the C library and symbol), and up to 40
+  Scheme frames under it. It also keeps the fault's frames, so a caught fault's
+  `.getStackTrace`, a `clojure.test` error and the uncaught-exception report
+  show the Clojure functions that were running. Before this they showed only
+  the catch, or nothing, because Chez resets the stack before it raises the
+  error. Set `JOLT_FAULT` to change this:
+  - `JOLT_FAULT=report` is the default. At most three reports are written per
+    process.
+  - `JOLT_FAULT=abort` writes the report, then lets the signal kill the
+    process, leaving a core dump to open in gdb where `ulimit -c` allows.
+  - `JOLT_FAULT=off` keeps Chez's own behaviour.
+
+  `JOLT_CHECK_HEAP=1` runs Chez's heap verifier before and after every
+  collection. It aborts at the first collection that finds a bad pointer or a
+  missing write-barrier mark, printing what it found on stdout. That catches
+  corruption at most one collection after it happens, not whenever the program
+  next trips over it. It is slow: about 9x on a small program. `JOLT_GC_POLICY=chez`
+  collects on Chez's own schedule instead of jolt's GC policy, to A/B whether a
+  fault depends on that policy. These combine with the existing switches:
+  `JOLT_GC_TRIP_BYTES` (a small value forces frequent collections),
+  `JOLT_GC_LOG=1`, `JOLT_SPECIALIZE=0` (the specializer only runs under
+  `JOLT_TRACE=0` anyway), `JOLT_TIERUP_THRESHOLD=0` and `JOLT_AOT_CACHE=0`.
+  The fault report and frames need jolt's patched Chez (chez-patches/0016). A
+  jolt built against a stock Chez behaves as before.
+
+- **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
+  (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
+  when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
+  whose `startInstant`, `command`, `arguments`, `commandLine`, `user` and
+  `totalCpuDuration` are each an `Optional`, empty when the OS won't say. The
+  start instant has the JVM's millisecond resolution, where `ps` gives whole
+  seconds. Read from libproc and `sysctl` on macOS, from `/proc` on Linux,
+  and on Windows from a Toolhelp snapshot, `GetProcessTimes`,
+  `QueryFullProcessImageNameW` and the process token, where `user` is
+  `DOMAIN\name` and, as on the JVM, `arguments` and `commandLine` are empty.
+  Handles from `Process.toHandle` get the same methods.
+
+- **`java.util.HexFormat`.** `of`, `ofDelimiter`, the `with*` builders and
+  their accessors, `formatHex` (whole array, a range, or into an Appendable),
+  `parseHex` (from a CharSequence, a range or a char array), `toHexDigits`,
+  `fromHexDigits`, `fromHexDigitsToLong`, `isHexDigit` and `fromHexDigit`, with
+  the JDK's exceptions and messages. jolt integers carry no byte, short or int
+  width, so `toHexDigits` of any number takes the long overload and gives 16
+  digits; `(.toHexDigits f x 2)` asks for fewer. The shim loads on first use.
+
+- **`java.util.concurrent.ThreadLocalRandom`.** `current` answers one shared
+  instance whose draws come from the calling thread's own SplitMix64 state.
+  It has `nextInt`, `nextLong` and `nextDouble` with no bound, a bound, or an
+  origin and bound, plus `nextFloat`, `nextGaussian`, `nextBoolean`,
+  `nextBytes` and the `ints`, `longs` and `doubles` streams. Bounded longs are
+  drawn in exact integers, so a range past 2^53 is exact. Bad bounds throw the
+  JDK's IllegalArgumentException, and `setSeed` is
+  UnsupportedOperationException.
+
+### Changed
+
+- **Direct TZif zoneinfo parsing for timezone offsets and abbreviations.**
+  `jolt.host/tz-offset-seconds` and timezone abbreviation lookups now parse
+  standard IANA TZif binary files (v1–v4, honoring `TZDIR` and rejecting path
+  traversal) directly in Chez Scheme once per zone, caching transition tables
+  and trailing POSIX TZ rules (for post-2038 dates) in a lock-free immutable
+  snapshot. Sequential uncached lookups no longer acquire `tzp-mutex` or
+  mutate `TZ`/`tzset()`, cutting 1,000 distinct `America/New_York` offset
+  lookups from ~215 ms to ~0.10 ms (>2,000× faster) while falling back to the
+  existing libc probe when no tzfile is available. On Android, where bionic
+  keeps every zone in one bundled `tzdata` file rather than a file per zone,
+  zones are read out of that bundle (the tzdata module's copy, then the system
+  image's). Each parsed zone is cached once per process, and `TZDIR` is read
+  once at startup and fixed for TZif lookups (using that directory exclusively
+  when set and non-empty, or `/usr/share/zoneinfo` and bionic's bundles when
+  unset or empty), so mid-process `TZDIR` changes and tzdata updates do not
+  affect zones served by the TZif reader until restart, as libc does with `TZ`
+  unchanged. Two paths still read the live environment: on uncached bundle
+  misses (when startup `TZDIR` is unset or empty and `/usr/share/zoneinfo`
+  lacks the zone), `ANDROID_TZDATA_ROOT` and `ANDROID_ROOT` are read live
+  while already-cached bundle zones keep their cached entries; and lookups
+  that fall back to the libc probe (zones absent from the startup TZif source,
+  leap-second or malformed files, unparseable POSIX footers, and POSIX `TZ`
+  strings) follow libc's own live `TZDIR` handling (e.g. glibc honours
+  mid-process `TZDIR` changes there).
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
@@ -24,6 +953,160 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Hash values are unchanged.
 
 ### Performance
+
+- **Redefining a macro no longer keeps earlier functions on Tier-0** (#2287).
+  Any macro defined a second time (loading `clojure.core.async` after your own
+  namespaces does this) stopped every function created before it, in every
+  namespace, from tiering up, so they ran about 3x slower for the rest of the
+  process. Tier-0 already replays the expansions a function's own analysis
+  made, so a redefinition now blocks a tier-up only when its compile would
+  have to expand a macro again. A function that gets hot while another form is
+  being compiled also replays its expansions now, instead of running its
+  macros a second time. A function redefined as a macro, or a macro turned
+  back into a function with `.bindRoot`, now keeps earlier functions that call
+  it from tiering up; their tier-up used to expand where they had called it,
+  or call where they had expanded it.
+
+- **A `^doubles` or `^floats` `let` local reads its array without a check per
+  access.** Its backing is bound once beside the local, as a parameter's
+  already was, and a loop over it indexes that directly. `bench/arrays` 990 →
+  865 ms. A loop summing a `let`-bound `double[]` runs 810 → 680 ms, and the
+  same loop over a `float[]` 810 → 680 ms.
+
+- **Unhinted `<`, `>`, `<=` and `>=` compare fixnums and doubles inline.** Two
+  fixnums take an `fx` compare and two doubles an `fl` compare, on Chez and
+  Gambit, before the generic numeric path. A loop of fixnum compares is 20%
+  faster, doubles 43%, `(fib 30)` 8%; ratio and bigint compares pay for the
+  extra type tests, 5% and 3% slower.
+
+- **Source loads read the compiler's dynamic vars through their cells.**
+  `*unchecked-math*`, `*allow-unresolved-vars*`, `*compiler-options*`,
+  `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
+  for every node the analyzer and Tier-0 handled. Loading 2000 small `defn`s
+  is about 4% faster, cache-off library loads 2-3%.
+
+- **The analyzer resolves a call's head once.** It asked about the same
+  symbol up to five times in a row, each a walk of the namespace, refer and
+  clojure.core tables by `"ns/name"` string, and `var-private?` interned
+  `:private` on every call. With the change above, source loads are 7-9%
+  faster than 0.8.34.
+
+- **A refer or a `remove-ns` no longer stops other namespaces' functions from
+  tiering up.** What a name means is tracked per namespace, so changing it in
+  one namespace leaves every other namespace's Tier-0 code eligible to compile.
+
+- **Loading checks and packs each form for less.** The success-type check no
+  longer builds an `"ns/name"` key per call node for tables a load leaves
+  empty, `get` on a keyword or a number answers nil without walking the
+  registered lookup arms, Tier-0 takes its packing locks once per form instead
+  of per node, and whether an `eval` compiles in place is worked out only
+  when a form has one.
+
+- **The analyzer does less per form.** A macro's arguments are walked for
+  reader shapes and their names resolved once per top-level form instead of
+  at every expansion level; a top-level fn skips the free-local walk; a new
+  local rebuilds only the env tables that knew its name; and a fn body with
+  no `recur` skips the tail-position check. Source loads are 15-19% faster
+  than 0.8.34 in all.
+
+- **Records and types with more than 8 fields keep their fields inline.** A
+  `defrecord` or `deftype` wider than 8 fields used to spill its fields into a
+  separate vector, so construction cost two allocations and a rest-list and
+  `assoc` copied twice. Every width is now one record, like a JVM class:
+  constructing a 24-field record drops from about 130 ns to 20 ns, and `assoc`
+  on it from about 120 ns to 65 ns. Record `assoc` also skips the generic
+  dispatch wrappers, about 25% faster at any width. Images go to format 19;
+  older images with wide records still restore. Gambit keeps the spill layout.
+
+- **Record `=` and `hash`, map and set `hash`, and `apply` are faster.** `=` on
+  two records reads their fields straight from the record slots: 176 ns to 56
+  at 8 fields and 510 ns to 95 at 24. Hashing a record takes its key hashes
+  from the type and mixes in 32-bit arithmetic without per-step sign fixes,
+  and map and set hashing no longer allocate per entry: hashing a fresh
+  24-field record drops from 1.2 us to 0.52, a fresh 8-entry map from 395 ns
+  to 250. `apply` reads a vector of arguments by index and calls a fn
+  directly, and a variadic core fn such as `+` folds a vector rest a chunk at
+  a time: `(apply ->R8 v)` drops from 168 ns to 83 and `(apply + v)` from 330
+  ns to 123.
+
+- **Faster keyword interning, `String`-from-bytes decoding, and transient
+  collection builds.** Two-arg `(keyword ns name)` now probes grow-only
+  open-addressed intern tables directly without allocating a combined
+  `"ns\0name"` key (namespaced hit drops from ~58 ns to 18–30 ns, bare hit
+  from 21 ns to 13 ns). `String` constructors over byte arrays and bytevectors
+  use fixed-arity `case-lambda` dispatch and decode slices directly from the
+  backing bytevector without intermediate slice copies (`hibyte` slices ~1.7–1.9x
+  faster, UTF-8 / ISO-8859-1 / US-ASCII slices ~2.5–3.9x faster). Editable HAMT
+  nodes track `dmap` and `nmap` separately so `enode-freeze` runs in a single
+  unchecked pass, empty hash transients materialize a 1-entry `hnode` directly,
+  and `conj!`/`persistent!` fast-path native transients (1-entry transient sets
+  ~2.0x faster, small transient vectors ~1.6–1.9x faster, 9-entry hash maps
+  ~1.13x faster).
+
+- **Faster `random-uuid` and 128-bit `java.util.UUID` representation.** `juuid`
+  now stores its 128 bits directly as two signed 64-bit integers (`msb`, `lsb`)
+  with a lazily formatted and cached canonical string, eliminating hex
+  re-parsing in `getMostSignificantBits`, `getLeastSignificantBits`, `compare`,
+  `hash`, `version`, and `variant` and eager string formatting in `(UUID. msb
+  lsb)` and `(random-uuid)`. The Chez host CSPRNG (`jolt-random-bytes` and
+  `random-uuid`) now refills a per-carrier 4 KiB buffer via `arc4random_buf` on
+  POSIX hosts that provide it (falling back to mutex-guarded `/dev/urandom` on
+  other POSIX hosts and `BCryptGenRandom` on Windows), keying the buffer by
+  thread and process id, guarding fast-path slices against fiber preemption,
+  and zeroing consumed slices. Micro-benchmarks (500k ops, median of 5):
+  `(random-uuid)` 1941.2 → 42.7 ns/op (~45x), `(UUID. m l)` + `getMost`/`getLeast`
+  round-trip 1224.0 → 252.3 ns/op (~4.9x), `(compare u1 u2)` 897.0 → 55.7 ns/op
+  (~16x), `(hash u)` 487.0 → 122.9 ns/op (~4.0x). State-image format 18 reads
+  legacy `chez-juuid-v1` records from format 2–17 images transparently.
+
+- **Native bytevector accessors for `ByteBuffer` and zero-allocation
+  `Double`/`Float` raw-bit casts.** `java.nio.ByteBuffer` (`getLong`/`putLong`,
+  `getDouble`/`putDouble`, `getFloat`/`putFloat`, `getInt`/`putInt`,
+  `getShort`/`putShort`, `getChar`/`putChar`) and its typed buffer views now
+  read and write backing bytevectors directly through Chez's native endian-aware
+  `bytevector-*` accessors instead of byte-by-byte bignum loops, with NaN
+  payloads, `-0.0`, infinities, unaligned offsets and signaling float NaNs
+  preserved identically to the JVM. `sa-flonum->bits` / `sa-flonum->s64` read
+  the 64-bit payload straight from the flonum, and `sa-bits->flonum`,
+  `sa-s64->flonum`, `sa-flonum->f32-bits` and `sa-f32-bits->flonum` reuse a
+  per-thread 8-byte scratch buffer instead of allocating per call.
+  Micro-benchmarks (200k ops, median of 7): `ByteBuffer` `getLong` 61.0 → 21.2
+  ns/op (~2.9x), `putLong` 63.7 → 18.2 ns/op (~3.5x), `getDouble` 67.3 → 21.4
+  ns/op (~3.1x), `putDouble` 94.6 → 26.3 ns/op (~3.6x),
+  `Double/doubleToRawLongBits` 46.6 → 16.9 ns/op (~2.8x),
+  `Double/longBitsToDouble` 53.4 → 27.3 ns/op (~2.0x),
+  `Float/floatToRawIntBits` 148.4 → 11.9 ns/op (~12.5x),
+  `Float/intBitsToFloat` 79.2 → 13.5 ns/op (~5.9x); `jolt-fressian`
+  `encode-double-arr-1000` 100.4 → 30.8 µs/op (~3.3x) and
+  `decode-double-arr-1000` 74.4 → 28.3 µs/op (~2.6x).
+
+- **`.compareTo` on a keyword or a symbol hits the record call-site cache.** A
+  comparator written for the JVM as `(.compareTo ^Comparable a b)` walked every
+  dispatch arm to the by-name method chain on every call. 3,000,000 calls on
+  two keywords take 94 ms, down from 626 ms (`compare` takes 65 ms), and the
+  same keyword twice is 35 ms, down from 700 ms. Results and the checkcast
+  errors are unchanged.
+
+- **UUID, `java.util.Date`, and `java.sql.Timestamp` instance methods hit the
+  record call-site cache.** Registered `juuid`, `jinst`, and `jts` with
+  `register-record-method-resolver!` (`host/chez/java/io.ss`,
+  `host/chez/java/inst-time.ss`) so repeated `.method` calls resolve directly
+  from the per-site cache instead of walking `method-dispatch-arms` on every
+  invocation. Micro-benchmarks (1M calls, median of 5): `UUID.getMostSignificantBits`
+  118.9 → 24.2 ns (~4.9x), `UUID.getLeastSignificantBits` 126.0 → 23.7 ns
+  (~5.3x), `UUID.toString` 238.0 → 10.2 ns (~23x), `UUID.hashCode` 150.9 →
+  41.9 ns (~3.6x), `UUID.equals` 378.3 → 17.1 ns (~22x), `Date.getTime` 93.1 →
+  8.1 ns (~11.5x), `Date.equals` 195.8 → 9.5 ns (~21x), `Date.before`/`after`
+  161 → 10.0 ns (~16x), `Timestamp.getNanos` 136.9 → 14.3 ns (~9.6x);
+  `jolt-fressian` `encode-event` drops from 6.68 to 5.51 µs/op (-17.5%) and
+  `encode-bulk-100` from 397.11 to 298.92 µs/op (-24.7%).
+
+- **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
+  only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
+  `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in
+  its own body to a direct jump to the handler, skipping the backtrace capture
+  and catch dispatch of a full throw. Throws from called functions, lazy seqs
+  and closures still go through the ordinary catch.
 
 - **An `instance?` miss stays cheap once a library registers an instance
   check.** Loading `jolt.socket`, `jolt.time` or core.async registers a library
@@ -57,6 +1140,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(aget a i)` on a byte or long array at an in-range index is read in
   `nth`'s array arm instead of through three more calls; a 115-byte scan
   without a `^bytes` hint went from ~2.1x the hinted scan to ~1.25x (#2177).
+
+- **An `if` on `zero?`, `pos?`, `neg?` or a two-argument `=` skips the
+  truthiness test.** Those calls compile to inline forms on Chez, and the
+  check that lets a test answering a real boolean skip `jolt-truthy?` didn't
+  know the inline names, so every such `if` paid for the extra call. A count-down loop on `(zero? j)` went from about 16 to 10 ms over ten
+  million steps, and one on `(= j 0)` from 36 to 32.
+
+- **A first run loads as fast as one with the cache off.** On an AOT cache
+  miss, emitting each form's Scheme for the cache took longer than analysing
+  and running it, and that Scheme only serves later runs. A namespace's first
+  miss under a key now writes only the small sidecar files its key needs, and
+  its second miss emits and publishes the artifact, as every miss did before.
+  On a generated 5,216-line project the first run loads in 3.8 s (3.8 s with
+  the cache off, 10.6 s before); the second still takes 10.6 s, and the third
+  is a hit. This covers a fresh checkout, a CI job and every consumer of an
+  edited macro namespace. `JOLT_AOT_TWO_STAGE=0` publishes on the first miss
+  (#2167).
 
 - **Hot code loaded from source runs compiled.** A namespace the AOT cache
   misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
@@ -119,7 +1219,509 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
   measures these shapes.
 
+- **`subvec` on a persistent vector is about 3-9x faster.** A native vector
+  with in-range indices is sliced in one allocation: `(subvec v 1)` on a
+  two-element vector takes 18 ns and 80 bytes instead of 72 ns and 192, and
+  an empty range returns the shared empty vector without allocating.
+
+- **A traced tail call no longer calls a procedure to record its site.**
+  `jolt-site!` was a top-level procedure on Chez, so every tail call in code
+  compiled with tracing on (the default when running from source) paid a call
+  for one register store. It is now syntax that expands to the store.
+
+- **A fiber's socket waits make fewer system calls** (#2209). The poller
+  registers each direction of a descriptor with the kernel once,
+  edge-triggered, instead of before every wait, and each descriptor has its
+  own lock. A minimal keep-alive server with 100 connections answers 25%
+  more requests on 4 carriers and 74% more on 10 from the first change
+  alone. `JOLT_IO_POLLER=oneshot` restores the old behaviour.
+
+- **`jolt` starts about 20 ms sooner when nothing needs compiling** (#2196).
+  The compiler's back half, `clojure.pprint`, `clojure.repl`, `clojure.main`
+  and some host files load on first use. `jolt -e 1` went from 156 ms to
+  137 ms. A run that does compile pays about 11 ms for the load. Apps built
+  with `jolt build` are unchanged.
+
+- **Faster conversions between arrays, vectors and argument lists.** `vec` on
+  an object array is about 3.7x faster, `LazilyPersistentVector/createOwning`
+  3.8x, `to-array` on a vector 1.7x, and `apply` with a two-element object
+  array about 2x. `=` on two lazy seqs is about 2x faster, and `next` on a
+  vector no longer allocates a cell for the first element.
+
+- **One-argument `.valAt` on a map hits the call-site cache.** A Meander
+  matcher that makes 16 such lookups per four events runs about 5x faster.
+
 ### Fixed
+
+- **Metadata on a fn literal or a `reify` form is on the object.**
+  `(meta ^{:a 1} (fn [x] x))`, `(meta ^:b #(inc %))` and
+  `(meta ^{:a 1} (reify Object))` were nil. Malli dispatches
+  `print-method` on it, so its schemas print as data again. (#2338)
+
+- **A string of `-0` parses as `-0.0`.** `(Double/parseDouble "-0")`,
+  `parse-double` and `Float/parseFloat` answered `0.0`. The messages for an
+  empty string, a second point and surrounding blanks are Java's.
+
+- **In a built binary a fn is identical to its own reference to itself.**
+  `(def g (fn self [x] (if x self 1)))` gave `(identical? g (g true))` false
+  under `jolt build`, so a map or set keyed by `g` missed it. Chez's vfasl
+  writer copied the closure twice. `jolt run` and `--no-vfasl` were right.
+
+- **core.async `poll!` and `offer!` take a port of your own.** On a reified
+  `ReadPort` or `WritePort` they threw `ClassCastException`; they now call its
+  `take!` or `put!` with a handler that is not `blockable?`, as upstream does.
+  A native channel handed such a handler answers nil and registers nothing.
+
+- **`^hint ~x` in a syntax-quote template.** The unquote's metadata is dropped,
+  as Clojure's reader does. It was put on the value, so a macro writing
+  `` `(inc ^long ~x) `` threw `ClassCastException` when `x` was a number.
+
+- **`~@` inside a map template.** `` `{:a ~@v} `` and `` `{~@kv ~@more} ``
+  splice; they raised "~@ used outside of a list or vector".
+
+- **A `%` in the metadata of an empty map inside `#()`** is an argument; it was
+  an unresolved symbol.
+
+- **`(proxy [Thread] [] (run [] ...))` runs its `run` when started**, and as a
+  shutdown hook; nothing ran. `Thread.run` also accepts a target that is a
+  `Runnable` but not a fn (a `reify`, a `FutureTask`).
+
+- **UUID strings parse as `UUID/fromString` reads them.** `parse-uuid` and
+  `#uuid` accept short groups (`"1-2-3-4-5"`), and more than 36 characters is
+  refused; `UUID/fromString` returned a different UUID for a string with a
+  digit too many.
+
+- **`ProcessHandle` identity.** Two handles on one pid are `=`, hash alike and
+  compare 0, and `.destroy` on the current process's own handle throws
+  `IllegalStateException` instead of killing the program. `Process` has `info`
+  and `supportsNormalTermination`.
+
+- **A damaged dependency list in the AOT cache no longer fails every run.** One
+  naming a path that cannot be read gave `Invalid file path` until the cache
+  was deleted. The namespace recompiles instead.
+
+- **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
+  and `.compareTo` order refs by creation; they threw
+  `IllegalArgumentException`. A ref holding a fn can be called as one, which
+  threw `ClassCastException`. `instance?` answers true for a ref against
+  `Comparable`, `ARef`, `AReference`, `IReference`, `IMeta`, `Runnable` and
+  `Callable`, and for a var against `Settable`.
+
+- **A `ThreadPoolExecutor` over a `PriorityBlockingQueue` runs tasks in the
+  queue's order.** It ran them first in, first out. The pool now uses the
+  queue it was given, as the JVM does: `getQueue` answers it, a task offered
+  to it directly runs, the pool stays at its core size, and a task the ordering
+  cannot compare is refused with `ClassCastException`, a `submit` under natural
+  ordering included.
+
+- **A Future `shutdownNow` handed back runs when another pool executes it.** If
+  that pool dropped or rejected it in turn, its task was lost and `.get` waited
+  forever.
+
+- **A value that is not `Comparable` is refused as the first element too.** An
+  empty `TreeSet`, `TreeMap`, `PriorityQueue` or `PriorityBlockingQueue` took an
+  atom, a Thread or a Future. `(PriorityQueue. coll)` no longer refuses a lone
+  element that is not `Comparable`, which the JDK accepts.
+
+- **The memory fault report keeps the stack through code at the start of a heap
+  segment.** A procedure that a collection had put there ended the frame walk,
+  and the error lost its saved frames. On macOS a fault signal sent from another
+  process is now reported as sent, not as a fault at some address: the handler
+  reads what last took the thread into the kernel, and when that is ambiguous
+  makes the access again to see whether it faults.
+
+- **A `java.util` collection can be embedded in code** (#2240).
+  `(eval (list 'quote (java.util.ArrayList. [1 2])))` threw
+  `emit-quoted: unsupported quoted form`, and a macro or `eval` form holding one
+  unquoted threw `Cannot compile this value into code`. Both now compile to a
+  constant rebuilt through the collection's own class, as on the JVM: an equal
+  copy, not the object itself. A class with no such constructor
+  (`Arrays/asList`, an unmodifiable wrapper) is refused, as it is there.
+
+- **Dividing a double the JVM holds boxed by zero raises.** A local that only a
+  `double?` test, or a build's whole-program inference, proved a double was
+  divided as a primitive: `(if (double? x) (/ x 0) ...)` answered `##Inf`. It
+  throws `ArithmeticException`, as the JVM's `divide(Object, Object)` does.
+
+- **A read of a deftype's or defrecord's primitive field is that primitive.**
+  With `(defrecord R [^double x])` and a receiver known to be an `R`,
+  `(/ (.x r) 0)` threw `Divide by zero`. It answers `##Inf`, as on the JVM, and
+  so do `.-x`, `(. r x)` and a method's read of its own mutable field. `quot`
+  and `rem` by zero of a `^long` field, or of any method answering a primitive
+  integer, say `/ by zero`. Hinting a local over such a read follows the rule
+  for primitive initializers: `(let [^String s (.x r)] ...)` is refused.
+
+- **More wrong hints are compile errors.** A numeric hint of the other kind than
+  its primitive initializer (`(let [^long n 2.7] ...)`, `(let [^double d 2] ...)`)
+  was cast; it is refused, as on the JVM. A `^long` over an integer or a
+  `^double` over a double is still allowed. A class hint over a primitive
+  boolean (`(nil? x)`) or over a deftype method's own typed field is refused too.
+
+- **A `recur` into a primitive boolean loop local is checked however the local
+  got it**: `(loop [a (.isEmpty s)] ... (recur false))` ran, and now is the JVM's
+  `recur arg for primitive local` error. So are a string returned by a method or
+  held by a local.
+
+- **`set!` no longer changes an immutable field.** `(set! (.y r) 99)` on a
+  defrecord, or a deftype field with no mutability hint, changed it in place. It
+  is a compile error when the type is known and an `IllegalAccessException`
+  otherwise.
+
+- **`(.x r)` reads field `x` after a protocol with a method `x` is extended to
+  the type**, hinted or not: an extension adds no method to the class.
+
+- **Every host object has `equals`, `hashCode` and `toString` again.** A
+  `SoftReference`, an `AtomicLong` or a `Random` refused them until a library
+  registered a class extension, so one could not be a `java.util` map's key.
+
+- **A class tag on a var or on an arglist types what it names**: `(.x v)` for
+  `(def ^R v ...)`, and `(.x (f))` for `(defn f ^R [] ...)`.
+
+- **`toArray(T[])` checks what it stores**: an element the array's class cannot
+  hold is an `ArrayStoreException`, and `LinkedBlockingQueue`,
+  `ArrayBlockingQueue` and an executor's queue answer an array of the argument's
+  class. A timed `poll`, `offer`, `get` or `await` with a nil `TimeUnit` is a
+  `NullPointerException`. `PriorityBlockingQueue` has its own spliterator.
+
+- **`jolt build --dynamic` builds with an `:optional` `:jolt/native` entry**
+  (#2224). It failed with `Don't know how to create ISeq from:
+  java.lang.Boolean`. The library stays optional at runtime.
+
+- **`jolt build` expands a redefined macro as `jolt run` does.** When a file
+  defined a macro more than once, a built binary used the last definition for
+  every use, including uses above it: `(defmacro v [] 1) (defn f [] (v))
+  (defmacro v [] 2)` ran with `(f)` answering 1 and built to one answering 2. A
+  fn the file later redefined as a macro was expanded as that macro, too. Each
+  use now takes the definition above it.
+
+- **A long meeting a double compares as a double** (#2282). `<`, `>`, `<=`,
+  `>=`, `compare`, `max` and `min` compared a long, BigInt or Ratio against a
+  double exactly, so `(> 9007199254740993 9007199254740992.0)` was true and
+  `(< Long/MAX_VALUE (double Long/MAX_VALUE))` was true, while `==` (which
+  converts) called both pairs equal. They now convert the exact operand to a
+  double first, as the JVM does, so `(max 9007199254740993 9007199254740992.0)`
+  answers the double.
+
+- **JVM interop equality follows the JVM's rules, NaN and -0.0 included** (#2281).
+  `java.util` collections (`HashMap`, `LinkedHashMap`, `ConcurrentHashMap`,
+  `HashSet`, `ArrayList`, `EnumMap` and the views) compare keys and values with
+  `Object.equals`, under which a Double equals another by its bits. So a NaN key
+  is found again, two NaNs make one `HashSet` member, and `0.0` and `-0.0` stay
+  apart. On a persistent collection, `.contains`, `.indexOf` and `.lastIndexOf`
+  check identity first (`Util.equiv`), so `(.contains [x] x)` holds for a NaN
+  `x`. `.equals` compares elements with `Util.equals`. `ArrayList.contains` and
+  `.indexOf` used to disagree about the same element. `Double/valueOf`,
+  `Double/parseDouble` and `(Double. s)` now return a new box each time, as on
+  the JVM, so two of them are never `identical?`. `=` is unchanged.
+
+- **A `^doubles` read of a `float[]` (or a `^floats` read of a `double[]`)
+  throws `ClassCastException`.** Both arrays share one backing, so the read
+  answered the other array's elements. Every `^doubles`/`^floats` access now
+  checks the array's element type, as the JVM's checkcast does: parameters,
+  `let` locals, an unproven index, and the interpreter. The message names both
+  classes (`class [F cannot be cast to class [D`), also for a `long[]` or a
+  non-array read through a `let` local, which used to show Chez's accessor
+  error. A nil array is `Cannot load from double array because the array is
+  null`.
+
+- **Every array type hint casts where the array is used, as the JVM's
+  checkcast does.** `^longs`, `^ints`, `^shorts`, `^bytes`, `^chars`,
+  `^booleans` and `^objects` now check the array's element type on `aget`,
+  `aset`, `alength` and `aclone`, as `^doubles` and `^floats` already did.
+  A mismatched array used to be read or written through its real kind, so
+  `(aget ^longs (int-array 1) 0)` answered 0 and `(aset ^bytes (long-array 2)
+  0 1000)` stored 1000. Each now throws `ClassCastException` naming both
+  classes (`class [I cannot be cast to class [J`). `^objects` accepts any
+  reference array, such as `String[]` or `int[][]`, but no primitive array.
+  A nil array throws the JVM's `NullPointerException` for the operation, for
+  example `Cannot store to byte/boolean array because the array is null`.
+  Compiled code and the interpreter use one cast (`array-hints.ss`). For each
+  of the nine hints, over every array kind, a vector and nil, the results
+  match Clojure 1.12 exactly. `bench/arrays` 866 → 877 ms.
+
+- **Intermittent `invalid memory reference` in long runs** (#2266). After a
+  collection, each card of old objects records the youngest generation they
+  point to, so collections of younger generations know which cards to rescan.
+  Chez Scheme 10.4.1 under-recorded it for weak pairs and ephemerons. For a weak
+  pair whose object was promoted in place it kept the last generation instead
+  of the youngest, and for an ephemeron whose key was already reached it
+  counted only the value. A collection of the missed generation then skipped
+  the card, so the pair's car was never updated when its object moved or died,
+  and was left pointing into memory already returned to the OS. jolt's string
+  hash cache keeps its candidates in weak pairs: writ's suite faulted in
+  `string-hasheq` in about one CI job in six, and the process kept faulting
+  afterwards, because the bad car stayed in the cache. jolt now carries a Chez
+  patch for both, and a gate that runs each case under Chez's heap verifier.
+
+- **`jolt.fs/path-separator` and `jolt.fs/file-separator` are strings.**
+  `jolt.util/import-vars` wrapped every var that wasn't a macro as a
+  delegating fn, so these two babashka.fs constants came through as fns that
+  threw `ClassCastException` when called. A var whose value is not a fn is now
+  re-exported as a `def` of that value. Dynamic vars are unchanged: they stay
+  delegating fns, which follow the original's bindings when called.
+
+- **`LinkedBlockingQueue` and `ArrayBlockingQueue` refuse nil and fill their
+  API.** Inserting nil, or building one from a collection holding nil, throws
+  `NullPointerException`. It used to be stored, and then `poll` answered nil
+  for a queue that was not empty. `drainTo`, `remove(Object)`, `removeIf`,
+  `removeAll`, `retainAll` and the iterator's `remove` now work, where each
+  threw `IllegalArgumentException`. `(ArrayBlockingQueue. n fair coll)` used to
+  drop the collection, and now holds its elements.
+
+- **A fiber's first I/O wait on a reused descriptor number no longer wakes
+  for the previous owner's data.** The I/O poller reads an event from the
+  kernel before it looks the descriptor up. If the owner closed the
+  descriptor in between and a new socket got the same number, the old event
+  woke the new socket's wait. The caller retried and got `EAGAIN`, so no data
+  went to the wrong socket, but the wake was spurious. Each registration now
+  carries a generation, and the poller drops an event from an earlier
+  registration.
+
+- **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
+  crashes the process** (#2259). Each queue is backed by a Chez guardian, and
+  taking an entry out of a guardian is not thread-safe. When two threads
+  polled one queue at once, both could take the same entry. One of them then
+  left the guardian's internal list broken, and from then on every `poll`
+  failed with `invalid memory reference`. A program saw this as a native fault
+  on a worker thread that never went away, as in Spindel's savepoint stress
+  test. Two pollers could also get the same reference, or a reference could
+  be lost. A queue now holds a lock while it takes entries out, so each
+  reference comes off the queue exactly once.
+
+- **`alter-meta!` keeps every update when several threads change one
+  reference's metadata.** It read the metadata, applied the function and wrote
+  the result without holding anything across the three, so two threads could
+  read the same map and one write replaced the other: 8 futures × 1000 calls
+  on one atom kept between about 1,700 and 4,200 of the 8,000. `alter-meta!`
+  and `reset-meta!` now hold the reference's own monitor, the one `locking`
+  takes, as the JVM's synchronized `alterMeta` and `resetMeta` do. That covers
+  a var, an atom, a ref, an agent and a namespace, and a var's `.setMacro` and
+  `.bindRoot`, which rewrite the same map. A process that hasn't started a
+  second thread doesn't take the monitor. `.alterMeta` and `.resetMeta` can
+  also be called directly on those five; they threw "No matching method".
+
+- **Doubles sort by `Double.compare` wherever Java's natural order applies.**
+  `java.util.Arrays/sort` over a `double[]` or `float[]`, `Collections/sort`,
+  `.sort`, `Collections/max` and `min`, a `TreeMap` and a `PriorityQueue`
+  compared with `clojure.core/compare`, which answers 0 for a NaN on either
+  side: `[3.0 ##NaN 1.0]` stayed in that order, and a NaN key could collide
+  with any other. NaN now sorts last and -0.0 before 0.0. `Arrays/sort` also
+  takes a nil comparator as natural order, where it threw, and a nil element
+  among others is a `NullPointerException`, as on the JVM.
+
+- **A `java.sql.Date` is compared as the `java.util.Date` it is.** It can be
+  either side of `compare`, `.before`, `.after`, `.compareTo` and `.equals`,
+  and has `.getYear`, `.getMonth`, `.getDate`, `.getDay` and
+  `.getTimezoneOffset`. `.before` and `.after` no longer accept a number or a
+  `Calendar`, and throw `NullPointerException` for nil.
+
+- **A `java.lang.ref.Reference` makes one trip through its queue, as on the
+  JVM.** A reference that `.enqueue` put on its queue was put there again when
+  its referent was collected, and so was one the program had `.clear`ed. Now a
+  reference is enqueued at most once and a cleared one is not enqueued by the
+  collector. `.enqueue` now clears the referent and answers false for a
+  reference with no queue. `.isEnqueued` is false once the reference is
+  polled. `ReferenceQueue.remove` used to answer nil at once, like `poll`, so a
+  cleaner thread's `(.remove q)` loop spun or died on the nil. It now waits for
+  a reference: for its timeout in ms, or with no timeout or 0, until one
+  arrives. It throws `InterruptedException` when the thread is interrupted
+  and `IllegalArgumentException` for a negative timeout. A blocked `remove`
+  wakes about a millisecond after the collection that reclaims a referent, or
+  when another thread enqueues a reference, and an interrupt ends it at once.
+  A daemon thread like the JVM's Reference Handler does this waking. It starts
+  on the first `remove` that has to wait.
+
+- **A bare `deftype` has no key lookup of its own, as on the JVM.** A
+  `deftype` declaring no lookup of its own was read like a map:
+  `(:a t)` and `(get t :a)` returned the field, `(get t :a :nf)` ignored the
+  default, `contains?` was `true`, `count` counted the fields, and
+  `(get t :jolt/deftype)` returned the type's tag. Now keyword and `get`
+  return nil or the default, `contains?` throws `IllegalArgumentException`,
+  and `count` throws `UnsupportedOperationException`, unless the type
+  implements `java.util.Collection` or `Map`, which count by `size`, or
+  `Map$Entry`, which counts 2. Compiled
+  code agrees: `(:a (->T 1))` no longer folds to the constructor argument.
+  Defrecords, and deftypes that declare `valAt`, `containsKey` or `count`,
+  are unaffected.
+
+- **Redefining a `defrecord` as a `deftype` makes a type that is not a
+  record.** Whether a type was a record was kept by its name, and a
+  redefinition never cleared it: `(deftype R [a])` after `(defrecord R [a])`
+  stayed `record?` and `map?` and kept its key lookup, and instances of a
+  `deftype` became records once a `defrecord` took the name. Each definition
+  now keeps its own answer, as each is its own class on the JVM.
+
+- **`assoc` and `conj` throw on a deftype that is not a collection.** A
+  `deftype` with no `assoc` or `cons` method of its own, such as one that
+  implements only `ILookup`, was handled like a record: `assoc` copied it with
+  the field changed or an extension map added, and `conj` of a map entry did the
+  same. Both now throw `ClassCastException`, naming `Associative` or
+  `IPersistentCollection`, as on the JVM. Records and deftypes that define
+  these methods are unaffected.
+
+- **The HashMap family looks a key up by calling `equals` on the lookup key,
+  as the JDK does.** Chez hands a table's comparator the stored key first, so
+  `HashMap`, `LinkedHashMap`, `WeakHashMap`, `Properties`, `ConcurrentHashMap`,
+  `HashSet`, `LinkedHashSet` and `Map.of`/`Set.of` asked the stored key.
+  When `equals` is asymmetric the answers differed: a strong probe written to
+  match a weakly held key missed it (replikativ/spindel#489).
+  `java.util.Hashtable` still asks the stored key, as the JDK's does.
+
+- **`jolt path` and `-Spath` print a classpath Windows can split, and
+  `-Scp` reads one.** Roots were joined with `:` on every platform, while
+  `java.class.path` in the same process used `;` on Windows. There every
+  drive-absolute root (`C:\...`) holds a `:`, so a program splitting the
+  printed classpath cut each root in two, and `-Scp "$(jolt -Spath)"` ran
+  against `C` and the rest of each path. Both now use the platform's path
+  separator, `;` on Windows and `:` elsewhere, as the clj CLI does.
+
+- **A `:jolt/native` path starting with `@executable_path/`, `@loader_path/`
+  or `@rpath/` reaches dyld as written.** A candidate with a `/` in it is
+  joined to the declaring project's directory unless it is rooted, and these
+  were joined too, so `jolt build` baked
+  `"./@executable_path/../Frameworks/libfoo.dylib"`. dyld only expands the
+  prefix at the start of a path, so a macOS app bundle couldn't load a library
+  it ships in `Contents/Frameworks` unless it started from a directory where
+  the relative path happened to work. These three prefixes are now left alone,
+  like a rooted path, and `jolt build` doesn't look for one on disk to decide
+  whether a dependency's `:build` task has to run.
+
+- **`extend-protocol` and `extend-type` extend the record a bare name means,
+  not a host class with the same simple name.** A namespace that defines or
+  imports its own `Pattern`, `Date` or `Matcher` and extends a protocol to it
+  used to extend `java.util.regex.Pattern` (or the other host class) instead:
+  calling the method with a record threw "No implementation of method", and
+  the host value answered. The extending namespace's own types and imports
+  are now read first, as on the JVM. An import of the host class still names
+  the host class.
+
+- **A refer that takes a name over warns, and code compiled before it keeps
+  the old var.** `(refer 'clojure.string :only '[replace])`, a `use`, or an
+  `ns` that `:refer`s a clojure.core name now prints the JVM's `WARNING: …
+  already refers to` (and `REJECTED: …` for a name the namespace interned),
+  and a function compiled against `clojure.core/replace` no longer switches to
+  the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
+  A `refer-clojure` that runs after a `:require` maps clojure.core's names
+  back over the referred ones, as on the JVM.
+
+- **A `^long` or `^double` param no longer breaks a loop that Tier-0 moves to
+  compiled code.** When the param's last use was the loop's init, as in
+  `(defn f [^long start] (loop [i start] ...))`, the move cast the param's
+  cleared frame slot with `(long start)` and threw `ClassCastException` once
+  the loop got hot. That happened at the same call every run, a few hundred
+  calls in. The move now re-hints only the outer locals the loop names.
+
+- **Syntax-quote reads names as the JVM does (#2237).** A name with a `.`
+  past its first character stays as written, so `` `foo.bar `` isn't
+  qualified to the current namespace and `` `s/String. `` keeps its alias. A
+  class outside `java.lang` isn't resolved without an import: `` `File ``
+  reads as `user/File` and `` `Locale/getDefault `` as written. `read-string`
+  also keeps a form's own metadata through syntax-quote, so
+  `` `(^:once fn* []) `` holds the `^:once`, and it quotes `true`, `false` and
+  `nil` in a list template as the JVM's reader does.
+
+- **`:refer :all` and `use` copy the target's public vars when they run.**
+  A var the target namespace defines afterwards is no longer referred, as on
+  the JVM.
+
+- **`apply` hands a variadic fn the argument seq itself as its rest.** As
+  `RestFn.applyTo` does on the JVM, `(apply (fn [& r] r) s)` answers `s`, and
+  `(apply f [1 2 3])` gives `f` the vector's `ChunkedSeq`, which is `counted?`.
+  The rest used to be rebuilt as a `Cons` cell in front of the remainder.
+
+- **`ProcessHandle.descendants` lists processes on Windows.** It answered
+  none there. It now reads parents from a Toolhelp snapshot and, as the JVM
+  does, skips a process that started before its listed parent, whose pid was
+  reused.
+
+- **A `defn` calls itself through its var, as on the JVM.** `defn` named its
+  fn so a self-call went straight to the local, past the var: `with-redefs`
+  of a recursive fn, `(alter-var-root #'fib memoize)` and a re-def never
+  reached the recursion, and memoized recursion stayed exponential. The
+  reference's `defn` leaves the fn unnamed. The name now only labels the
+  class and trace frames; a self-call reads the var's root and, while it still
+  holds this fn, calls it directly, so recursion costs about 10% (fib 30:
+  6.8 ms before, 7.7 ms now). A `^:dynamic` defn's self-call reads the var
+  as any call does, so it sees a `binding`. A direct-linked build does the
+  same through the var's binding.
+
+- **`SQLException` chains.** `setNextException` appends at the end of the
+  chain and `getNextException` reads it back, as on the JDK. `getNextException`
+  always answered nil and `setNextException` was missing, so code that walks a
+  driver error's chain (a lost connection with the lock error behind it) saw
+  only the first link. An argument that is not a `SQLException` is refused
+  with the JVM's `ClassCastException`.
+
+- **A checkcast message names the class's real JDK module.** Every `java.*`
+  class was said to be in `java.base`; `java.sql.SQLException` is in module
+  `java.sql` of loader `'platform'`, `java.util.logging` classes in
+  `java.logging`, and so on.
+
+- **Constructor and instance-method arguments evaluate left to right in
+  compiled code.** `(UUID. (.getLong in) (.getLong in))`, `(Rec. a b)` and
+  `(.put m (f) (g))` ran their arguments right to left once compiled (Chez's
+  operand order at optimize-level 3), so the two reads above swapped halves.
+  Tier-0 already had the JVM's order. A hinted argument is still cast right
+  after it is evaluated.
+
+- **Threads draw their own `rand` streams.** A thread started after its parent
+  had called `rand`, `rand-int` or `Math/random` inherited the parent's
+  generator state and never reseeded, so every such thread drew the same
+  values. Each thread now seeds on its first draw.
+
+- **`java.util.Random` has `nextGaussian` and `setSeed`.** Both threw "No
+  matching method". `nextGaussian` is the JDK's polar method, caching the
+  second value of each pair, so a seeded Random consumes the same draws as on
+  the JVM; its last digit follows the platform's `log`. `setSeed` reseeds and
+  drops the cached gaussian.
+
+- **`(.findInternedVar ns sym)` answers.** It threw "No matching method".
+  It now returns the var the namespace interns under the symbol, a declared
+  one included, and nil for a referred var, a class or a qualified symbol, as
+  on the JVM.
+
+- **`(String. int[] offset count)` builds a string from code points.** It
+  rendered the array as `"[I@…"`. It now takes the code points in the range,
+  throws IllegalArgumentException naming an element outside 0..0x10FFFF and
+  StringIndexOutOfBoundsException for a bad range, as the JDK does. A
+  surrogate pair in the array joins into its code point and a lone surrogate
+  is U+FFFD, as in the other string joiners. An int array with no range is no
+  constructor match, since the JDK has no such overload.
+
+- **A `^doubles` or `^floats` parameter is cast where it is read, not on
+  entry.** Calling `(defn f [^doubles a] 1)` with `nil` threw
+  `NullPointerException: string-append: nil is not a string` on entry, and with
+  any other non-array threw `ClassCastException` though the body never read it.
+  The JVM casts a hinted parameter only where the body uses it as an array, so
+  both now answer 1. A read of `nil` through the hint throws
+  `NullPointerException`, and a read of a non-array throws `ClassCastException`
+  with the JVM's message (`class java.lang.String cannot be cast to class
+  [D`), in compiled code and in the interpreter alike.
+
+- **core.async has upstream's `Channel` protocol.**
+  `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,
+  `closed?`), `Buffer`, `UnblockingBuffer` and `add!`, and every channel
+  (timeout and promise channels included) satisfies `Channel`, so
+  `(impl/closed? ch)` works without reaching into the runtime. `closed?` is a
+  field read and stays true while a closed channel still holds buffered
+  values. `async/close!` on anything that is not a native channel goes through
+  `impl/close!`, as on the JVM, so a `Channel` of your own closes the same
+  way. `clojure.core.async.impl.channels` loads and carries `chan`. A protocol
+  call on a channel (`closed?`, `take!`, `put!`) now finds the channel's
+  class tags first instead of at the end of the host-type chain, about 50 ns
+  a call down from about 270 ns.
+
+- **`Math/log1p` gives the JVM's bits on every platform.** It went through the
+  host's `log`, which on Android (bionic) is an ulp from glibc's and macOS's,
+  so `(Math/log1p 0.64)` came out one ulp off there. It is now fdlibm's
+  `log1p`, the code `StrictMath` runs, and matches it on 50k random inputs.
+
+- **Dependency downloads find Git for Windows' OpenSSL 4.** Git for Windows
+  2.56.1(2) ships `libcrypto-4-x64.dll` and `libssl-4-x64.dll`, and jolt only
+  looked for OpenSSL 3 and 1.1 names, so its HTTPS transport skipped Git's
+  directory and loaded whatever OpenSSL was first on `PATH`, if any. OpenSSL
+  4's names are now tried on every platform (`.so.4` on Linux, `.4.dylib` and
+  Homebrew's `openssl@4` on macOS).
 
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).
@@ -148,6 +1750,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports `java.lang.Object` as its superclass, those two as its interfaces, and
   all three as its `supers`. They answered false, nil and empty before.
 
+- **`clojure.lang.Numbers/compare`, `Date.compareTo` and
+  `java.util.Arrays/parallelSort` exist.** Each threw "No matching method" or
+  "No matching field or method" while its neighbour worked. `Numbers/compare`
+  answers -1, 0 or 1 by `lt` both ways, so a NaN gives 0 as on the JVM.
+  `.compareTo` on a date orders by epoch milliseconds as `compare` does, and
+  takes the record call-site cache like `.before` and `.after`. `parallelSort`
+  has `sort`'s overloads and sorts on the calling thread.
+
 - **A record or type with a lowercase name has the JVM's class name, and that
   name resolves.** `(defrecord exception-record ...)` in `my-app.core` is the
   class `my_app.core.exception-record` on the JVM: only the namespace is
@@ -157,6 +1767,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `try+`) failed with "Unable to resolve symbol". The class name now prints,
   syntax-quotes and resolves as on the JVM, in code, through `resolve` and as a
   hint. The fully munged spelling jolt printed before still reads back.
+
+- **`#Class[args]` calls any class's constructor, and a record literal takes
+  only keyword keys (#2239).** `#java.util.Date[0]` reads as a Date, where
+  jolt looked for a `java.util/->Date` fn and threw. `#user.R{"a" 1}` throws
+  `Unreadable defrecord form` instead of reading `"a"` as an extra key.
 
 - **`Throwable.setStackTrace` exists.** `getStackTrace` returns the elements
   that were set, including after a rethrow, and a nil array throws
@@ -199,6 +1814,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to bind `c` to the first element of the rest, where Clojure throws
   "Unsupported binding form, only :as can follow & parameter". jolt now throws
   the same error; `[a & b :as all]` still binds as before.
+
+- **`zero?` through its var is right about `0.0`, and `zero?`, `pos?` and
+  `neg?` as values are faster.** `clojure.core` redefined the three over the
+  host's procedures in Clojure, and its `zero?` compared with `=`, so
+  `(@#'zero? 0.0)` and `((resolve 'zero?) -0.0)` were false, and its errors
+  weren't the JVM's. Compiled calls and values already used the host
+  procedures. The vars now hold them too, and the procedures answer a fixnum
+  first, so over ten million calls the var went from about 92 to 74 ms and a
+  value such as `(filter zero? xs)` from about 70 to 60.
+
+- **`#()` counts a `%` wherever the reader meets one (#2238).** A `%` in
+  metadata, as in `#(identity ^{:k %} [])`, one in a form `#_` discards, and
+  one inside a `#?` that `:read-cond :preserve` keeps each name a parameter
+  now, as on the JVM. So `#(vector %1 #_%&)` takes any number of arguments,
+  where it threw on more than one.
 
 - **Four small differences from the JVM are gone.** `nth` on a `Matcher`
   reads its last match's groups, as `.group` does. The `partition-all`
@@ -248,11 +1878,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   digit 23 from base 24 up, and it now stays part of the number there. Below
   base 24, `2r1010N` still reads as 10.
 
+- **Eight number and token spellings read as on the JVM (#2236).** A number
+  now ends at any macro character, so `1#` reads as `1` and `[1%]` as
+  `[1 %]`. `0x1F.`, `08N`, `0_x52` and a radix literal whose base isn't
+  `[1-9][0-9]?`, such as `010r10` or `1e1r1`, are invalid numbers where jolt
+  read a value. A character literal reads a whole token, so `\12` and `\a-b`
+  throw `Unsupported character` instead of reading as two forms. `:a/1` is an
+  invalid token, while the symbol `a/1` still reads, as Clojure 1.12's array
+  class syntax lets it.
+
 - **An `#inst` offset can follow a date with no time.** `#inst
   "2020-01-01-05:00"`, `#inst "2020-01-01Z"` and `#inst "2020Z"` threw
   `Unrecognized date/time syntax`, because jolt read an offset only after a
   time. They now read as `clojure.instant` reads them, including `#inst
   "2020-05:00"`, which is 2020 at offset -05:00 and not May.
+
+- **`default-data-readers` and `*file*` agree with the reader (#2240).**
+  `((default-data-readers 'inst) "2020-02-30")` throws, as
+  `#inst "2020-02-30"` does, instead of rolling the date into March. A `def`
+  that `eval` compiles under a rebound `*file*` while a file loads takes its
+  `:file` from the binding.
+
+- **`jolt watch FILE` runs the script again when it changes.** It ran the file
+  once and never picked up an edit. A run that throws is reported and the
+  watch goes on, and a script that is still running is not started a second
+  time.
+
+- **`^:jolt.reload/keep` works under `jolt watch`.** A namespace that is
+  reloaded without being unloaded evaluated its kept defs again and lost their
+  values.
+
+- **An `eval`, or a function that gets hot, in the middle of a compile gets its
+  own compile state** (#2193). It inherited the outer form's, and could fail
+  with `_kc$2 is not bound`.
+
+- **`clojure.edn` hands a dotted tag to `:readers` and `:default`** (#2246).
+  It tried to construct a record of that name.
+
+- **`Thread/currentThread` in a started `Thread` proxy answers the proxy**, so
+  overrides such as `interrupt` are called. The keys of `getAllStackTraces`
+  are the proxies too.
+
+- **Rewriting a zip through the zip filesystem keeps an entry's compression
+  level bits.** The data was never affected.
+
+- **`println` no longer hangs the browser REPL.** In a Gambit build without
+  regex, every def holding a regex literal failed to load, the pretty writer
+  among them. The bundle is also about half the size.
+
+- **A BigDecimal is a Number to a primitive hint.** `((fn [^double x] x) 1.5M)`,
+  a `^double` return and, in a built program, `(* 2.0 (+ 3 x))` with a
+  BigDecimal `x` threw `ClassCastException`. They take its `doubleValue`, and a
+  `^long` return takes the `longValue` of one past the long range.
+
+- **A `^double` record field holds only doubles.** A constructor, `map->R`,
+  `assoc` and `set!` stored nil or any other value as it was, and a built
+  program then read it as a double: `(+ 1.0 (:x r))` answered 1.0 for a nil
+  field and could crash for a character. They now throw `NullPointerException`
+  or `ClassCastException` as on the JVM, also when `map->R` is given no value
+  for the field, and store a BigDecimal as its double value.
+
+- **Division by zero follows the JVM's overload through nested arithmetic.**
+  `(/ 1 (* 1.0 x))` with a zero `x` is `##Inf`, since the product is a primitive
+  double; it threw. In a built program `(/ 3 (:x r))` over a `^double` field
+  holding 0.0 answered `##Inf` where the JVM, and `jolt run`, throw.
+
+- **`<=` and `>=` of a NaN and a BigDecimal or Float are false.** They were
+  true.
+
+- **`quot`, `rem` and `mod` by zero throw `ArithmeticException` for any
+  dividend.** `(quot nil 0)` threw `NullPointerException`.
+
+- **`subvec` with a nil index throws `NullPointerException`, and with a
+  non-number `ClassCastException`.** Both were `IllegalArgumentException`.
 
 ## [0.8.34] - 2026-12-06
 

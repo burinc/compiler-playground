@@ -19,10 +19,7 @@
 ;; half sees; only code compiled after this point is affected.
 (generate-inspector-information #t)
 ;; The fixtures below pin how the compiled back end's closures are registered and
-;; read back (their inspector names, capture layout, const-folded captures), so
-;; they run on the compiled path; the Tier-0 block at the end checks that a
-;; closure Tier-0 made travels too (interp.ss image-fnsrc-hook).
-(t0-compiled-only #t)
+;; read back (their inspector names, capture layout and folded constants).
 
 (define total 0) (define fails 0)
 (define (ok name pred)
@@ -41,6 +38,18 @@
 ;; so every run of this file picked the identical name and two concurrent runs
 ;; deleted each other's image ("image: no such file", from whichever lost).
 (define tmp (string-append (host-temp-dir) "/jolt-image-test-" (number->string (get-process-id)) ".jimg"))
+
+;; An image names the producer of an unwalked lazy seq, so a name once released
+;; keeps answering. These are 0.8.35's; add a release's new ones, drop none.
+(for-each (lambda (name) (ok (format "lazy producer ~a still resolves" name) (procedure? (lazy-src-proc-of name))))
+  '(array-seq concat concat-inner concat-more concat2 cons-tail cycle drop drop-while empty filter filter-chunk filter-more hamt-chunk hamt-chunk-resume indexed-rseq iterate map-chunk map-more map1 mapN mapN-more mapcat mapcat-seq partition partition-more queue-walk range range-from remove remove-chunk remove-more repeat repeat-val rest sorted-walk sqcat-tail str-seq take take-walk take-while take-while-top vec-rseq))
+(ok "a lazy producer this jolt lacks is refused by name"
+  (guard (e (#t (string=? "image: no lazy seq producer nope in this jolt"
+                          (jolt-invoke1 (var-deref "clojure.core" "ex-message") (jolt-unwrap-throw e)))))
+    (image-lazy-producer 'nope) #f))
+(ok "a 0.8.35 partition tail starts from the partition before it"
+  (equal? '((3 4) (5 6))
+          (map seq->list (seq->list ((lazy-src-proc-of 'partition-more) '(2 2 #f #f) (list->cseq '(1 2 3 4 5 6)))))))
 (define refstub-tmp (string-append (host-temp-dir) "/jolt-image-refstub-" (number->string (get-process-id)) ".txt"))
 (define (cleanup!) (when (file-exists? tmp) (delete-file tmp)))
 
@@ -1908,19 +1917,159 @@
       "  [(meta (:r g)) (meta (:plain g)) (meta (:spill g)) (meta (:ext g)) (:z (:ext g))"
       "   (identical? (:r g) (first (:shared g))) (mapv meta (:shared g)) (= (:r g) r)])")
     "[{:m :rec} nil {:m :spill} {:m :ext} 9 true [{:m :rec} {:m :rec}] true]")
+;; A type wider than eight fields kept them in chez-jrecsp-v3's value vector
+;; through format 18, and its meta in the record's own slot; format 19 keeps them
+;; inline. Fixture written by the released v0.8.34 binary (ns imgspill: S9 with
+;; meta, shared twice; S21 with an extension key; a 10-field deftype); permanent.
+(ok "v0.8.34 spill fixture present" (file-exists? "test/chez/fixtures/image-v0.8.34-spill.image"))
+(is "v0.8.34 fixture: spilled records restore inline, meta and sharing intact"
+    (string-append "(let [g (jolt.host/image-read \"test/chez/fixtures/image-v0.8.34-spill.image\")]"
+                   " [(meta (:s9 g)) (:i (:s9 g)) (:a (:s9 g)) (:u (:s21 g)) (:z (:s21 g)) (count (:s21 g))"
+                   "  (identical? (:s9 g) (first (:shared g))) (:i (assoc (:s9 g) :a 0)) (.-j (:dt g))"
+                   "  (= (:s9 g) (second (:shared g))) (meta (assoc (:s9 g) :b 0))])")
+    "[{:m :s9} 9 1 20 99 22 true 9 10 true {:m :s9}]")
+(ev "(defrecord ImgW9 [a b c d e f g h i])")
+(ev "(defrecord ImgW33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])")
+(is "wide records round-trip inline (format 19), past the fixed-arity bound too"
+    (string-append
+      "(let [w (with-meta (->ImgW9 1 2 3 4 5 6 7 8 9) {:m :w9})"
+      "      v (assoc (apply ->ImgW33 (range 33)) :z 1)"
+      "      _ (jolt.host/image-write! \"" tmp "\" {:w w :v v :shared [w w]})"
+      "      g (jolt.host/image-read \"" tmp "\")]"
+      "  [(meta (:w g)) (= (:w g) w) (:i (:w g)) (= (:v g) v) (:f32 (:v g)) (:z (:v g))"
+      "   (identical? (:w g) (first (:shared g))) (= (hash (:v g)) (hash v))])")
+    "[{:m :w9} true 9 true 32 1 true true]")
+;; Format 19 fixture, written by this format's own build (ns imgwide: W9 with
+;; meta, shared twice; W24 with an extension key; W33 past the fixed-arity
+;; bound; a 12-field deftype); permanent. A later change to the wide layout
+;; that keeps the chez-jrecw<N>-v1 uids fails to read it: the gate process
+;; already made those types, and fasl refuses a different type under a uid.
+(ok "format 19 wide fixture present" (file-exists? "test/chez/fixtures/image-format19-wide.image"))
+(is "format 19 fixture: wide records and types restore inline"
+    (string-append "(let [g (jolt.host/image-read \"test/chez/fixtures/image-format19-wide.image\")]"
+                   " [(meta (:w9 g)) (:i (:w9 g)) (identical? (:w9 g) (first (:shared g))) (:i (assoc (:w9 g) :a 0))"
+                   "  (:x (:w24 g)) (:z (:w24 g)) (count (:w24 g)) (:f32 (:w33 g)) (count (:w33 g))"
+                   "  (hash (:w24 g)) (hash (:w33 g)) (hash (:w9 g)) (.-l (:t12 g))"
+                   "  (pr-str (:w9 g))])")
+    "[{:m :w9} 9 true 9 23 1 25 32 33 858827425 -1545979265 736024035 11 #imgwide.W9{:a 1, :b 2, :c 3, :d 4, :e 5, :f 6, :g 7, :h 8, :i 9}]")
+;; ...and in a process that never made those record types. Reading the image
+;; makes each chez-jrecw<N>-v1 type from the fasl; a defrecord run afterwards
+;; asks for the same uid and must get a type its restored instances belong to.
+;; The probe defines the 24-field type BEFORE reading (the type exists, the fasl
+;; must match it) and the others AFTER (the fasl made it, the defrecord must
+;; match that), then compares restored instances against fresh ones.
+(ev "(defrecord ImgFW9 [a b c d e f g h i])")
+(ev "(defrecord ImgFW24 [a b c d e f g h i j k l m n o p q r s t u v w x])")
+(ev "(defrecord ImgFW33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])")
+(ev "(deftype ImgFT12 [a b c d e f g h i j k l])")
+(let* ((img (string-append tmp ".fresh"))
+       (probe (string-append tmp ".fresh-probe.ss"))
+       (out (string-append tmp ".fresh-out.txt"))
+       (chez-bin (or (getenv "JOLT_CHEZ") "chez"))
+       (w24-hash
+         (ev (string-append
+               "(let [w9 (with-meta (->ImgFW9 1 2 3 4 5 6 7 8 9) {:m :w9})"
+               "      w24 (assoc (apply ->ImgFW24 (range 24)) :z 1)]"
+               "  (jolt.host/image-write! \"" img "\" {:w9 w9 :w24 w24 :w33 (apply ->ImgFW33 (range 33))"
+               "                                       :t12 (ImgFT12. 0 1 2 3 4 5 6 7 8 9 10 11) :shared [w9 w9]})"
+               "  (hash w24))"))))
+  (call-with-output-file probe
+    (lambda (p)
+      (for-each (lambda (form) (write form p) (newline p))
+        `((import (chezscheme))
+          (load "host/chez/gate-boot.ss")
+          (define (ev s) (jolt-final-str (jolt-compile-eval (string-append "(do " s ")") "user")))
+          (ev "(defrecord ImgFW24 [a b c d e f g h i j k l m n o p q r s t u v w x])")
+          (display
+            (ev ,(string-append
+                   "(def g (jolt.host/image-read \"" img "\"))"
+                   "[(record? (:w9 g)) (:i (:w9 g)) (meta (:w9 g)) (identical? (:w9 g) (first (:shared g)))"
+                   " (:i (assoc (:w9 g) :a 0)) (:f32 (:w33 g)) (count (:w33 g))"
+                   " (= (:w24 g) (assoc (apply ->ImgFW24 (range 24)) :z 1)) (instance? ImgFW24 (:w24 g))"
+                   " (= (hash (:w24 g)) " w24-hash ") (:x (assoc (:w24 g) :a 9))]")))
+          (newline)
+          (ev "(defrecord ImgFW9 [a b c d e f g h i])")
+          (ev "(defrecord ImgFW33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])")
+          (ev "(deftype ImgFT12 [a b c d e f g h i j k l])")
+          (display
+            (ev ,(string-append
+                   "[(= (:w9 g) (->ImgFW9 1 2 3 4 5 6 7 8 9)) (= (->ImgFW9 1 2 3 4 5 6 7 8 9) (:w9 g))"
+                   " (instance? ImgFW9 (:w9 g)) (= (:w33 g) (apply ->ImgFW33 (range 33)))"
+                   " (= (hash (:w33 g)) (hash (apply ->ImgFW33 (range 33)))) (instance? ImgFW33 (:w33 g))"
+                   " (.-l ^ImgFT12 (:t12 g)) (instance? ImgFT12 (:t12 g)) (.-l (ImgFT12. 0 1 2 3 4 5 6 7 8 9 10 11))"
+                   " (pr-str (->ImgFW9 1 2 3 4 5 6 7 8 9))]")))
+          (newline))))
+    'replace)
+  (let* ((rc (system (string-append chez-bin " --script " probe " > " out " 2>&1")))
+         (got (read-file-string out))
+         (pass (and (fx=? rc 0)
+                    (string=? got
+                              (string-append
+                                "[true 9 {:m :w9} true 9 32 33 true true true 23]\n"
+                                "[true true true true true true 11 true 11 #user.ImgFW9{:a 1, :b 2, :c 3, :d 4, :e 5, :f 6, :g 7, :h 8, :i 9}]\n")))))
+    (ok "fresh process: wide records restore, then match types defined before and after the read" pass)
+    (unless pass (printf "  fresh-process probe rc ~a:\n~a" rc got))
+    (for-each (lambda (f) (when (file-exists? f) (delete-file f))) (list img probe out))))
 
-;; --- closures Tier-0 made -------------------------------------------------------
-;; A Tier-0 closure has no code name to look its literal up by; it answers its
-;; registration itself, its captured values read from its captures vector.
-(t0-compiled-only #f)
-(ev "(def t0img-a (atom 1))")
-(ev "(defn t0img-nat [n] (lazy-seq (cons n (t0img-nat (inc n)))))")
-(rtu "Tier-0: a closure over a local"  "(let [k 5] (fn [x] (+ x k)))" "($rt 1)" "6")
-(rtu "Tier-0: an unforced delay"       "(delay (+ 1 2))" "[(realized? $rt) @$rt]" "[false 3]")
-(rtu "Tier-0: an unrealized lazy-seq"  "(t0img-nat 0)" "(vec (take 3 $rt))" "[0 1 2]")
-(rtu "Tier-0: closures sharing an atom stay shared"
+(ev "(def img-a (atom 1))")
+(ev "(defn img-nat [n] (lazy-seq (cons n (img-nat (inc n)))))")
+(rtu "a closure over a local"  "(let [k (deref (atom 5))] (fn [x] (+ x k)))" "($rt 1)" "6")
+(rtu "an unforced delay"       "(delay (+ 1 2))" "[(realized? $rt) @$rt]" "[false 3]")
+(rtu "an unrealized lazy-seq"  "(img-nat 0)" "(vec (take 3 $rt))" "[0 1 2]")
+(rtu "closures sharing an atom stay shared"
      "(let [a (atom 1)] {:f1 (fn [] (swap! a inc)) :f2 (fn [] @a) :a a})"
      "(do ((:f1 $rt)) [((:f2 $rt)) @(:a $rt)])" "[2 2]")
+
+;; --- legacy chez-juuid-v1 restore (format <= 17 -> 18) -------------------------
+;; Pre-format-18 images wrote UUIDs as raw chez-juuid-v1 records carrying only
+;; their 36-char string field. Restore converts them to live chez-juuid-v2
+;; records (standalone, as map keys, and as set members).
+(let* ((v1-rtd (make-record-type-descriptor 'juuid #f 'chez-juuid-v1 #f #f '#((immutable s))))
+       (v1-ctor (record-constructor (make-record-constructor-descriptor v1-rtd #f #f)))
+       (u1-str "b6883c0a-0342-4007-9966-bc2dfa6b109e")
+       (u2-str "00000000-0000-0000-0000-000000000001")
+       (u1-v1 (v1-ctor u1-str))
+       (u2-v1 (v1-ctor u2-str))
+       (payload (jolt-vector
+                  u1-v1
+                  (jolt-array-map u1-v1 10 u2-v1 20)
+                  (jolt-hash-map u1-v1 10 u2-v1 20)
+                  (jolt-hash-set u1-v1 u2-v1)))
+       (v1-tmp (string-append tmp ".juuid-v1")))
+  (let ((port (open-file-output-port v1-tmp (file-options no-fail))))
+    (fasl-write (vector 'jolt-image 17 (jolt-image-runtime-version) (sa-host-tag)) port)
+    (fasl-write '() port)
+    (fasl-write (vector payload '() '()) port)
+    (close-port port))
+  (let ((restored (jolt-image-read v1-tmp)))
+    (delete-file v1-tmp)
+    (def-var! "user" "legacy-juuid-res" restored)
+    (is "legacy chez-juuid-v1 restores as live juuid (value, array-map/hash-map key, set member)"
+        (string-append
+          "(let [[u am hm hs] legacy-juuid-res"
+          "      k1 (parse-uuid \"" u1-str "\")"
+          "      k2 (parse-uuid \"" u2-str "\")]"
+          "  [(uuid? u) (= u k1) (= (str u) \"" u1-str "\")"
+          "   (= (.getMostSignificantBits u) (.getMostSignificantBits k1))"
+          "   (= (.getLeastSignificantBits u) (.getLeastSignificantBits k1))"
+          "   (get am k1) (get am k2) (get hm k1) (get hm k2)"
+          "   (contains? hs k1) (contains? hs k2)])")
+        "[true true true true true 10 20 10 20 true true]")))
+
+;; a Calendar and a SimpleDateFormat as 0.8.35 laid them out
+(let ((zone (timezone-of "UTC")))
+  (cleanup!)
+  (def-var! "user" "legacy-dates"
+    (jolt-vector (make-jhost "calendar" (vector 5 #f zone))
+                 (make-jhost "calendar" (vector #f (vector 2024 0 32 10 11 12 5) zone))
+                 (make-jhost "sdf" (vector "yyyy-MM-dd HH:mm" #f zone))))
+  (ev (string-append "(jolt.host/image-write! \"" tmp "\" legacy-dates)"))
+  (ok "older Calendar and SimpleDateFormat layouts restore"
+    (equal? (ev (string-append
+                  "(let [[a b f] (jolt.host/image-read \"" tmp "\")]"
+                  "  (.add a java.util.Calendar/DATE 1)"
+                  "  (pr-str [(.getTimeInMillis a) (.getTimeInMillis b) (.format f (.getTime b)) (.getTime (.parse f \"1970-01-01 00:01\"))]))"))
+            "[86400005 1706782272005 \"2024-02-01 10:11\" 60000]")))
 
 (printf "~a/~a state-image assertions passed\n" (- total fails) total)
 (when (> fails 0) (exit 1))

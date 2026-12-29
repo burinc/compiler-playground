@@ -60,28 +60,24 @@
 (backing ".toCharArray"  "(.toCharArray \"hi\")"          'string)
 (backing "aclone chars"  "(aclone (char-array \"ab\"))"    'string)
 (backing "into-array chars" "(into-array Character/TYPE [\\a])" 'string)
-;; an INTEGER element is the JVM's widening int->char store, so it keeps the
-;; string backing rather than boxing — (aset chars 0 65) puts \A there
-(backing "char-array of ints" "(char-array [65 66])"     'string)
 
 ;; --- the char backing's own widening -----------------------------------------
-;; A Chez string holds CHARACTERS, so a char array handed something no character
-;; denotes swaps in a boxed vector, exactly as an fxvector does for a bignum.
-(ok "a non-character store widens the char backing"
-    (let ((a (evv "(doto (char-array 2) (aset 0 :k))")))
-      (and (eq? 'vector (backing-of a)) (eq? 'char (jolt-array-kind a)))))
-(ok "a nil store widens too"
-    (eq? 'vector (backing-of (evv "(doto (char-array 2) (aset 0 nil))"))))
-(ok "an integer store does NOT widen"
-    (eq? 'string (backing-of (evv "(doto (char-array 2) (aset 0 65) (aset 1 \\b))"))))
+;; What no char[] element can be is refused, and leaves the array as it was.
+(is "a non-character or nil store is refused"
+    "(let [a (char-array \"ab\") t (fn [x] (try (aset (identity a) 0 x) (catch Exception e (.getSimpleName (class e)))))] [(t :k) (t nil) (t 65) (vec a)])"
+    "[IllegalArgumentException IllegalArgumentException IllegalArgumentException [\\a \\b]]")
+(ok "a character store does NOT widen"
+    (eq? 'string (backing-of (evv "(doto (char-array 2) (aset 0 (char 65)) (aset 1 \\b))"))))
 ;; A LONE SURROGATE is a legal JVM char[] element (a char is a UTF-16 code unit)
 ;; but not a Chez string element (integer->char refuses that range), so it is
-;; the one ordinary-looking char store that boxes.
+;; the one char store that swaps in a boxed vector, as an fxvector does for a
+;; bignum.
 (ok "a lone surrogate widens rather than raising"
-    (eq? 'vector (backing-of (evv "(doto (char-array 2) (aset 0 0xD800))"))))
+    (let ((a (evv "(doto (char-array 2) (aset 0 (char 0xD800)))")))
+      (and (eq? 'vector (backing-of a)) (eq? 'char (jolt-array-kind a)))))
 (is "widened chars: read back"
-    "(let [a (char-array 3)] (aset a 0 :k) (aset a 1 \\b) [(aget a 0) (aget a 1) (count a) (alength a)])"
-    "[:k \\b 3 3]")
+    "(let [a (char-array 3)] (aset a 0 (char 0xD800)) (aset a 1 \\b) [(int (aget a 0)) (aget a 1) (count a) (alength a)])"
+    "[55296 \\b 3 3]")
 (is "widened chars: String. still reads it"
     "(let [a (char-array 2)] (aset a 0 \\x) (aset a 1 \\y) (String. a))"
     "xy")
@@ -137,7 +133,7 @@
       (equal? '(7 8) (ja->list dst))))
 (ok "equals across the two representations"
     (ja-equal? legacy-longs (na-long-array (jolt-vector 1 2))))
-(ok "a boxed long array takes the hinted read" (eqv? 2 (jolt-vaget legacy-longs 1)))
+(ok "a boxed long array takes the hinted read" (eqv? 2 (jolt-vaget legacy-longs 1 'long)))
 ;; A char array built the way a pre-string-backing image restores one: the
 ;; record with a plain vector in it. Every accessor dispatches on the backing,
 ;; so it reads, writes and renders as it always did.
@@ -156,14 +152,17 @@
     (let ((dst (na-char-array 2)))
       (ja-copy-range! (make-jolt-array (vector #\o #\k) 'char) 0 dst 0 2)
       (equal? '(#\o #\k) (ja->list dst))))
-;; the hinted accessors reach a char array only through a LYING hint (:chars is
-;; not a hinted kind), and must not read a string as a vector
-(ok "a lying hinted read on a string-backed char array"
-    (eqv? #\b (jolt-vaget (na-char-array "ab") 1)))
-(ok "a lying hinted store on a string-backed char array"
+;; a ^chars access reads and writes a string backing, not a vector, and any
+;; other hint over a char[] is the cast's ClassCastException (array-hints.ss)
+(ok "a ^chars read of a string-backed char array"
+    (eqv? #\b (jolt-vaget (na-char-array "ab") 1 'char)))
+(ok "a ^chars store into a string-backed char array"
     (let ((a (na-char-array "ab")))
-      (jolt-vaset a 0 #\z)
+      (jolt-vaset a 0 #\z 'char)
       (equal? '(#\z #\b) (ja->list a))))
+(is "an ^objects or ^longs read of a char[] is the cast's ClassCastException"
+    "[(try ((fn [x] (let [^objects a x] (aget a 0))) (char-array 1)) (catch ClassCastException e (ex-message e))) (try ((fn [x] (let [^longs a x] (aget a 0))) (char-array 1)) (catch ClassCastException e (ex-message e)))]"
+    "[class [C cannot be cast to class [Ljava.lang.Object; class [C cannot be cast to class [J]")
 
 ;; --- byte elements stay signed, whichever door they came in -------------------
 (is "byte narrowing at every entry point"
@@ -190,9 +189,9 @@
 (is "a flonum INDEX still floors on the hinted store"
     "(let [a (byte-array 3)] ((fn [^bytes x i] (aset x i 9)) a 2.7) (vec a))"
     "[0 0 9]")
-(is "a LYING ^bytes hint stores through the kind the array really has"
-    "(let [l (long-array 2) o (object-array 2) f (fn [^bytes x ^long i v] (aset x i v))] [(f l 0 1000) (vec l) (f o 0 :k) (vec o)])"
-    "[1000 [1000 0] :k [:k nil]]")
+(is "a ^bytes store into another array kind is the cast's ClassCastException"
+    "(let [l (long-array 2) o (object-array 2) f (fn [^bytes x ^long i v] (aset x i v)) c (fn [g] (try (g) (catch ClassCastException e (ex-message e))))] [(c #(f l 0 1000)) (vec l) (c #(f o 0 :k)) (vec o)])"
+    "[class [J cannot be cast to class [B [0 0] class [Ljava.lang.Object; cannot be cast to class [B [nil nil]]")
 (is "an out-of-range hinted store is the ARRAY exception, either direction"
     "[(try ((fn [^bytes x ^long i] (aset x i 1)) (byte-array 2) 9) (catch ArrayIndexOutOfBoundsException e :aioobe)) (try ((fn [^bytes x ^long i] (aset x i 1)) (byte-array 2) -1) (catch ArrayIndexOutOfBoundsException e :aioobe))]"
     "[:aioobe :aioobe]")
@@ -200,8 +199,8 @@
 ;; bytevector store, and must still narrow through the seam it falls back to.
 (let ((boxed (make-jolt-array (vector 0 0 0) 'byte)))
   (ok "a boxed byte backing narrows through the store helper"
-      (and (eqv? -56 (jolt-baset boxed 0 200))
-           (eqv? 7 (jolt-baset boxed 1 7))
+      (and (eqv? -56 (jolt-baset boxed 0 200 'byte))
+           (eqv? 7 (jolt-baset boxed 1 7 'byte))
            (equal? '(-56 7 0) (ja->list boxed)))))
 
 ;; --- the block moves ----------------------------------------------------------

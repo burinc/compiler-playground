@@ -20,8 +20,9 @@
   one locks each borrowed array around a __collect_safe call. An owned array
   result comes back as a malloc'd buffer the stub copies into a fresh array,
   then frees through <sym>_copy_out. On a failure C frees every live owned
-  value (the node's :live set), records the code and its operands in the
-  thread's status (<sym>_status, _err_l, _err_d), and returns 0; the stub
+  value (the node's :live set, through exits the function's checks share),
+  records the code and its operands in the thread's status (<sym>_status,
+  _err_l, _err_d), and returns 0; the stub
   raises the matching JVM exception.
 
   Arithmetic follows the JVM's primitive rules exactly: a long op that leaves
@@ -128,13 +129,37 @@
   (str/join " " (map #(str "JN_FREE(" (var-name %) ".data);")
                      (sort (remove (or (:holders *stack*) #{}) ids)))))
 
+;; the current function's shared failure exits: {[next-exit id] exit}, an exit
+;; freeing one array and going on to the next
+(def ^:dynamic *exits* nil)
+
+(defn- leave!
+  "The statement that frees ids and returns from a failing function. The frees
+  sit once at the function's end (failure-exits), a chain with one link per
+  array, so exits that hold the same outer arrays share those links: written
+  out at every check, they made the C of a region with n checks and m arrays
+  n * m long."
+  [ids]
+  (if-let [exit (reduce (fn [next id]
+                          (or (get @*exits* [next id])
+                              (let [e (count @*exits*)] (swap! *exits* assoc [next id] e) e)))
+                        nil (sort (remove (or (:holders *stack*) #{}) ids)))]
+    (str "goto jn_fail" exit ";")
+    (str "return " (ret-zero) ";")))
+
+(defn- failure-exits
+  "The lines of the function's shared failure exits, after its last return."
+  []
+  (for [[[next id] e] (sort-by val @*exits*)]
+    (str "jn_fail" e ": JN_FREE(" (var-name id) ".data); "
+         (if next (str "goto jn_fail" next ";") (str "return " (ret-zero) ";")))))
+
 (defn- raise! [node code & {:keys [a b d]}]
-  (str "{ " (frees (:live node))
-       " " *st* "code = " (err-codes code) ";"
+  (str "{ " *st* "code = " (err-codes code) ";"
        (when a (str " " *st* "a = " a ";"))
        (when b (str " " *st* "b = " b ";"))
        (when d (str " " *st* "d = " d ";"))
-       " return " (ret-zero) "; }"))
+       " " (leave! (:live node)) " }"))
 
 (defn- verify!
   "Where a range fact drops a check, the check under JN_VERIFY_FACTS (0 unless
@@ -261,6 +286,39 @@
       :bit-shift-right (str "(" (ffirst args) " >> (" (first (second args)) " & 63))")
       :unsigned-bit-shift-right
       (str "((int64_t)((uint64_t)" (ffirst args) " >> (" (first (second args)) " & 63)))")
+      ;; a left fold, as clojure.core's reduce1; a long step through a temp, so
+      ;; neither operand's text is repeated in the next one
+      (:max :min :jmax :jmin)
+      (let [gt? (#{:max :jmax} p)]
+        (if (= t :long)
+          (first (reduce (fn [[a _] [b _]]
+                           (let [r (fresh! :long)]
+                             (line! r " = (" a (if gt? " > " " < ") b ") ? " a " : " b ";")
+                             [r :long]))
+                         args))
+          (first (reduce (fn [[a at] [b bt]]
+                           [(str (case p :max "jn_flmax(" :min "jn_flmin(" :jmax "jn_fmax(" :jmin "jn_fmin(")
+                                 (as-double a at) ", " (as-double b bt) ")")
+                            :double])
+                         args))))
+      :abs (if (= t :long)
+             ;; the operand in a temp: gcc refuses -(INT64_MIN) of a literal
+             ;; under -Werror even behind the guard
+             (let [a (fresh! :long) r (fresh! :long)]
+               (line! a " = " (first one) ";")
+               (if (first (proven? node :no-ov))
+                 (verify! node (str a " == INT64_MIN"))
+                 (line! "if (" a " == INT64_MIN) " (raise! node :overflow)))
+               (line! r " = (" a " < 0) ? -" a " : " a ";")
+               r)
+             (str "fabs(" (first one) ")"))
+      ;; Math.abs(long) wraps: Long/MIN_VALUE is its own absolute value
+      :jabs (if (= t :long)
+              (let [a (fresh! :long) r (fresh! :long)]
+                (line! a " = " (first one) ";")
+                (line! r " = (" a " < 0) ? (int64_t)(0ULL - (uint64_t)" a ") : " a ";")
+                r)
+              (str "fabs(" (first one) ")"))
       :to-double (as-double (first one) (second one))
       :to-long (if (= :long (second one))
                  (first one)
@@ -432,7 +490,7 @@
                 r (if (ast/owned? t) (declare-var! (:id node) t) (fresh! (if (#{:unit :never} t) :long t)))]
             (line! r " = " (helper-name (:instance node)) "("
                    (str/join ", " (conj args (if (= *st* "jn_tls.") "&jn_tls" "jn_st"))) ");")
-            (line! "if (" *st* "code) { " (frees (:live node)) " return " (ret-zero) "; }")
+            (line! "if (" *st* "code) " (leave! (:live node)))
             r)
     :new-array (if-let [n-el (get-in *stack* [:sites (:id node)])]
                  (emit-stack-array node n-el)
@@ -643,6 +701,32 @@ static inline JN_UNUSED double jn_pow(double x, double y) {
   if (JN_ISNAN(y) || (JN_ISINF(y) && fabs(x) == 1.0)) return JN_NAN;
   return pow(x, y);
 }
+/* max and min over doubles, as Chez's flmax and flmin answer them (and so
+   jolt's ^double max outside a region): NaN if either operand is, else the
+   first operand unless the second is strictly past it */
+static inline JN_UNUSED double jn_flmax(double a, double b) {
+  if (JN_ISNAN(a) || JN_ISNAN(b)) return JN_NAN;
+  return b > a ? b : a;
+}
+static inline JN_UNUSED double jn_flmin(double a, double b) {
+  if (JN_ISNAN(a) || JN_ISNAN(b)) return JN_NAN;
+  return a < b ? a : b;
+}
+/* Math.max and Math.min, not C's fmax and fmin: a NaN operand wins where C's
+   answers the other one, and -0.0 is below 0.0 */
+static inline JN_UNUSED int jn_negzero(double x) {
+  union { double d; uint64_t u; } b; b.d = x; return b.u == 0x8000000000000000ULL;
+}
+static inline JN_UNUSED double jn_fmax(double a, double b) {
+  if (JN_ISNAN(a)) return a;
+  if (a == 0.0 && b == 0.0 && jn_negzero(a)) return b;
+  return a >= b ? a : b;
+}
+static inline JN_UNUSED double jn_fmin(double a, double b) {
+  if (JN_ISNAN(a)) return a;
+  if (a == 0.0 && b == 0.0 && jn_negzero(b)) return b;
+  return a <= b ? a : b;
+}
 #endif
 /* allocation hooks: the test build defines these to track every live block */
 #ifndef JN_CALLOC
@@ -659,10 +743,7 @@ static inline JN_UNUSED double jn_pow(double x, double y) {
 (defn- loops?
   "Whether a body has a loop: its C function gets CPU clones (JN_CPU_CLONES)."
   [body]
-  (boolean (some #(and (map? %) (= :loop (:op %)))
-                 (tree-seq #(or (map? %) (sequential? %))
-                           #(if (map? %) (vals %) (seq %))
-                           body))))
+  (boolean (some #(= :loop (:op %)) (ast/nodes body))))
 
 (defn- helper-sig [inst]
   (let [t (:ret inst)]
@@ -675,9 +756,7 @@ static inline JN_UNUSED double jn_pow(double x, double y) {
 (defn- calls-of
   "The helper instances a body calls."
   [body]
-  (->> (tree-seq coll? (fn [n] (if (map? n) (vals n) n)) body)
-       (keep #(when (and (map? %) (= :call (:op %))) (:instance %)))
-       set))
+  (set (keep #(when (= :call (:op %)) (:instance %)) (ast/nodes body))))
 
 (defn recursive-instances
   "The iids of the region's helper instances that can reach themselves through
@@ -756,6 +835,7 @@ static inline JN_UNUSED double jn_pow(double x, double y) {
   [inst body delete key]
   (binding [*decls* (atom (sorted-map))
             *lines* (atom [])
+            *exits* (atom {})
             *tmp* (atom 0)
             *fn-ret* (:ret inst)
             *st* "jn_st->"
@@ -769,7 +849,7 @@ static inline JN_UNUSED double jn_pow(double x, double y) {
                    (#{:unit :never} t) [(frees delete) "return 0;"]
                    :else [(str (ctype t) " result = " v ";") (frees delete) "return result;"])]
       (str (helper-sig inst) " {\n"
-           (str/join "\n" (map #(str "  " %) (concat (vals @*decls*) lines result)))
+           (str/join "\n" (map #(str "  " %) (concat (vals @*decls*) lines result (failure-exits))))
            "\n}\n"))))
 
 ;; emit-helper's platform-body emission (and defextern's :header) are ported
@@ -807,7 +887,7 @@ static inline JN_UNUSED double jn_pow(double x, double y) {
   [region]
   (let [all (->> (cons (:body region)
                        (mapcat #(cons (:body %) (map :body (:variants %))) (:instances region)))
-                 (mapcat #(tree-seq map? (fn [n] (filter map? (concat (vals n) (mapcat (fn [v] (when (sequential? v) v)) (vals n))))) %))
+                 (mapcat ast/nodes)
                  (filter #(= :extern (:op %)))
                  (map #(select-keys % [:c :header :params :type]))
                  distinct)]
@@ -836,6 +916,7 @@ static inline JN_UNUSED double jn_pow(double x, double y) {
   [region sym]
   (binding [*decls* (atom (sorted-map))
             *lines* (atom [])
+            *exits* (atom {})
             *tmp* (atom 0)
             *fn-ret* :entry
             *stack* (:entry *stacks*)]
@@ -863,7 +944,7 @@ static inline JN_UNUSED double jn_pow(double x, double y) {
                           (frees (:delete region))
                           "return result;"])]
       (str (when (loops? (:body region)) "JN_CPU_CLONES ") ret-c " " sym "(" (if (seq (:params region)) (str/join ", " (map param-c (:params region))) "void") ") {\n"
-           (str/join "\n" (map #(str "  " %) (concat ["jn_tls.code = 0;"] decls body result)))
+           (str/join "\n" (map #(str "  " %) (concat ["jn_tls.code = 0;"] decls body result (failure-exits))))
            "\n}\n"
            "int64_t " sym "_status(void) { return jn_tls.code; }\n"
            "int64_t " sym "_err_l(int64_t k) { return k == 0 ? jn_tls.a : k == 1 ? jn_tls.b : jn_tls.len; }\n"

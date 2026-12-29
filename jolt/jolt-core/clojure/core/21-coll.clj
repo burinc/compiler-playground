@@ -15,7 +15,8 @@
 (defn shuffle [coll]
   ;; Collections/shuffle wants a java.util.Collection — a map is not one
   (when (or (not (coll? coll)) (map? coll))
-    (throw (ex-info (str "shuffle requires a collection, got: " coll) {})))
+    (jolt.host/cast-throw coll "java.util.Collection"
+                          "Cannot invoke \"java.util.Collection.toArray()\" because \"c\" is null"))
   (loop [v (vec coll) i (dec (count v))]
     (if (pos? i)
       (let [j (rand-int (inc i))
@@ -63,8 +64,17 @@
 (defn comparator [pred]
   (fn [a b] (cond (pred a b) -1 (pred b a) 1 :else 0)))
 
-;; Lazy: the running accumulators, one at a time (matches Clojure). A step that
-;; answers reduced ends the seq with its value, as reduce would stop there.
+;; Lazy: the running accumulators, one at a time. A step that answers reduced
+;; ends the seq with its value, as reduce would stop there. As in reduce, init
+;; (or the first element, with no init) is data: a Reduced one is an element of
+;; the seq and is handed to f, where the JVM's ends the seq at it.
+(defn- reductions-after [f acc coll]
+  (if (reduced? acc)
+    (list @acc)
+    (cons acc
+          (lazy-seq
+            (when-let [s (seq coll)]
+              (reductions-after f (f acc (first s)) (rest s)))))))
 (defn reductions
   ([f coll]
    (lazy-seq
@@ -73,12 +83,10 @@
          (reductions f (first s) (rest s))
          (list (f))))))
   ([f init coll]
-   (if (reduced? init)
-     (list @init)
-     (cons init
-           (lazy-seq
-             (when-let [s (seq coll)]
-               (reductions f (f init (first s)) (rest s))))))))
+   (cons init
+         (lazy-seq
+           (when-let [s (seq coll)]
+             (reductions-after f (f init (first s)) (rest s)))))))
 
 ;; Lazy pre-order DFS (matches Clojure): node, then its children's walks spliced
 ;; via the (now lazy) mapcat.
@@ -240,12 +248,12 @@
 ;; Clojure 1.11 map transformers. An empty-map base keeps insertion order;
 ;; transformed keys canonicalize via assoc (collisions: last entry in seq order
 ;; wins, matching the reference). The result carries m's metadata, as the
-;; reference's does.
+;; reference's does. update-vals is native (natives-seq.ss core-update-vals).
 (defn update-keys [m f]
   (with-meta (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m) (meta m)))
 
 (defn update-vals [m f]
-  (with-meta (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m) (meta m)))
+  (jolt.host/update-vals m f))
 
 ;; partitionv / partitionv-all / splitv-at (1.12) live in 40-lazy, beside
 ;; partition-all, whose transducer partitionv-all's one-arity form is.
@@ -396,6 +404,7 @@
 ;; ancestry (jolt.host/class-supers) so reflective checks like
 ;; (ancestors (class f)) answer like the JVM.
 (defn supers [x]
+  (when (string? x) (jolt.host/cast-throw x "java.lang.Class"))
   (let [s (set (jolt.host/class-supers x))]
     (if (seq s) s nil)))
 

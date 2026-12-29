@@ -47,10 +47,44 @@
           (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
             (recur (inc i))
             false))))))
+;; A bounded memo of a pure string -> string spelling (chez-str-lit,
+;; munge-name). The back end spells the same few names over and over -- every
+;; call site of a var munges its ns and name, every traced site quotes the same
+;; site and callee strings -- and the spelling walked the string a char at a time
+;; each time (#2167: ~15% of emitting a namespace on an AOT cache miss). Cleared
+;; whole when full, so a long REPL session's gensym'd names cannot grow it
+;; without bound. A lost race between two threads drops an entry, nothing else:
+;; the value is the same whichever thread computed it.
+(def ^:private spelling-memo-limit 16384)
+(defn- spelling-memo [memo k compute]
+  (let [m @memo]
+    (or (get m k)
+        (let [v (compute)]
+          (if (< (count m) spelling-memo-limit)
+            (swap! memo assoc k v)
+            (reset! memo {k v}))
+          v))))
+(declare chez-str-lit*)
+(def ^:private str-lit-memo (atom {}))
+;; a literal long enough to be text rather than a name is spelled each time:
+;; keeping it would hold a docstring per entry
 (defn chez-str-lit [s]
+  (if (< (count s) 128)
+    (spelling-memo str-lit-memo s (fn [] (chez-str-lit* s)))
+    (chez-str-lit* s)))
+(defn- chez-str-lit* [s]
   (if (str-lit-plain? s)
     (str "\"" s "\"")
-    (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\"")))
+    ;; the runs between escapes are copied whole: a string with something to
+    ;; escape is most often source text, long and mostly plain
+    (let [n (count s)]
+      (loop [i 0 start 0 parts ["\""]]
+        (if (= i n)
+          (apply str (conj parts (subs s start n) "\""))
+          (let [cp (int (nth s i))]
+            (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
+              (recur (inc i) start parts)
+              (recur (inc i) (inc i) (conj parts (subs s start i) (char-escape cp))))))))))
 ;; --- identifier munging ------------------------------------------------------
 ;; Every Clojure name the emitter writes as a Scheme IDENTIFIER — a local, a
 ;; param, a fn's letrec self-name, a direct-link binding — goes through
@@ -91,10 +125,15 @@
         (= cp 124) "$V"
         :else (str "$U" (format "%x" cp) "$")))
 (defn munge-chars [s]
-  ;; a name with nothing to escape (nearly all of them) is returned as-is
-  (if (some (fn [c] (munge-unsafe? (int c))) s)
-    (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))
-    s))
+  ;; a name with nothing to escape (nearly all of them) is returned as-is,
+  ;; found by an index walk rather than a seq over the string's chars
+  (let [n (count s)]
+    (loop [i 0]
+      (cond
+        (= i n) s
+        (munge-unsafe? (int (nth s i)))
+        (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))
+        :else (recur (inc i))))))
 ;; Scheme syntactic keywords. A jolt local with one of these names would, when
 ;; emitted verbatim, shadow the Scheme form in operator position (a local named
 ;; `if` would turn the special form (if …) the back end emits into a call), so
@@ -114,8 +153,8 @@
   (set (keep (fn [[k v]] (when (= k v) k)) op-registry/native-ops)))
 
 ;; All Scheme identifiers the back end emits bare — every :call, :dbl, :lng,
-;; :fixed, :value, and :bd name from op-registry, plus a closed set of runtime
-;; helpers the registry doesn't enumerate (devirt dispatchers, jolt-invokeN,
+;; :fixed, :value, :bd, and :str-prim name from op-registry, plus a closed set of
+;; runtime helpers the registry doesn't enumerate (devirt dispatchers, jolt-invokeN,
 ;; var-deref, list->cseq, literal/interop heads, etc.). Derived from op-registry
 ;; so it stays in sync with per-op facts. A local whose munged name matches ANY
 ;; of these would shadow the emitted runtime procedure (e.g. (let [jolt-nil 5]
@@ -127,13 +166,13 @@
 (def ^:private rt-emitted-names
   (let [from-registry op-registry/registry-emitted-names
         helpers #{"jolt-nil" "jolt-invoke" "jolt-invoke0" "jolt-invoke1"
-                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?"
+                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?" "jolt-str"
                   ;; the fused reduce-kv lowering (fused.clj); into/filter/map's
                   ;; heads are listed with the pvec helpers
                   "jolt-reduce-kv-builder-source?" "jolt-reduce-kv-build" "jolt-reduce-kv-collect"
                   "jolt-invoke2" "jolt-invoke3" "jolt-invoke4"
                   "jolt-invoke-t0" "jolt-invoke-t1" "jolt-invoke-t2" "jolt-invoke-t3" "jolt-invoke-t4"
-                  "jolt-var-fn" "jolt-site-kept" "jolt-guard-body" "jolt-caught?" "jolt-caught-val" "call/1cc" "jolt-wind-inline"
+                  "jolt-var-fn" "jolt-site-kept" "jolt-guard-body" "jolt-caught?" "jolt-caught-val" "jolt-lex-bt" "jolt-sentinel-exception?" "call/1cc" "jolt-wind-inline"
                   "var-deref" "list->cseq" "cseq->list"
                   "jolt-rest-seq" "jolt-register-variadic!"
                   "make-jrec" "jrec-field-at" "jrec-field-set!"
@@ -166,6 +205,8 @@
                   ;; guarded inlining (#1713): the def's stamp and the guard's
                   ;; load-time root read
                   "jolt-inline-mark!" "jolt-inline-root"
+                  ;; runtime direct linking: the def's stamp and a call's link
+                  "jolt-dl-mark!" "jolt-dl-root"
                   ;; --- bare heads emitted at sites the registry doesn't cover ---
                   ;; INVARIANT: any new bare Scheme head an emit* clause outputs
                   ;; (a head a user local could shadow) MUST be added here. Literal
@@ -236,16 +277,18 @@
                   ;; (fx= fl+ fl- vector-ref) on a target with no unsafe prefix.
                   ;; (let [fx+ 1] (try 1 (finally nil))) called the local.
                   "+" "=" "not" "eq?" "null?" "procedure?" "string?"
+                  ;; a defn's self-call guard (calls/defn-self-call)
+                  "jolt-var-root" "jolt-self-root?"
                   "car" "cdr" "cons" "vector" "vector-ref" "vector-set!"
                   ;; debug locals (*dbg-scope*): every tail leaf and recur
                   "keep-live"
                   "string-append" "string-length" "string-downcase" "string-upcase"
-                  "fx+" "fx-" "fx>" "fx=" "fx=?" "fx>=?" "fl+" "fl-"
+                  "fx+" "fx-" "fx>" "fx=" "fx=?" "fx>=?" "fl+" "fl-" "fl="
                   "flsingle" "flvector-ref" "flvector-set!"
                   ;; runtime helpers emitted bare at boxed-float, record-field,
                   ;; PIC, ffi, def, and image sites.
                   "make-jfloat" "jfloat?" "jfloat-fl" "jfloat-unbox" "jnum->exact"
-                  "jrec-field-site-make" "jrec-field-site-ref" "jrec-field-site-ref/i" "jolt=2/i" "jolt-char-pred/i" "jolt-zero?/i" "jolt-pos?/i" "jolt-neg?/i" "jolt-str1/i" "jolt-nth/i" "jolt-kw-get-site/i" "jolt-instance-site/i" "str-index-of-any/i" "jolt-pic-host-key/i" "host-new-site/i" "host-new-site-make" "jrec-own-field" "jolt-set-own-field!" "jrec-pic-desc" "jrec-pic-desc/i" "jrdesc-vtable-ref" "jrec-slot/u" "jrec-slot-set!/u" "jrec*-slot/u" "jrec*-slot-set!/u" "intern-pm-key" "protocol-direct-impl" "protocol-direct-impl/site" "protocol-fn-of" "jrec?" "jrec-desc"
+                  "jrec-field-site-make" "jrec-field-site-ref" "jrec-field-site-ref/i" "jolt=2/i" "jolt-char-pred/i" "jolt-zero?/i" "jolt-pos?/i" "jolt-neg?/i" "jolt-str1/i" "jolt-nth/i" "jolt-kw-get-site/i" "jolt-instance-site/i" "str-index-of-any/i" "jolt-pic-host-key/i" "host-new-site/i" "host-new-site-make" "jrec-own-field" "jolt-set-own-field!" "jrec-pic-desc" "jrec-pic-desc/i" "jrdesc-vtable-ref" "proto-host-vtable-ref" "jrec-slot/u" "jrec-slot-set!/u" "jrec-slot-set-hit?" "jrec-wide/i" "intern-pm-key" "protocol-direct-impl" "protocol-direct-impl/site" "protocol-fn-of" "jrec?" "jrec-desc"
                   "jrec-own-slot-miss" "jrec-own-slot-set-miss!" "jrec*-vals" "unbox" "pvec-in-range/i" "jrec-self-site-fill!" "jrec-field" "jolt-psite-make" "jolt-psite-tick!" "jolt-spec-const" "image-register-fn-pos!"
                   "jolt-atom-new" "jolt-atom-val" "jolt-atom-cas!"
                   "pvec?" "pvec-cnt" "pvec-nth-in-range" "fx<?"
@@ -262,6 +305,10 @@
                   "jrec1?" "jrec2?" "jrec3?" "jrec4?" "jrec5?" "jrec6?" "jrec7?" "jrec8?"
                   "keyword-t?" "mark-macro!" "set-var-meta!" "throw-jvm"
                   "def-var-linked!" "amap-slots->pmap"
+                  ;; large literals (literals.clj large-ctor-call)
+                  "jolt-rows" "jolt-run-rows" "list->jolt-list" "list->jolt-vector" "kvs->jolt-hash-map"
+                  "kvs->jolt-hash-map-checked" "list->jolt-hash-set" "list->jolt-hash-set-checked"
+                  "jolt-java-map-fill-kvs!"
                   ;; the per-arity record slot accessors and their setters,
                   ;; built by name at deftype field sites
                   ;; (emit-deftype-slot-read/-write) and record field reads
@@ -347,9 +394,9 @@
   ;; means the default a new one gets
   (let [u @jolt.op-registry/current-unit-box]
     (if (some? u) @(:target u) :chez)))
-(defn munge-name [s]
+(defn- munge-name* [s target]
   (let [s (munge-chars s)]
-    (if (or (get-in target-prims [(unit-target) :unhygienic-syntax-rules?])
+    (if (or (get-in target-prims [target :unhygienic-syntax-rules?])
             (zero? (count s))
             (contains? scheme-reserved s)
             (contains? bare-native-names s)
@@ -358,6 +405,14 @@
             (.startsWith ^String s "jv$")
             (number-lookalike? s))
       (str "$R" s) s)))
+;; per target: Gambit prefixes every local, Chez only the ones that collide
+(def ^:private munge-memo {:chez (atom {}) :gambit (atom {})})
+(defn munge-name [s]
+  (let [t (unit-target)
+        memo (get munge-memo t)]
+    (if memo
+      (spelling-memo memo s (fn [] (munge-name* s t)))
+      (munge-name* s t))))
 
 ;; A direct-link Scheme binding name for a var: jv$ + the munged fqn (ns/name),
 ;; the same identity the direct-link registry keys on (dl-fqn), so two distinct

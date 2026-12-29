@@ -33,12 +33,12 @@
 (define (->int-throw x)
   (if (jolt-nil? x)
       (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
-                                       "bit operation not supported for: nil"))
+                                       "Cannot invoke \"Object.getClass()\" because \"x\" is null"))
       (throw-jvm (quote IllegalArgumentException)
                  (string-append "bit operation not supported for: class "
                                 (if (and (number? x) (exact? x) (integer? x))
                                     "clojure.lang.BigInt"
-                                    (jolt-class-name x))))))
+                                    (jolt-class-label x))))))
 (define (->int x)
   (if (fixnum? x)
       x
@@ -122,11 +122,16 @@
 ;; integer in this radix), 'range (one that does not fit MN..MX). A parsed value
 ;; is never a symbol, so the two are told apart by symbol?. MN #f is the
 ;; unbounded parse.
+;; A digit outside ASCII (Arabic-Indic, fullwidth) is Character.digit's, which the
+;; java layer installs; #f on a host without its tables.
+(define java-other-digit #f)
+(define (set-java-other-digit! f) (set! java-other-digit f))
 (define (java-digit-value c radix)
   (let* ((i (char->integer c))
          (v (cond ((and (fx>=? i 48) (fx<=? i 57))  (fx- i 48))        ; 0-9
                   ((and (fx>=? i 97) (fx<=? i 122)) (fx+ 10 (fx- i 97)))  ; a-z
                   ((and (fx>=? i 65) (fx<=? i 90))  (fx+ 10 (fx- i 65)))  ; A-Z
+                  ((and java-other-digit (fx>=? i 128) (fx<=? i #xFFFF)) (java-other-digit i radix))
                   (else #f))))
     (and v (fx<? v radix) v)))
 
@@ -156,6 +161,41 @@
   (if (not (string? s)) (throw-jvm (quote IllegalArgumentException) (string-append "parse-long requires a string: " (jolt-final-str s)))
       (let ((v (java-int-parse s 10 ->int-long-min ->int-long-max)))
         (if (symbol? v) jolt-nil v))))
+
+;; Short, unadorned decimals need only an integer scan and one division. The
+;; length bound keeps the significand both a fixnum and an exact binary64
+;; integer. The powers of ten are also exact, so division rounds only once.
+;; Use the shorter bound on targets with narrow fixnums.
+(define java-short-decimal-limit (if (fixnum? 999999999999999) 15 8))
+(define java-short-decimal-divisors
+  '#(1.0 10.0 100.0 1000.0 10000.0 100000.0 1000000.0 10000000.0
+     100000000.0 1000000000.0 10000000000.0 100000000000.0
+     1000000000000.0 10000000000000.0 100000000000000.0))
+
+(define (java-short-decimal s)
+  (let ((n (string-length s)))
+    (and (fx>? n 0) (fx<=? n java-short-decimal-limit)
+         (let* ((first (string-ref s 0))
+                (neg? (char=? first #\-))
+                (start (if (or neg? (char=? first #\+)) 1 0)))
+           (let loop ((i start) (mantissa 0) (point -1))
+             (if (fx=? i n)
+                 (let ((decimal? (fx>=? point 0)))
+                   (and (fx>? (fx- n start) (if decimal? 1 0))
+                        (let* ((m (inexact mantissa))
+                               (v (if decimal?
+                                      (fl/ m (vector-ref java-short-decimal-divisors
+                                                         (fx- n (fx+ point 1))))
+                                      m)))
+                          (if neg? (fl* -1.0 v) v))))
+                 (let* ((c (string-ref s i))
+                        (d (fx- (char->integer c) 48)))
+                   (cond
+                     ((and (fx>=? d 0) (fx<=? d 9))
+                      (loop (fx+ i 1) (fx+ (fx* mantissa 10) d) point))
+                     ((and (char=? c #\.) (fx<? point 0))
+                      (loop (fx+ i 1) mantissa i))
+                     (else #f)))))))))
 
 ;; strict float shape: [+-]? ( D+ (. D*)? | . D+ ) ([eE][+-]? D+)?  fully anchored.
 (define (parse-double-shape? s)
@@ -189,11 +229,13 @@
 ;; the trim is String.trim(): every character at or below U+0020, not just the
 ;; four common blanks (a form feed or a NUL ahead of the digits is trimmed too)
 (define (pd-ws? c) (char<=? c #\space))
-(define (pd-normalize s)
+(define (pd-trim s)
   (let* ((n (string-length s))
          (a (let loop ((i 0)) (if (and (< i n) (pd-ws? (string-ref s i))) (loop (+ i 1)) i)))
-         (b (let loop ((j n)) (if (and (> j a) (pd-ws? (string-ref s (- j 1)))) (loop (- j 1)) j)))
-         (t (substring s a b))
+         (b (let loop ((j n)) (if (and (> j a) (pd-ws? (string-ref s (- j 1)))) (loop (- j 1)) j))))
+    (if (and (= a 0) (= b n)) s (substring s a b))))
+(define (pd-normalize s)
+  (let* ((t (pd-trim s))
          (tn (string-length t)))
     ;; strip ONE trailing f/F/d/D suffix, but only after a digit or a point:
     ;; "1.f" is 1.0 on the JVM, "f" and "xf" are not numbers (and ".f", left as
@@ -220,7 +262,7 @@
   (let loop ((i i) (acc 0))
     (if (= i j) acc (loop (+ i 1) (+ (* acc 16) (hex-digit-value (string-ref s i)))))))
 
-(define (java-hex-double s)
+(define (java-hex-parts s)
   (let* ((n (string-length s))
          (neg? (and (> n 0) (char=? (string-ref s 0) #\-)))
          (i0 (if (or neg? (and (> n 0) (char=? (string-ref s 0) #\+))) 1 0)))
@@ -238,13 +280,29 @@
                 (let* ((es (if (sign-at? s (+ fp 1) n) (+ fp 2) (+ fp 1)))
                        (ee (skip-digits s es n)))
                   (and (> ee es) (= ee n)
-                       (let* ((mant (+ (hex-digits-value s ds ip)
-                                       (if (> fp fs)
-                                           (/ (hex-digits-value s fs fp) (expt 16 (- fp fs)))
-                                           0)))
-                              (ex (string->number (substring s (+ fp 1) n)))
-                              (v (exact->inexact (* mant (expt 2 ex)))))
-                         (if neg? (- v) v)))))))))
+                       ;; every hex digit as one integer, the fraction's digits
+                       ;; moved into the binary exponent
+                       (list neg?
+                             (+ (* (hex-digits-value s ds ip) (expt 16 (- fp fs)))
+                                (hex-digits-value s fs fp))
+                             (- (string->number (substring s (+ fp 1) n))
+                                (* 4 (- fp fs)))))))))))
+
+;; The exponent is clamped before it is raised: past the double range on either
+;; side the answer is an infinity or a zero whatever the digits, and an exponent
+;; like p999999999999 would otherwise build 2^ex as a bignum and exhaust memory
+;; where the JVM answers Infinity.
+(define (java-hex-double s)
+  (let ((p (java-hex-parts s)))
+    (and p
+         (let* ((m (cadr p))
+                (ex (caddr p))
+                (top (+ (integer-length m) ex))  ; m*2^ex < 2^top
+                (v (cond ((= m 0) 0.0)
+                         ((> top 1025) +inf.0)
+                         ((< top -1076) 0.0)
+                         (else (exact->inexact (* m (expt 2 ex)))))))
+           (if (car p) (- v) v)))))
 
 ;; THE one place jolt reads a Java double out of a string, the floating half of
 ;; java-int-parse. clojure.core/parse-double is Double/parseDouble with the throw
@@ -253,7 +311,10 @@
 ;; (Double/parseDouble "#xff") as 255.0 and "1/2" as 0.5, neither of which is a
 ;; double on the JVM; and both doors were missing the hex form, "-NaN" and
 ;; "+Infinity". #f when the string is not a Java double.
-(define (java-double-parse s0)
+(define (java-double-parse s)
+  (or (java-short-decimal s) (java-double-parse-general s)))
+
+(define (java-double-parse-general s0)
   (let* ((s (pd-normalize s0))
          (n (string-length s))
          (neg? (and (> n 0) (char=? (string-ref s 0) #\-)))
@@ -263,8 +324,54 @@
       ((string=? body "NaN") +nan.0)
       ((string=? body "Infinity") (if neg? -inf.0 +inf.0))
       ((java-hex-double s))
-      ((parse-double-shape? s) (exact->inexact (string->number s)))
+      ((parse-double-shape? s)
+       (let ((v (string->number s)))
+         ;; A signed integer zero reads as exact 0 and loses the sign.
+         (if (and neg? (eqv? v 0)) -0.0 (exact->inexact v))))
       (else #f))))
+
+;; Float.parseFloat rounds the decimal straight to single precision. Rounding
+;; the double instead rounds twice, which is wrong exactly when the double lands
+;; on a midpoint between two floats that the decimal itself is not on:
+;; "7.038531e-26" is 0x15ae43fd on the JVM, and its double rounds up to 0x15ae43fe.
+;; Any other double rounds to the float the decimal does: a midpoint is itself a
+;; double, and would otherwise sit between the decimal and its nearest double.
+;;
+;; The test is in flonums. G = 2D - F is D's mirror image across F's far side,
+;; computed with one rounding (2D is exact). When D is a midpoint, G is the
+;; float beyond it and exactly representable, so it comes out exact; otherwise
+;; G lies at least two of D's ulps inside the gap between floats and cannot
+;; round onto one. Only a tie reads the string's exact value.
+(define float-max-midpoint 3.4028235677973366e38)   ; 2^128 - 2^103
+(define float-max 3.4028234663852886e38)
+;; The exact value of S, a string java-double-parse took as a finite number.
+(define (java-double-exact s0)
+  (let* ((s (pd-normalize s0))
+         (p (java-hex-parts s)))
+    (if p
+        (let ((v (* (cadr p) (expt 2 (caddr p))))) (if (car p) (- v) v))
+        (string->number (string-append "#e" s)))))
+;; D is the midpoint between the floats F (where flsingle put it) and G.
+(define (java-single-tie s d f g)
+  (let ((q (java-double-exact s)) (de (exact d)))
+    (cond ((= q de) f)                       ; a true tie: flsingle rounded to even
+          ((eq? (> q de) (fl> g f)) g)
+          (else f))))
+(define (java-round-single s d)
+  (let ((f (flsingle d)))
+    (cond ((or (fl= f d) (not (flfinite? d))) f)
+          ((flfinite? f)
+           (let ((g (fl- (fl* 2.0 d) f)))
+             (if (fl= (flsingle g) g) (java-single-tie s d f g) f)))
+          ;; past the float range: the one midpoint is between MAX_VALUE and 2^128
+          ((fl= (flabs d) float-max-midpoint)
+           (java-single-tie s d f (if (fl> d 0.0) float-max (fl- float-max))))
+          (else f))))
+;; Float.parseFloat's answer as a flonum of single precision, #f when the string
+;; is not a Java float.
+(define (java-float-parse s)
+  (let ((d (java-double-parse s)))
+    (and d (java-round-single s d))))
 
 (define (jolt-parse-double s)
   (if (not (string? s)) (throw-jvm (quote IllegalArgumentException) (string-append "parse-double requires a string: " (jolt-final-str s)))

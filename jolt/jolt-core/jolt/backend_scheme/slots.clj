@@ -9,7 +9,7 @@
 
 ;; [i n] when the slot access's receiver is a local a specialized site proved
 ;; (session *proven-recs*) and its type's layout puts the field at PLACE, the
-;; [i n] the access names; for a write, also not ^double (a set! coerces one).
+;; [i n] the access names; for a write, also not one a hint casts (:casts).
 ;; Else nil.
 (defn proven-slot [arg-nodes place write?]
   (let [o0 (first arg-nodes)
@@ -19,18 +19,20 @@
       (let [[i n] place
             k (:val (second arg-nodes))
             fields (:fields pr)
-            dbl (:dbl pr)]
+            casts (:casts pr)]
         (when (and (= n (count fields)) (< -1 i n) (= k (nth fields i))
-                   (or (not write?) (and (some? dbl) (= n (count dbl)) (not (nth dbl i)))))
+                   (or (not write?) (and (some? casts) (= n (count casts)) (not (nth casts i)))))
           [i n])))))
 
-(defn proven-slot-read [[i n] o]
-  (str (if (<= n 8) "(jrec-slot/u " "(jrec*-slot/u ") o " " i ")"))
+;; Chez only (the proof comes from the record-shape inference the Gambit build
+;; does not run): every width keeps its fields inline at slot 4 + I.
+(defn proven-slot-read [[i _n] o]
+  (str "(jrec-slot/u " o " " i ")"))
 
-(defn proven-slot-write [[i n] o val]
+(defn proven-slot-write [[i _n] o val]
   (let [v (fresh-label "_v$")]
     (str "(let ((" v " " val ")) "
-         (if (<= n 8) "(jrec-slot-set!/u " "(jrec*-slot-set!/u ") o " " i " " v ") " v ")")))
+         "(jrec-slot-set!/u " o " " i " " v ") " v ")")))
 
 ;; jrecN-fI, the per-arity slot accessor (records.ss); its -set! twin is the
 ;; write. names.clj lists every one, so a local of that name is renamed away.
@@ -53,8 +55,7 @@
         (order-args
          (fn [as]
            (str "(if " flag
-                (if (<= n 8) (str " (jrec-slot/u " (first as) " " i ")")
-                    (str " (jrec*-slot/u " (first as) " " i ")"))
+                " (jrec-slot/u " (first as) " " i ")"
                 " (jrec-field " (first as) " " (second as) "))"))))
       :else (emit-deftype-slot-read* arg-nodes order-args))))
 
@@ -68,8 +69,7 @@
             " (if (and (jrec? " o ") (eq? (jrec-desc " o ") (unbox " site ")))"
             (cond
               ;; on Chez the matched descriptor is the proof: an unchecked load
-              (and (not= :gambit (session/target)) (<= n 8)) (str " (jrec-slot/u " o " " i ")")
-              (not= :gambit (session/target)) (str " (jrec*-slot/u " o " " i ")")
+              (not= :gambit (session/target)) (str " (jrec-slot/u " o " " i ")")
               (<= n 8) (str " (" (slot-accessor n i) " " o ")")
               :else (str " (vector-ref (jrec*-vals " o ") " i ")"))
             " (jrec-own-slot-miss " site " " o " " (second as) " " i " " n ")))")))))
@@ -88,10 +88,13 @@
     (order-args
      (fn [as]
        (str "(let ((" o " " (first as) ") (" v " " (nth as 4) "))"
-            " (if (and (jrec? " o ") (eq? (jrec-desc " o ") (unbox " site ")))"
+            " (if (and (jrec? " o ") "
+            (if (= :gambit (session/target))
+              (str "(eq? (jrec-desc " o ") (unbox " site "))")
+              (str "(let ((s$ (unbox " site "))) (jrec-slot-set-hit? s$ (jrec-desc " o ") " v "))"))
+            ")"
             (cond
-              (and (not= :gambit (session/target)) (<= n 8)) (str " (begin (jrec-slot-set!/u " o " " i " " v ") " v ")")
-              (not= :gambit (session/target)) (str " (begin (jrec*-slot-set!/u " o " " i " " v ") " v ")")
+              (not= :gambit (session/target)) (str " (begin (jrec-slot-set!/u " o " " i " " v ") " v ")")
               (<= n 8) (str " (begin (" (slot-accessor n i) "-set! " o " " v ") " v ")")
               :else (str " (begin (vector-set! (jrec*-vals " o ") " i " " v ") " v ")"))
             " (jrec-own-slot-set-miss! " site " " o " " (second as) " " i " " n " " v ")))")))))

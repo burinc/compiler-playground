@@ -187,16 +187,14 @@
 (define (collector? x) (and (jhost? x) (string=? (jhost-tag x) "stream-collector")))
 (define (collector-finish c xs) ((jhost-state c) xs))
 (define (joining . args)
-  (let ((sep (if (pair? args) (jolt-str-render-one (car args)) ""))
-        (pre (if (and (pair? args) (pair? (cdr args))) (jolt-str-render-one (cadr args)) ""))
-        (suf (if (and (pair? args) (pair? (cdr args))) (jolt-str-render-one (caddr args)) "")))
+  (let ((sep (if (pair? args) (jolt-str-piece (car args)) ""))
+        (pre (if (and (pair? args) (pair? (cdr args))) (jolt-str-piece (cadr args)) ""))
+        (suf (if (and (pair? args) (pair? (cdr args))) (jolt-str-piece (caddr args)) "")))
     (make-collector
      (lambda (xs)
        (string-append
         pre
-        (if (null? xs) ""
-            (fold-left (lambda (a x) (string-append a sep (jolt-str-render-one x)))
-                       (jolt-str-render-one (car xs)) (cdr xs)))
+        (jolt-str-join-sep (map-flat jolt-str-piece xs) sep)
         suf)))))
 (define (collector-to-list) (make-collector (lambda (xs) (make-arraylist xs))))
 (define (st-put! m k v) (record-method-dispatch m "put" (list->cseq (list k v))))
@@ -255,10 +253,10 @@
                      (if merge
                          (st-put! m k (jolt-fi-call merge "apply" old v))
                          (throw-jvm 'IllegalStateException
-                                    (string-append "Duplicate key " (jolt-str-render-one k)
+                                    (string-append "Duplicate key " (jolt-str-piece k)
                                                    " (attempted merging values "
-                                                   (jolt-str-render-one old) " and "
-                                                   (jolt-str-render-one v) ")"))))
+                                                   (jolt-str-piece old) " and "
+                                                   (jolt-str-piece v) ")"))))
                    (st-put! m k v))))
            xs)
           m))))))
@@ -445,6 +443,21 @@
 ;; (natives-str.ss) and the builders' both come here.
 (define (string->int-stream s)
   (make-stream 'int (list->cseq (map char->integer (string->list s)))))
+;; String.lines: the pieces between line terminators (\n, \r or \r\n), with no
+;; empty one after a final terminator.
+(define (string->line-stream s)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (start 0) (acc '()))
+      (cond
+        ((fx=? i n)
+         (make-stream 'ref (list->cseq (reverse (if (fx=? start n) acc (cons (substring s start n) acc))))))
+        ((memv (string-ref s i) '(#\newline #\return))
+         (let ((next (if (and (char=? (string-ref s i) #\return) (fx<? (fx+ i 1) n)
+                              (char=? (string-ref s (fx+ i 1)) #\newline))
+                         (fx+ i 2)
+                         (fx+ i 1))))
+           (loop next next (cons (substring s start i) acc))))
+        (else (loop (fx+ i 1) start acc))))))
 (for-each (lambda (tag)
             (register-host-methods! tag
               (list (cons "chars" (lambda (self) (string->int-stream (sb-str* self))))

@@ -60,6 +60,8 @@ ends "a future started on a daemon thread is finished" 0 ":done" \
 ends "pending pmap is finished" 0 "\[2 3\]" '(println (vec (pmap inc [1 2]))) (shutdown-agents)'
 ends "pending send-off is finished" 0 ":done" \
   '(send-off (agent 0) (fn [_] (Thread/sleep 1000) (println :done))) (shutdown-agents)'
+ends "a refused await or await-for holds nothing" 0 ":cce :cce" \
+  "(def r (fn [f] (try (f) (catch ClassCastException _ :cce)))) (println (r (fn [] (await 1))) (r (fn [] (await-for 10 1))))"
 ends "pending plain Thread is finished" 0 ":done" \
   '(.start (Thread. (fn [] (Thread/sleep 1000) (println :done))))'
 ends "shut-down pool drains its queue" 0 ":done" \
@@ -84,6 +86,8 @@ held "a cached pool's idle worker lingers" \
 # daemons, and so are the fibers it runs its tasks on
 ends "a virtual-thread executor never shut down does not hold the process" 0 ":x" \
   '(let [ex (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor)] (.get (.submit ex ^Callable (fn [] 1))) (println :x))'
+ends "agents and futures on a virtual-thread executor do not hold the process" 0 "\[1 true true\]" \
+  '(let [e (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor) v (fn [& _] (.isVirtual (Thread/currentThread)))] (set-agent-send-executor! e) (set-agent-send-off-executor! e) (let [a (agent 0) b (agent 0)] (send a inc) (send-off b v) (await a b) (println [@a @b @(future (v))])))'
 ends_without "a virtual-thread executor's pending task is abandoned" ":done" \
   '(.submit (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor) ^Runnable (fn [] (Thread/sleep 3000) (println :done)))'
 held "a non-daemon thread blocked forever hangs" '(.start (Thread. (fn [] @(promise))))'

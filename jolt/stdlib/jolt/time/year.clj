@@ -10,7 +10,9 @@
 
 ;; --- Year --------------------------------------------------------------------
 
-(defn year [y] (impl/value :jolt.time/year {:value y}))
+(defn- check-year [y]
+  (if (and (<= -999999999 y) (<= y 999999999)) y (u/check-field "Year" -999999999 999999999 (u/wrap-long y))))
+(defn year [y] (check-year y) (impl/value :jolt.time/year {:value y}))
 (defn year-val [y] (impl/field y :value))
 (defn year? [y] (= :jolt.time/year (impl/type-of y)))
 
@@ -25,7 +27,7 @@
               "java.time.temporal.TemporalAdjuster" "TemporalAdjuster"
               "java.lang.Comparable" "Comparable"}})
 
-(declare year-month)
+(declare ym-of)
 
 (__register-class-methods! :jolt.time/year
   {"getValue"   year-val
@@ -33,11 +35,13 @@
    "length"     (fn [y] (if (u/leap? (year-val y)) 366 365))
    "plusYears"  (fn [y n] (year (+ (year-val y) (u/->long n))))
    "minusYears" (fn [y n] (year (- (year-val y) (u/->long n))))
-   "atMonth"    (fn [y m] (year-month (year-val y) (e/month-num m)))
-   "atDay"      (fn [y doy] (l/local-date (+ (days-from-civil (year-val y) 1 1) (dec (u/->long doy)))))
-   "isBefore"   (fn [y o] (< (year-val y) (year-val o)))
-   "isAfter"    (fn [y o] (> (year-val y) (year-val o)))
-   "compareTo"  compare
+   "atMonth"    (fn [y m] (ym-of (year-val y) (e/month-num m)))
+   "atDay"      (fn [y doy] (l/ld-of-year-day (year-val y) (u/->long doy)))
+   "atMonthDay" (fn [y md] (.atYear md (year-val y)))
+   "isValidMonthDay" (fn [y md] (and (some? md) (.isValidYear md (year-val y))))
+   "isBefore"   (fn [y o] (< (year-val y) (year-val (impl/peer year? y o))))
+   "isAfter"    (fn [y o] (> (year-val y) (year-val (impl/peer year? y o))))
+   "compareTo"  impl/compare-to
    "equals"     (fn [y o] (boolean (and (impl/jt? o) (year? o) (= (year-val y) (year-val o)))))
    "hashCode"   year-val
    "toString"   (fn [y] (str (year-val y)))})
@@ -93,16 +97,21 @@
 (defn year-month
   "Construct a normalized YearMonth (month overflow rolls into the year)."
   [y m]
-  (let [ym (+ (* y 12) (dec m))]
-    (impl/value :jolt.time/year-month {:year (u/floor-div ym 12) :month (inc (u/floor-mod ym 12))})))
+  (check-year y)
+  (let [ym (u/wrap-long (+ (* y 12) (dec m))) y (check-year (u/floor-div ym 12))]
+    (impl/value :jolt.time/year-month {:year y :month (inc (u/floor-mod ym 12))})))
+(defn ym-of
+  "YearMonth.of: both fields checked, nothing rolled over."
+  [y m]
+  (check-year y)
+  (u/check-field "MonthOfYear" 1 12 m)
+  (year-month y m))
 (defn ym-year [x] (impl/field x :year))
 (defn ym-month [x] (impl/field x :month))
 (defn ym? [x] (= :jolt.time/year-month (impl/type-of x)))
 (defn- ym-key [x] [(ym-year x) (ym-month x)])
 (defn- ym-cmp [a b] (impl/first-nonzero (- (ym-year a) (ym-year b)) (- (ym-month a) (ym-month b))))
-(defn- ym-plus-months [x n]
-  (let [tm (+ (* (ym-year x) 12) (dec (ym-month x)) n)]
-    (impl/value :jolt.time/year-month {:year (u/floor-div tm 12) :month (inc (u/floor-mod tm 12))})))
+(defn- ym-plus-months [x n] (year-month (ym-year x) (+ (ym-month x) n)))
 ;; YearMonth.toString pads a year under four digits but, unlike LocalDate, never
 ;; signs one past four: 10000-01, not +10000-01.
 (defn- ym->string [x]
@@ -131,26 +140,36 @@
    "minusMonths"   (fn [x n] (ym-plus-months x (- (u/->long n))))
    "plusYears"     (fn [x n] (year-month (+ (ym-year x) (u/->long n)) (ym-month x)))
    "minusYears"    (fn [x n] (year-month (- (ym-year x) (u/->long n)) (ym-month x)))
-   "withYear"      (fn [x v] (year-month (u/->long v) (ym-month x)))
-   "withMonth"     (fn [x v] (year-month (ym-year x) (u/->long v)))
-   "atDay"         (fn [x d] (l/local-date (days-from-civil (ym-year x) (ym-month x) (u/->long d))))
+   "withYear"      (fn [x v] (ym-of (u/->long v) (ym-month x)))
+   "withMonth"     (fn [x v] (ym-of (ym-year x) (u/->long v)))
+   "atDay"         (fn [x d] (LocalDate/of (ym-year x) (ym-month x) d))
    "atEndOfMonth"  (fn [x] (l/local-date (days-from-civil (ym-year x) (ym-month x) (u/len-of-month (ym-year x) (ym-month x)))))
    "isValidDay"    (fn [x d] (let [dd (u/->long d)] (and (>= dd 1) (<= dd (u/len-of-month (ym-year x) (ym-month x))))))
-   "isBefore"      (fn [x o] (neg? (ym-cmp x o)))
-   "isAfter"       (fn [x o] (pos? (ym-cmp x o)))
-   "compareTo"     compare
+   "isBefore"      (fn [x o] (neg? (ym-cmp x (impl/peer ym? x o))))
+   "isAfter"       (fn [x o] (pos? (ym-cmp x (impl/peer ym? x o))))
+   "compareTo"     impl/compare-to
    "equals"        (fn [x o] (boolean (and (impl/jt? o) (ym? o) (= (ym-key x) (ym-key o)))))
    "hashCode"      (fn [x] (+ (* (ym-year x) 13) (ym-month x)))
    "toString"      ym->string})
 
 (statics! ["YearMonth" "java.time.YearMonth"]
-  {"of"    (fn [y m] (year-month (u/->long y) (e/month-num m)))
+  {"of"    (fn [y m] (ym-of (u/->long y) (e/month-num m)))
    "now"   (fn [& args] (let [[y m _] (civil-from-days (u/floor-div (impl/clock-millis (first args)) 86400000))] (year-month y m)))
    "parse" (fn [s & _] (let [[y m] (parse-year-month (str s))] (year-month y m)))})
 
 ;; --- MonthDay ----------------------------------------------------------------
 
 (defn month-day [m d] (impl/value :jolt.time/month-day {:month m :day d}))
+(defn md-of
+  "MonthDay.of: February has its 29th."
+  [m d]
+  (u/check-field "MonthOfYear" 1 12 m)
+  (e/check-value "DAY_OF_MONTH" d)
+  (when (> d (u/len-of-month 2000 m))
+    (throw (jolt.host/throwable "java.time.DateTimeException"
+                                (str "Illegal value for DayOfMonth field, value " d
+                                     " is not valid for month " (nth u/month-names (dec m))))))
+  (month-day m d))
 (defn md-month [x] (impl/field x :month))
 (defn md-day [x] (impl/field x :day))
 (defn md? [x] (= :jolt.time/month-day (impl/type-of x)))
@@ -165,13 +184,22 @@
 
 (__register-class-methods! :jolt.time/month-day
   {"getMonthValue" md-month "getDayOfMonth" md-day "getMonth" (fn [x] (e/month (md-month x)))
-   "atYear" (fn [x y] (l/local-date (days-from-civil (u/->long y) (md-month x) (md-day x))))
+   "atYear" (fn [x y] (let [y (u/->long y)]
+                        (check-year y)
+                        (LocalDate/of y (md-month x) (min (md-day x) (u/len-of-month y (md-month x))))))
+   "withMonth" (fn [x m] (let [m (u/->long m)]
+                           (u/check-field "MonthOfYear" 1 12 m)
+                           (month-day m (min (md-day x) (u/len-of-month 2000 m)))))
+   "with" (fn [x m] (month-day (e/month-val m) (min (md-day x) (u/len-of-month 2000 (e/month-val m)))))
+   "withDayOfMonth" (fn [x d] (md-of (md-month x) (u/->long d)))
+   "isBefore" (fn [x o] (neg? (impl/compare-to x o)))
+   "isAfter" (fn [x o] (pos? (impl/compare-to x o)))
    "isValidYear" (fn [x y] (<= (md-day x) (u/len-of-month (u/->long y) (md-month x))))
-   "compareTo" compare
+   "compareTo" impl/compare-to
    "equals" (fn [x o] (boolean (and (impl/jt? o) (md? o) (= (md-month x) (md-month o)) (= (md-day x) (md-day o)))))
    "hashCode" (fn [x] (+ (* (md-month x) 100) (md-day x))) "toString" md->string})
 
 (statics! ["MonthDay" "java.time.MonthDay"]
-  {"of" (fn [m d] (month-day (e/month-num m) (u/->long d)))
+  {"of" (fn [m d] (md-of (e/month-num m) (u/->long d)))
    "parse" (fn [s & _] (let [[m d] (parse-month-day (str s))] (month-day m d)))
    "now" (fn [& args] (let [[_ m dd] (civil-from-days (u/floor-div (impl/clock-millis (first args)) 86400000))] (month-day m dd)))})

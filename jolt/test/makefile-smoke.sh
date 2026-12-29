@@ -313,8 +313,51 @@ actual_bldcc="$("${JOLT_CHEZ:-chez}" --script "$bldcc_ss")" || {
   exit 1
 }
 
+# Every gate in CI-GATES has a recipe. A name listed there also gets a rule from
+# `$(SEED-USERS): | seed`, so one nobody wrote a recipe for is no error to make:
+# it runs the prerequisites, prints nothing, and the gate reads as passed.
+# typeconstraint was listed that way and never ran. Reads make's own database:
+# "recipe to execute" in GNU Make 4, "commands to execute" in macOS's 3.81.
+gates_without_recipe() {
+  make -C "$root" -f "$1" CHEZ="$fake_chez" --no-print-directory -pn inspect-gambit 2>/dev/null | awk '
+    /^CI-GATES :?= / { n = split($0, g, " ") }
+    /^# Not a target:/ { skip = 1; next }
+    /^[^#\t ][^:=]*:/ { t = $0; sub(/:.*/, "", t); if (skip) { skip = 0; t = "" } next }
+    /^#  (recipe|commands) to execute/ { has[t] = 1 }
+    END {
+      if (n < 100) { print "(CI-GATES not found in the make database)"; exit }
+      for (i = 3; i <= n; i++) if (!(g[i] in has)) print g[i]
+    }'
+}
+missing="$(gates_without_recipe "$probe_mk")"
+[ -z "$missing" ] || {
+  echo "makefile smoke: in CI-GATES but with no recipe, so CI passes them without running anything:" >&2
+  echo "$missing" >&2
+  exit 1
+}
+# and the check does find one: the same Makefile with a gate's recipe cut out
+sed '/^typeconstraint:$/,/^$/d' "$root/Makefile" >"$tmp/no-recipe.mk"
+sed "s,^include Makefile$,include $tmp/no-recipe.mk," "$probe_mk" >"$tmp/probe-no-recipe.mk"
+missing="$(gates_without_recipe "$tmp/probe-no-recipe.mk")"
+[ "$missing" = typeconstraint ] || {
+  echo "makefile smoke: a gate with no recipe went unnoticed; expected typeconstraint, got: $missing" >&2
+  exit 1
+}
+
+# an empty CHEZ= falls back to the Chez make would have picked: a recipe that
+# starts with --script runs script(1) over the file it names
+for empty in arg env; do
+  if [ "$empty" = arg ]; then out="$(make -n CHEZ= CHEZSCHEME="$fake_chez" values)"
+  else out="$(CHEZ= make -n CHEZSCHEME="$fake_chez" values)"; fi
+  case "$out" in
+    *"$fake_chez --script test/chez/values-test.ss"*) ;;
+    *) echo "makefile smoke: an empty CHEZ ($empty) left the recipe with no Chez: $out" >&2; exit 1 ;;
+  esac
+done
+
 echo "makefile smoke: explicit Chez overrides bypass local provisioning,"
 echo "                a Chez on PATH is never used: the patched Chez is provisioned,"
 echo "                provisioning pins CC to the provisioned GCC,"
 echo "                the gambit gates honor GAMBIT_PREFIX and JOLT_REQUIRE_GAMBIT,"
-echo "                and bld-cc honors CC / JOLT_TARGET_CC"
+echo "                bld-cc honors CC / JOLT_TARGET_CC,"
+echo "                and every gate in CI-GATES has a recipe"

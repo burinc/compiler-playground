@@ -57,6 +57,11 @@ patches (Homebrew's, a distro's) still runs jolt, with the degradations
 it, unless `JOLT_REQUIRE_LOCKFREE_CHEZ=1` says the kernel must be patched, as CI
 does.
 
+MIR, the JIT for native regions, is patched too: `host/chez/mir-source.sh`
+applies `host/chez/mir-patches` to a copy of `vendor/mir` under `target/`, and
+everything that compiles MIR takes its sources from there. Leave the submodule's
+own tree alone; add a numbered patch instead.
+
 `make build` provisions [Chez Scheme](https://cisco.github.io/ChezScheme/) and a
 C compiler locally through [Makes](https://github.com/makeplus/makes), then
 builds the standalone binary. An explicit `CHEZ=/path/to/chez` (or
@@ -91,9 +96,10 @@ which publishes the current seed as a `stage0-*` prerelease and rewrites
 `host/chez/stage0.lock`.
 
 That trap extends past `jolt-core/`. `ei-prelude-ns-files` in
-`host/chez/emit-image.ss` also compiles seven `stdlib/` namespaces into the seed
-— `clojure.string`, `clojure.walk`, `clojure.template`, `clojure.edn`,
-`clojure.set`, `clojure.pprint`, `clojure.repl`. At runtime a `require` of any of
+`host/chez/emit-image.ss` also compiles nine `stdlib/` namespaces into the seed
+— `clojure.core.protocols`, `clojure.string`, `clojure.walk`,
+`clojure.template`, `clojure.edn`, `clojure.set`, `clojure.pprint`,
+`clojure.repl`, `clojure.main`. At runtime a `require` of any of
 them no-ops, because the vars are already in the image, so an edit to one is
 invisible to a direct `bin/jolt` until the seed is re-minted. Every other `stdlib/` namespace loads off
 the source roots and needs no re-mint.
@@ -283,6 +289,7 @@ make test                     # the full gate
 make corpus                   # conformance corpus vs the JVM-sourced spec
 make unit                     # host-specific unit cases
 make selfhost                 # bootstrap fixpoint: rebuilt from stage0 == host/chez/seed
+make gateboot                 # once, before iterating on one gate: its script then boots in under a second
 make smoke                    # bin/jolt CLI smoke
 make errorreport              # what a failing program PRINTS, pinned per case
 make sci                      # load borkdude/sci's source through jolt (compat stress)

@@ -1527,12 +1527,12 @@
           msg (byte-array 120)
           buf (byte-array 65536)
           one (fn [] (.write out msg) (.read in buf 0 65536))]
-      ;; past Tier-0's tier-up threshold (1000 calls), so no compile of a hot
-      ;; site lands inside the measured window
-      (dotimes [_ 1100] (one))
-      (let [m (prof/measure (dotimes [_ 200] (one)))]
+      ;; The count is process-wide. A 64 KB copy per read would show up
+      ;; even in the quietest of five windows.
+      (dotimes [_ 20] (one))
+      (let [per-read (fn [] (quot (:allocated-bytes (prof/measure (dotimes [_ 200] (one)))) 200))]
         (check-eq "a 120-byte read into 64 KB allocates for what arrived"
-                  (< (quot (:allocated-bytes m) 200) 16384) true)))))
+                  (< (reduce min (repeatedly 5 per-read)) 16384) true)))))
 
 ;; A read asking for more than the kept buffer holds still lands its bytes at
 ;; the offset, and the whole payload arrives intact across short reads.

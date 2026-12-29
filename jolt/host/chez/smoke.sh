@@ -215,6 +215,21 @@ check '(try (java.time.LocalDate/from (java.time.Instant/parse "2020-01-01T00:00
 # Each check is its own process, so the deliberately-wrong arm below cannot leak.
 check '(let [d (java.time.LocalDate/of 2020 3 5)] [(instance? java.lang.Object d) (instance? Object d) (identical? d (.cast Object d))])' '[true true true]'
 check '(do (clojure.core/__register-instance-check! (fn [c v] false)) [(instance? java.lang.Object "x") (instance? Object 1) (instance? java.lang.Object nil)])' '[true true false]'
+# find on a transient map answers without asking the Map check, so a library
+# check that denies it is not consulted; one that claims a transient SET as a
+# Map still makes it findable. Warm the call sites before registering.
+check '(let [m (transient {:a nil}) s (transient #{:a})
+             find-entry (fn [x] (find x :a))
+             unsupported (fn [] (try (find-entry s) (catch IllegalArgumentException _ :unsupported)))
+             accepts-set (atom false)
+             before [(find-entry m) (unsupported)]]
+         (clojure.core/__register-instance-check!
+           (fn [c v]
+             (when (= c "java.util.Map")
+               (cond (identical? v m) false
+                     (identical? v s) @accepts-set))))
+         [before (find-entry m) (apply find [m :a]) (unsupported)
+          (do (reset! accepts-set true) (find-entry s))])' '[[[:a nil] :unsupported] [:a nil] [:a nil] :unsupported [:a :a]]'
 # The source a binary serves for a namespace is jolt's own, not a same-named one
 # from a later install root — the vendored Grenadine ships a jolt.deps facade for
 # embedders. Roots are first-wins and the bake matches, but only for source: the
@@ -618,7 +633,7 @@ fi
 # server on the default port and repl --help a REPL (#1152).
 help_dir="$(mktemp -d)"
 help_jolt="$jolt_timeout $(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")"
-for c in run repl nrepl-server path tasks completions build; do
+for c in run script repl nrepl-server path tasks completions build; do
   out="$(cd "$help_dir" && JOLT_PWD="$help_dir" JOLT_NREPL_PORT=45991 $help_jolt $c --help </dev/null 2>&1)"; rc=$?
   if [ $rc -eq 0 ] && printf '%s' "$out" | grep -q "^  $c " && [ ! -e "$help_dir/.nrepl-port" ]; then
     pass=$((pass + 1))
@@ -1007,6 +1022,68 @@ else
   fails=$((fails + 1))
 fi
 
+# A fiber wait registers its direction once, edge-triggered, until forget!: an edge
+# nobody heard ends the next wait once, forget! leaves the number clean, every
+# waiter on a direction hears the edge, and a busy run loses no wakeup.
+pp_out="$($jolt run test/chez/poller-persistent.clj 2>&1)"
+if printf '%s' "$pp_out" | grep -q 'POLLER-PERSISTENT OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: poller-persistent"
+  printf '%s\n' "$pp_out" | grep "^POLLER" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
+# A compile that starts inside another form's emit (a nested eval) gets
+# emit state of its own: nothing it hoists lands in the outer form (#2193).
+nc_out="$($jolt run test/chez/nested-compile.clj 2>&1)"
+if printf '%s' "$nc_out" | grep -q 'NESTED-COMPILE OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: nested-compile"
+  printf '%s\n' "$nc_out" | grep "^NESTED-COMPILE" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
+# A memory fault's stack trace is the program's frames where it faulted, not the
+# catch's (chez-patches/0016; #2259, #2266). The fault's own report goes to
+# stderr; only the verdict line is read. A kernel without the patch skips,
+# unless JOLT_REQUIRE_LOCKFREE_CHEZ=1 says it must carry the patches (CI).
+ft_out="$($jolt run test/chez/fault-trace.clj 2>/dev/null)"
+if printf '%s' "$ft_out" | grep -q 'FAULT-TRACE OK' \
+   || { printf '%s' "$ft_out" | grep -q 'FAULT-TRACE SKIP' && [ "${JOLT_REQUIRE_LOCKFREE_CHEZ:-}" != "1" ]; }; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: fault-trace"
+  printf '%s\n' "$ft_out" | grep "^FAULT-TRACE" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
+# A ReferenceQueue polled from four threads while its referents are collected
+# hands out every reference exactly once (#2259): its guardian is drained under
+# the queue's lock, where two unlocked drains could corrupt it for good.
+rq_out="$($jolt run test/chez/refqueue-pollers.clj 2>&1)"
+if printf '%s' "$rq_out" | grep -q 'REFQUEUE-POLLERS OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: refqueue-pollers"
+  printf '%s\n' "$rq_out" | grep -m3 "REFQUEUE-POLLERS\|invalid memory" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
+# A reference makes one trip through its queue with the collector in the loop:
+# a cleared one is not enqueued, a hand-enqueued one is not enqueued again when
+# its referent goes, and remove() blocks for the collector and ends on an
+# interrupt (#2259 follow-up).
+rl_out="$($jolt run test/chez/refqueue-lifecycle.clj 2>&1)"
+if printf '%s' "$rl_out" | grep -q 'REFQUEUE-LIFECYCLE OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: refqueue-lifecycle"
+  printf '%s\n' "$rl_out" | grep -m3 "REFQUEUE-LIFECYCLE\|invalid memory" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
 pt_out="$($jolt run test/chez/poller-retirement.clj 2>&1)"
 if printf '%s' "$pt_out" | grep -q 'POLLER-RETIREMENT OK'; then
   pass=$((pass + 1))
@@ -1175,7 +1252,7 @@ fi
 # stops the require where it failed, and a target that requires a namespace the
 # caller is loading, or another target, is re-entry. Two passes over one AOT
 # cache and one set of files: the second loads from the cache what the first
-# compiled (once its worker is done), and must leave what the first left.
+# compiled, and must leave what the first left.
 mr_cache="$(mktemp -d)"
 mr_root="$(mktemp -d)"
 for mr_pass in cold warm; do
@@ -1187,11 +1264,6 @@ for mr_pass in cold warm; do
     printf '%s\n' "$mr_out" | grep -E 'FAIL|rror' | head -8 | sed 's/^/    /'
     fails=$((fails + 1))
   fi
-  # the worker that fills the cache outlives the run; wait for it (60s at most)
-  mr_i=0
-  while [ -n "$(find "$mr_cache" -name 'aot-jobs-*.edn' 2>/dev/null)" ] && [ $mr_i -lt 120 ]; do
-    sleep 0.5; mr_i=$((mr_i + 1))
-  done
 done
 rm -rf "$mr_cache" "$mr_root" 2>/dev/null || true
 
@@ -1276,6 +1348,51 @@ else
   fails=$((fails + 1))
 fi
 
+# clojure.core.protocols' reduce protocols called directly. The file runs
+# unchanged on reference Clojure and prints the same CORE-PROTOCOLS OK there.
+cp_out="$($jolt run test/chez/core-protocols-test.clj 2>/dev/null)"
+if printf '%s' "$cp_out" | grep -q 'CORE-PROTOCOLS OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: clojure.core.protocols"
+  printf '%s' "$cp_out" | grep 'core-protocols FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# into and vec resumed by a continuation a mapping fn or a source's reduce
+# captured: jolt.scheme's call/cc, so a file rather than corpus rows.
+ir_out="$($jolt run test/chez/into-reentry-test.clj 2>&1)"
+if printf '%s' "$ir_out" | grep -q 'INTO-REENTRY OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: into/vec continuation re-entry"
+  printf '%s\n' "$ir_out" | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# A long lazy source of few keys into a map or set holds no more than the target
+# and a bounded batch, as the JVM's transient fold does.
+irt_out="$($jolt run test/chez/into-retention-test.clj 2>&1)"
+if printf '%s' "$irt_out" | grep -q 'INTO-RETENTION OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: into/set/frequencies retention over a long lazy source"
+  printf '%s\n' "$irt_out" | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# A multi-shot continuation resumed after the I/O it was captured in moved on:
+# data.json refuses a resumed key-fn/value-fn, and a lazy seq ends at a chunk
+# whose realization was escaped, as the JVM's does after a throw.
+cio_out="$($jolt run test/chez/continuation-io-test.clj 2>&1)"
+if printf '%s' "$cio_out" | grep -q 'CONTINUATION-IO OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: continuation re-entry across I/O and lazy seq realization"
+  printf '%s\n' "$cio_out" | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # jsonista.core (compatibility/): a file rather than corpus rows, so the
 # functions it calls have a caller code readers can see.
 jsn_test_out="$($jolt run test/chez/jsonista-test.clj 2>/dev/null)"
@@ -1284,6 +1401,15 @@ if printf '%s' "$jsn_test_out" | grep -q 'JSONISTA OK'; then
 else
   echo "  FAIL: jsonista.core"
   printf '%s' "$jsn_test_out" | grep -A2 'jsonista FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# The same data.json reader cases run unchanged on JVM Clojure with data.json 2.5.2.
+if json_read_out="$($jolt run test/chez/data-json-read-test.clj 2>&1)"; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: data.json read-str callbacks"
+  printf '%s\n' "$json_read_out" | sed 's/^/    /'
   fails=$((fails + 1))
 fi
 
@@ -1633,11 +1759,11 @@ fi
 # JOLT_PROFILE instruments the whole run and prints the report on stderr at exit:
 # fib(10) is 177 calls, so the fixture's fn row carries that count. The fixture
 # is required, and a first run without the profiler leaves its fasl in the AOT
-# cache (synchronously, so it is there): the profiled run has to compile it
+# cache (synchronously and on its first miss, so it is there): the profiled run has to compile it
 # again with counters instead of loading that.
 profile_cache="$(mktemp -d)"
 profile_roots='{:paths ["test/chez/fixtures"]}'
-JOLT_CACHE_DIR="$profile_cache" JOLT_AOT_ASYNC=0 \
+JOLT_CACHE_DIR="$profile_cache" \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj >/dev/null 2>&1
 profile_env_err="$(JOLT_CACHE_DIR="$profile_cache" JOLT_PROFILE=1 \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj 2>&1 >/dev/null)"
@@ -1665,7 +1791,7 @@ fi
 # a fasl of the fixture an earlier plain run left in the AOT cache must not stand
 # in for the debug compile, or the throwing frame has no locals.
 debug_cache="$(mktemp -d)"
-JOLT_CACHE_DIR="$debug_cache" JOLT_AOT_ASYNC=0 \
+JOLT_CACHE_DIR="$debug_cache" \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj >/dev/null 2>&1
 debug_env_out="$(JOLT_CACHE_DIR="$debug_cache" JOLT_PROFILE=debug \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj 2>&1)"

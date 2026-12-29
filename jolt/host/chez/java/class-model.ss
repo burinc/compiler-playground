@@ -259,9 +259,8 @@
         (let ((v (hashtable-ref h "TYPE" #f)))
           (when (string? v) (class-statics-replace! cls (list (cons "TYPE" (jolt-class-for v)))))))))
   '("Long" "Integer" "Short" "Byte" "Character" "Boolean" "Double" "Float" "Void"))
-;; A deftype registered AFTER its JVM spelling was interned — an :import or a
-;; class symbol compiled ahead of the defining namespace, which the JVM rejects
-;; but jolt's syntactic model lets through — left a token under that spelling
+;; A deftype registered AFTER its JVM spelling was interned — through resolve, an
+;; :import, or a direct jolt-class-for call — left a token under that spelling
 ;; that is not the type's. Drop it, so the next lookup re-interns through the
 ;; graph. Runs outside the graph's mutex (class-hierarchy.ss), so the
 ;; hsc-mu -> jch-cache-mutex order jolt-class-for takes is never inverted.
@@ -547,7 +546,7 @@
 (def-var! "jolt.host" "class-supers"
   (lambda (x)
     (let ((name (class-key x)))
-      (cond ((not name) jolt-nil)
+      (cond ((not name) (class-arg-check x) jolt-nil)
             ((jch-array-class-name? name) (array-class-fact 0))
             (else
              (let ((as (jch-ancestors-rooted name)))
@@ -596,9 +595,15 @@
                        (cons "java.lang.Object" ds)
                        ds)))
           (if (null? ds) jolt-nil (list->cseq (map jolt-class-for ds))))
-        jolt-nil)))
+        (begin (class-arg-check x) jolt-nil))))
+;; bases and supers hint their argument ^Class; nil is nil
+(define (class-arg-check x)
+  (unless (or (jolt-nil? x) (jclass? x) (procedure? x)) (jolt-cast-throw x "java.lang.Class")))
 (def-var! "jolt.host" "class-bases" jolt-class-bases)
-(def-var! "clojure.core" "bases" jolt-class-bases)
+(def-var! "clojure.core" "bases"
+  (lambda (c)
+    (when (string? c) (class-arg-check c))
+    (jolt-class-bases c)))
 ;; is X a class value — a jclass, a deftype ctor, or a name string the host
 ;; graph models?
 (def-var! "jolt.host" "class-value?"

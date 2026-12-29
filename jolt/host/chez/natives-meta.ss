@@ -22,8 +22,8 @@
 ;; (make-jrec-from-existing) keeps the source's. A deftype that implements IObj
 ;; itself keeps its meta where its own methods put it.
 ;;
-;; Everything else that can carry meta — a reify,
-;; a fn, a sorted collection (host-table.ss) — keeps it in the identity-keyed
+;; A reify has an immutable meta slot. Other values that can carry meta —
+;; fns and sorted collections (host-table.ss) — keep it in the identity-keyed
 ;; side table below: with-meta returns a fresh COPY of the value (new identity)
 ;; and records its meta there, so the original is unchanged and a copy made by
 ;; a later op drops it. Symbols carry meta in their own field. meta on a value
@@ -34,7 +34,7 @@
 ;; Weak so a value's metadata is reclaimed with the value.
 ;;
 ;; A Chez hashtable is NOT thread-safe, and this one is written from whatever
-;; thread calls with-meta on a record, reify or fn, or an op that carries such
+;; thread calls with-meta on a fn or sorted collection, or an op that carries such
 ;; meta forward. Unsynchronized mutation corrupts the table's internals, and the
 ;; corruption surfaces later as a SIGSEGV inside the collector (`nonrecoverable
 ;; invalid memory reference`, faulting in S_do_gc) or as a hang — never as an
@@ -193,7 +193,8 @@
        (if (macro-var? x)
            (jolt-assoc base jolt-kw-var-macro #t)
            base)))
-    ;; everything else (fns, reify, atoms/agents and any reference type)
+    ((jreify? x) (if (jreify-proxy? x) (proxy-meta x) (jreify-meta x)))
+    ;; everything else (fns, atoms/agents and any reference type)
     ;; reads the identity side-table; a value with no entry is nil meta.
     ;; no such metadata anywhere: skip the table entirely
     ((meta-table-empty?) jolt-nil)
@@ -244,10 +245,6 @@
 (define (meta-copy x)
   (cond
     ((jrec? x) (make-jrec-from-existing x #f #f (jrec-ext x)))
-    ;; a reify shares its (read-only) method table + protos but gets a fresh
-    ;; identity, so attaching meta leaves the original's meta untouched. Every
-    ;; Clojure reify implements IObj.
-    ((jreify? x) (make-jreify (jreify-methods x) (jreify-protos x) (jreify-delegate x) (jreify-cname x)))
     ((procedure? x) (fn-meta-wrap x))
     (else x)))
 
@@ -287,6 +284,22 @@
 ;; that, in place of a map literal per list).
 (define (jolt-with-pos x l c)
   (jolt-with-meta x (jolt-hash-map jolt-with-pos-kw-line (jolt-unit-line l) jolt-with-pos-kw-column c)))
+;; A proxy holds no metadata of its own: it is an instance of its supers alone,
+;; so one that is an IMeta answers through the meta it writes or its base's, and
+;; one that is an IObj makes its copy in withMeta. A method the body leaves out
+;; raises what the class proxy generates raises.
+(define (proxy-meta x)
+  (cond ((not (reify-class-isa? x "clojure.lang.IMeta")) jolt-nil)
+        ((reify-method-ref x "meta") => (lambda (f) (jolt-invoke f x)))
+        ((jreify-delegate x) => jolt-meta)
+        (else (throw-jvm 'UnsupportedOperationException "meta"))))
+(define (proxy-with-meta x m)
+  (cond ((not (reify-class-isa? x "clojure.lang.IObj")) (with-meta-cast-throw x))
+        ((reify-method-ref x "withMeta") => (lambda (f) (check-meta-map m) (jolt-invoke f x m)))
+        (else (throw-jvm 'UnsupportedOperationException "withMeta"))))
+(define (jreify-with-meta x m)
+  (if (eq? (jreify-meta x) m) x
+      (make-jreify (jreify-methods x) (jreify-protos x) (jreify-delegate x) (jreify-cname x) m)))
 (define (jolt-with-meta x m)
   (cond
     ;; a deftype with an explicit clojure.lang.IObj withMeta carries meta in a
@@ -295,20 +308,38 @@
     ;; defrecord's generated withMeta is `new R(...)`; Obj's identity shortcut is
     ;; the collections', not a record's. First, as in jolt-meta.
     ((jrec? x)
+     ;; A plain deftype is no IObj.
      (let* ((io (jrec-iobj/i x)) (meth (and io (cdr io))))
-       (if meth (jolt-invoke meth x m) (jrec-with-meta x m))))
-    ((symbol-t? x) (if (eq? (jolt-meta x) m) x (symbol-t-with-meta x m)))
+       (cond (meth (jolt-invoke meth x m))
+             ;; a defrecord implements IObj; a deftype does only if it says so
+             ((jrec-record? x) (check-meta-map m) (jrec-with-meta x m))
+             (else (with-meta-cast-throw x)))))
+    ((symbol-t? x) (if (eq? (jolt-meta x) m) x (begin (check-meta-map m) (symbol-t-with-meta x m))))
     ;; a map entry is a vector here, but clojure.lang.MapEntry is not an IObj
     ((jolt-map-entry? x)
-     (throw-jvm (quote ClassCastException) "clojure.lang.MapEntry cannot be cast to clojure.lang.IObj"))
-    ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (coll-with-meta x m))))
-    ((or (jreify? x) (procedure? x))
+     (with-meta-cast-throw x))
+    ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (begin (unless (pmap? m) (check-meta-map m)) (coll-with-meta x m)))))
+    ;; a proxy is an instance of its supers alone, where every reify is an IObj
+    ((jreify? x)
+     (if (jreify-proxy? x)
+         (proxy-with-meta x m)
+         (begin (check-meta-map m) (jreify-with-meta x m))))
+    ((procedure? x)
+     (check-meta-map m)
      (if (eq? (jolt-meta x) m)
          x
          (let ((c (meta-copy x)))
            (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
            c)))
-    (else (throw-jvm (quote ClassCastException) (string-append (jolt-final-str x) " cannot be cast to clojure.lang.IObj")))))
+    (else (with-meta-cast-throw x))))
+(define (with-meta-cast-throw x)
+  (jolt-cast-throw x "clojure.lang.IObj"
+                   (jolt-null-invoke "clojure.lang.IObj.withMeta(clojure.lang.IPersistentMap)" "x")))
+;; Metadata is an IPersistentMap: core's with-meta casts it, and so do
+;; alter-meta! and reset-meta!.
+(define (check-meta-map m)
+  (unless (or (pmap? m) (jolt-nil? m) (jolt-truthy? (jolt-map? m)))
+    (jolt-cast-throw m "clojure.lang.IPersistentMap")))
 
 (def-var! "clojure.core" "meta" jolt-meta)
 (def-var! "clojure.core" "with-meta" jolt-with-meta)
@@ -359,6 +390,8 @@
         ((jolt-lazyseq? src) (slot-carry (jolt-lazyseq-meta src) dst))
         ((empty-list-t? src) (slot-carry (empty-list-t-meta src) dst))
         ((jrec? src) (slot-carry (jrec-meta src) dst))
+        ;; a reify's op is its own method, and its answer is taken as it is
+        ((jreify? src) dst)
         ((meta-table-empty?) dst)
         (else (let ((m (meta-table-get src))) (if m (meta-attach dst m) dst)))))
 (define (meta-attach dst m)
@@ -368,6 +401,14 @@
           ;; usually already eq?) -- or one it handed back unchanged, which is why
           ;; this copies rather than writing the slot of a value others may hold
           ((jrec? dst) (if (eq? (jrec-meta dst) m) dst (jrec-with-meta dst m)))
+          ;; a reify or proxy is its author's value, not a copy an op built
+          ((jreify? dst) dst)
+          ;; a scalar holds no meta (with-meta refuses one), and the table is
+          ;; keyed by identity: a number, character or interned keyword written
+          ;; there would wear the meta everywhere it appears
+          ((or (number? dst) (char? dst) (boolean? dst) (string? dst) (keyword-t? dst)
+               (jolt-nil? dst) (symbol? dst))
+           dst)
           (else (meta-table-set! dst m) dst))))
 ;; conj's carry: the receiver kinds whose JVM cons threads meta are the
 ;; collections and a PersistentList — a list cell, and (), whose cons builds a

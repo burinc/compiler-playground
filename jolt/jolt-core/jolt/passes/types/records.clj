@@ -6,7 +6,8 @@
   lattice — no inference walk — so jolt.passes.types and the narrowing rules
   (jolt.passes.types.narrow) both build on it."
   (:require [jolt.passes.types.lattice :refer
-             [struct-type? mk-struct join nilable? decl]]))
+             [struct-type? mk-struct vec-type? mk-vec velem set-type? mk-set selem
+              join nilable? strip-nilable decl]]))
 
 ;; inferred record field types: ctor-key "ns/->Name" -> {field-kw -> type}. Each
 ;; field's type is the CLOSED join of its ctor-argument types across every reachable
@@ -20,14 +21,23 @@
 ;; reads it; unbound (nil) it reads no inferred types, so a missed binding site
 ;; only widens a field to :any (a perf, not a correctness, effect).
 (def ^:dynamic *field-type-box* nil)
+;; When bound to an atom, every inferred field type a read takes from the box is
+;; recorded in it, {[ctor-key field-kw] type-or-nil}: the whole-program fixpoint
+;; keeps a walk's result across field rounds only while those reads still answer
+;; the same (jolt.passes.types.program wp-entry-matches?).
+(def ^:dynamic *field-type-reads* nil)
 
 ;; simple record name from a ctor-key "ns/->Name".
 (defn- ctor-simple-name [ctor-key]
   (let [i (.indexOf ^String ctor-key "/->")]
     (if (>= i 0) (.substring ^String ctor-key (+ i 3)) ctor-key)))
+;; "ns/->Name" -> "ns/map->Name", the record's other constructor fn.
+(defn map-ctor-key [ctor-key]
+  (let [i (.indexOf ^String ctor-key "/->")]
+    (str (.substring ^String ctor-key 0 (inc i)) "map" (.substring ^String ctor-key (inc i)))))
 ;; defrecord emits a map->Name fn whose body is the (->Name (get m :f) ...) site —
 ;; the untyped-map ctor path. Its positional ->Name call is excluded from the direct
-;; join (a map->Name call demotes the record instead, via wp-field-demote-box), so a
+;; join (a map->Name call demotes the record instead, see jolt.passes.types.fields), so a
 ;; never-called map->Name can't poison every field to :any.
 (defn map->-self-for-record? [self-name ctor-key]
   (and self-name (.startsWith ^String self-name "map->")
@@ -46,13 +56,13 @@
 ;; back as Vec3 — not :any — which is what lets nested-record code prove its reads.
 ;; Depth-bounded so a self/cyclic-referencing record type can't loop.
 (declare record-type-from-entry)
-;; the type a field reads back as. A declared coercible ^double hint always wins
-;; (the ctor coerces the arg to a flonum). A declared ^Record hint recurses. An
+;; the type a field reads back as. A declared ^double or ^long hint always wins
+;; (the ctor casts the arg). A declared ^Record hint recurses. An
 ;; UNTAGGED field takes the inferred ctor-arg join from the unit lean field types (or :any).
 ;;
 ;; The scalar tags arrive already normalized by chez-resolve-field-tag
-;; (host/chez/records.ss): "double", "num" (which is also where ^long lands),
-;; "str" and "kw". A tag that is none of those is a record type name to recurse
+;; (host/chez/records.ss): "double", "long" (:num, the lattice having no long),
+;; "num", "str" and "kw". A tag that is none of those is a record type name to recurse
 ;; into. The point of "str"/"kw" is that a field read now carries its declared
 ;; type to the interop path — (.length (:nm p)) on a ^String field emits the
 ;; string native with no runtime string? test. Declared, not proven: the
@@ -61,62 +71,82 @@
   (cond
     (<= depth 0) :any
     (= tag "double") :double
-    (= tag "num") :num
+    (or (= tag "num") (= tag "long")) :num
     (= tag "str") (decl :str)
     (= tag "kw") (decl :kw)
     (some? tag) (let [e (get shapes tag)]
                   (if e (record-type-from-entry e tag depth shapes) :any))
     :else (let [box *field-type-box*
                 inf (when box (get-in @box [ctor-key field-kw]))]
+            (when-let [rd (when box *field-type-reads*)]
+              (swap! rd assoc [ctor-key field-kw] inf))
             (if inf inf :any))))
+;;
+;; A deftype's entry (no :record) types its value by tag alone: :type still
+;; drives devirtualization and instance? narrowing, but a deftype has no key
+;; lookup of its own (records.ss jrec-ref), so (:field t) is not a read of the
+;; field. Its struct type therefore carries no field types and no :shape — the
+;; back end bare-indexes a keyword lookup only through a :shape, and field-type
+;; answers :any for a key the struct does not list.
 (defn record-type-from-entry [rs ctor-key depth shapes]
-  (let [fields (get rs :fields)
-        tags (get rs :tags)
-        fmap (reduce (fn [m i]
-                       (let [fw (nth fields i)]
-                         (assoc m fw (field-type-from-tag (when tags (nth tags i))
-                                                           (dec depth) shapes ctor-key fw))))
-                     {} (range (count fields)))]
-    (assoc (mk-struct fmap) :shape (vec fields) :type (get rs :type))))
+  (if-not (get rs :record)
+    (assoc (mk-struct {}) :type (get rs :type))
+    (let [fields (get rs :fields)
+          tags (get rs :tags)
+          fmap (reduce (fn [m i]
+                         (let [fw (nth fields i)]
+                           (assoc m fw (field-type-from-tag (when tags (nth tags i))
+                                                             (dec depth) shapes ctor-key fw))))
+                       {} (range (count fields)))]
+      (assoc (mk-struct fmap) :shape (vec fields) :type (get rs :type)))))
 
 ;; a struct type carrying a defrecord/deftype :type tag
 (defn record-t? [t] (and (struct-type? t) (some? (get t :type))))
 
 ;; fold a pass's positional ctor-arg joins into a {ctor-key {field-kw type}} map,
-;; dropping demoted/escaped records (their fields read :any) and :any/conflicting
-;; fields (the sound default — a conflicting join unboxes nothing). Field types are
+;; dropping demoted/escaped records and demoted fields (they read :any; see
+;; jolt.passes.types.fields) and :any/conflicting fields (the sound default — a conflicting join unboxes nothing). Field types are
 ;; projected to a SHALLOW form (type + shape + nilable, no nested :struct) — a deep
 ;; nilable-Node would embed Node (which re-embeds nilable-Node), deepening each
 ;; fixpoint round and never value-equaling, so the field-type loop wouldn't converge.
 ;; The shallow form is stable and all the read/mark machinery needs (it keys off
 ;; :type/:shape/:nilable, not nested fields — a nilable struct's subfields read :any).
-(defn shallow-field-type [t]
+(defn- shallow-struct [t]
+  (let [base {:type (get t :type) :struct {} :shape (get t :shape)}]
+    (if (nilable? t) (assoc base :nilable true) base)))
+(defn- shallow-field-type* [t rich?]
   (cond
     ;; Option B: only a genuine all-flonum ctor-arg join unboxes. A :num (integer/
     ;; mixed) join reads :any, so flonum arithmetic over it stays generic — dbl
     ;; contagion is reserved for :double fields (the all-flonum->:double spec).
     (= t :double) t
-    (struct-type? t) (let [base {:type (get t :type) :struct {} :shape (get t :shape)}]
-                       (if (nilable? t) (assoc base :nilable true) base))
+    (= t :num) (if rich? t :any)
+    (struct-type? t) (shallow-struct t)
+    ;; a nilable scalar or vector keeps its wrapper, so a guarded read narrows and
+    ;; specializes; an unguarded one stays opaque (no fl op or string native on
+    ;; nil). Its base follows the rules above, a vector's elements included.
+    (nilable? t)
+    (let [b (strip-nilable t)]
+      (cond (= b :num) (if rich? t :any)
+            (vec-type? b) (join :nil (mk-vec (shallow-field-type* (velem b) rich?)))
+            (set-type? b) (join :nil (mk-set (shallow-field-type* (selem b) rich?)))
+            :else t))
     :else :any))
+(defn shallow-field-type [t] (shallow-field-type* t false))
 ;; the rich variant keeps :num, so a specialized clone's :num field reads type :num
 ;; and dbl-arith? contagions them beside a proven :double operand (the invariant).
 ;; Feeds the rich field types only; never the shared path.
-(defn shallow-field-type-rich [t]
-  (cond
-    (or (= t :double) (= t :num)) t
-    (struct-type? t) (let [base {:type (get t :type) :struct {} :shape (get t :shape)}]
-                       (if (nilable? t) (assoc base :nilable true) base))
-    :else :any))
-(defn derive-field-types [unit joins demoted escaped shallow]
+(defn shallow-field-type-rich [t] (shallow-field-type* t true))
+(defn derive-field-types [shapes joins demoted escaped shallow]
   (reduce-kv
     (fn [m ctor-key argts]
-      (if (or (contains? demoted ctor-key) (contains? escaped ctor-key))
+      (if (or (contains? demoted ctor-key) (contains? escaped ctor-key)
+              (contains? escaped (map-ctor-key ctor-key)))
         m
-        (let [fields (get-in @(:config unit) [:record-shapes ctor-key :fields])]
+        (let [fields (get-in shapes [ctor-key :fields])]
           (reduce (fn [m2 i]
                     (let [fw (nth fields i nil) t (nth argts i nil)]
-                      (if (and fw t (not= t :any))
+                      (if (and fw t (not= t :any) (not (contains? demoted fw)))
                         (assoc-in m2 [ctor-key fw] (shallow t)) m2)))
                   m (range (count argts))))))
     {} joins))

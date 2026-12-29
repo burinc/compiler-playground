@@ -35,7 +35,18 @@
 (define (make-htable h) (make-htable* h #f))
 (define (kw->key k)
   (let ((ns (keyword-t-ns k)))
-    (if (and ns (not (jolt-nil? ns))) (string-append ns "/" (keyword-t-name k)) (keyword-t-name k))))
+    (if (and ns (not (jolt-nil? ns))) (kw-ns->key k ns) (keyword-t-name k))))
+;; Qualified keywords and their keys, a pair per slot by the keyword's hash. Every
+;; java.time value is asked for its :jolt.time/type. A slot is written on a miss
+;; only, so threads asking for the same few keywords do not write at all.
+(define kw-keys (make-vector 256 (cons #f "")))
+(define (kw-ns->key k ns)
+  (let* ((i (fxand 255 (keyword-t-khash k))) (c (vector-ref kw-keys i)))
+    (if (eq? k (car c))
+        (cdr c)
+        (let ((key (string-append ns "/" (keyword-t-name k))))
+          (vector-set! kw-keys i (jolt-published (cons k key)))
+          key))))
 (define (jolt-tagged-table tag)
   (let ((h (make-hashtable string-hash string=?)))
     (hashtable-set! h "jolt/type" tag)
@@ -139,30 +150,44 @@
 ;; entry's key is the key the MAP holds, which is jolt= to the one probed with but
 ;; is the only one carrying the element's metadata; clojure.core/find reads it.
 ;;
+;; A reify answers its own entryAt.
 ;; Anything that is not a native map answers `not-mine`, which find distinguishes
 ;; from a real nil (an absent key). That is what keeps find at one traversal for
 ;; the overwhelmingly common case: without the sentinel a miss on a native map
 ;; would have to re-probe through find's slower arms to tell the two apart.
 (def-var! "jolt.host" "entry-at"
   (lambda (m k not-mine)
-    (if (pmap? m)
-        (let ((p (pmap-entry-at m k)))
-          (if p (make-map-entry (car p) (cdr p)) jolt-nil))
-        not-mine)))
+    (cond ((pmap? m)
+           (let ((p (pmap-entry-at m k)))
+             (if p (make-map-entry (car p) (cdr p)) jolt-nil)))
+          ((reify-coll-method m "clojure.lang.Associative" "entryAt") => (lambda (f) (jolt-invoke f m k)))
+          (else not-mine))))
 (def-var! "jolt.host" "try-set-difference" jolt-try-set-difference)
 ;; clojure.core/find's 2-arity call sites lower here (op-registry "find"), so the
 ;; overwhelmingly common case — a native map — costs one traversal and an entry,
-;; with no var deref in front of it. Everything else is the type taxonomy, which
-;; belongs with the rest of it in the core overlay: hand off to find-other there.
+;; with no var deref in front of it. Transient maps and vectors also need just
+;; one lookup. Hand the rest of the type taxonomy to find-other in the overlay.
 ;; :inline-only?, so a value-position `find` still resolves to the overlay var.
+(define find-other-cell #f)   ; the var's cell, looked up by name the first time
 (define (jolt-find2 m k)
-  (if (pmap? m)
-      (let ((p (pmap-entry-at m k)))
-        (if p (make-map-entry (car p) (cdr p)) jolt-nil))
-      (let ((cell (var-cell-lookup "clojure.core" "find-other")))
-        (if (and cell (var-cell-defined? cell))
-            (jolt-invoke (var-cell-root cell) m k)
-            jolt-nil))))
+  (cond
+    ((pmap? m)
+     (let ((p (pmap-entry-at m k)))
+       (if p (make-map-entry (car p) (cdr p)) jolt-nil)))
+    ;; find-other's transient clause, ahead of the questions it asks first: a
+    ;; transient keeps no key object of its own to hand back, so the entry is
+    ;; made from K (TransientHashMap.entryAt does the same)
+    ((and (jolt-transient? m) (memq (jolt-transient-shape m) '(map vec)))
+     ;; One lookup, even for a hit. A stored nil or false is still an entry.
+     (let ((v (t-lookup m k t-absent "contains?")))
+       (if (eq? v t-absent) jolt-nil (make-map-entry k v))))
+    ((reify-coll-method m "clojure.lang.Associative" "entryAt") => (lambda (f) (jolt-invoke f m k)))
+    (else
+     (let ((cell (or find-other-cell (var-cell-lookup "clojure.core" "find-other"))))
+       (unless find-other-cell (set! find-other-cell cell))
+       (if (and cell (var-cell-defined? cell))
+           (jolt-invoke (var-cell-root cell) m k)
+           jolt-nil)))))
 
 ;; --- sorted-coll recognition + ops access ------------------------------------
 (define kw-jtype (keyword "jolt" "type"))
@@ -681,18 +706,18 @@
      (let ((v (make-vector (pvec-cnt kvs)))) (pvec-copy-into! v 0 kvs) v))
     ((let ((n (bt-known-count kvs))) (and n (bt-fill-flat kvs n (if keys-only? 2 1)))))
     (keys-only?
-     (let* ((xs (into-fold (lambda (acc x) (cons x acc)) '() kvs))
+     (let* ((xs (fold-gather (lambda (acc x) (cons x acc)) '() kvs))
             (n (length xs))
             (v (make-vector (fx+ n n) jolt-nil)))
        (let loop ((xs xs) (i (fx- n 1)))
          (if (null? xs) v (begin (vector-set! v (fx+ i i) (car xs)) (loop (cdr xs) (fx- i 1)))))))
-    (else (list->vector (reverse (into-fold (lambda (acc x) (cons x acc)) '() kvs))))))
+    (else (list->vector (reverse (fold-gather (lambda (acc x) (cons x acc)) '() kvs))))))
 ;; KVS's N elements in a fresh vector, element i at slot i*STRIDE and nil in the
 ;; slots between; #f when the fold does not find exactly N (a Counted deftype's
 ;; count is its own claim), and the caller folds onto a list instead
 (define (bt-fill-flat kvs n stride)
   (let* ((v (make-vector (fx* n stride) jolt-nil))
-         (i (into-fold (lambda (i x)
+         (i (fold-gather (lambda (i x)
                          (if (fx=? i n)
                              (make-jolt-reduced #f)
                              (begin (vector-set! v (fx* i stride) x) (fx+ i 1))))
@@ -707,7 +732,9 @@
   (lambda (tree cmp cnt kvs keys-only?)
     (let* ((f (bt-batch-flat kvs (jolt-truthy? keys-only?)))
            (m (fxsrl (vector-length f) 1)))
-      (if (or (fx<? m bt-batch-min) (and (not (jolt-nil? tree)) (fx<? m cnt)))
+      ;; one at a time for a batch under half the tree's size, where a merge, which
+      ;; walks all of it, costs more
+      (if (or (fx<? m bt-batch-min) (and (not (jolt-nil? tree)) (fx<? (fx* 2 m) cnt)))
           (let loop ((i 0) (t tree) (c cnt))
             (if (fx=? i m)
                 (make-map-entry t c)
@@ -769,16 +796,62 @@
 ;; and a transducer sees that accumulator. halt-when hands it to its retf and
 ;; answers whatever its completion returns, neither of which a hidden buffer
 ;; could stand in for.
+;; Gather a source that runs user code as it realizes. Loading a batch onto a tree
+;; can rebuild all of it, so each batch (seq.ss gather-fold) goes onto the :conj-kvs
+;; buffer, a persistent vector between batches, and that is loaded at the end. A
+;; long source of few keys would fill it, so past 32MB it is loaded early when the
+;; newest batch is mostly repeats; loading distinct keys early would only cost a
+;; merge later, and then the next look is at twice the size.
+(define sorted-pending 4194304)
+(define kw-op-empty (keyword #f "empty"))
+(define (sorted-into-gather to from)
+  (define step (sc-op to kw-op-conj-kvs))
+  (define (load to kvs) (meta-carry-conj to (sc-call to kw-op-assoc-all kvs)))
+  (define (buffer kvs runs)
+    (jolt-persistent!
+      (runs-reduce (lambda (acc x) (jolt-invoke2 step acc x)) (jolt-transient-new kvs) runs)))
+  (define (repeats? runs)
+    (fx<? (fx* 2 (scoll-cnt (load (sc-call to kw-op-empty) (buffer empty-pvec runs)))) fun-batch))
+  ;; the base is #(coll buffer limit)
+  (let ((r (gather-fold from (vector to empty-pvec sorted-pending) (lambda (base) fun-batch) #f
+             (lambda (base runs)
+               (let ((coll (vector-ref base 0)) (kvs (buffer (vector-ref base 1) runs)) (limit (vector-ref base 2)))
+                 (cond ((fx<=? (pvec-cnt kvs) limit) (vector coll kvs limit))
+                       ((repeats? runs) (vector (load coll kvs) empty-pvec limit))
+                       (else (vector coll kvs (fx* 2 limit)))))))))
+    (load (vector-ref r 0) (vector-ref r 1))))
 (define (sorted-into to xform from)
   (if xform
       (into-xform-conj to xform from)
       (let ((n (bt-known-count from)))
-        (if (and n (fx<=? n bt-into-conj-max) (fx=? (scoll-cnt to) 0))
-            (meta-carry-conj to (into-fold jolt-conj1 to from))
-            (let* ((step (sc-op to kw-op-conj-kvs))
-                   (buf (jolt-transient-new (make-pvec (vector))))
-                   (res (into-fold (lambda (acc x) (jolt-invoke2 step acc x)) buf from)))
-              (meta-carry-conj to (sc-call to kw-op-assoc-all (jolt-persistent! res))))))))
+        (cond
+          ((and n (fx<=? n bt-into-conj-max) (fx=? (scoll-cnt to) 0))
+           (let-values (((step finish) (into-conj-step to from)))
+             (finish (jolt-reduce step to from))))
+          ((into-inert-source? from)
+           (sorted-into-batch to (lambda (f buf) (jolt-reduce f buf from))))
+          ;; A source driving its own reduce is handed the accumulator, and the
+          ;; JVM's into hands it the coll itself (a sorted coll is not
+          ;; IEditableCollection): conj after conj, persistent, which a resumed
+          ;; continuation sees as it was.
+          ((self-reducing? from)
+           (let-values (((step finish) (into-conj-step to from)))
+             (finish (jolt-reduce step to from))))
+          (else (sorted-into-gather to from))))))
+;; into is reduce's answer (seq.ss jolt-into), and the buffer stands in for the
+;; coll the JVM's conj would have built. conj! answers the transient it is
+;; handed, so the fold's answer is the buffer, or the buffer wrapped by a source
+;; that stops itself: either loads into the coll. A source driving its own
+;; reduce can answer anything else (an eduction's halt-when value), which comes
+;; back untouched. FOLD is (fold f buf), the reduce over the source.
+(define (sorted-into-batch to fold)
+  (let* ((step (sc-op to kw-op-conj-kvs))
+         (buf (jolt-transient-new (make-pvec (vector))))
+         (load (lambda (b) (meta-carry-conj to (sc-call to kw-op-assoc-all (jolt-persistent! b)))))
+         (res (fold (lambda (acc x) (jolt-invoke2 step acc x)) buf)))
+    (cond ((eq? res buf) (load buf))
+          ((and (jolt-reduced? res) (eq? (jolt-reduced-val res) buf)) (make-jolt-reduced (load buf)))
+          (else res))))
 
 ;; --- the in-order walk over the B+tree -------------------------------------------
 ;; The walk is Clojure's PersistentTreeMap$Seq, over leaves: a stack of frames
@@ -966,17 +1039,21 @@
           (if (bt-leaf? n)
               (do ((i 0 (fx+ i 1)) (acc acc (f (bt-key n i) (bt-val n i) acc))) ((fx=? i sz) acc))
               (do ((i 0 (fx+ i 1)) (acc acc (walk (bt-val n i) acc))) ((fx=? i sz) acc)))))))
-;; (step acc k v) over every entry, in order, stopping at a reduced acc, which is
-;; answered still wrapped
+;; (step acc k v) over every entry, in order, stopping at a reduced step, which
+;; is answered still wrapped: a partial fold (seq.ss's reduce contract). A node
+;; is never empty, so a Reduced a child walk answers is a step's.
 (define (sc-tree-reduce-kv t step init)
   (if (jolt-nil? t)
       init
       (let walk ((n t) (acc init))
         (let ((sz (bt-size n)))
           (let loop ((i 0) (acc acc))
-            (cond ((or (fx=? i sz) (jolt-reduced? acc)) acc)
-                  ((bt-leaf? n) (loop (fx+ i 1) (step acc (bt-key n i) (bt-val n i))))
-                  (else (loop (fx+ i 1) (walk (bt-val n i) acc)))))))))
+            (if (fx=? i sz)
+                acc
+                (let ((r (if (bt-leaf? n)
+                             (step acc (bt-key n i) (bt-val n i))
+                             (walk (bt-val n i) acc))))
+                  (if (jolt-reduced? r) r (loop (fx+ i 1) r)))))))))
 (define (sc-reduce-kv sc step init) (sc-tree-reduce-kv (scoll-tree sc) step init))
 ;; every entry, in order, satisfies (pred k v); stops at the first that does not
 (define (sc-tree-every-kv? t pred)

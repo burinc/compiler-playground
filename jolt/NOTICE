@@ -39,6 +39,7 @@ MIR (vendor/mir) - the JIT that compiles native regions outside a build
   https://github.com/vnmakarov/mir
   Copyright (c) 2018-2024 Vladimir Makarov
   MIT License: licenses/MIT-mir.txt
+  jolt compiles a copy with the changes in host/chez/mir-patches applied.
 
 babashka.fs (vendor/fs) - the implementation behind jolt.fs
   https://github.com/babashka/fs
@@ -90,6 +91,7 @@ Clojure
   stdlib/clojure/data.clj stdlib/clojure/datafy.clj stdlib/clojure/stacktrace.clj
   stdlib/clojure/java/shell.clj stdlib/clojure/java/javadoc.clj
   stdlib/clojure/java/browse.clj stdlib/clojure/core/reducers.clj
+  stdlib/clojure/core/protocols.clj
   jolt-core/clojure/core/20-coll.clj
   jolt-core/clojure/core/30-macros.clj jolt-core/clojure/core/50-io.clj
   jolt-core/clojure/core/60-gvec.clj jolt-core/clojure/core/90-docs.clj
