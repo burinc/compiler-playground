@@ -2237,6 +2237,24 @@ test "jolt_rt_core_partition_step_reuses_its_private_vector" {
     assert vm.heap.total_allocs - middle == middle - start
 }
 
+test "jolt_rt_core_partition_step_preserves_observed_prefixes" {
+    let (vm, _) = boot_vm()
+    for mode in 0..3 {
+        let prefix = vec_of(mut vm, [fx(1)])
+        let cell = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: prefix })
+        if mode == 0 {
+            jolt.vm.heap.mark_obj_shared(mut vm.heap, prefix.as_obj_id())
+        } else if mode == 1 {
+            jolt.vm.heap.mark_obj_pinned_id(mut vm.heap, prefix)
+        } else {
+            jolt.vm.heap.mark_obj_const_immutable(mut vm.heap, prefix)
+        }
+        assert jolt.vm.window.try_partition_step(mut vm, cell, fx(2), fx(2)).is_nil()
+        assert jolt.vm.ops.vec_count(vm.heap, prefix) == 1
+        assert vm.heap.objs[cell.as_obj_id().to_u64()].obj is .MutCell { val } && val == prefix
+    }
+}
+
 test "jolt_rt_core_partition_step_detaches_completed_and_flushed_batches" {
     let (vm, rt) = boot_vm()
     let src = """

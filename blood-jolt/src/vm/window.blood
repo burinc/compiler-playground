@@ -209,7 +209,8 @@ pub fn try_partition_step(
         || vm.heap.arena_depth > 0 || vm.heap.tx_recording { return miss }
     let width = n.as_fixnum().to_u32()
     let i = cell.as_obj_id().to_u64()
-    if i >= vm.heap.objs.len() || !vm.heap.objs[i].alive { return miss }
+    if i >= vm.heap.objs.len() || !vm.heap.objs[i].alive
+        || vm.heap.objs[i].flags != jolt.vm.heap.SLOT_FLAG_NONE { return miss }
     let .MutCell { val } = vm.heap.objs[i].obj else { return miss }
     if !val.is_obj() { return miss }
     let u = val.as_obj_id().to_u64()
@@ -219,6 +220,9 @@ pub fn try_partition_step(
     let acc = if count == 0 {
         jolt.vm.ops.vec_from_slice(mut vm.heap, [item])
     } else {
+        // Publication or an identity observer invalidates the private
+        // wrapper assumption. Fall back before changing the prefix.
+        if vm.heap.objs[u].flags != jolt.vm.heap.SLOT_FLAG_NONE { return miss }
         if !jolt.vm.ops.try_append_private_tail(mut vm.heap, val.as_obj_id(), item) { return miss }
         val
     }
