@@ -627,7 +627,12 @@ test "jolt_rt_pr_regex_extra_types_and_edge_cases" {
     })
     assert jolt.rt.print_read.pr_str(heap, thr) == "#error {\n :cause \"boom\"\n :via [ {:type java.lang.RuntimeException :message \"boom\" :at nil}]\n :trace []}"
     assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.var_id(5)) == "#'var/5"
-    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.class_id(2)) == "#object[java.lang.Class 2]"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_STRING)) == "java.lang.String"
+    assert jolt.rt.print_read.str_val(heap, jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_STRING)) == "class java.lang.String"
+    assert jolt.rt.print_read.str_val(heap, jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_ISEQ)) == "interface clojure.lang.ISeq"
+    assert jolt.rt.print_read.str_val(heap, jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_PRIM_LONG)) == "long"
+    assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.class_id(99999)) == "#object[java.lang.Class 99999]"
+    assert jolt.rt.print_read.str_val(heap, jolt.vm.value.JVal.class_id(99999)) == "#object[java.lang.Class 99999]"
     assert jolt.rt.print_read.pr_str(heap, jolt.vm.value.JVal.host_fn_id(4)) == "#object[jolt.HostFn 4]"
     let esc = jolt.vm.heap.alloc_obj(mut heap, .EscapeToken {
         extent_id: 11, target_frame_idx: 0, target_reg: 0, owner_thread_id: 1, owner_fiber_id: 1, state: 0
