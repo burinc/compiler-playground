@@ -1579,8 +1579,7 @@ test "jolt_cli_e2e_main_aliases" {
             """)
         let (co4, oo4, eo4) = run_captured(["--tier2", "-M:notier2", "w"], tmp.path(), empty_src_cfg, "")
         assert_msg(co4 == 0 && oo4 == "42 [first w]\n", "outer --tier2 override: $co4 $oo4 $eo4")
-        let target = jolt.jit.host.detect_target()
-        if ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported() {
+        if opt_host_supported() {
             assert_msg(eo4.contains("opt_lazy_inited=1"), "expected outer --tier2 to override alias --no-tier2: '$eo4'")
         }
         let (co5, oo5, eo5) = run_captured(["-M:notier2", "v"], tmp.path(), empty_src_cfg, "")
