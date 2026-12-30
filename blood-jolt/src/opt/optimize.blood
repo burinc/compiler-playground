@@ -4332,16 +4332,21 @@ priv fn op_may_box_on_recovery(w: WorkIr, nid: u32) -> bool {
 priv fn mark_recovery_val(w: WorkIr, raw_id: u32, mut in_recovery: Vec<bool>) -> bool {
     let changed = false
     let n_nodes = in_recovery.len()
-    let v = w_canon(w, raw_id)
-    if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes && !in_recovery[v.to_u64()] {
-        in_recovery[v.to_u64()] = true
+    let cur = w_canon(w, raw_id)
+    while cur != jolt.opt.ir.NO_ID && cur.to_u64() < n_nodes && !in_recovery[cur.to_u64()] {
+        in_recovery[cur.to_u64()] = true
         changed = true
-    }
-    if v != jolt.opt.ir.NO_ID && v.to_u64() < w.nodes.len() {
-        let u = unwrap_box_node(w, v)
-        if u != jolt.opt.ir.NO_ID && u.to_u64() < n_nodes && !in_recovery[u.to_u64()] {
-            in_recovery[u.to_u64()] = true
-            changed = true
+        let n = w.nodes[cur.to_u64()]
+        match n.op {
+            .BoxF64Checked | .BoxF32 | .BoxI64Infallible | .BoxI64Checked | .BoxBool
+            | .UnboxF64 | .ToF64Checked | .UnboxI64 | .UnboxF32 | .UnboxBool
+            | .GuardFixnum | .GuardF64 | .GuardF32 | .GuardBool
+            | .GuardRecordType | .GuardArrayKind
+            | .Copy | .PiRefine => {
+                if n.a == jolt.opt.ir.NO_ID { break }
+                cur = w_canon(w, n.a)
+            }
+            _ => break
         }
     }
     changed

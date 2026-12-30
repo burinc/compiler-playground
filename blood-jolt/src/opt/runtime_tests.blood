@@ -1638,6 +1638,16 @@ test "opt_runtime_closure_review_regressions_s1_s2_s3" {
       (+ (f) 0)
       (try [(identical? x (f)) (identical? y (f))]
            (catch Exception _ [false true])))))
+
+(defn s7-nested-double-boxes [b flag]
+  (let [d1 (fn [] (double (double b)))
+        x (d1)
+        y (d1)
+        f (fn [] x)]
+    (if flag
+      (+ (f) 0.0)
+      (try [(identical? x (f)) (identical? y (f))]
+           (catch Exception _ [false true])))))
 """)
             let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
             opts.profitability_gate = true
@@ -1763,6 +1773,20 @@ test "opt_runtime_closure_review_regressions_s1_s2_s3" {
             let exp_s6_small = eval_clj(mut vm, mut rt, "[true true]")
             assert jolt.vm.ops.equiv(vm.heap, s6_big, exp_s6_big)
             assert jolt.vm.ops.equiv(vm.heap, s6_small, exp_s6_small)
+
+            // S7: Nested cancellable double conversions around negative NaN must keep distinct boxed RawDouble identities.
+            let pid_s7 = find_var_proto_id(vm, "user", "s7-nested-double-boxes")
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s7)
+            let neg_nan_f32 = jolt.vm.value.JVal.float32_bits(0xffc00001u32)
+            let inline_f32 = jolt.vm.value.JVal.float32_bits(1.5f32.to_bits())
+            let e_s7 = opt.stats.entries
+            let (s7_nan, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s7-nested-double-boxes", [neg_nan_f32, f_false], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, s7_nan)
+            assert opt.stats.entries > e_s7
+            let (s7_inline, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s7-nested-double-boxes", [inline_f32, f_false], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, s7_inline)
+            assert jolt.vm.ops.equiv(vm.heap, s7_nan, exp_s6_big)
+            assert jolt.vm.ops.equiv(vm.heap, s7_inline, exp_s6_small)
 
             jolt.vm.heap.pop_roots(mut vm.heap, saved)
         }
