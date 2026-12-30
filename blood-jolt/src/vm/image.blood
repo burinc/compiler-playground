@@ -3147,7 +3147,13 @@ priv fn validate_hamt_node_id(node_id: u32, nodes: [jolt.vm.heap.HamtNodeSlot], 
     .Ok(())
 }
 
-priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, proto_idx: u64) -> Result<(), str> {
+pub fn rewrite_code_host_calls_counted(
+    mut code: Vec<u32>,
+    host_remap: Map<u32, u32>,
+    proto_idx: u64
+) -> Result<(u64, u64), str> {
+    let total_sites: u64 = 0
+    let rewritten_sites: u64 = 0
     let pc: u64 = 0
     while pc < code.len() {
         let word = code[pc]
@@ -3157,6 +3163,7 @@ priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, p
             return .Err("truncated wide instruction in proto[$proto_idx] at pc=$pc")
         }
         if op == jolt.vm.bytecode.OP_CALL_HOST {
+            total_sites += 1u64
             let a = jolt.vm.bytecode.dec_a(word)
             let old_id = jolt.vm.bytecode.dec_b(word).to_u32()
             let c = jolt.vm.bytecode.dec_c(word)
@@ -3167,10 +3174,14 @@ priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, p
             if new_id > 255u32 {
                 return .Err("remapped host fn id $new_id exceeds 8-bit OP_CALL_HOST operand in proto[$proto_idx]")
             }
-            code[pc] = jolt.vm.bytecode.enc_abc(op, a, new_id.to_u8(), c)
+            if new_id != old_id {
+                code[pc] = jolt.vm.bytecode.enc_abc(op, a, new_id.to_u8(), c)
+                rewritten_sites += 1u64
+            }
         } else if op == jolt.vm.bytecode.OP_WIDE_REG {
             let inner_op = jolt.vm.bytecode.dec_a(word)
             if inner_op == jolt.vm.bytecode.OP_CALL_HOST {
+                total_sites += 1u64
                 let w1 = code[pc + 1]
                 let wa = jolt.vm.bytecode.dec_u16_hi(w1)
                 let old_id = jolt.vm.bytecode.dec_u16_lo(w1).to_u32()
@@ -3181,12 +3192,15 @@ priv fn rewrite_code_host_calls(mut code: Vec<u32>, host_remap: Map<u32, u32>, p
                 if new_id > 65535u32 {
                     return .Err("remapped host fn id $new_id exceeds 16-bit wide OP_CALL_HOST operand in proto[$proto_idx]")
                 }
-                code[pc + 1] = jolt.vm.bytecode.enc_u16_pair(wa, new_id.to_u16())
+                if new_id != old_id {
+                    code[pc + 1] = jolt.vm.bytecode.enc_u16_pair(wa, new_id.to_u16())
+                    rewritten_sites += 1u64
+                }
             }
         }
         pc += step
     }
-    .Ok(())
+    .Ok((total_sites, rewritten_sites))
 }
 
 priv fn validate_and_remap_heap_objs(
@@ -4146,7 +4160,7 @@ priv fn thaw_vm_inner(
                 has_finally: h.has_finally
             }
         }
-        rewrite_code_host_calls(mut protos[i].code, host_remap, i)?
+        let _ = rewrite_code_host_calls_counted(mut protos[i].code, host_remap, i)?
         jolt.vm.bytecode.verify_proto(protos[i])?
     }
 
