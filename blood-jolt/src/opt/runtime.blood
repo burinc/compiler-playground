@@ -43,11 +43,26 @@ pub struct OptStats {
     pub loop_regions: u64
     pub code_bytes: u64
     pub compile_ns: u64
+    pub module_ns: u64
+    pub screen_ns: u64
     pub decode_ns: u64
     pub ssa_ns: u64
+    pub inline_lift_ns: u64
+    pub verify_ns: u64
     pub opt_ns: u64
+    pub opt_cfg_ns: u64
+    pub opt_canon_ns: u64
+    pub opt_inline_ns: u64
+    pub opt_sr_ns: u64
+    pub opt_abs_ns: u64
+    pub opt_gvn_dce_ns: u64
+    pub opt_loop_ns: u64
+    pub opt_rep_ns: u64
+    pub lir_ns: u64
     pub regalloc_ns: u64
     pub emit_ns: u64
+    pub inline_cache_hits: u64
+    pub inline_cache_misses: u64
     pub entries: u64
     pub native_steps: u64
     pub exits_ok: u64
@@ -70,11 +85,26 @@ pub fn OptStats.empty() -> OptStats {
         loop_regions: 0u64
         code_bytes: 0u64
         compile_ns: 0u64
+        module_ns: 0u64
+        screen_ns: 0u64
         decode_ns: 0u64
         ssa_ns: 0u64
+        inline_lift_ns: 0u64
+        verify_ns: 0u64
         opt_ns: 0u64
+        opt_cfg_ns: 0u64
+        opt_canon_ns: 0u64
+        opt_inline_ns: 0u64
+        opt_sr_ns: 0u64
+        opt_abs_ns: 0u64
+        opt_gvn_dce_ns: 0u64
+        opt_loop_ns: 0u64
+        opt_rep_ns: 0u64
+        lir_ns: 0u64
         regalloc_ns: 0u64
         emit_ns: 0u64
+        inline_cache_hits: 0u64
+        inline_cache_misses: 0u64
         entries: 0u64
         native_steps: 0u64
         exits_ok: 0u64
@@ -91,7 +121,7 @@ pub fn OptStats.empty() -> OptStats {
 }
 
 pub fn format_stats(s: OptStats) -> str {
-    "opt stats: regions=${s.compiled_regions} (fn=${s.func_regions}, loop=${s.loop_regions}, skip=${s.skipped_regions}) code=${s.code_bytes}B compile_ns=${s.compile_ns} (decode=${s.decode_ns} ssa=${s.ssa_ns} opt=${s.opt_ns} ra=${s.regalloc_ns} emit=${s.emit_ns}) entries=${s.entries} steps=${s.native_steps} exits(ok=${s.exits_ok} deopt=${s.exits_deopt} preempt=${s.exits_preempt} ovf=${s.exits_overflow} bnd=${s.exits_bounds} guard=${s.exits_type_guard} div0=${s.exits_div_zero} nan=${s.exits_nan_box} depth=${s.exits_depth_limit} dep=${s.exits_dep_invalid})"
+    "opt stats: regions=${s.compiled_regions} (fn=${s.func_regions}, loop=${s.loop_regions}, skip=${s.skipped_regions}) code=${s.code_bytes}B compile_ns=${s.compile_ns} (mod=${s.module_ns} screen=${s.screen_ns} decode=${s.decode_ns} ssa=${s.ssa_ns} inl_lift=${s.inline_lift_ns} verify=${s.verify_ns} opt=${s.opt_ns}[cfg=${s.opt_cfg_ns} canon=${s.opt_canon_ns} inl=${s.opt_inline_ns} sr=${s.opt_sr_ns} abs=${s.opt_abs_ns} gvn=${s.opt_gvn_dce_ns} loop=${s.opt_loop_ns} rep=${s.opt_rep_ns}] lir=${s.lir_ns} ra=${s.regalloc_ns} emit=${s.emit_ns} icache=${s.inline_cache_hits}/${s.inline_cache_misses}) entries=${s.entries} steps=${s.native_steps} exits(ok=${s.exits_ok} deopt=${s.exits_deopt} preempt=${s.exits_preempt} ovf=${s.exits_overflow} bnd=${s.exits_bounds} guard=${s.exits_type_guard} div0=${s.exits_div_zero} nan=${s.exits_nan_box} depth=${s.exits_depth_limit} dep=${s.exits_dep_invalid})"
 }
 
 @derive(Copy, Eq, Show)
@@ -168,6 +198,8 @@ pub struct OptEngine {
     pub compiled_proto_watermark: u32
     pub compiled_proto_cache_epoch: u64
     pub unit_mutation_gen: u64
+    callee_cache: Map<u64, Option<jolt.opt.ir.Graph>>
+    callee_cache_epoch: u64
     last_prepared_uidx: u64
     last_prepared_gen: u64
     ctx_static_ready: bool
@@ -216,6 +248,8 @@ pub fn OptEngine.disabled() -> OptEngine {
         compiled_proto_watermark: 0u32
         compiled_proto_cache_epoch: 0u64
         unit_mutation_gen: 1u64
+        callee_cache: Map.new()
+        callee_cache_epoch: 0u64
         last_prepared_uidx: 0xFFFF_FFFF_FFFF_FFFFu64
         last_prepared_gen: 0u64
         ctx_static_ready: false
@@ -312,6 +346,8 @@ pub fn OptEngine.new(opts: OptCompileOpts) -> Result<OptEngine, str> needs { bbp
         compiled_proto_watermark: opts.first_user_proto_id
         compiled_proto_cache_epoch: 0u64
         unit_mutation_gen: 1u64
+        callee_cache: Map.new()
+        callee_cache_epoch: 0u64
         last_prepared_uidx: 0xFFFF_FFFF_FFFF_FFFFu64
         last_prepared_gen: 0u64
         ctx_static_ready: false
@@ -341,6 +377,8 @@ pub fn OptEngine.destroy(mut opt: OptEngine) needs { bbp.host.sys.BbpHostSys } {
     opt.proto_fn_unit.clear()
     opt.compiled_proto_cache_epoch = 0u64
     opt.unit_mutation_gen = 1u64
+    opt.callee_cache.clear()
+    opt.callee_cache_epoch = 0u64
     opt.last_prepared_uidx = 0xFFFF_FFFF_FFFF_FFFFu64
     opt.last_prepared_gen = 0u64
     opt.ctx_static_ready = false
@@ -419,6 +457,8 @@ priv fn invalidate_all_units(mut opt: OptEngine) {
         opt.owned_protos[i] = 0u8
     }
     opt.unit_mutation_gen += 1u64
+    opt.callee_cache.clear()
+    opt.callee_cache_epoch = 0u64
     opt.last_prepared_uidx = 0xFFFF_FFFF_FFFF_FFFFu64
     opt.last_prepared_gen = 0u64
     opt.compiled_proto_watermark = opt.opts.first_user_proto_id
@@ -509,7 +549,29 @@ priv fn is_graph_profitable(g: jolt.opt.ir.Graph) -> bool {
     false
 }
 
-priv fn lift_callee_for_inliner(vm: jolt.vm.eval.Vm, pid: u32, argc: u16) -> Option<jolt.opt.ir.Graph> {
+priv fn is_inlineable_callee_template(g: jolt.opt.ir.Graph, max_inline_nodes: u32) -> bool {
+    if g.blocks.is_empty() || g.blocks.len() > 2u64 || !g.entry_binds.is_empty() {
+        return false
+    }
+    if g.nodes.len().to_u32() > max_inline_nodes {
+        return false
+    }
+    for i in 0u64..g.nodes.len() {
+        let op = g.nodes[i].op
+        if op is .BailUnsupported || op is .Deopt {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lift_callee_for_inliner(
+    mut opt: OptEngine,
+    vm: jolt.vm.eval.Vm,
+    pid: u32,
+    argc: u16,
+    max_inline_nodes: u32
+) -> Option<jolt.opt.ir.Graph> {
     let pu = pid.to_u64()
     if pu >= vm.protos.len() {
         return .None
@@ -518,15 +580,43 @@ priv fn lift_callee_for_inliner(vm: jolt.vm.eval.Vm, pid: u32, argc: u16) -> Opt
     if proto.jit_disabled {
         return .None
     }
+    let ckey = call_target_key(pid, argc)
+    if opt.callee_cache.get_view(ckey) is .Some(cached) {
+        opt.stats.inline_cache_hits += 1u64
+        return match cached {
+            .Some(g) => .Some(g.clone())
+            .None => .None
+        }
+    }
+    opt.stats.inline_cache_misses += 1u64
     for ai in 0u64..proto.arities.len() {
         let ar = proto.arities[ai]
         if !ar.is_variadic && ar.param_count == argc {
-            return match jolt.opt.ssa.lift_function(proto, ai.to_u16()) {
-                .Ok(g) => .Some(move g)
-                .Err(_) => .None
+            if !jolt.opt.decode.prescreen_inline_linear_candidate(proto, ai.to_u16(), vm.protos.view_of(), max_inline_nodes) {
+                opt.callee_cache.insert(ckey, .None)
+                return .None
+            }
+            let t0 = std.perf.now_ns()
+            let lifted = jolt.opt.ssa.lift_function(proto, ai.to_u16())
+            opt.stats.inline_lift_ns += (std.perf.now_ns() - t0)
+            match lifted {
+                .Ok(g) => {
+                    if is_inlineable_callee_template(g, max_inline_nodes) {
+                        let out = g.clone()
+                        opt.callee_cache.insert(ckey, .Some(move g))
+                        return .Some(move out)
+                    }
+                    opt.callee_cache.insert(ckey, .None)
+                    return .None
+                }
+                .Err(_) => {
+                    opt.callee_cache.insert(ckey, .None)
+                    return .None
+                }
             }
         }
     }
+    opt.callee_cache.insert(ckey, .None)
     .None
 }
 
@@ -617,22 +707,37 @@ priv fn compile_graph_to_unit(
     mut opt: OptEngine,
     m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm,
-    lifted: jolt.opt.ir.Graph,
+    move lifted: jolt.opt.ir.Graph,
     max_regs: u16,
     param_count: u16,
     require_profitable: bool,
     is_external_entry: bool
 ) -> Result<CompiledUnit, str> needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
-    jolt.opt.verify.verify_graph(lifted)?
+    if entry_immediately_bails(lifted) {
+        return .Err("immediate bailout")
+    }
+    let t_ver0 = std.perf.now_ns()
+    let v0 = jolt.opt.verify.verify_graph(lifted)
+    opt.stats.verify_ns += (std.perf.now_ns() - t_ver0)
+    v0?
 
     let t_opt0 = std.perf.now_ns()
     let opt_cfg = jolt.opt.optimize.OptConfig.default_cfg()
-    let g_opt = jolt.opt.optimize.optimize_graph_with_inliner(m, vm, lifted, opt_cfg) { pid, argc =>
-        lift_callee_for_inliner(vm, pid, argc)
-    }?
+    let pass_timings = jolt.opt.optimize.OptPassTimings.empty()
+    let g_opt_res = jolt.opt.optimize.optimize_graph_with_inliner(m, vm, move lifted, opt_cfg, mut pass_timings) { pid, argc =>
+        lift_callee_for_inliner(mut opt, vm, pid, argc, opt_cfg.max_inline_nodes)
+    }
     opt.stats.opt_ns += (std.perf.now_ns() - t_opt0)
+    opt.stats.opt_cfg_ns += pass_timings.cfg_ns
+    opt.stats.opt_canon_ns += pass_timings.canon_ns
+    opt.stats.opt_inline_ns += pass_timings.inline_ns
+    opt.stats.opt_sr_ns += pass_timings.sr_ns
+    opt.stats.opt_abs_ns += pass_timings.abs_ns
+    opt.stats.opt_gvn_dce_ns += pass_timings.gvn_dce_ns
+    opt.stats.opt_loop_ns += pass_timings.loop_ns
+    opt.stats.opt_rep_ns += pass_timings.rep_ns
+    let g_opt = g_opt_res?
 
-    jolt.opt.verify.verify_graph(g_opt)?
     if opt.opts.dump_hir {
         std.sys.Stdio.eprintln(jolt.opt.ir.dump_graph(g_opt))
     }
@@ -644,8 +749,15 @@ priv fn compile_graph_to_unit(
         return .Err("unprofitable leaf")
     }
 
-    let t_ra0 = std.perf.now_ns()
-    let lir = jolt.opt.lir.lower_to_lir_arm64(g_opt)?
+    let t_ver1 = std.perf.now_ns()
+    let v1 = jolt.opt.verify.verify_graph(g_opt)
+    opt.stats.verify_ns += (std.perf.now_ns() - t_ver1)
+    v1?
+
+    let t_lir0 = std.perf.now_ns()
+    let lir_res = jolt.opt.lir.lower_to_lir_arm64(g_opt)
+    opt.stats.lir_ns += (std.perf.now_ns() - t_lir0)
+    let lir = lir_res?
     let has_non_self_calls = compute_has_non_self_calls(
         g_opt.kind,
         g_opt.proto_id,
@@ -658,6 +770,7 @@ priv fn compile_graph_to_unit(
             return .Err("unsafe internal callee")
         }
     }
+    let t_ra0 = std.perf.now_ns()
     let alloc = jolt.opt.regalloc.allocate_registers(lir)?
     jolt.opt.alloc_check.verify_allocation(alloc)?
     opt.stats.regalloc_ns += (std.perf.now_ns() - t_ra0)
@@ -862,7 +975,14 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
         return .Ok(0u64)
     }
 
+    if opt.callee_cache_epoch != vm.proto_cache_epoch {
+        opt.callee_cache.clear()
+        opt.callee_cache_epoch = vm.proto_cache_epoch
+    }
+    let t_mod0 = std.perf.now_ns()
     let m = jolt.opt.module.ModuleIndex.build(vm)
+    opt.stats.module_ns += (std.perf.now_ns() - t_mod0)
+    let screen_callee_cache: Map<u64, bool> = Map.new()
     let compiled_in_batch: u64 = 0u64
     let units_before_batch = opt.units.len()
     let max_regions = opt.opts.max_regions.to_u64()
@@ -896,7 +1016,10 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                 }
                 continue
             }
-            if !jolt.opt.decode.prescreen_arity_reachable(proto, ai.to_u16(), vm.protos.view_of(), opt.opts.profitability_gate) {
+            let t_scr0 = std.perf.now_ns()
+            let pass_screen = jolt.opt.decode.prescreen_arity_reachable_cached(proto, ai.to_u16(), m, vm, opt.opts.profitability_gate, opt.opts.first_user_proto_id, mut screen_callee_cache)
+            opt.stats.screen_ns += (std.perf.now_ns() - t_scr0)
+            if !pass_screen {
                 opt.stats.skipped_regions += 1u64
                 all_fixed_compiled = false
                 continue
@@ -907,7 +1030,7 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
             opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa0)
             match lifted_res {
                 .Ok(g) => {
-                    match compile_graph_to_unit(mut opt, m, vm, g, proto.max_regs, ar.param_count, opt.opts.profitability_gate, true) {
+                    match compile_graph_to_unit(mut opt, m, vm, move g, proto.max_regs, ar.param_count, opt.opts.profitability_gate, true) {
                         .Ok(unit) => {
                             if unit.has_bail_unsupported {
                                 all_fixed_compiled = false
@@ -935,12 +1058,15 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
         }
 
         // Also compile natural-loop re-entry units when not all fixed arities compiled as functions.
-        if opt.stats.compiled_regions < max_regions && !all_fixed_compiled && jolt.opt.decode.proto_has_possible_loop(proto) {
+        let t_lchk0 = std.perf.now_ns()
+        let has_ploop = opt.stats.compiled_regions < max_regions && !all_fixed_compiled && jolt.opt.decode.proto_has_possible_loop(proto)
+        opt.stats.screen_ns += (std.perf.now_ns() - t_lchk0)
+        if has_ploop {
             let t_dec0 = std.perf.now_ns()
             let dec_res = jolt.opt.decode.decode_proto(proto)
-            opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
             if dec_res is .Ok(insns) {
                 let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+                opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
                 for li in 0u64..loops.len() {
                     if opt.stats.compiled_regions >= max_regions {
                         break
@@ -954,7 +1080,10 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                     if opt.entry_map.get_view(lkey) is .Some(_) {
                         continue
                     }
-                    if !jolt.opt.decode.prescreen_loop_body(insns.view_of(), lp.body_pcs.view_of(), vm.protos.view_of()) {
+                    let t_lscr = std.perf.now_ns()
+                    let lp_ok = jolt.opt.decode.prescreen_loop_body(insns.view_of(), lp.body_pcs.view_of(), vm.protos.view_of())
+                    opt.stats.screen_ns += (std.perf.now_ns() - t_lscr)
+                    if !lp_ok {
                         opt.stats.skipped_regions += 1u64
                         continue
                     }
@@ -963,7 +1092,7 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                     opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa1)
                     match lg_res {
                         .Ok(lg) => {
-                            match compile_graph_to_unit(mut opt, m, vm, lg, proto.max_regs, 0u16, opt.opts.profitability_gate, true) {
+                            match compile_graph_to_unit(mut opt, m, vm, move lg, proto.max_regs, 0u16, opt.opts.profitability_gate, true) {
                                 .Ok(unit) => {
                                     let _ = publish_unit(mut opt, move unit)
                                     compiled_in_batch += 1u64
@@ -984,6 +1113,8 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                         }
                     }
                 }
+            } else {
+                opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
             }
         }
     }
@@ -1032,7 +1163,10 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
             for ai in 0u64..cproto.arities.len() {
                 let ar = cproto.arities[ai]
                 if !ar.is_variadic && ar.param_count == targc {
-                    if !jolt.opt.decode.prescreen_arity_reachable(cproto, ai.to_u16(), vm.protos.view_of(), false) {
+                    let t_iscr = std.perf.now_ns()
+                    let pass_int = jolt.opt.decode.prescreen_arity_reachable(cproto, ai.to_u16(), m, vm, false)
+                    opt.stats.screen_ns += (std.perf.now_ns() - t_iscr)
+                    if !pass_int {
                         opt.stats.skipped_regions += 1u64
                         break
                     }
@@ -1041,7 +1175,7 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                     opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa2)
                     match clift {
                         .Ok(cg) => {
-                            match compile_graph_to_unit(mut opt, m, vm, cg, cproto.max_regs, ar.param_count, false, false) {
+                            match compile_graph_to_unit(mut opt, m, vm, move cg, cproto.max_regs, ar.param_count, false, false) {
                                 .Ok(cunit) => {
                                     let _ = publish_unit(mut opt, move cunit)
                                     compiled_in_batch += 1u64

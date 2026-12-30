@@ -1106,3 +1106,127 @@ test "opt_runtime_loop_header_no_fusion_skip" {
     }
     }
 }
+
+test "opt_runtime_differential_screening_callee_cache_and_phase_stats" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn helper-inline [x] (+ (* x 3) 1))
+(defn helper-a [x] (+ x 10))
+(defn helper-b [x] (+ x 20))
+(def ^:dynamic *dyn-fn* helper-a)
+(def ^:redef redef-fn helper-a)
+(defn call-unknown-host [x] (str x))
+(defn call-dyn-var [x] (*dyn-fn* x))
+(defn call-redef-var [x] (redef-fn x))
+(defn call-branch-join [flag x] (let [f (if flag helper-a helper-b)] (f x)))
+(defn build-map [x] {:a x :b (+ x 1)})
+(defn multi-fn ([x] (if (< x 0) (- 0 x) (+ x 5))) ([x y] (if (< x y) (+ x y) (- x y))))
+(defn call-multi-fixed [x] (+ (multi-fn x) (multi-fn x 2)))
+(defn caller-1 [n] (loop [i 0 acc 0] (if (< i n) (recur (+ i 1) (+ acc (helper-inline i))) acc)))
+(defn caller-2 [n] (loop [i 0 acc 0] (if (< i n) (recur (+ i 1) (+ acc (helper-inline i) (helper-inline (+ i 1)))) acc)))
+(defn math-leaf [x] (Math/pow x 2.0))
+""")
+            let pid_unk = find_var_proto_id(vm, "user", "call-unknown-host")
+            let pid_dyn = find_var_proto_id(vm, "user", "call-dyn-var")
+            let pid_redef = find_var_proto_id(vm, "user", "call-redef-var")
+            let pid_join = find_var_proto_id(vm, "user", "call-branch-join")
+            let pid_map = find_var_proto_id(vm, "user", "build-map")
+            let pid_multi_caller = find_var_proto_id(vm, "user", "call-multi-fixed")
+            let pid_c1 = find_var_proto_id(vm, "user", "caller-1")
+            let pid_c2 = find_var_proto_id(vm, "user", "caller-2")
+            let pid_math = find_var_proto_id(vm, "user", "math-leaf")
+            let pid_helper = find_var_proto_id(vm, "user", "helper-inline")
+
+            // Ungated compile: profitability_gate = false.
+            let opts_off = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            opts_off.profitability_gate = false
+            let .Ok(opt_off) = jolt.opt.runtime.OptEngine.new(opts_off) else {
+                assert false
+                return
+            }
+            defer opt_off.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt_off, vm) else {
+                assert false
+                return
+            }
+
+            // Gated compile: profitability_gate = true.
+            let opts_on = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            opts_on.profitability_gate = true
+            let .Ok(opt_on) = jolt.opt.runtime.OptEngine.new(opts_on) else {
+                assert false
+                return
+            }
+            defer opt_on.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt_on, vm) else {
+                assert false
+                return
+            }
+
+            // Differential screening invariants: gated skips unprofitable/unlowerable wrappers
+            // while retaining every profitable kernel & multi-arity caller, and ungated compiles
+            // the pure leaf helper that gated skips as an external entry.
+            assert jolt.jit.runtime.opt_owns_proto(opt_off.owned_protos.view_of(), pid_helper)
+            assert !jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_helper)
+            assert !jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_unk)
+            assert !jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_dyn)
+            assert !jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_redef)
+            assert !jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_join)
+            assert !jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_map)
+            assert jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_c1)
+            assert jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_c2)
+            assert jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_math)
+            assert jolt.jit.runtime.opt_owns_proto(opt_on.owned_protos.view_of(), pid_multi_caller)
+
+            // Callee template memoization hits when helper-inline is inlined across caller-1 and caller-2.
+            assert opt_on.stats.inline_cache_hits >= 1u64
+            assert opt_on.stats.inline_cache_misses >= 1u64
+            assert opt_on.stats.compile_ns > 0u64
+            assert opt_on.stats.screen_ns > 0u64
+            assert opt_on.stats.ssa_ns > 0u64
+            assert opt_on.stats.opt_ns > 0u64
+            assert opt_on.stats.opt_cfg_ns > 0u64
+            assert opt_on.stats.opt_abs_ns > 0u64
+            assert opt_on.stats.opt_gvn_dce_ns > 0u64
+            assert opt_on.stats.opt_rep_ns > 0u64
+            assert opt_on.stats.lir_ns > 0u64
+            assert opt_on.stats.regalloc_ns > 0u64
+            assert opt_on.stats.emit_ns > 0u64
+
+            let stats_s = jolt.opt.runtime.format_stats(opt_on.stats)
+            assert stats_s.contains("screen=")
+            assert stats_s.contains("inl_lift=")
+            assert stats_s.contains("cfg=")
+            assert stats_s.contains("abs=")
+            assert stats_s.contains("gvn=")
+            assert stats_s.contains("loop=")
+            assert stats_s.contains("rep=")
+            assert stats_s.contains("icache=")
+
+            // Verify runtime execution matches interpreter on gated engine.
+            let n10 = jolt.vm.value.JVal.fixnum(10i64)
+            let (g1, _) = run_var_with_opt(mut opt_on, mut vm, mut rt, "user", "caller-1", [n10], 100_000u64)
+            let (g2, _) = run_var_with_opt(mut opt_on, mut vm, mut rt, "user", "caller-2", [n10], 100_000u64)
+            let (gm, _) = run_var_with_opt(mut opt_on, mut vm, mut rt, "user", "call-multi-fixed", [n10], 100_000u64)
+            assert g1.is_fixnum() && g1.as_fixnum() == 145i64
+            assert g2.is_fixnum() && g2.as_fixnum() == 320i64
+            assert gm.is_fixnum() && gm.as_fixnum() == 23i64
+
+            // Epoch invalidation resets callee template cache cleanly.
+            let misses_before = opt_on.stats.inline_cache_misses
+            jolt.vm.eval.Vm.invalidate_proto_caches(mut vm)
+            let .Ok(_) = jolt.opt.runtime.compile_new_protos(mut opt_on, vm) else {
+                assert false
+                return
+            }
+            assert opt_on.stats.inline_cache_misses > misses_before
+        }
+    }
+    }
+}

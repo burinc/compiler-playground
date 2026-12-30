@@ -50,7 +50,8 @@ priv fn opt_no_inline(
     vm: jolt.vm.eval.Vm,
     g: jolt.opt.ir.Graph
 ) -> Result<jolt.opt.ir.Graph, str> {
-    jolt.opt.optimize.optimize_graph_with_inliner(m, vm, g, jolt.opt.optimize.OptConfig.default_cfg()) { _pid, _ar => .None }
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    jolt.opt.optimize.optimize_graph_with_inliner(m, vm, g.clone(), jolt.opt.optimize.OptConfig.default_cfg(), mut timings) { _pid, _ar => .None }
 }
 
 priv fn add_const_jval_node(
@@ -1071,4 +1072,65 @@ test "opt_pass_vm_epochs_increment_on_mutations" {
     let ce0 = vm.proto_cache_epoch
     jolt.vm.eval.Vm.invalidate_proto_caches(mut vm)
     assert vm.proto_cache_epoch > ce0
+}
+
+// ---------------------------------------------------------------------------
+// 11. Timed/owned optimizer parity, dirty CFG reuse, and ModuleIndex fast lookups
+// ---------------------------------------------------------------------------
+
+test "opt_pass_timed_owned_parity_and_module_fast_lookups" {
+    let vm = jolt.vm.eval.Vm.new()
+    let p_ok = make_dummy_proto("helper_ok", "user", 1u16)
+    let .Ok(pid_ok) = jolt.vm.eval.register_proto(mut vm, move p_ok) else {
+        assert false
+        return
+    }
+    let cl_ok = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: pid_ok, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
+    })
+    let vid_ok = jolt.vm.var_ns.intern_var(mut vm.env, "user", "helper_ok")
+    jolt.vm.var_ns.set_var_root(mut vm.env, vid_ok, cl_ok)
+
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let .Some(vd) = jolt.opt.module.lookup_var(m, vid_ok) else {
+        assert false
+        return
+    }
+    assert vd.direct_linkable
+    assert jolt.opt.module.closure_proto_if_no_upvals(vm, vd.root) == .Some(pid_ok)
+    assert jolt.opt.module.is_inline_math_member("java.lang.Math", "sqrt", 1u16)
+    assert jolt.opt.module.is_inline_math_member("Math", "abs", 1u16)
+    assert !jolt.opt.module.is_inline_math_member("Math", "pow", 2u16)
+    assert !jolt.opt.module.is_inline_math_member("java.lang.System", "sqrt", 1u16)
+
+    // Build a straight-line (non-loop) graph and verify timed optimizer & dirty CFG reuse.
+    let g = jolt.opt.ir.Graph.empty(.Function, 77u32, 0u32, 4u16)
+    let b0_first = g.nodes.len().to_u32()
+    let c3 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(3i64), jolt.opt.ir.Fact.exact_int(3i64))
+    let c4 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(4i64), jolt.opt.ir.Fact.exact_int(4i64))
+    let sum = add_blk_node(mut g, jolt.opt.ir.Node.mk(.DynAdd, .JVal, c3, c4, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let _ret = add_blk_node(mut g, jolt.opt.ir.Node.mk(.Return, .Void, sum, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top())
+    let b0_cnt = g.nodes.len().to_u32() - b0_first
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: b0_first, node_count: b0_cnt, first_param: 0u32, param_count: 0u16
+        loop_depth: 0u16, first_edge: 0u32, edge_count: 0u16
+        flags: jolt.opt.ir.BLOCK_FLAG_ENTRY, idom: 0u32, bc_pc: 0u32
+    })
+    g.block_order.push(0u32)
+
+    let cfg = jolt.opt.optimize.OptConfig.default_cfg()
+    let .Ok(g_ref) = opt_no_inline(m, vm, g) else {
+        assert false
+        return
+    }
+    let timings = jolt.opt.optimize.OptPassTimings.empty()
+    let .Ok(g_owned) = jolt.opt.optimize.optimize_graph_with_inliner(m, vm, g.clone(), cfg, mut timings) { _pid, _ar => .None } else {
+        assert false
+        return
+    }
+    assert jolt.opt.verify.verify_graph(g_owned).is_ok()
+    assert g_ref.blocks.len() == g_owned.blocks.len()
+    assert g_ref.nodes.len() == g_owned.nodes.len()
+    assert g_ref.return_rep == g_owned.return_rep
+    assert timings.cfg_ns + timings.canon_ns + timings.abs_ns + timings.gvn_dce_ns + timings.rep_ns > 0u64
 }

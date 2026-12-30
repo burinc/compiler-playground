@@ -30,72 +30,123 @@ pub fn OptConfig.default_cfg() -> OptConfig {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub struct OptPassTimings {
+    pub cfg_ns: u64
+    pub canon_ns: u64
+    pub inline_ns: u64
+    pub sr_ns: u64
+    pub abs_ns: u64
+    pub gvn_dce_ns: u64
+    pub loop_ns: u64
+    pub rep_ns: u64
+}
+
+pub fn OptPassTimings.empty() -> OptPassTimings {
+    OptPassTimings {
+        cfg_ns: 0u64
+        canon_ns: 0u64
+        inline_ns: 0u64
+        sr_ns: 0u64
+        abs_ns: 0u64
+        gvn_dce_ns: 0u64
+        loop_ns: 0u64
+        rep_ns: 0u64
+    }
+}
+
 pub fn optimize_graph_with_inliner(
     m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm,
-    g: jolt.opt.ir.Graph,
+    move g: jolt.opt.ir.Graph,
     cfg: OptConfig,
+    mut timings: OptPassTimings,
     lift_callee: (u32, u16) -> Option<jolt.opt.ir.Graph>
 ) -> Result<jolt.opt.ir.Graph, str> {
     if g.blocks.is_empty() {
-        return .Ok(g.clone())
+        return .Ok(move g)
     }
-    let w = work_from_graph(g)
-    compute_cfg(mut w)
+    let w = work_from_graph_owned(move g)
+    ensure_cfg(mut w, mut timings)
 
     // Pass 1: canonicalization, constant folding, VarDep & intrinsic recognition
+    let t_c1 = std.perf.now_ns()
     pass_canonicalize(m, vm, mut w)
-    apply_fwd(mut w)
-    compute_cfg(mut w)
+    ensure_apply_fwd(mut w)
+    timings.canon_ns += (std.perf.now_ns() - t_c1)
 
     // Pass 2: bounded inlining & closed-world protocol devirtualization
+    let t_inl = std.perf.now_ns()
     let did_inline = pass_inline_and_devirt(m, vm, mut w, cfg, lift_callee)
-    apply_fwd(mut w)
+    ensure_apply_fwd(mut w)
+    timings.inline_ns += (std.perf.now_ns() - t_inl)
     if did_inline {
-        compute_cfg(mut w)
+        let t_c2 = std.perf.now_ns()
         pass_canonicalize(m, vm, mut w)
-        apply_fwd(mut w)
+        ensure_apply_fwd(mut w)
+        timings.canon_ns += (std.perf.now_ns() - t_c2)
     }
-    compute_cfg(mut w)
 
-    // Pass 3: scalar replacement for non-escaping MakeVec(3) and NewRecord
+    // Pass 3: scalar replacement for non-escaping MakeVec(1..=8) and NewRecord
+    let t_sr = std.perf.now_ns()
     let did_sr = pass_scalar_replace(m, vm, mut w)
-    apply_fwd(mut w)
+    ensure_apply_fwd(mut w)
+    timings.sr_ns += (std.perf.now_ns() - t_sr)
     if did_sr {
-        compute_cfg(mut w)
+        let t_c3 = std.perf.now_ns()
         pass_canonicalize(m, vm, mut w)
-        apply_fwd(mut w)
+        ensure_apply_fwd(mut w)
+        timings.canon_ns += (std.perf.now_ns() - t_c3)
     }
 
     // Pass 3b: speculative fixnum guards for untyped int params & direct-native call results
+    let t_sp = std.perf.now_ns()
     pass_speculate_int_params(mut w)
-    apply_fwd(mut w)
+    ensure_apply_fwd(mut w)
+    timings.canon_ns += (std.perf.now_ns() - t_sp)
 
     // Pass 4: worklist abstract interpretation + array kind seeding
+    let t_abs1 = std.perf.now_ns()
     pass_abs_interp(m, vm, mut w, cfg)
+    timings.abs_ns += (std.perf.now_ns() - t_abs1)
 
     // Pass 5: dominator-scoped GVN, guard simplification, DCE
+    let t_gvn = std.perf.now_ns()
     pass_gvn_dce(mut w)
-    apply_fwd(mut w)
-    compute_cfg(mut w)
+    ensure_apply_fwd(mut w)
+    timings.gvn_dce_ns += (std.perf.now_ns() - t_gvn)
 
     // Pass 6: loop optimization (LICM & bounds-check elimination)
-    pass_loop_opt(mut w)
-    apply_fwd(mut w)
-    compute_cfg(mut w)
-
-    // Re-run abstract interpretation briefly after hoisting/BCE if needed
-    pass_abs_interp(m, vm, mut w, cfg)
+    let t_lp = std.perf.now_ns()
+    let did_loop = pass_loop_opt(mut w, mut timings)
+    ensure_apply_fwd(mut w)
+    timings.loop_ns += (std.perf.now_ns() - t_lp)
+    if did_loop {
+        ensure_cfg(mut w, mut timings)
+        let t_abs2 = std.perf.now_ns()
+        pass_abs_interp(m, vm, mut w, cfg)
+        timings.abs_ns += (std.perf.now_ns() - t_abs2)
+    }
 
     // Pass 7: deferred representation selection (PhiUntagging) + final cleanup
+    let t_rep = std.perf.now_ns()
     pass_rep_select(mut w)
-    apply_fwd(mut w)
-    pass_dce(mut w)
-    materialize_array_ptrs_per_block(mut w)
-    apply_fwd(mut w)
-    pass_dce(mut w)
-    apply_fwd(mut w)
-    compute_cfg(mut w)
+    ensure_apply_fwd(mut w)
+    timings.rep_ns += (std.perf.now_ns() - t_rep)
+
+    let t_dce1 = std.perf.now_ns()
+    pass_dce(mut w, false)
+    timings.gvn_dce_ns += (std.perf.now_ns() - t_dce1)
+
+    let t_mat = std.perf.now_ns()
+    let did_mat = materialize_array_ptrs_per_block(mut w)
+    timings.rep_ns += (std.perf.now_ns() - t_mat)
+    if did_mat {
+        let t_dce2 = std.perf.now_ns()
+        pass_dce(mut w, false)
+        timings.gvn_dce_ns += (std.perf.now_ns() - t_dce2)
+    }
+    ensure_cfg(mut w, mut timings)
 
     .Ok(work_to_graph(move w))
 }
@@ -151,9 +202,11 @@ struct WorkIr {
     pub arr_bind_cache: Map<u64, u32>
     pub arr_ptr_node: Map<u32, u32>
     pub arr_len_node: Map<u32, u32>
+    pub cfg_dirty: bool
+    pub fwd_dirty: bool
 }
 
-priv fn work_from_graph(g: jolt.opt.ir.Graph) -> WorkIr {
+priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
     let n_nodes = g.nodes.len()
     let fwd: Vec<u32> = Vec.with_capacity(n_nodes)
     for i in 0..n_nodes {
@@ -170,18 +223,25 @@ priv fn work_from_graph(g: jolt.opt.ir.Graph) -> WorkIr {
 
     for bi in 0..n_blks {
         let blk = g.blocks[bi]
-        let ps: Vec<u32> = Vec.with_capacity(blk.param_count.to_u64())
-        let is_param: Set<u32> = Set.new()
-        for pi in 0..blk.param_count.to_u64() {
-            let pid = g.params[blk.first_param.to_u64() + pi]
-            ps.push(pid)
-            is_param.insert(pid)
-        }
+        let pcnt = blk.param_count.to_u64()
+        let ps: Vec<u32> = Vec.with_capacity(pcnt)
         let ns: Vec<u32> = Vec.with_capacity(blk.node_count.to_u64())
-        for ni in 0..blk.node_count.to_u64() {
-            let nid = blk.first_node + ni.to_u32()
-            if !is_param.contains(nid) {
-                ns.push(nid)
+        if pcnt == 0u64 {
+            for ni in 0..blk.node_count.to_u64() {
+                ns.push(blk.first_node + ni.to_u32())
+            }
+        } else {
+            let is_param: Set<u32> = Set.new()
+            for pi in 0..pcnt {
+                let pid = g.params[blk.first_param.to_u64() + pi]
+                ps.push(pid)
+                is_param.insert(pid)
+            }
+            for ni in 0..blk.node_count.to_u64() {
+                let nid = blk.first_node + ni.to_u32()
+                if !is_param.contains(nid) {
+                    ns.push(nid)
+                }
             }
         }
         let es: Vec<WorkEdge> = Vec.with_capacity(blk.edge_count.to_u64())
@@ -203,7 +263,7 @@ priv fn work_from_graph(g: jolt.opt.ir.Graph) -> WorkIr {
     }
 
     // Pad facts / origin / snapshot arrays defensively if a caller built a partial graph.
-    let facts = g.facts.clone()
+    let facts = move g.facts
     let facts_len = facts.len()
     if facts_len < n_nodes {
         facts.reserve(n_nodes - facts_len)
@@ -211,7 +271,7 @@ priv fn work_from_graph(g: jolt.opt.ir.Graph) -> WorkIr {
             facts.push(jolt.opt.ir.Fact.top())
         }
     }
-    let node_origin = g.node_origin.clone()
+    let node_origin = move g.node_origin
     let orig_len = node_origin.len()
     if orig_len < n_nodes {
         node_origin.reserve(n_nodes - orig_len)
@@ -219,7 +279,7 @@ priv fn work_from_graph(g: jolt.opt.ir.Graph) -> WorkIr {
             node_origin.push(jolt.opt.ir.NO_ID)
         }
     }
-    let node_snapshot = g.node_snapshot.clone()
+    let node_snapshot = move g.node_snapshot
     let snap_len = node_snapshot.len()
     if snap_len < n_nodes {
         node_snapshot.reserve(n_nodes - snap_len)
@@ -236,21 +296,21 @@ priv fn work_from_graph(g: jolt.opt.ir.Graph) -> WorkIr {
         arity_idx: g.arity_idx
         param_count: g.param_count
         max_regs: g.max_regs
-        nodes: g.nodes.clone()
+        nodes: move g.nodes
         facts: move facts
         node_origin: move node_origin
         node_snapshot: move node_snapshot
         fwd: move fwd
-        operands: g.operands.clone()
-        constants: g.constants.clone()
-        origins: g.origins.clone()
-        snapshots: g.snapshots.clone()
-        recovery: g.recovery.clone()
-        deps: g.deps.clone()
-        entry_binds: g.entry_binds.clone()
-        loop_header_regs: g.loop_header_regs.clone()
+        operands: move g.operands
+        constants: move g.constants
+        origins: move g.origins
+        snapshots: move g.snapshots
+        recovery: move g.recovery
+        deps: move g.deps
+        entry_binds: move g.entry_binds
+        loop_header_regs: move g.loop_header_regs
         return_rep: g.return_rep
-        param_reps: g.param_reps.clone()
+        param_reps: move g.param_reps
         blk_nodes: move blk_nodes
         blk_params: move blk_params
         blk_edges: move blk_edges
@@ -269,6 +329,8 @@ priv fn work_from_graph(g: jolt.opt.ir.Graph) -> WorkIr {
         arr_bind_cache: Map.new()
         arr_ptr_node: Map.new()
         arr_len_node: Map.new()
+        cfg_dirty: true
+        fwd_dirty: false
     }
 }
 
@@ -340,6 +402,7 @@ priv fn w_replace(mut w: WorkIr, old_id: u32, new_id: u32) {
     }
     w.fwd[old_id.to_u64()] = target
     w.nodes[old_id.to_u64()].flags = w.nodes[old_id.to_u64()].flags | jolt.opt.ir.NODE_FLAG_DEAD
+    w.fwd_dirty = true
 }
 
 priv fn is_dead(n: jolt.opt.ir.Node) -> bool {
@@ -384,6 +447,26 @@ priv fn is_node_ref_b(op: jolt.opt.ir.Opcode) -> bool {
     }
 }
 
+priv fn ensure_apply_fwd(mut w: WorkIr) {
+    if !w.fwd_dirty { return }
+    apply_fwd(mut w)
+    w.fwd_dirty = false
+}
+
+priv fn ensure_cfg(mut w: WorkIr, mut timings: OptPassTimings) {
+    if !w.cfg_dirty { return }
+    let t0 = std.perf.now_ns()
+    compute_cfg(mut w)
+    timings.cfg_ns += (std.perf.now_ns() - t0)
+    w.cfg_dirty = false
+}
+
+priv fn w_fwd_flat(w: WorkIr, id: u32) -> u32 {
+    if id == jolt.opt.ir.NO_ID { return id }
+    let u = id.to_u64()
+    if u < w.fwd.len() { w.fwd[u] } else { id }
+}
+
 priv fn apply_fwd(mut w: WorkIr) {
     // Flatten redirect chains first.
     for i in 0..w.fwd.len() {
@@ -398,15 +481,15 @@ priv fn apply_fwd(mut w: WorkIr) {
             for k in 0..count {
                 let oi = start + k
                 if oi < w.operands.len() {
-                    w.operands[oi] = w_canon(w, w.operands[oi])
+                    w.operands[oi] = w_fwd_flat(w, w.operands[oi])
                 }
             }
         } else {
             if is_node_ref_a(n.op) && n.a != jolt.opt.ir.NO_ID {
-                w.nodes[i].a = w_canon(w, n.a)
+                w.nodes[i].a = w_fwd_flat(w, n.a)
             }
             if is_node_ref_b(n.op) && n.b != jolt.opt.ir.NO_ID {
-                w.nodes[i].b = w_canon(w, n.b)
+                w.nodes[i].b = w_fwd_flat(w, n.b)
             }
         }
     }
@@ -414,19 +497,19 @@ priv fn apply_fwd(mut w: WorkIr) {
         for ei in 0..w.blk_edges[bi].len() {
             for ai in 0..w.blk_edges[bi][ei].args.len() {
                 let cur = w.blk_edges[bi][ei].args[ai]
-                w.blk_edges[bi][ei].args[ai] = w_canon(w, cur)
+                w.blk_edges[bi][ei].args[ai] = w_fwd_flat(w, cur)
             }
         }
     }
     for ri in 0..w.recovery.len() {
         let rec = w.recovery[ri]
         if rec.kind is .NodeVal {
-            w.recovery[ri].value_id = w_canon(w, rec.value_id)
+            w.recovery[ri].value_id = w_fwd_flat(w, rec.value_id)
         } else if rec.kind is .VirtualVec3 {
             let start = rec.value_id.to_u64()
             for k in 0..rec.aux.to_u64() {
                 if start + k < w.operands.len() {
-                    w.operands[start + k] = w_canon(w, w.operands[start + k])
+                    w.operands[start + k] = w_fwd_flat(w, w.operands[start + k])
                 }
             }
         } else if rec.kind is .VirtualRecord {
@@ -434,7 +517,7 @@ priv fn apply_fwd(mut w: WorkIr) {
             let start = rec.value_id.to_u64()
             for k in 0..rec.aux.to_u64() {
                 if start + 1u64 + k < w.operands.len() {
-                    w.operands[start + 1u64 + k] = w_canon(w, w.operands[start + 1u64 + k])
+                    w.operands[start + 1u64 + k] = w_fwd_flat(w, w.operands[start + 1u64 + k])
                 }
             }
         }
@@ -669,7 +752,7 @@ priv fn compute_def_blocks(w: WorkIr) -> Vec<u32> {
 // ---------------------------------------------------------------------------
 
 priv fn work_to_graph(move w: WorkIr) -> jolt.opt.ir.Graph {
-    apply_fwd(mut w)
+    ensure_apply_fwd(mut w)
     let g = jolt.opt.ir.Graph.empty(w.kind, w.proto_id, w.entry_pc, w.max_regs)
     g.exit_pc = w.exit_pc
     g.arity_idx = w.arity_idx
@@ -759,13 +842,14 @@ priv fn work_to_graph(move w: WorkIr) -> jolt.opt.ir.Graph {
             raw_type_slots.insert(rec.value_id.to_u64())
         }
     }
+    let has_vrec = !raw_type_slots.is_empty()
     for i in 0..g.nodes.len() {
         let n = g.nodes[i]
         if is_varargs(n) {
             let start = n.a.to_u64()
             for k in 0..n.b.to_u64() {
                 let oi = start + k
-                if oi < g.operands.len() && !raw_type_slots.contains(oi) {
+                if oi < g.operands.len() && (!has_vrec || !raw_type_slots.contains(oi)) {
                     let old_v = g.operands[oi]
                     if old_v != jolt.opt.ir.NO_ID && old_v.to_u64() < old_to_new_node.len() {
                         g.operands[oi] = old_to_new_node[old_v.to_u64()]
@@ -1252,28 +1336,29 @@ priv fn resolve_get_var_id(n: jolt.opt.ir.Node, vm: jolt.vm.eval.Vm) -> u32 {
 priv fn ensure_var_entry(
     mut w: WorkIr,
     vm: jolt.vm.eval.Vm,
-    info: jolt.opt.module.VarInfo,
+    var_id: u32,
+    root: jolt.vm.value.JVal,
     origin_idx: u32,
-    snap_idx: u32
+    _snap_idx: u32
 ) -> (u32, u32) {
-    if w.var_entry_node.get_view(info.var_id) is .Some(nid) {
-        if w.var_bind_cache.get_view(info.var_id) is .Some(bidx) {
+    if w.var_entry_node.get_view(var_id) is .Some(nid) {
+        if w.var_bind_cache.get_view(var_id) is .Some(bidx) {
             return (nid, bidx)
         }
     }
-    let tid = jolt.opt.module.var_root_record_type(vm, info.root)
-    let ak = jolt.opt.module.var_root_array_kind(vm, info.root)
+    let tid = jolt.opt.module.var_root_record_type(vm, root)
+    let ak = jolt.opt.module.var_root_array_kind(vm, root)
     let bidx = w.entry_binds.len().to_u32()
     w.entry_binds.push(jolt.opt.ir.EntryBind {
         kind: .VarRoot
         access: jolt.opt.ir.BIND_ACCESS_READ
         array_kind: ak
         owner_bind: jolt.opt.ir.NO_ID
-        id0: info.var_id
+        id0: var_id
         id1: 0u32
         expected_type_id: tid
     })
-    let f = fact_from_jval(vm, info.root)
+    let f = fact_from_jval(vm, root)
     let enid = w_new_node(
         mut w,
         jolt.opt.ir.Node { op: .EntryVarRoot, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_PURE, a: jolt.opt.ir.NO_ID, b: jolt.opt.ir.NO_ID, aux: bidx },
@@ -1282,9 +1367,9 @@ priv fn ensure_var_entry(
         jolt.opt.ir.NO_ID
     )
     insert_in_entry(mut w, enid)
-    w.var_bind_cache.insert(info.var_id, bidx)
-    w.var_entry_node.insert(info.var_id, enid)
-    w.var_root_of_node.insert(enid, info.var_id)
+    w.var_bind_cache.insert(var_id, bidx)
+    w.var_entry_node.insert(var_id, enid)
+    w.var_root_of_node.insert(enid, var_id)
     w.bind_of_node.insert(enid, bidx)
     (enid, bidx)
 }
@@ -1770,6 +1855,14 @@ priv fn resolve_direct_vars_and_copies(m: jolt.opt.module.ModuleIndex, vm: jolt.
 
     for bi_idx in 0..rpo_copy.len() {
         let bi = rpo_copy[bi_idx].to_u64()
+        for ni in 0..w.blk_nodes[bi].len() {
+            let n = w.nodes[w.blk_nodes[bi][ni].to_u64()]
+            if !is_dead(n) && (n.op is .Copy || n.op is .GetVar || n.op is .GetVarIc) {
+                break
+            }
+        } else {
+            continue
+        }
         let out_list: Vec<u32> = Vec.with_capacity(w.blk_nodes[bi].len())
         let orig_list = std.mem.replace(mut w.blk_nodes[bi], [])
         for ni in 0..orig_list.len() {
@@ -1801,7 +1894,7 @@ priv fn resolve_direct_vars_and_copies(m: jolt.opt.module.ModuleIndex, vm: jolt.
                                 w_replace(mut w, nid, cn)
                                 continue
                             } else {
-                                let (enid, _bidx) = ensure_var_entry(mut w, vm, vinfo, orig, snap)
+                                let (enid, _bidx) = ensure_var_entry(mut w, vm, vinfo.var_id, vinfo.root, orig, snap)
                                 w_replace(mut w, nid, enid)
                                 continue
                             }
@@ -2019,6 +2112,33 @@ priv fn infer_expr_num_tag(
 
 priv fn speculate_array_params(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm, mut w: WorkIr) {
     if w.blk_nodes.is_empty() { return }
+    for ni in 0..w.blk_nodes[0].len() {
+        let nid = w.blk_nodes[0][ni]
+        let n = w.nodes[nid.to_u64()]
+        if !is_dead(n) && (n.op is .EntryReg) && (w.facts[nid.to_u64()].tag is .Any) {
+            break
+        }
+    } else {
+        return
+    }
+    let has_array_cand = false
+    for bi in 0..w.blk_nodes.len() {
+        for ni in 0..w.blk_nodes[bi].len() {
+            let n = w.nodes[w.blk_nodes[bi][ni].to_u64()]
+            if is_dead(n) { continue }
+            if n.op is .ArrayLen {
+                has_array_cand = true
+                break
+            }
+            if (n.op is .Call || n.op is .TailCall || n.op is .CallDirectIc || n.op is .CallHost)
+                && call_core_op(m, vm, w, n).is_some() {
+                has_array_cand = true
+                break
+            }
+        }
+        if has_array_cand { break }
+    }
+    if !has_array_cand { return }
     let (users, param_flows) = build_use_and_param_maps(w)
 
     for ni in 0..w.blk_nodes[0].len() {
@@ -2261,7 +2381,7 @@ priv fn pass_canonicalize(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm, m
 
     // Resolve Copy & direct-linkable GetVar/GetVarIc first so array param speculation sees core ops.
     resolve_direct_vars_and_copies(m, vm, mut w)
-    apply_fwd(mut w)
+    ensure_apply_fwd(mut w)
     speculate_array_params(m, vm, mut w)
 
     let rpo_copy: Vec<u32> = Vec.with_capacity(w.rpo.len())
@@ -2534,32 +2654,17 @@ priv fn live_node_count(w: WorkIr) -> u32 {
 }
 
 priv fn closure_proto_if_no_upvals(vm: jolt.vm.eval.Vm, val: jolt.vm.value.JVal) -> Option<u32> {
-    if !val.is_obj() { return .None }
-    let u = val.as_obj_id().to_u64()
-    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
-    if vm.heap.objs[u].obj is .Closure { proto_id, upvalues, .. } {
-        if upvalues.is_empty() {
-            return .Some(proto_id)
-        }
-    }
-    .None
+    jolt.opt.module.closure_proto_if_no_upvals(vm, val)
 }
 
 priv fn find_wrapper_for_sub_pid(m: jolt.opt.module.ModuleIndex, sub_pid: u32) -> Option<jolt.opt.module.ProtocolMethodInfo> {
-    for wpid in m.proto_wrappers.keys_view() {
-        if m.proto_wrappers.get_view(wpid) is .Some(info) {
-            if info.proto_id_obj == sub_pid {
-                return .Some(info)
-            }
-        }
-    }
-    .None
+    jolt.opt.module.lookup_proto_wrapper_by_sub_pid(m, sub_pid)
 }
 
-priv fn can_inline_callee(callee: jolt.opt.ir.Graph, w: WorkIr, cfg: OptConfig) -> bool {
+priv fn can_inline_callee_budget(callee: jolt.opt.ir.Graph, cur_live: u32, cfg: OptConfig) -> bool {
     if callee.blocks.is_empty() || !callee.entry_binds.is_empty() { return false }
     if callee.nodes.len().to_u32() > cfg.max_inline_nodes { return false }
-    if live_node_count(w) + callee.nodes.len().to_u32() > cfg.max_region_nodes { return false }
+    if cur_live + callee.nodes.len().to_u32() > cfg.max_region_nodes { return false }
     for i in 0..callee.nodes.len() {
         let op = callee.nodes[i].op
         if op is .BailUnsupported || op is .Deopt {
@@ -2722,11 +2827,28 @@ priv fn pass_inline_and_devirt(
     lift_callee: (u32, u16) -> Option<jolt.opt.ir.Graph>
 ) -> bool {
     let did_inline = false
+    let cur_live_opt: Option<u32> = .None
     let rpo_copy: Vec<u32> = Vec.with_capacity(w.rpo.len())
     for b in w.rpo { rpo_copy.push(b) }
 
     for bi_idx in 0..rpo_copy.len() {
         let bi = rpo_copy[bi_idx].to_u64()
+        for ni in 0..w.blk_nodes[bi].len() {
+            let n = w.nodes[w.blk_nodes[bi][ni].to_u64()]
+            if !is_dead(n) && (n.op is .ProtocolCallIc || n.op is .Call || n.op is .TailCall || n.op is .CallDirectIc || n.op is .CallDirectNative) {
+                break
+            }
+        } else {
+            continue
+        }
+        let cur_live = match cur_live_opt {
+            .Some(v) => v
+            .None => {
+                let v = live_node_count(w)
+                cur_live_opt = .Some(v)
+                v
+            }
+        }
         let out_list: Vec<u32> = Vec.with_capacity(w.blk_nodes[bi].len())
         let orig_list = std.mem.replace(mut w.blk_nodes[bi], [])
         for ni in 0..orig_list.len() {
@@ -2775,8 +2897,11 @@ priv fn pass_inline_and_devirt(
                             // Try bounded inlining first if depth allows.
                             if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id {
                                 if lift_callee(impl_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee(callee_g, w, cfg) {
+                                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                                        let before_out = out_list.len()
                                         if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                                            cur_live += (out_list.len() - before_out).to_u32()
+                                            cur_live_opt = .Some(cur_live)
                                             w_replace(mut w, nid, rv)
                                             did_inline = true
                                             continue
@@ -2805,8 +2930,11 @@ priv fn pass_inline_and_devirt(
                         cargs.push(w_canon(w, w.operands[n.a.to_u64() + k]))
                     }
                     if lift_callee(target_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                        if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee(callee_g, w, cfg) {
+                        if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                            let before_out = out_list.len()
                             if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                                cur_live += (out_list.len() - before_out).to_u32()
+                                cur_live_opt = .Some(cur_live)
                                 w_replace(mut w, nid, rv)
                                 did_inline = true
                                 continue
@@ -2864,8 +2992,11 @@ priv fn pass_inline_and_devirt(
                                             }
                                             if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id {
                                                 if lift_callee(impl_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee(callee_g, w, cfg) {
+                                                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                                                        let before_out = out_list.len()
                                                         if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                                                            cur_live += (out_list.len() - before_out).to_u32()
+                                                            cur_live_opt = .Some(cur_live)
                                                             w_replace(mut w, nid, rv)
                                                             did_inline = true
                                                             continue
@@ -2887,8 +3018,11 @@ priv fn pass_inline_and_devirt(
                                 w_add_dep_once(mut w, jolt.opt.ir.Dep { kind: .ProtoDep, id0: target_pid, id1: cargs.len().to_u32(), version: 0u64, expected: 0u64 })
                                 if cfg.max_inline_depth > 0u32 && target_pid != w.proto_id {
                                     if lift_callee(target_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                        if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee(callee_g, w, cfg) {
+                                        if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                                            let before_out = out_list.len()
                                             if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                                                cur_live += (out_list.len() - before_out).to_u32()
+                                                cur_live_opt = .Some(cur_live)
                                                 w_replace(mut w, nid, rv)
                                                 did_inline = true
                                                 continue
@@ -2914,8 +3048,11 @@ priv fn pass_inline_and_devirt(
                     cargs.push(w_canon(w, w.operands[n.a.to_u64() + k]))
                 }
                 if lift_callee(n.aux, cargs.len().to_u16()) is .Some(callee_g) {
-                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee(callee_g, w, cfg) {
+                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                        let before_out = out_list.len()
                         if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                            cur_live += (out_list.len() - before_out).to_u32()
+                            cur_live_opt = .Some(cur_live)
                             w_replace(mut w, nid, rv)
                             did_inline = true
                             continue
@@ -3184,7 +3321,6 @@ priv fn fixnum_guard_fact() -> jolt.opt.ir.Fact {
 
 priv fn pass_speculate_int_params(mut w: WorkIr) {
     if w.blk_nodes.is_empty() { return }
-    let (users, param_flows) = build_use_and_param_maps(w)
 
     // Rule A: guard untyped EntryReg params (and EntryRecordField nodes) whose uses are all integer-compatible.
     let entry_regs: Vec<u32> = []
@@ -3195,121 +3331,126 @@ priv fn pass_speculate_int_params(mut w: WorkIr) {
         if is_dead(n) { continue }
         if n.op is .EntryReg {
             entry_regs.push(nid)
-            candidates.push(nid)
-        } else if n.op is .EntryRecordField {
+            if w.facts[nid.to_u64()].tag is .Any {
+                candidates.push(nid)
+            }
+        } else if (n.op is .EntryRecordField) && (w.facts[nid.to_u64()].tag is .Any) {
             candidates.push(nid)
         }
     }
 
-    let to_guard: Vec<u32> = []
-    for ei in 0..candidates.len() {
-        let nid = candidates[ei]
-        if !(w.facts[nid.to_u64()].tag is .Any) { continue }
-        let aliases = collect_aliases(nid, w, users, param_flows)
-        let saw_int_use = false
-        let saw_non_int_use = false
+    if !candidates.is_empty() {
+        let (users, param_flows) = build_use_and_param_maps(w)
+        let to_guard: Vec<u32> = []
+        for ei in 0..candidates.len() {
+            let nid = candidates[ei]
+            if !(w.facts[nid.to_u64()].tag is .Any) { continue }
+            let aliases = collect_aliases(nid, w, users, param_flows)
+            let saw_int_use = false
+            let saw_non_int_use = false
 
-        for a in aliases {
-            let au = a.to_u64()
-            if au >= users.len() { continue }
-            for ui in 0..users[au].len() {
-                let un = w.nodes[users[au][ui].to_u64()]
-                if is_dead(un) { continue }
-                if (un.op is .Copy) || (un.op is .PiRefine) || (un.op is .Return)
-                    || (un.op is .BranchFalsy) || (un.op is .BranchNil) || (un.op is .CallDirectNative) {
-                    continue
-                }
-                if is_int_spec_unop(un.op) {
-                    saw_int_use = true
-                    continue
-                }
-                if is_int_spec_binop(un.op) {
-                    let partner = if w_canon(w, un.a) == a { w_canon(w, un.b) } else { w_canon(w, un.a) }
-                    if partner != jolt.opt.ir.NO_ID && is_non_int_tag(w.facts[partner.to_u64()].tag) {
-                        saw_non_int_use = true
-                    } else {
+            for a in aliases {
+                let au = a.to_u64()
+                if au >= users.len() { continue }
+                for ui in 0..users[au].len() {
+                    let un = w.nodes[users[au][ui].to_u64()]
+                    if is_dead(un) { continue }
+                    if (un.op is .Copy) || (un.op is .PiRefine) || (un.op is .Return)
+                        || (un.op is .BranchFalsy) || (un.op is .BranchNil) || (un.op is .CallDirectNative) {
+                        continue
+                    }
+                    if is_int_spec_unop(un.op) {
                         saw_int_use = true
+                        continue
                     }
-                    continue
-                }
-                match un.op {
-                    .ArrayBoundsCheck => {
-                        saw_int_use = true
-                    }
-                    .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadU8 => {
-                        if w_canon(w, un.b) == a { saw_int_use = true } else { saw_non_int_use = true }
-                    }
-                    .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8 => {
-                        let s = un.a.to_u64()
-                        if un.b >= 3u32 && w_canon(w, w.operands[s + 1u64]) == a {
-                            saw_int_use = true
-                        } else if un.b >= 3u32 && w_canon(w, w.operands[s + 2u64]) == a
-                            && !(un.op is .ArrayStoreF64 || un.op is .ArrayStoreF32) {
-                            saw_int_use = true
+                    if is_int_spec_binop(un.op) {
+                        let partner = if w_canon(w, un.a) == a { w_canon(w, un.b) } else { w_canon(w, un.a) }
+                        if partner != jolt.opt.ir.NO_ID && is_non_int_tag(w.facts[partner.to_u64()].tag) {
+                            saw_non_int_use = true
                         } else {
+                            saw_int_use = true
+                        }
+                        continue
+                    }
+                    match un.op {
+                        .ArrayBoundsCheck => {
+                            saw_int_use = true
+                        }
+                        .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadU8 => {
+                            if w_canon(w, un.b) == a { saw_int_use = true } else { saw_non_int_use = true }
+                        }
+                        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8 => {
+                            let s = un.a.to_u64()
+                            if un.b >= 3u32 && w_canon(w, w.operands[s + 1u64]) == a {
+                                saw_int_use = true
+                            } else if un.b >= 3u32 && w_canon(w, w.operands[s + 2u64]) == a
+                                && !(un.op is .ArrayStoreF64 || un.op is .ArrayStoreF32) {
+                                saw_int_use = true
+                            } else {
+                                saw_non_int_use = true
+                            }
+                        }
+                        _ => {
                             saw_non_int_use = true
                         }
                     }
-                    _ => {
-                        saw_non_int_use = true
-                    }
                 }
             }
+            if saw_int_use && !saw_non_int_use {
+                to_guard.push(nid)
+            }
         }
-        if saw_int_use && !saw_non_int_use {
-            to_guard.push(nid)
-        }
-    }
 
-    if !to_guard.is_empty() {
-        let (go, gs) = make_entry_guard_snapshot(mut w, entry_regs)
-        let rewrites: Map<u32, u32> = Map.new()
-        let guard_ids: Set<u32> = Set.new()
-        for er in to_guard {
-            let gn = w_new_node(
-                mut w,
-                jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: er, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID },
-                fixnum_guard_fact(),
-                go,
-                gs
-            )
-            insert_in_entry(mut w, gn)
-            rewrites.insert(er, gn)
-            guard_ids.insert(gn)
-        }
-        // Rewrite uses of guarded EntryRegs everywhere except b0's EntryReg guard snapshots and the GuardFixnum nodes themselves.
-        for bi in 0..w.blk_nodes.len() {
-            for ni in 0..w.blk_nodes[bi].len() {
-                let nid = w.blk_nodes[bi][ni]
-                if guard_ids.contains(nid) { continue }
-                let n = w.nodes[nid.to_u64()]
-                if is_dead(n) { continue }
-                if is_varargs(n) {
-                    for k in 0..n.b.to_u64() {
-                        let oi = n.a.to_u64() + k
-                        if oi < w.operands.len() {
-                            if rewrites.get_view(w_canon(w, w.operands[oi])) is .Some(gn) {
-                                w.operands[oi] = gn
+        if !to_guard.is_empty() {
+            let (go, gs) = make_entry_guard_snapshot(mut w, entry_regs)
+            let rewrites: Map<u32, u32> = Map.new()
+            let guard_ids: Set<u32> = Set.new()
+            for er in to_guard {
+                let gn = w_new_node(
+                    mut w,
+                    jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: er, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID },
+                    fixnum_guard_fact(),
+                    go,
+                    gs
+                )
+                insert_in_entry(mut w, gn)
+                rewrites.insert(er, gn)
+                guard_ids.insert(gn)
+            }
+            // Rewrite uses of guarded EntryRegs everywhere except b0's EntryReg guard snapshots and the GuardFixnum nodes themselves.
+            for bi in 0..w.blk_nodes.len() {
+                for ni in 0..w.blk_nodes[bi].len() {
+                    let nid = w.blk_nodes[bi][ni]
+                    if guard_ids.contains(nid) { continue }
+                    let n = w.nodes[nid.to_u64()]
+                    if is_dead(n) { continue }
+                    if is_varargs(n) {
+                        for k in 0..n.b.to_u64() {
+                            let oi = n.a.to_u64() + k
+                            if oi < w.operands.len() {
+                                if rewrites.get_view(w_canon(w, w.operands[oi])) is .Some(gn) {
+                                    w.operands[oi] = gn
+                                }
+                            }
+                        }
+                    } else {
+                        if is_node_ref_a(n.op) && n.a != jolt.opt.ir.NO_ID {
+                            if rewrites.get_view(w_canon(w, n.a)) is .Some(gn) {
+                                w.nodes[nid.to_u64()].a = gn
+                            }
+                        }
+                        if is_node_ref_b(n.op) && n.b != jolt.opt.ir.NO_ID {
+                            if rewrites.get_view(w_canon(w, n.b)) is .Some(gn) {
+                                w.nodes[nid.to_u64()].b = gn
                             }
                         }
                     }
-                } else {
-                    if is_node_ref_a(n.op) && n.a != jolt.opt.ir.NO_ID {
-                        if rewrites.get_view(w_canon(w, n.a)) is .Some(gn) {
-                            w.nodes[nid.to_u64()].a = gn
-                        }
-                    }
-                    if is_node_ref_b(n.op) && n.b != jolt.opt.ir.NO_ID {
-                        if rewrites.get_view(w_canon(w, n.b)) is .Some(gn) {
-                            w.nodes[nid.to_u64()].b = gn
-                        }
-                    }
                 }
-            }
-            for ei in 0..w.blk_edges[bi].len() {
-                for ai in 0..w.blk_edges[bi][ei].args.len() {
-                    if rewrites.get_view(w_canon(w, w.blk_edges[bi][ei].args[ai])) is .Some(gn) {
-                        w.blk_edges[bi][ei].args[ai] = gn
+                for ei in 0..w.blk_edges[bi].len() {
+                    for ai in 0..w.blk_edges[bi][ei].args.len() {
+                        if rewrites.get_view(w_canon(w, w.blk_edges[bi][ei].args[ai])) is .Some(gn) {
+                            w.blk_edges[bi][ei].args[ai] = gn
+                        }
                     }
                 }
             }
@@ -3317,6 +3458,19 @@ priv fn pass_speculate_int_params(mut w: WorkIr) {
     }
 
     // Rule B: guard untyped CallDirectNative results feeding integer Dyn* ops (e.g. fib's (+ (fib ...) (fib ...))).
+    let has_direct_call = false
+    for bi in 0..w.blk_nodes.len() {
+        for ni in 0..w.blk_nodes[bi].len() {
+            let nid = w.blk_nodes[bi][ni]
+            let n = w.nodes[nid.to_u64()]
+            if !is_dead(n) && (n.op is .CallDirectNative) && (w.facts[nid.to_u64()].tag is .Any) {
+                has_direct_call = true
+                break
+            }
+        }
+        if has_direct_call { break }
+    }
+    if !has_direct_call { return }
     for bi in 0..w.blk_nodes.len() {
         let out_list: Vec<u32> = Vec.with_capacity(w.blk_nodes[bi].len())
         let orig_list = std.mem.replace(mut w.blk_nodes[bi], [])
@@ -4042,11 +4196,13 @@ priv fn gvn_dfs_block(
         gvn_dfs_block(mut w, dom_children[bu][ci], dom_children, mut table, mut undo_keys, epoch)
     }
 
-    while undo_keys.len() > saved_undo {
-        let last = undo_keys.len() - 1u64
-        let rk = undo_keys[last]
-        undo_keys.truncate(last)
-        let _ = table.remove(rk)
+    if b != 0u32 {
+        while undo_keys.len() > saved_undo {
+            let last = undo_keys.len() - 1u64
+            let rk = undo_keys[last]
+            undo_keys.truncate(last)
+            let _ = table.remove(rk)
+        }
     }
 }
 
@@ -4070,6 +4226,14 @@ priv fn is_dce_root(n: jolt.opt.ir.Node) -> bool {
 }
 
 priv fn scrub_var_root_snapshots(mut w: WorkIr) {
+    if w.deps.is_empty() || w.recovery.is_empty() || w.entry_binds.is_empty() { return }
+    for bi in 0..w.entry_binds.len() {
+        if w.entry_binds[bi].kind is .VarRoot {
+            break
+        }
+    } else {
+        return
+    }
     let var_expected: Map<u32, u64> = Map.new()
     for di in 0..w.deps.len() {
         let d = w.deps[di]
@@ -4110,7 +4274,18 @@ priv fn scrub_var_root_snapshots(mut w: WorkIr) {
 }
 
 priv fn scrub_dead_closure_snapshots(mut w: WorkIr) {
-    let non_snap_used: Set<u32> = Set.new()
+    if w.recovery.is_empty() { return }
+    let n_nodes = w.nodes.len()
+    for i in 0..n_nodes {
+        let n = w.nodes[i]
+        if !is_dead(n) && (n.op is .MakeClosure) && n.b == 0u32 {
+            break
+        }
+    } else {
+        return
+    }
+    let non_snap_used: Vec<bool> = Vec.with_capacity(n_nodes)
+    for _ in 0..n_nodes { non_snap_used.push(false) }
     for bi in 0..w.blk_nodes.len() {
         for ni in 0..w.blk_nodes[bi].len() {
             let n = w.nodes[w.blk_nodes[bi][ni].to_u64()]
@@ -4119,21 +4294,29 @@ priv fn scrub_dead_closure_snapshots(mut w: WorkIr) {
                 for k in 0..n.b.to_u64() {
                     let oi = n.a.to_u64() + k
                     if oi < w.operands.len() {
-                        non_snap_used.insert(w_canon(w, w.operands[oi]))
+                        let v = w_canon(w, w.operands[oi])
+                        if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes {
+                            non_snap_used[v.to_u64()] = true
+                        }
                     }
                 }
             } else {
                 if is_node_ref_a(n.op) && n.a != jolt.opt.ir.NO_ID {
-                    non_snap_used.insert(w_canon(w, n.a))
+                    let v = w_canon(w, n.a)
+                    if v.to_u64() < n_nodes { non_snap_used[v.to_u64()] = true }
                 }
                 if is_node_ref_b(n.op) && n.b != jolt.opt.ir.NO_ID {
-                    non_snap_used.insert(w_canon(w, n.b))
+                    let v = w_canon(w, n.b)
+                    if v.to_u64() < n_nodes { non_snap_used[v.to_u64()] = true }
                 }
             }
         }
         for ei in 0..w.blk_edges[bi].len() {
             for ai in 0..w.blk_edges[bi][ei].args.len() {
-                non_snap_used.insert(w_canon(w, w.blk_edges[bi][ei].args[ai]))
+                let v = w_canon(w, w.blk_edges[bi][ei].args[ai])
+                if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes {
+                    non_snap_used[v.to_u64()] = true
+                }
             }
         }
     }
@@ -4141,9 +4324,9 @@ priv fn scrub_dead_closure_snapshots(mut w: WorkIr) {
         let rec = w.recovery[ri]
         if !(rec.kind is .NodeVal) { continue }
         let v = w_canon(w, rec.value_id)
-        if v == jolt.opt.ir.NO_ID || v.to_u64() >= w.nodes.len() { continue }
+        if v == jolt.opt.ir.NO_ID || v.to_u64() >= n_nodes { continue }
         let n = w.nodes[v.to_u64()]
-        if (n.op is .MakeClosure) && n.b == 0u32 && !non_snap_used.contains(v) {
+        if (n.op is .MakeClosure) && n.b == 0u32 && !non_snap_used[v.to_u64()] {
             w.recovery[ri] = jolt.opt.ir.RecoveryEntry {
                 vm_reg: rec.vm_reg
                 kind: .VirtualClosure
@@ -4173,6 +4356,17 @@ priv fn unwrap_box_node(w: WorkIr, id: u32) -> u32 {
 }
 
 priv fn peel_box_in_snapshots(mut w: WorkIr) {
+    if w.recovery.is_empty() { return }
+    for i in 0..w.nodes.len() {
+        let n = w.nodes[i]
+        if is_dead(n) { continue }
+        match n.op {
+            .BoxF64Checked | .BoxF32 | .BoxI64Infallible | .BoxI64Checked | .BoxBool => break
+            _ => ()
+        }
+    } else {
+        return
+    }
     for ri in 0..w.recovery.len() {
         let rec = w.recovery[ri]
         if rec.kind is .NodeVal {
@@ -4195,9 +4389,11 @@ priv fn peel_box_in_snapshots(mut w: WorkIr) {
     }
 }
 
-priv fn pass_dce(mut w: WorkIr) {
-    scrub_var_root_snapshots(mut w)
-    scrub_dead_closure_snapshots(mut w)
+priv fn pass_dce(mut w: WorkIr, scrub_snapshots: bool) {
+    if scrub_snapshots {
+        scrub_var_root_snapshots(mut w)
+        scrub_dead_closure_snapshots(mut w)
+    }
     peel_box_in_snapshots(mut w)
     let n_nodes = w.nodes.len()
     let live: Vec<bool> = Vec.with_capacity(n_nodes)
@@ -4319,8 +4515,8 @@ priv fn pass_gvn_dce(mut w: WorkIr) {
     let table: Map<GvnKey, u32> = Map.new()
     let undo_keys: Vec<GvnKey> = []
     gvn_dfs_block(mut w, 0u32, dom_children, mut table, mut undo_keys, 0u16)
-    apply_fwd(mut w)
-    pass_dce(mut w)
+    ensure_apply_fwd(mut w)
+    pass_dce(mut w, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -4375,7 +4571,7 @@ priv fn is_iv_step_add(w: WorkIr, next_id: u32, param_id: u32) -> Option<i64> {
     .None
 }
 
-priv fn get_or_create_preheader(mut w: WorkIr, header: u32, in_loop: [bool]) -> Option<u32> {
+priv fn get_or_create_preheader(mut w: WorkIr, header: u32, in_loop: [bool]) -> Option<(u32, bool)> {
     let hu = header.to_u64()
     let non_loop_preds: Vec<u32> = []
     for pi in 0..w.preds[hu].len() {
@@ -4388,7 +4584,7 @@ priv fn get_or_create_preheader(mut w: WorkIr, header: u32, in_loop: [bool]) -> 
     if non_loop_preds.len() == 1u64 {
         let p = non_loop_preds[0]
         if w.blk_edges[p.to_u64()].len() == 1u64 && w.blk_edges[p.to_u64()][0].target == header {
-            return .Some(p)
+            return .Some((p, false))
         }
     }
     // Insert a dedicated preheader block forwarding all non-loop incoming args.
@@ -4418,10 +4614,11 @@ priv fn get_or_create_preheader(mut w: WorkIr, header: u32, in_loop: [bool]) -> 
             }
         }
     }
-    .Some(ph)
+    w.cfg_dirty = true
+    .Some((ph, true))
 }
 
-priv fn pass_loop_opt(mut w: WorkIr) {
+priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
     let headers: Vec<u32> = []
     for ri in 0..w.rpo.len() {
         let b = w.rpo[ri]
@@ -4429,8 +4626,9 @@ priv fn pass_loop_opt(mut w: WorkIr) {
             headers.push(b)
         }
     }
-    if headers.is_empty() { return }
+    if headers.is_empty() { return false }
 
+    let did_change = false
     for hi in 0..headers.len() {
         let hdr = headers[hi]
         let hu = hdr.to_u64()
@@ -4450,9 +4648,12 @@ priv fn pass_loop_opt(mut w: WorkIr) {
                 if more[k] { in_loop[k] = true }
             }
         }
-        let .Some(ph) = get_or_create_preheader(mut w, hdr, in_loop) else { continue }
-        compute_cfg(mut w)
-        while in_loop.len() < w.blk_nodes.len() { in_loop.push(false) }
+        let .Some((ph, created_ph)) = get_or_create_preheader(mut w, hdr, in_loop) else { continue }
+        if created_ph {
+            did_change = true
+            ensure_cfg(mut w, mut timings)
+            while in_loop.len() < w.blk_nodes.len() { in_loop.push(false) }
+        }
 
         // 1. LICM: hoist loop-invariant pure ops into preheader.
         let def_blk = compute_def_blocks(w)
@@ -4488,6 +4689,7 @@ priv fn pass_loop_opt(mut w: WorkIr) {
                             w.node_snapshot[nid.to_u64()] = jolt.opt.ir.NO_ID
                             w.nodes[nid.to_u64()].flags = w.nodes[nid.to_u64()].flags | jolt.opt.ir.NODE_FLAG_LOOP_INV
                             moved_any = true
+                            did_change = true
                             continue
                         }
                     }
@@ -4650,6 +4852,7 @@ priv fn pass_loop_opt(mut w: WorkIr) {
                     WorkEdge { target: chk_blk, args: [], flags: 0u16 },
                     WorkEdge { target: hdr, args: move args_copy2, flags: 0u16 }
                 ]
+                w.cfg_dirty = true
             } else {
                 continue
             }
@@ -4657,8 +4860,10 @@ priv fn pass_loop_opt(mut w: WorkIr) {
 
         for eid in eliminated {
             w.nodes[eid.to_u64()].flags = w.nodes[eid.to_u64()].flags | jolt.opt.ir.NODE_FLAG_DEAD
+            did_change = true
         }
     }
+    did_change
 }
 
 // ---------------------------------------------------------------------------
@@ -5228,17 +5433,20 @@ priv fn pass_rep_select(mut w: WorkIr) {
                     w.blk_edges[bi] = [move e1]
                     w.nodes[nid.to_u64()] = jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
                     w.node_snapshot[nid.to_u64()] = jolt.opt.ir.NO_ID
+                    w.cfg_dirty = true
                 } else if w.blk_edges[bi].len() == 2u64 && is_always_falsy(w, c_id) {
                     let e0 = std.mem.replace(mut w.blk_edges[bi][0], WorkEdge { target: 0u32, args: [], flags: 0u16 })
                     w.blk_edges[bi] = [move e0]
                     w.nodes[nid.to_u64()] = jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
                     w.node_snapshot[nid.to_u64()] = jolt.opt.ir.NO_ID
+                    w.cfg_dirty = true
                 } else if w.nodes[c_id.to_u64()].rep is .Bool && w.blk_edges[bi].len() == 2u64 {
                     let e0 = std.mem.replace(mut w.blk_edges[bi][0], WorkEdge { target: 0u32, args: [], flags: 0u16 })
                     let e1 = std.mem.replace(mut w.blk_edges[bi][1], move e0)
                     w.blk_edges[bi][0] = move e1
                     w.nodes[nid.to_u64()].op = .Branch
                     w.nodes[nid.to_u64()].a = c_id
+                    w.cfg_dirty = true
                 } else {
                     w.nodes[nid.to_u64()].a = ensure_value_rep(mut w, c_id, .JVal, orig, snap, mut out_list, mut unbox_cache, mut box_cache)
                 }
@@ -5271,11 +5479,13 @@ priv fn pass_rep_select(mut w: WorkIr) {
                         w.blk_edges[bi] = [move e1]
                         w.nodes[nid.to_u64()] = jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
                         w.node_snapshot[nid.to_u64()] = jolt.opt.ir.NO_ID
+                        w.cfg_dirty = true
                     } else if w.blk_edges[bi].len() == 2u64 && is_always_nil(w, c_id) {
                         let e0 = std.mem.replace(mut w.blk_edges[bi][0], WorkEdge { target: 0u32, args: [], flags: 0u16 })
                         w.blk_edges[bi] = [move e0]
                         w.nodes[nid.to_u64()] = jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
                         w.node_snapshot[nid.to_u64()] = jolt.opt.ir.NO_ID
+                        w.cfg_dirty = true
                     } else {
                         w.nodes[nid.to_u64()].a = ensure_value_rep(mut w, c_id, .JVal, orig, snap, mut out_list, mut unbox_cache, mut box_cache)
                     }
@@ -5413,8 +5623,8 @@ priv fn array_ptr_live_across_safepoint(w: WorkIr) -> bool {
     false
 }
 
-priv fn materialize_array_ptrs_per_block(mut w: WorkIr) {
-    if !array_ptr_live_across_safepoint(w) { return }
+priv fn materialize_array_ptrs_per_block(mut w: WorkIr) -> bool {
+    if !array_ptr_live_across_safepoint(w) { return false }
     for bi in 0..w.blk_nodes.len() {
         let local_ptr: Map<u32, u32> = Map.new()
         let out_list: Vec<u32> = Vec.with_capacity(w.blk_nodes[bi].len())
@@ -5476,4 +5686,5 @@ priv fn materialize_array_ptrs_per_block(mut w: WorkIr) {
         }
         w.blk_nodes[bi] = move out_list
     }
+    true
 }
