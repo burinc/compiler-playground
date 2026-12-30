@@ -1181,17 +1181,33 @@ priv fn extract_const_literal_for_unit(
     v: jolt.vm.value.JVal
 ) -> Option<jolt.opt.native_format.SymbolicLiteral> {
     if v.is_obj() || v.is_string() {
+        let matched_var_id: u32 = jolt.opt.ir.NO_ID
+        let matched_ns: str = ""
+        let matched_name: str = ""
         for di in 0u64..deps.len() {
             let d = deps[di]
             if (d.kind is .VarDep) && d.expected == v.word {
-                let vu = d.id0.to_u64()
-                if vu < vm.env.vars.len() {
-                    let cell = vm.env.vars[vu]
-                    if !cell.ns_name.is_empty() && !cell.name.is_empty() {
-                        return .Some(.VarRootVal { ns: cell.ns_name.clone(), name: cell.name.clone() })
+                if matched_var_id == jolt.opt.ir.NO_ID {
+                    let vu = d.id0.to_u64()
+                    if vu >= vm.env.vars.len() {
+                        return .None
                     }
+                    let cell = vm.env.vars[vu]
+                    if cell.ns_name.is_empty() || cell.name.is_empty() {
+                        return .None
+                    }
+                    matched_var_id = d.id0
+                    matched_ns = cell.ns_name.clone()
+                    matched_name = cell.name.clone()
+                } else if d.id0 != matched_var_id {
+                    // Two distinct Vars alias this heap/string word; decline caching
+                    // rather than guessing which Var owns recovery identity.
+                    return .None
                 }
             }
+        }
+        if matched_var_id != jolt.opt.ir.NO_ID {
+            return .Some(.VarRootVal { ns: matched_ns, name: matched_name })
         }
     }
     extract_relocatable_literal(mut opt, vm, v)
@@ -3239,29 +3255,24 @@ pub fn try_restore_cached_unit(
         0u32
     ) {
         .Some(root_staged_idx) => {
-            let pub_addrs: Vec<(u64, u64)> = Vec.with_capacity(staged.len())
-            let pool_ok = true
             let .Some(pool) = std.mem.replace(mut opt.pool, .None) else {
                 jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                 jolt.opt.runtime.rollback_restore_txn(mut opt, txn)
                 opt.stats.ncache_misses += 1u64
                 return .None
             }
+            let code_slices: Vec<Vec<u8>> = Vec.with_capacity(staged.len())
             for i in 0u64..staged.len() {
-                let (base_addr, chunk_id) = pool.publish_code_with_chunk(staged[i].rw_code.view_of())
-                if base_addr == 0u64 {
-                    pool_ok = false
-                    break
-                }
-                pub_addrs.push((base_addr, chunk_id))
+                code_slices.push(std.mem.take(mut staged[i].rw_code))
             }
-            opt.pool = .Some(move pool)
-            if !pool_ok {
+            let .Some(pub_addrs) = pool.publish_code_batch(code_slices.view_of()) else {
+                opt.pool = .Some(move pool)
                 jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                 jolt.opt.runtime.rollback_restore_txn(mut opt, txn)
                 opt.stats.ncache_misses += 1u64
                 return .None
             }
+            opt.pool = .Some(move pool)
 
             let root_uidx: u32 = jolt.opt.ir.NO_ID
             while !staged.is_empty() {

@@ -614,6 +614,57 @@ pub fn CodePool.publish_code_with_chunk(mut pool: CodePool, bytes: [u8]) -> (u64
     (0, 0)
 }
 
+/// Transactionally publish a batch of executable code slices.
+/// If any slice fails to allocate or publish, unmaps every newly created chunk and
+/// restores pool accounting to the exact pre-batch state before returning `.None`.
+pub fn CodePool.publish_code_batch(
+    mut pool: CodePool,
+    slices: [Vec<u8>]
+) -> Option<Vec<(u64, u64)>> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(slices.len())
+    if slices.is_empty() {
+        return .Some(move out)
+    }
+    let saved_chunks_len = pool.chunks.len()
+    let saved_last_chunk: Option<CodeChunk> = if saved_chunks_len > 0u64 {
+        .Some(pool.chunks[saved_chunks_len - 1u64])
+    } else {
+        .None
+    }
+    let saved_last_emitted: u64 = if saved_chunks_len > 0u64 {
+        pool.chunk_emitted[saved_chunks_len - 1u64]
+    } else {
+        0u64
+    }
+    let saved_next_chunk_id = pool.next_chunk_id
+    let saved_chunk_active_len = pool.chunk_active.len()
+    let saved_stats = pool.stats_cache
+
+    for i in 0u64..slices.len() {
+        let (base_addr, chunk_id) = pool.publish_code_with_chunk(slices[i].view_of())
+        if base_addr == 0u64 {
+            for ci in saved_chunks_len..pool.chunks.len() {
+                let ch = pool.chunks[ci]
+                if ch.addr != 0u64 && ch.size > 0u64 {
+                    let _ = bbp.host.sys.BbpHostSys.munmap(ch.addr, ch.size)
+                }
+            }
+            pool.chunks.truncate(saved_chunks_len)
+            pool.chunk_emitted.truncate(saved_chunks_len)
+            if saved_last_chunk is .Some(prev_ch) {
+                pool.chunks[saved_chunks_len - 1u64] = prev_ch
+                pool.chunk_emitted[saved_chunks_len - 1u64] = saved_last_emitted
+            }
+            pool.next_chunk_id = saved_next_chunk_id
+            pool.chunk_active.truncate(saved_chunk_active_len)
+            pool.stats_cache = saved_stats
+            return .None
+        }
+        out.push((base_addr, chunk_id))
+    }
+    .Some(move out)
+}
+
 /// Publish lifetime-pinned executable code (e.g. shared Sparkplug resume/exit stubs)
 /// into a dedicated mapping that is NEVER retired or reclaimed until `CodePool.destroy()` (C-05).
 pub fn CodePool.publish_pinned_code(mut pool: CodePool, bytes: [u8]) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {

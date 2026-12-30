@@ -1364,13 +1364,13 @@ test "jolt_opt_jnc1_compat_mismatch_matrix" {
     }
     let base_compat = sample_compat_for(unit)
 
-    // 1. format_version mismatch (recomputed header checksum)
+    // 1. format_version mismatch (old v1 artifact with recomputed header checksum)
     let bad_ver = good.clone()
-    patch_u32_le(mut bad_ver, 4u64, 99u32)
+    patch_u32_le(mut bad_ver, 4u64, 1u32)
     recompute_header_checksum(mut bad_ver)
     match decode_native_unit(bad_ver.view_of(), .Some(base_compat.clone())) {
         .Err(err) => {
-            assert err is .UnsupportedFormatVersion { .. }
+            assert err is .UnsupportedFormatVersion { found: 1u32, expected: 2u32 }
             assert is_incompatible_or_stale_error(err)
         }
         _ => assert false
@@ -1590,7 +1590,7 @@ test "jolt_opt_jnc1_error_classification_and_formatting" {
     }
 
     let compat_errs: Vec<NativeFormatError> = [
-        .UnsupportedFormatVersion { found: 2u32, expected: 1u32 },
+        .UnsupportedFormatVersion { found: 1u32, expected: 2u32 },
         .UnsupportedArch { found: 9u32 },
         .TargetArchMismatch { found: 2u32, expected: 1u32 },
         .CpuFeaturesMismatch { required: 7u64, available: 1u64 },
@@ -1644,7 +1644,7 @@ test "jolt_opt_jnc1_cache_key_determinism_and_sensitivity" {
     assert compute_cache_key_hex(v_cpu) != k0
 
     let v_fmt = base.clone()
-    v_fmt.format_version = 2u32
+    v_fmt.format_version = 1u32
     assert compute_cache_key_hex(v_fmt) != k0
 
     let v_comp = base.clone()

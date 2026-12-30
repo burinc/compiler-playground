@@ -1446,6 +1446,39 @@ test "opt_ncache_s4_var_root_identity_on_deopt" {
         assert_msg(opt_b.stats.exits_deopt > deopt_before, "s4 expected exits_deopt increment")
         assert_msg(got_bail == "[true true 45]", "s4 deopt identity mismatch: got $got_bail")
 
+        // Ambiguous aliased Vars sharing the same string word must decline caching.
+        let alias_cache = std.path.join(tmp.path(), "s4_alias_cache")
+        let alias_src = """
+            (ns ncache.s4alias)
+            (def alias-a "aliased-identity-str")
+            (def alias-b alias-a)
+            (defn check-alias [n trigger]
+              (let [a alias-a
+                    b alias-b
+                    acc (loop [i 0 s 0]
+                          (if (< i n)
+                            (recur (+ i 1) (+ s i))
+                            s))]
+                (if (= trigger 0)
+                  acc
+                  (try [(identical? alias-a a) (identical? alias-b b) acc]
+                       (catch Exception _ nil)))))
+        """
+        let (vm_al, rt_al) = boot_vm()
+        let fal = vm_al.protos.len().to_u32()
+        let _ = eval_clj(mut vm_al, mut rt_al, alias_src)
+        let pid_al = find_closure_proto(vm_al, "ncache.s4alias", "check-alias")
+        let epc_al = vm_al.protos[pid_al.to_u64()].arities[0].entry_pc
+        let opts_al = jolt.opt.runtime.OptCompileOpts.default_opts(fal)
+        opts_al.native_cache_dir = .Some(alias_cache)
+        let .Ok(opt_al) = jolt.opt.runtime.OptEngine.new(opts_al) else { assert false; let _ = try tmp.close(); return }
+        defer opt_al.destroy()
+        let req_al = jolt.opt.runtime.RegionRequest { proto_id: pid_al, entry_pc: epc_al, arity_idx: 0u16, param_count: 2u16, kind: .Function }
+        assert_msg(jolt.opt.runtime.compile_region_cached(mut opt_al, mut vm_al, req_al, false) is .Compiled { .. }, "s4 alias compile failed")
+        assert_msg(opt_al.stats.ncache_writes == 0u64, "s4 ambiguous aliased Vars must decline caching")
+        let al_bail = run_var_with_opt(mut opt_al, mut vm_al, mut rt_al, "ncache.s4alias", "check-alias", [jolt.vm.value.JVal.fixnum(10i64), jolt.vm.value.JVal.fixnum(1i64)], 100000u64)
+        assert_msg(pr_str_val(mut vm_al, mut rt_al, al_bail) == "[true true 45]", "s4 alias deopt mismatch")
+
         tmp.close()?
     }
     } }
@@ -1697,7 +1730,59 @@ test "opt_ncache_s7_and_s8_atomic_staging_and_budget" {
         let out_b0 = jolt.opt.runtime.compile_region_cached(mut opt_b8, mut vm_b, req_h1_b, false)
         assert_msg(out_b0 is .Rejected { code: .BudgetExhausted }, "s8 max_regions=0 must return BudgetExhausted")
 
-        // S7: delete every .jnc1 file produced for h2 (leaving caller & h1 valid) and retry 5 times -> zero unit or CodePool leaks!
+        // S7 (midway pool exhaustion): intact cache for caller+h1+h2, constrain CodePool so the
+        // first unit fits and a subsequent unit fails -> zero leaked units or CodePool bytes/chunks.
+        let max_unit_len: u64 = 0u64
+        let sum_unit_len: u64 = 0u64
+        for ui in 0u64..opt_a.units.len() {
+            let ulen = opt_a.units[ui].code_bytes
+            if ulen > max_unit_len {
+                max_unit_len = ulen
+            }
+            sum_unit_len += ulen
+        }
+        let .Some(max_unit_aligned) = jolt.jit.host.checked_align_up(max_unit_len, jolt.jit.host.CODE_SLICE_ALIGN) else {
+            assert_msg(false, "s7 align max_unit_len overflow")
+            let _ = try tmp.close()
+            return
+        }
+        let rem_space = max_unit_aligned + 32u64
+        assert_msg(max_unit_len > 32u64 && sum_unit_len > rem_space, "s7 expected sum_unit_len($sum_unit_len) > rem_space($rem_space)")
+
+        let opts_b_cap = jolt.opt.runtime.OptCompileOpts.default_opts(fb)
+        opts_b_cap.native_cache_dir = .Some(cache_dir.clone())
+        let .Ok(opt_b_cap) = jolt.opt.runtime.OptEngine.new(opts_b_cap) else { assert false; let _ = try tmp.close(); return }
+        defer opt_b_cap.destroy()
+        let .Some(pool_cap) = std.mem.replace(mut opt_b_cap.pool, .None) else { assert false; let _ = try tmp.close(); return }
+        if pool_cap.target.os is .MacOs {
+            let filler_len = jolt.jit.host.DEFAULT_ARENA_CHUNK_SIZE - rem_space
+            let filler: Vec<u8> = Vec.filled(filler_len, 0u8)
+            let (faddr, _fcid) = pool_cap.publish_code_with_chunk(filler.view_of())
+            assert_msg(faddr != 0u64, "s7 filler publish failed")
+            pool_cap.budget_bytes = pool_cap.stats().reserved_bytes
+        } else if pool_cap.target.os is .Linux {
+            let ps = pool_cap.page_size_bytes()
+            let .Some(first_want) = jolt.jit.host.checked_align_up(max_unit_len, ps) else {
+                assert_msg(false, "s7 linux align first_want overflow")
+                opt_b_cap.pool = .Some(move pool_cap)
+                let _ = try tmp.close()
+                return
+            }
+            pool_cap.budget_bytes = pool_cap.stats().reserved_bytes + first_want
+        }
+        let st_cap_before = pool_cap.stats()
+        opt_b_cap.pool = .Some(move pool_cap)
+        let cap_units_before = opt_b_cap.units.len()
+        let r_cap = try_restore_cached_unit(mut opt_b_cap, mut vm_b, cache_dir, pid_caller_b, epc_caller_b, .Function, 0u16, jolt.opt.ir.generic_sig_bits(1u16), false)
+        assert_msg(r_cap.is_none(), "s7 midway pool exhaustion must fail")
+        let st_cap_after = if opt_b_cap.pool is .Some(p) { p.stats() } else { jolt.jit.host.CodePoolStats.empty() }
+        assert_msg(opt_b_cap.units.len() == cap_units_before, "s7 midway pool exhaustion leaked opt.units")
+        assert_msg(st_cap_after.reserved_bytes == st_cap_before.reserved_bytes, "s7 midway pool exhaustion leaked reserved_bytes: ${st_cap_after.reserved_bytes} vs ${st_cap_before.reserved_bytes}")
+        assert_msg(st_cap_after.committed_bytes == st_cap_before.committed_bytes, "s7 midway pool exhaustion leaked committed_bytes: ${st_cap_after.committed_bytes} vs ${st_cap_before.committed_bytes}")
+        assert_msg(st_cap_after.emitted_bytes == st_cap_before.emitted_bytes, "s7 midway pool exhaustion leaked emitted_bytes: ${st_cap_after.emitted_bytes} vs ${st_cap_before.emitted_bytes}")
+        assert_msg(st_cap_after.chunk_count == st_cap_before.chunk_count, "s7 midway pool exhaustion leaked chunk_count: ${st_cap_after.chunk_count} vs ${st_cap_before.chunk_count}")
+
+        // S7 (missing callee): delete every .jnc1 file produced for h2 (leaving caller & h1 valid) and retry 5 times -> zero unit or CodePool leaks!
         let target_now = jolt.jit.host.detect_target()
         let .Some(compat_now) = host_compat_spec(target_now.arch, .None) else { assert false; let _ = try tmp.close(); return }
         let removed_h2: u64 = 0u64

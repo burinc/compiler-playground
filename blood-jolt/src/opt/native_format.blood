@@ -1,11 +1,11 @@
 namespace jolt.opt.native_format
 
-// Standalone bounded "JNC1" v1 relocatable native code container format
-// (Epic #11, workstream #19a).
+// Standalone bounded "JNC1" v2 relocatable native code container format
+// (Epic #11, workstream #19a/#19b).
 //
 // Fixed 96-byte aligned little-endian header:
 //   [0..4]   magic               : "JNC1" (4 bytes)
-//   [4..8]   format_version      : u32 = NATIVE_FORMAT_VERSION (1)
+//   [4..8]   format_version      : u32 = NATIVE_FORMAT_VERSION (2)
 //   [8..12]  target_arch         : u32 (ARCH_ARM64 = 1, ARCH_X86_64 = 2)
 //   [12..16] flags               : u32 (subset of KNOWN_FLAGS_MASK)
 //   [16..24] cpu_features_mask   : u64
@@ -48,7 +48,7 @@ namespace jolt.opt.native_format
 // Container constants & bounds
 // ---------------------------------------------------------------------------
 
-pub const NATIVE_FORMAT_VERSION: u32 = 1u32
+pub const NATIVE_FORMAT_VERSION: u32 = 2u32
 pub const NATIVE_COMPILER_VERSION: u32 = 1u32
 pub const NATIVE_ABI_VERSION: u32 = 1u32
 
