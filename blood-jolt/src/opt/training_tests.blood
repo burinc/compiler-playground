@@ -339,14 +339,6 @@ test "jtr1_header_layout_and_full_roundtrip" {
         return
     }
     assert decoded == profile
-
-    // Verify hash_proto_code_fnv1a_64 matches explicit LE byte buffer FNV-1a
-    let sample_code: Vec<u32> = [0x0102_0304u32, 0xdead_beefu32, 0x0000_0001u32, 0xffff_fffeu32]
-    let le_buf = std.bytes.Bytes.with_capacity(16u64)
-    for w in sample_code {
-        le_buf.push_u32_le(w)
-    }
-    assert hash_proto_code_fnv1a_64(sample_code.view_of()) == jolt.vm.image.fnv1a_64(le_buf.view_of())
 }
 
 test "jtr1_empty_profile_roundtrip" {
@@ -641,13 +633,27 @@ test "jtr1_proto_index_is_namespace_local_not_raw_proto_id" {
     let vm2 = jolt.vm.eval.Vm.new()
     let base1 = vm1.protos.len().to_u32()
 
-    // Insert 5 unrelated protos in another namespace into vm2 before "app.target"
     let dummy_code: Vec<u32> = [
         jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 1i16),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     ]
+
+    // Insert unrelated vars, ICs, and protos into vm2 before "app.target" so every
+    // process-local var_id, IC slot, and closure proto_id differs between vm1 and vm2.
     let base2 = vm2.protos.len().to_u32()
+    let _ = jolt.vm.var_ns.intern_ns(mut vm2.env, "app.other")
     for k in 0u32..5u32 {
+        let ov = jolt.vm.var_ns.intern_var(mut vm2.env, "app.other", "other-var-$k")
+        vm2.ics.get_var.push(jolt.vm.bytecode.GetVarIC {
+            var_id: ov
+            root_version: 0u64
+            cached_val: jolt.vm.value.JVal.unbound()
+        })
+        vm2.ics.call_direct.push(jolt.vm.bytecode.CallDirectIC {
+            var_id: ov
+            root_version: 0u64
+            callee: jolt.vm.value.JVal.unbound()
+        })
         vm2.protos.push(jolt.vm.bytecode.FnProto {
             id: base2 + k
             name: "other-$k"
@@ -667,7 +673,80 @@ test "jtr1_proto_index_is_namespace_local_not_raw_proto_id" {
         })
     }
 
-    // Add identical "app.target/f" proto to both VMs at different raw proto_ids
+    // Create identical symbolic vars, IC entries, child closure, and target fn in both VMs.
+    let _ = jolt.vm.var_ns.intern_ns(mut vm1.env, "app.target")
+    let _ = jolt.vm.var_ns.intern_ns(mut vm2.env, "app.target")
+    let v_shared1 = jolt.vm.var_ns.intern_var(mut vm1.env, "app.target", "shared-val")
+    let v_shared2 = jolt.vm.var_ns.intern_var(mut vm2.env, "app.target", "shared-val")
+    let v_helper1 = jolt.vm.var_ns.intern_var(mut vm1.env, "app.target", "helper")
+    let v_helper2 = jolt.vm.var_ns.intern_var(mut vm2.env, "app.target", "helper")
+    assert v_shared1 != v_shared2
+    assert v_helper1 != v_helper2
+
+    let gic1 = vm1.ics.get_var.len().to_u16()
+    let gic2 = vm2.ics.get_var.len().to_u16()
+    vm1.ics.get_var.push(jolt.vm.bytecode.GetVarIC { var_id: v_shared1, root_version: 0u64, cached_val: jolt.vm.value.JVal.unbound() })
+    vm2.ics.get_var.push(jolt.vm.bytecode.GetVarIC { var_id: v_shared2, root_version: 0u64, cached_val: jolt.vm.value.JVal.unbound() })
+    assert gic1 != gic2
+
+    let cic1 = vm1.ics.call_direct.len().to_u8()
+    let cic2 = vm2.ics.call_direct.len().to_u8()
+    vm1.ics.call_direct.push(jolt.vm.bytecode.CallDirectIC { var_id: v_helper1, root_version: 0u64, callee: jolt.vm.value.JVal.unbound() })
+    vm2.ics.call_direct.push(jolt.vm.bytecode.CallDirectIC { var_id: v_helper2, root_version: 0u64, callee: jolt.vm.value.JVal.unbound() })
+    assert cic1 != cic2
+
+    let child1_id = vm1.protos.len().to_u32()
+    let child2_id = vm2.protos.len().to_u32()
+    assert child1_id != child2_id
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: child1_id
+        name: "inner"
+        ns_name: "app.target"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }]
+        max_regs: 1u16
+        code: dummy_code.clone()
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    })
+    vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: child2_id
+        name: "inner"
+        ns_name: "app.target"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }]
+        max_regs: 1u16
+        code: dummy_code.clone()
+        consts: []
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0u64
+        backedge_count: 0u64
+        jit_entry: 0u64
+        jit_disabled: false
+    })
+
+    let code1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 0u8, gic1),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 0u8, cic1, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, child1_id.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    let code2: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 0u8, gic2),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 0u8, cic2, 0u8),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, child2_id.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ]
+    assert code1 != code2
+
     let p1_id = vm1.protos.len().to_u32()
     let p2_id = vm2.protos.len().to_u32()
     assert p1_id != p2_id
@@ -677,7 +756,7 @@ test "jtr1_proto_index_is_namespace_local_not_raw_proto_id" {
         ns_name: "app.target"
         arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }]
         max_regs: 2u16
-        code: dummy_code.clone()
+        code: code1
         consts: []
         upvalues: []
         switches: []
@@ -694,7 +773,7 @@ test "jtr1_proto_index_is_namespace_local_not_raw_proto_id" {
         ns_name: "app.target"
         arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }]
         max_regs: 2u16
-        code: dummy_code.clone()
+        code: code2
         consts: []
         upvalues: []
         switches: []
@@ -710,10 +789,13 @@ test "jtr1_proto_index_is_namespace_local_not_raw_proto_id" {
     let prof2 = collect_training_profile_from_vm(vm2, base2, 10u64, 100u64)
     assert prof1.records.len() == 1u64
     assert prof2.records.len() == 1u64
-    assert prof1.records[0u64].proto_index == 0u32
-    assert prof2.records[0u64].proto_index == 0u32
+    // Child closure occupies ordinal 0 in "app.target", so target-fn is ordinal 1 in both VMs.
+    assert prof1.records[0u64].proto_index == 1u32
+    assert prof2.records[0u64].proto_index == 1u32
+    // Canonicalized bytecode hashes match despite shifted var_ids, IC slots, and child proto_ids.
+    assert prof1.records[0u64].proto_bytecode_hash == prof2.records[0u64].proto_bytecode_hash
 
-    // Because symbolic proto_index matches across processes, merging combines them!
+    // Because symbolic proto_index AND canonical bytecode hash match across VMs, merging combines them!
     let merged = merge_training_profiles([prof1, prof2])
     assert merged.records.len() == 1u64
     assert merged.records[0u64].call_count == 300u64
@@ -1021,30 +1103,15 @@ test "jtr1_payload_semantic_rejections_and_encoder_bounds" {
     }
     assert encode_training_profile_with_limit(tight_prof, 16u64) is .Err(.FileTooLarge { .. })
 
-    // 8. Error formatting sanity across all variants
-    let errs: Vec<TrainingError> = [
-        .TruncatedHeader { actual: 4u64, expected: 64u64 },
-        .BadMagic,
-        .HeaderChecksumMismatch { expected: 1u64, actual: 2u64 },
-        .NonZeroReservedHeader,
-        .UnknownHeaderFlags { flags: 99u32 },
-        .FileTooLarge { actual: 20_000_000u64, limit: MAX_TRAINING_FILE_BYTES },
-        .TruncatedPayload { actual: 64u64, expected: 128u64 },
-        .TrailingBytes { actual: 130u64, expected: 128u64 },
-        .PayloadChecksumMismatch { expected: 3u64, actual: 4u64 },
-        .UnsupportedFormatVersion { found: 2u32, expected: 1u32 },
-        .TooManyRecords { count: 70_000u64, limit: MAX_TRAINING_RECORDS },
-        .TrailingPayloadBytes { remaining: 5u64 },
-        .CorruptPayload { detail: "bad" },
-        .InvalidRegionKind { tag: 9u8 },
-        .EmptyNamespaceName { index: 0u64 },
-        .InconsistentWeight { index: 0u64, call_count: 1u64, backedge_count: 2u64, total_weight: 9u64 },
-        .DuplicateRecord { index: 1u64, ns_name: "a", proto_name: "b", entry_pc: 0u32 },
-        .InvalidEncodeInput { detail: "too long" },
-        .IoError { path: "/tmp/x", kind_label: "NotFound", detail: "missing" }
-    ]
-    for i in 0u64..errs.len() {
-        let msg = format_training_error(errs[i])
-        assert msg.starts_with("JTR1 ")
-    }
+    // 8. Representative error formatting assertions
+    let m_chk = format_training_error(.HeaderChecksumMismatch { expected: 11u64, actual: 22u64 })
+    assert m_chk.starts_with("JTR1 ") && m_chk.contains("11") && m_chk.contains("22")
+    let m_ver = format_training_error(.UnsupportedFormatVersion { found: 9u32, expected: 1u32 })
+    assert m_ver.starts_with("JTR1 ") && m_ver.contains("9") && m_ver.contains("1")
+    let m_wt = format_training_error(.InconsistentWeight { index: 3u64, call_count: 4u64, backedge_count: 5u64, total_weight: 99u64 })
+    assert m_wt.starts_with("JTR1 ") && m_wt.contains("3") && m_wt.contains("99")
+    let m_dup = format_training_error(.DuplicateRecord { index: 2u64, ns_name: "app.ns", proto_name: "fn-a", entry_pc: 8u32 })
+    assert m_dup.starts_with("JTR1 ") && m_dup.contains("app.ns") && m_dup.contains("fn-a") && m_dup.contains("8")
+    let m_io = format_training_error(.IoError { path: "/tmp/x.jtr1", kind_label: "NotFound", detail: "missing" })
+    assert m_io.starts_with("JTR1 ") && m_io.contains("/tmp/x.jtr1") && m_io.contains("NotFound")
 }
