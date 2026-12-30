@@ -1151,18 +1151,22 @@ test "jolt_multicore_shared_primitive_array_types_and_worker_ownership" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
         (let [a (long-array [1 2]) b (int-array 1) c (short-array 1)
               d (byte-array 1) e (boolean-array 1) f (char-array 1)
-              g @(future (aset a 1 9223372036854775807) (aset b 0 -2048)
+              sent (atom nil)
+              g @(future (reset! sent (long-array [17 20]))
+                         (aset a 1 9223372036854775807) (aset b 0 -2048)
                          (aset c 0 1025) (aset d 0 -1) (aset e 0 true)
                          (aset f 0 (char 97))
                          (let [r (int-array [4 5])]
                            @(future (aset r 1 42))
                            r))
+              imported (jolt.arena/with-arena @sent)
               _ (System/gc)]
+          (aset imported 1 23)
           [(vec a) (aget b 0) (aget c 0) (aget d 0) (aget e 0)
-           (= (char 97) (aget f 0)) (vec g)
+           (= (char 97) (aget f 0)) (vec g) (vec imported) @(future (aget @sent 1))
            (try @(future (object-array 3)) :bad
                 (catch java.util.concurrent.ExecutionException x :unsupported))])
-    """, "[[1 9223372036854775807] -2048 1025 -1 true true [4 42] :unsupported]") } } }
+    """, "[[1 9223372036854775807] -2048 1025 -1 true true [4 42] [17 23] 23 :unsupported]") } } }
 }
 
 test "jolt_multicore_shared_primitive_array_views_and_arraycopy" {

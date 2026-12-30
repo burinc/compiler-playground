@@ -748,18 +748,18 @@ pub fn dispatch_arrays_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
             }
             let i = fu + 1
             while i < tu {
-                let key = store.obj_arrays[u][i]
+                let key = heap.obj_arrays.slots[u][i]
                 let j = i
                 while j > fu {
-                    let c = cmp_vals(heap, store, store.obj_arrays[u][j - 1], key, rev)?
+                    let c = cmp_vals(heap, store, heap.obj_arrays.slots[u][j - 1], key, rev)?
                     if c > 0i32 {
-                        store.obj_arrays[u][j] = store.obj_arrays[u][j - 1]
+                        heap.obj_arrays.slots[u][j] = heap.obj_arrays.slots[u][j - 1]
                         j -= 1
                     } else {
                         break
                     }
                 }
-                store.obj_arrays[u][j] = key
+                heap.obj_arrays.slots[u][j] = key
                 i += 1
             }
             return .Ok(jolt.vm.value.JVal.nil())
@@ -774,7 +774,7 @@ pub fn dispatch_arrays_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         if from_i < 0 || to_i > len { return .Err("ArrayIndexOutOfBoundsException") }
         let i = from_i
         while i < to_i {
-            let _ = jolt.rt.jvm_nio_util.array_set(heap, mut store, args[0], i, fill_v)?
+            let _ = jolt.rt.jvm_nio_util.array_set(mut heap, mut store, args[0], i, fill_v)?
             i += 1
         }
         return .Ok(jolt.vm.value.JVal.nil())
@@ -788,7 +788,7 @@ pub fn dispatch_arrays_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         let n = if old_len < new_len { old_len } else { new_len }
         for i in 0..n {
             let v = jolt.rt.jvm_nio_util.array_get(mut heap, store, args[0], i)?
-            let _ = jolt.rt.jvm_nio_util.array_set(heap, mut store, dst, i, v)?
+            let _ = jolt.rt.jvm_nio_util.array_set(mut heap, mut store, dst, i, v)?
         }
         return .Ok(dst)
     }
@@ -805,7 +805,7 @@ pub fn dispatch_arrays_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         let n = if avail < new_len { avail } else { new_len }
         for i in 0..n {
             let v = jolt.rt.jvm_nio_util.array_get(mut heap, store, args[0], from_i + i)?
-            let _ = jolt.rt.jvm_nio_util.array_set(heap, mut store, dst, i, v)?
+            let _ = jolt.rt.jvm_nio_util.array_set(mut heap, mut store, dst, i, v)?
         }
         return .Ok(dst)
     }
@@ -849,7 +849,7 @@ pub fn dispatch_arrays_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         if args.len() == 1 {
             if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, ak, ap)) {
                 if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
-                    for x in store.obj_arrays[ap.to_u64()] { items.push(x) }
+                    for x in heap.obj_arrays.slots[ap.to_u64()] { items.push(x) }
                     return .Ok(jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, items))
                 }
             }
@@ -932,10 +932,10 @@ priv fn arrays_equal(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.Jv
     let ua = ap.to_u64()
     let ub = bp.to_u64()
     if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
-        if store.obj_arrays[ua].len() != store.obj_arrays[ub].len() { return false }
-        for i in 0..store.obj_arrays[ua].len() {
-            let ea = store.obj_arrays[ua][i]
-            let eb = store.obj_arrays[ub][i]
+        if heap.obj_arrays.slots[ua].len() != heap.obj_arrays.slots[ub].len() { return false }
+        for i in 0..heap.obj_arrays.slots[ua].len() {
+            let ea = heap.obj_arrays.slots[ua][i]
+            let eb = heap.obj_arrays.slots[ub][i]
             let eq = if deep && is_array_val(heap, ea) && is_array_val(heap, eb) {
                 arrays_equal(mut heap, store, ea, eb, true)
             } else {
@@ -966,9 +966,9 @@ priv fn array_to_string(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.Jvm
             }
         }
     } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
-        for i in 0..store.obj_arrays[u].len() {
+        for i in 0..heap.obj_arrays.slots[u].len() {
             if i > 0 { out.push(", ") }
-            let elem = store.obj_arrays[u][i]
+            let elem = heap.obj_arrays.slots[u][i]
             if deep && is_array_val(heap, elem) {
                 out.push(array_to_string(heap, store, elem, true))
             } else {
@@ -999,7 +999,7 @@ priv fn array_hash_code(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.Jvm
         return h
     }
     if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
-        for elem in store.obj_arrays[u] {
+        for elem in heap.obj_arrays.slots[u] {
             let eh = if deep && is_array_val(heap, elem) { array_hash_code(heap, store, elem, true) } else { jolt.rt.jvm_nio_util.jvm_hash_code(heap, store, elem) }
             h = 31i32 * h + eh
         }
@@ -1206,6 +1206,9 @@ pub fn dispatch_collections_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.
     }
     if member == "fill" && args.len() == 2 {
         let (k, p, items) = mut_list_items_copy(heap, store, args[0])?
+        if !items.is_empty() {
+            jolt.vm.arena.arena_guard_store(mut heap, .Some(args[0].as_obj_id()), args[1])
+        }
         for elem in mut items {
             elem = args[1]
         }
@@ -1216,7 +1219,12 @@ pub fn dispatch_collections_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.
         let (k, p, dst) = mut_list_items_copy(heap, store, args[0])?
         let src = coll_to_items(heap, store, args[1])?
         if src.len() > dst.len() { return .Err("IndexOutOfBoundsException: Source does not fit in dest") }
-        for i in 0..src.len() { dst[i] = src[i] }
+        for i in 0..src.len() {
+            if heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut heap, .Some(args[0].as_obj_id()), src[i])
+            }
+            dst[i] = src[i]
+        }
         write_back_list(mut store, k, p, move dst)
         return .Ok(jolt.vm.value.JVal.nil())
     }
@@ -3917,7 +3925,7 @@ pub fn dispatch_thread_mx_bean_method(mut heap: jolt.vm.heap.Heap, mut store: jo
     }
     if method == "getAllThreadIds" && args.is_empty() {
         let arr = jolt.rt.jvm_nio_util.make_long_array(mut heap, mut store, 1)?
-        let _ = jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, 0, jolt.vm.value.JVal.fixnum(1))?
+        let _ = jolt.rt.jvm_nio_util.array_set(mut heap, mut store, arr, 0, jolt.vm.value.JVal.fixnum(1))?
         return .Ok(arr)
     }
     .Err("NoSuchMethodError: ThreadMXBean.$method")

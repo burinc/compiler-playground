@@ -2641,7 +2641,7 @@ priv fn execute_one_domain_task(
 
     // Layer-1 Task-Local Scratch Arena (M1: use active_fiber_count <= 1u64 instead of vm.fibers.len() <= 2u64!).
     let scratch_id = if help_depth == 0u32 && vm.heap.arena_depth == 0u32 && vm.active_fiber_count <= 1u64 {
-        jolt.vm.arena.arena_enter_id(mut vm.heap, vm.fibers[su].id)
+        jolt.vm.arena.arena_enter_task(mut vm.heap, vm.fibers[su].id)
     } else {
         0u64
     }

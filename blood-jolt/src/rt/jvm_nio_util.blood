@@ -35,7 +35,7 @@ pub const JVM_KIND_DOUBLE_ARRAY: u32 = 21
 pub const JVM_KIND_FLOAT_ARRAY: u32 = 22
 pub const JVM_KIND_CHAR_ARRAY: u32 = 23
 pub const JVM_KIND_BOOL_ARRAY: u32 = 24
-pub const JVM_KIND_OBJ_ARRAY: u32 = 25
+pub const JVM_KIND_OBJ_ARRAY: u32 = jolt.vm.heap.JVM_KIND_OBJ_ARRAY
 pub const JVM_KIND_DURATION: u32 = 26
 pub const JVM_KIND_INSTANT: u32 = 27
 pub const JVM_KIND_FILE: u32 = 28
@@ -778,7 +778,6 @@ pub struct JvmStore {
     pub char_buffer_arrays: Map<u32, BufferArray>
     pub char_arrays: Vec<Vec<u32>>
     pub bool_arrays: Vec<Vec<bool>>
-    pub obj_arrays: Vec<Vec<jolt.vm.value.JVal>>
     pub durations: Vec<DurationData>
     pub instants: Vec<InstantData>
     pub files: Vec<str>
@@ -934,7 +933,6 @@ pub struct JvmStore {
     pub free_double_arrays: Vec<u32>
     pub free_float_arrays: Vec<u32>
     pub free_bool_arrays: Vec<u32>
-    pub free_obj_arrays: Vec<u32>
     pub free_durations: Vec<u32>
     pub free_instants: Vec<u32>
     pub free_files: Vec<u32>
@@ -1046,7 +1044,6 @@ pub fn JvmStore.new() -> JvmStore {
         char_buffer_arrays: Map.new()
         char_arrays: []
         bool_arrays: []
-        obj_arrays: []
         durations: []
         instants: []
         files: []
@@ -1197,7 +1194,6 @@ pub fn JvmStore.new() -> JvmStore {
         free_double_arrays: []
         free_float_arrays: []
         free_bool_arrays: []
-        free_obj_arrays: []
         free_durations: []
         free_instants: []
         free_files: []
@@ -1501,10 +1497,6 @@ pub fn alloc_bool_array_slot(mut store: JvmStore, move data: Vec<bool>) -> u32 {
     if pop_u32(mut store.free_bool_arrays) is .Some(r) { store.bool_arrays[r.to_u64()] = move data; return r }
     let n = store.bool_arrays.len().to_u32(); store.bool_arrays.push(move data); n
 }
-pub fn alloc_obj_array_slot(mut store: JvmStore, move data: Vec<jolt.vm.value.JVal>) -> u32 {
-    if pop_u32(mut store.free_obj_arrays) is .Some(r) { store.obj_arrays[r.to_u64()] = move data; return r }
-    let n = store.obj_arrays.len().to_u32(); store.obj_arrays.push(move data); n
-}
 pub fn alloc_duration_slot(mut store: JvmStore, data: DurationData) -> u32 {
     if pop_u32(mut store.free_durations) is .Some(r) { store.durations[r.to_u64()] = data; return r }
     let n = store.durations.len().to_u32(); store.durations.push(data); n
@@ -1757,6 +1749,17 @@ pub fn get_jvm_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(u3
     .None
 }
 
+// Host methods can retain arguments or callback results in JvmStore, even
+// when intercepted before generic dispatch. Reference arrays live on Heap
+// and guard each element write instead.
+pub fn jvm_method_receiver(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(u32, u32, u32)> {
+    let receiver = get_jvm_obj(heap, v)
+    if heap.arena_depth > 0u32 && receiver is .Some((_, kind, _)) && kind != JVM_KIND_OBJ_ARRAY {
+        jolt.vm.arena.arena_commit_all(mut heap)
+    }
+    receiver
+}
+
 @overflow(wrap)
 pub fn obj_gen_key(oid: u32, gen: u32) -> u64 {
     (oid.to_u64() << 32u64) | gen.to_u64()
@@ -1821,7 +1824,6 @@ pub fn has_any_tracked_pool(store: JvmStore) -> bool {
         || !store.short_arrays.is_empty()
         || !store.char_arrays.is_empty()
         || !store.bool_arrays.is_empty()
-        || !store.obj_arrays.is_empty()
         || !store.baos_list.is_empty()
         || !store.fos_list.is_empty()
         || !store.fis_list.is_empty()
@@ -1982,12 +1984,6 @@ pub fn gc_visit_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32, mut ou
     }
     if kind == JVM_KIND_ATOMIC_REF && idx < store.atomic_refs.len() {
         out_roots.push(store.atomic_refs[idx])
-        return
-    }
-    if kind == JVM_KIND_OBJ_ARRAY && idx < store.obj_arrays.len() {
-        for item in store.obj_arrays[idx] {
-            out_roots.push(item)
-        }
         return
     }
     if kind == JVM_KIND_TREE_MAP && idx < store.tree_maps.len() {
@@ -2463,11 +2459,6 @@ pub fn reclaim_unique_jvm_obj(mut store: JvmStore, kind: u32, payload_idx: u32) 
     if kind == JVM_KIND_BOOL_ARRAY && u < store.bool_arrays.len() {
         let _ = std.mem.replace(mut store.bool_arrays[u], [])
         store.free_bool_arrays.push(payload_idx)
-        return
-    }
-    if kind == JVM_KIND_OBJ_ARRAY && u < store.obj_arrays.len() {
-        let _ = std.mem.replace(mut store.obj_arrays[u], [])
-        store.free_obj_arrays.push(payload_idx)
         return
     }
     if kind == JVM_KIND_DURATION && u < store.durations.len() {
@@ -8310,7 +8301,7 @@ pub fn deque_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, dq_val: 
             copy.push(store.array_deques[u].buf[(h + i) % cap])
         }
     }
-    let pidx = alloc_obj_array_slot(mut store, move copy)
+    let pidx = alloc_object_array_payload(mut heap, move copy)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY, JVM_KIND_OBJ_ARRAY, pidx))
 }
 
@@ -8477,7 +8468,7 @@ pub fn array_list_to_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, al_
     for x in store.array_lists[u] {
         copy.push(x)
     }
-    let pidx = alloc_obj_array_slot(mut store, move copy)
+    let pidx = alloc_object_array_payload(mut heap, move copy)
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_OBJECT_ARRAY, JVM_KIND_OBJ_ARRAY, pidx))
 }
 
@@ -9776,27 +9767,28 @@ pub fn make_bool_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i6
     .Ok(alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_BOOL_ARRAY, JVM_KIND_BOOL_ARRAY, pidx))
 }
 
-pub fn make_object_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64, class_id: u32) -> Result<jolt.vm.value.JVal, str> {
+priv fn alloc_object_array_payload(mut heap: jolt.vm.heap.Heap, move data: Vec<jolt.vm.value.JVal>) -> u32 {
+    heap.alloc_bytes_since_gc += data.len() * std.mem.size_of<jolt.vm.value.JVal>()
+    jolt.vm.heap.alloc_obj_array_slot(mut heap, move data)
+}
+
+pub fn make_object_array(mut heap: jolt.vm.heap.Heap, mut _store: JvmStore, len: i64, class_id: u32) -> Result<jolt.vm.value.JVal, str> {
     if len < 0 { return .Err("NegativeArraySizeException") }
-    .Ok(make_filled_object_array(mut heap, mut store, len.to_u64(), jolt.vm.value.JVal.nil(), class_id))
+    .Ok(make_filled_object_array(mut heap, len.to_u64(), jolt.vm.value.JVal.nil(), class_id))
 }
 
 pub fn make_filled_object_array(
-    mut heap: jolt.vm.heap.Heap, mut store: JvmStore, n: u64, value: jolt.vm.value.JVal, class_id: u32
+    mut heap: jolt.vm.heap.Heap, n: u64, value: jolt.vm.value.JVal, class_id: u32
 ) -> jolt.vm.value.JVal {
     let data = Vec.filled(n, value)
-    let pidx = alloc_obj_array_slot(mut store, move data)
-    let arr = alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx)
-    // The heap slot only accounts for the handle. Charge the backing
-    // storage too, even when no intermediate collection was allocated.
-    heap.alloc_bytes_since_gc += n * std.mem.size_of<jolt.vm.value.JVal>()
-    arr
+    let pidx = alloc_object_array_payload(mut heap, move data)
+    alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx)
 }
 
-pub fn make_object_array_from(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, items: [jolt.vm.value.JVal], class_id: u32) -> jolt.vm.value.JVal {
+pub fn make_object_array_from(mut heap: jolt.vm.heap.Heap, mut _store: JvmStore, items: [jolt.vm.value.JVal], class_id: u32) -> jolt.vm.value.JVal {
     let data: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
     for item in items { data.push(item) }
-    let pidx = alloc_obj_array_slot(mut store, move data)
+    let pidx = alloc_object_array_payload(mut heap, move data)
     alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx)
 }
 
@@ -9815,7 +9807,7 @@ pub fn array_length(heap: jolt.vm.heap.Heap, store: JvmStore, arr: jolt.vm.value
         JVM_KIND_FLOAT_ARRAY => .Ok(store.float_arrays[u].len().to_i64())
         JVM_KIND_CHAR_ARRAY => .Ok(store.char_arrays[u].len().to_i64())
         JVM_KIND_BOOL_ARRAY => .Ok(store.bool_arrays[u].len().to_i64())
-        JVM_KIND_OBJ_ARRAY => .Ok(store.obj_arrays[u].len().to_i64())
+        jolt.vm.heap.JVM_KIND_OBJ_ARRAY => .Ok(heap.obj_arrays.slots[u].len().to_i64())
         _ => .Err("ClassCastException: not an array")
     }
 }
@@ -9911,15 +9903,15 @@ pub fn array_get(mut heap: jolt.vm.heap.Heap, store: JvmStore, arr: jolt.vm.valu
             if iu >= store.bool_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
             .Ok(jolt.vm.value.JVal.bool_val(store.bool_arrays[u][iu]))
         }
-        JVM_KIND_OBJ_ARRAY => {
-            if iu >= store.obj_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
-            .Ok(store.obj_arrays[u][iu])
+        jolt.vm.heap.JVM_KIND_OBJ_ARRAY => {
+            if iu >= heap.obj_arrays.slots[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            .Ok(heap.obj_arrays.slots[u][iu])
         }
         _ => .Err("ClassCastException: not an array")
     }
 }
 
-pub fn array_set(heap: jolt.vm.heap.Heap, mut store: JvmStore, arr: jolt.vm.value.JVal, idx: i64, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+pub fn array_set(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, arr: jolt.vm.value.JVal, idx: i64, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     let .Some((_, kind, pidx)) = get_jvm_obj(heap, arr) else {
         return .Err("ClassCastException: not an array")
     }
@@ -9988,9 +9980,10 @@ pub fn array_set(heap: jolt.vm.heap.Heap, mut store: JvmStore, arr: jolt.vm.valu
             store.bool_arrays[u][iu] = jolt.vm.value.is_truthy(val)
             .Ok(val)
         }
-        JVM_KIND_OBJ_ARRAY => {
-            if iu >= store.obj_arrays[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
-            store.obj_arrays[u][iu] = val
+        jolt.vm.heap.JVM_KIND_OBJ_ARRAY => {
+            if iu >= heap.obj_arrays.slots[u].len() { return .Err("ArrayIndexOutOfBoundsException") }
+            if heap.arena_depth > 0 { jolt.vm.arena.arena_guard_store(mut heap, .Some(arr.as_obj_id()), val) }
+            heap.obj_arrays.slots[u][iu] = val
             .Ok(val)
         }
         _ => .Err("ClassCastException: not an array")
@@ -10089,10 +10082,10 @@ pub fn array_clone(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, arr: jolt.v
             let np = alloc_bool_array_slot(mut store, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
-        JVM_KIND_OBJ_ARRAY => {
-            let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(store.obj_arrays[u].len())
-            for x in store.obj_arrays[u] { copy.push(x) }
-            let np = alloc_obj_array_slot(mut store, move copy)
+        jolt.vm.heap.JVM_KIND_OBJ_ARRAY => {
+            let copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(heap.obj_arrays.slots[u].len())
+            for x in heap.obj_arrays.slots[u] { copy.push(x) }
+            let np = alloc_object_array_payload(mut heap, move copy)
             .Ok(alloc_jvm_obj(mut heap, cid, kind, np))
         }
         _ => .Err("ClassCastException: not an array")

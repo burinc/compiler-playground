@@ -1998,10 +1998,10 @@ pub fn dispatch_seq_host(
         }
     }
     if fn_name == "sort-keys" && args.len() == 4 {
-        return .Some(.Ok(jolt.rt.sort.try_sort(mut vm, mut rt, args[0], args[1], args[2], args[3])))
+        return .Some(.Ok(jolt.rt.sort.try_sort(mut vm, args[0], args[1], args[2], args[3])))
     }
     if fn_name == "sort-result" && args.len() == 3 {
-        return .Some(.Ok(jolt.rt.sort.from_indices(mut vm, mut rt, args[0], args[1], args[2])))
+        return .Some(.Ok(jolt.rt.sort.from_indices(mut vm, args[0], args[1], args[2])))
     }
     if fn_name == "sort-bad-comparator" && args.len() == 1 {
         let cls = jolt.rt.core_natives.val_class_name_for_err(vm, rt, args[0])

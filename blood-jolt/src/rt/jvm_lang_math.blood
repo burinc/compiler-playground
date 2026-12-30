@@ -1667,7 +1667,7 @@ pub fn system_arraycopy(
         for step in 0..len {
             let i = if dst_pos > src_pos { len - step - 1 } else { step }
             let v = jolt.rt.jvm_nio_util.array_get(mut heap, store, args[0], src_pos + i)?
-            let _ = jolt.rt.jvm_nio_util.array_set(heap, mut store, args[2], dst_pos + i, v)?
+            let _ = jolt.rt.jvm_nio_util.array_set(mut heap, mut store, args[2], dst_pos + i, v)?
         }
         return .Ok(jolt.vm.value.JVal.nil())
     }
@@ -1712,10 +1712,13 @@ pub fn system_arraycopy(
             for i in 0..lu { tmp.push(store.bool_arrays[su][spu + i]) }
             for i in 0..lu { store.bool_arrays[du][dpu + i] = tmp[i] }
         }
-        jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY => {
+        jolt.vm.heap.JVM_KIND_OBJ_ARRAY => {
             let tmp: Vec<jolt.vm.value.JVal> = Vec.with_capacity(lu)
-            for i in 0..lu { tmp.push(store.obj_arrays[su][spu + i]) }
-            for i in 0..lu { store.obj_arrays[du][dpu + i] = tmp[i] }
+            for i in 0..lu { tmp.push(heap.obj_arrays.slots[su][spu + i]) }
+            for i in 0..lu {
+                if heap.arena_depth > 0 { jolt.vm.arena.arena_guard_store(mut heap, .Some(args[2].as_obj_id()), tmp[i]) }
+                heap.obj_arrays.slots[du][dpu + i] = tmp[i]
+            }
         }
         _ => return .Err("ArrayStoreException: not an array")
     }
@@ -1760,7 +1763,7 @@ pub fn approx_heap_live_bytes(heap: jolt.vm.heap.Heap) -> i64 {
 
 pub fn approx_heap_live_bytes_with_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore) -> i64 {
     let live = heap.live_objs * 64u64 + heap.live_vec_nodes * 256u64
-    if !jolt.rt.jvm_nio_util.has_any_tracked_pool(store) {
+    if heap.obj_arrays.slots.is_empty() && !jolt.rt.jvm_nio_util.has_any_tracked_pool(store) {
         return live.to_i64()
     }
     for i in 0..store.byte_arrays.len() { live += store.byte_arrays[i].len() }
@@ -1771,7 +1774,7 @@ pub fn approx_heap_live_bytes_with_jvm(heap: jolt.vm.heap.Heap, store: jolt.rt.j
     for i in 0..store.short_arrays.len() { live += store.short_arrays[i].len() * 2u64 }
     for i in 0..store.char_arrays.len() { live += store.char_arrays[i].len() * 4u64 }
     for i in 0..store.bool_arrays.len() { live += store.bool_arrays[i].len() }
-    for i in 0..store.obj_arrays.len() { live += store.obj_arrays[i].len() * 8u64 }
+    for i in 0..heap.obj_arrays.slots.len() { live += heap.obj_arrays.slots[i].len() * 8u64 }
     for i in 0..store.baos_list.len() { live += store.baos_list[i].bytes.len() }
     for i in 0..store.fos_list.len() { live += store.fos_list[i].bytes.len() }
     for i in 0..store.fis_list.len() { live += store.fis_list[i].bytes.len() }
@@ -2043,15 +2046,16 @@ pub fn dispatch_throwable_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
         let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
             return .Err("ClassCastException: setStackTrace expects StackTraceElement[]")
         }
-        if ak != jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY || ap.to_u64() >= store.obj_arrays.len() {
+        if ak != jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY || ap.to_u64() >= heap.obj_arrays.slots.len() {
             return .Err("ClassCastException: setStackTrace expects StackTraceElement[]")
         }
         let copy: Vec<jolt.vm.value.JVal> = []
-        for elem in store.obj_arrays[ap.to_u64()] {
+        for elem in heap.obj_arrays.slots[ap.to_u64()] {
             if elem.is_nil() { return .Err("NullPointerException: stackTrace element is null") }
             copy.push(elem)
         }
         let st_arr = jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, copy, jolt.rt.jvm_classes.CLS_STACK_TRACE_ELEMENT_ARRAY)
+        jolt.vm.arena.arena_guard_store(mut heap, .Some(oid), st_arr)
         heap.objs[u].obj = .Throwable { class_id, message, data, cause, stack_trace: st_arr }
         return .Ok(jolt.vm.value.JVal.nil())
     }
@@ -2059,8 +2063,8 @@ pub fn dispatch_throwable_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
         if !stack_trace.is_nil() {
             if jolt.rt.jvm_nio_util.get_jvm_obj(heap, stack_trace) is .Some((_, _, ap)) {
                 let copy: Vec<jolt.vm.value.JVal> = []
-                if ap.to_u64() < store.obj_arrays.len() {
-                    for elem in store.obj_arrays[ap.to_u64()] { copy.push(elem) }
+                if ap.to_u64() < heap.obj_arrays.slots.len() {
+                    for elem in heap.obj_arrays.slots[ap.to_u64()] { copy.push(elem) }
                 }
                 return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, copy, jolt.rt.jvm_classes.CLS_STACK_TRACE_ELEMENT_ARRAY))
             }

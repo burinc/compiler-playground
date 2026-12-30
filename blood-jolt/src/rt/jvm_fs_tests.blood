@@ -275,8 +275,8 @@ test "jolt_rt_jvm_lang_and_math" {
     assert ih == expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "System", "identityHashCode", [o1])))
     let src_a = expect_ok(jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, 3))
     let dst_a = expect_ok(jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, 3))
-    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, src_a, 0, jolt.vm.value.JVal.fixnum(11)))
-    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, src_a, 1, jolt.vm.value.JVal.fixnum(22)))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(mut heap, mut store, src_a, 0, jolt.vm.value.JVal.fixnum(11)))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(mut heap, mut store, src_a, 1, jolt.vm.value.JVal.fixnum(22)))
     let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "System", "arraycopy", [src_a, jolt.vm.value.JVal.fixnum(0), dst_a, jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)]))
     assert expect_i64(heap, expect_ok(jolt.rt.jvm_nio_util.array_get(mut heap, store, dst_a, 2))) == 22
     assert !expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "System", "getProperties", [])).is_nil()
@@ -415,9 +415,9 @@ test "jolt_rt_jvm_util_regex_conc_mgmt" {
 
     // Arrays sort & toString
     let arr = expect_ok(jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, 3))
-    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, 0, jolt.vm.value.JVal.fixnum(3)))
-    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, 1, jolt.vm.value.JVal.fixnum(1)))
-    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, 2, jolt.vm.value.JVal.fixnum(2)))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(mut heap, mut store, arr, 0, jolt.vm.value.JVal.fixnum(3)))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(mut heap, mut store, arr, 1, jolt.vm.value.JVal.fixnum(1)))
+    let _ = expect_ok(jolt.rt.jvm_nio_util.array_set(mut heap, mut store, arr, 2, jolt.vm.value.JVal.fixnum(2)))
     let _ = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Arrays", "sort", [arr]))
     assert expect_str(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut heap, mut store, reg, "java.util.Arrays", "toString", [arr]))) == "[1, 2, 3]"
 

@@ -491,15 +491,15 @@ test "jolt_rt_jvm_crc32_adler32_uuid_atomics_arrays_gc" {
     // Primitive & object arrays + NaN bit preservation in double[] + clone
     let darr = jolt.rt.jvm_nio_util.make_double_array(mut heap, mut store, 2).ok() ?? jolt.vm.value.JVal.nil()
     let raw_nan = jolt.vm.ops.make_double_raw(mut heap, 0xfff8_0000_1234_5678u64, false)
-    assert jolt.rt.jvm_nio_util.array_set(heap, mut store, darr, 1, raw_nan).is_ok()
+    assert jolt.rt.jvm_nio_util.array_set(mut heap, mut store, darr, 1, raw_nan).is_ok()
     let got_nan = jolt.rt.jvm_nio_util.array_get(mut heap, store, darr, 1).ok() ?? jolt.vm.value.JVal.nil()
     assert jolt.vm.ops.double_raw_bits(heap, got_nan) == .Some(0xfff8_0000_1234_5678u64)
     let darr_clone = jolt.rt.jvm_nio_util.array_clone(mut heap, mut store, darr).ok() ?? jolt.vm.value.JVal.nil()
-    assert jolt.rt.jvm_nio_util.array_set(heap, mut store, darr_clone, 1, jolt.vm.ops.make_double(mut heap, 3.5)).is_ok()
+    assert jolt.rt.jvm_nio_util.array_set(mut heap, mut store, darr_clone, 1, jolt.vm.ops.make_double(mut heap, 3.5)).is_ok()
     assert jolt.vm.ops.double_raw_bits(heap, jolt.rt.jvm_nio_util.array_get(mut heap, store, darr, 1).ok() ?? jolt.vm.value.JVal.nil()) == .Some(0xfff8_0000_1234_5678u64)
 
     let larr = jolt.rt.jvm_nio_util.make_long_array(mut heap, mut store, 3).ok() ?? jolt.vm.value.JVal.nil()
-    assert jolt.rt.jvm_nio_util.array_set(heap, mut store, larr, 2, jolt.vm.ops.make_long(mut heap, std.i64.MAX)).is_ok()
+    assert jolt.rt.jvm_nio_util.array_set(mut heap, mut store, larr, 2, jolt.vm.ops.make_long(mut heap, std.i64.MAX)).is_ok()
     assert expect_i64(heap, jolt.rt.jvm_nio_util.array_get(mut heap, store, larr, 2).ok() ?? jolt.vm.value.JVal.nil()) == std.i64.MAX
     assert (jolt.rt.jvm_nio_util.array_length(heap, store, larr).ok() ?? 0) == 3
 
