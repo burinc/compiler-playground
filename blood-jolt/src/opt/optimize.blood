@@ -2217,9 +2217,9 @@ priv fn fold_const_node(mut w: WorkIr, nid: u32) -> Option<u32> {
                 let af = std.f64.from_bits(ab)
                 let bf = std.f64.from_bits(bb)
                 let rf_opt: Option<f64> = match n.op {
-                    .DynAdd | .DynAddPromote | .DynUncheckedAdd => .Some(af + bf)
-                    .DynSub | .DynSubPromote | .DynUncheckedSub => .Some(af - bf)
-                    .DynMul | .DynMulPromote | .DynUncheckedMul => .Some(af * bf)
+                    .DynAdd | .DynAddPromote => .Some(af + bf)
+                    .DynSub | .DynSubPromote => .Some(af - bf)
+                    .DynMul | .DynMulPromote => .Some(af * bf)
                     _ => .None
                 }
                 if rf_opt is .Some(rf) {
@@ -4384,7 +4384,6 @@ priv fn is_f64_spec_binop(op: jolt.opt.ir.Opcode) -> bool {
     match op {
         .DynAdd | .DynSub | .DynMul | .DynDiv
         | .DynAddPromote | .DynSubPromote | .DynMulPromote
-        | .DynUncheckedAdd | .DynUncheckedSub | .DynUncheckedMul
         | .DynLt | .DynLe | .DynGt | .DynGe | .DynNumEq => true
         _ => false
     }
@@ -4980,8 +4979,9 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
         .DynAdd | .DynAddPromote | .DynUncheckedAdd | .I64Add | .I64AddChecked | .I64AddPromote => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
+            let allow_fp = !(n.op is .DynUncheckedAdd)
             if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
-                if (fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32) { return fact_f64() }
+                if allow_fp && ((fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32)) { return fact_f64() }
                 if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int))
                     || (fb.tag is .Bottom && (fa.tag is .Int)) {
                     return jolt.opt.ir.Fact.bottom()
@@ -4993,8 +4993,8 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
                     known_const: false, const_bits: 0u64, non_nil: true
                 }
             }
-            if ((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
-                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int)) {
+            if allow_fp && (((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
+                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int))) {
                 return fact_f64()
             }
             jolt.opt.ir.Fact.top()
@@ -5002,8 +5002,9 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
         .DynSub | .DynSubPromote | .DynUncheckedSub | .I64Sub | .I64SubChecked | .I64SubPromote => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
+            let allow_fp = !(n.op is .DynUncheckedSub)
             if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
-                if (fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32) { return fact_f64() }
+                if allow_fp && ((fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32)) { return fact_f64() }
                 if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int))
                     || (fb.tag is .Bottom && (fa.tag is .Int)) {
                     return jolt.opt.ir.Fact.bottom()
@@ -5015,8 +5016,8 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
                     known_const: false, const_bits: 0u64, non_nil: true
                 }
             }
-            if ((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
-                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int)) {
+            if allow_fp && (((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
+                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int))) {
                 return fact_f64()
             }
             jolt.opt.ir.Fact.top()
@@ -5024,8 +5025,9 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
         .DynMul | .DynMulPromote | .DynUncheckedMul | .I64Mul | .I64MulChecked | .I64MulPromote => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
+            let allow_fp = !(n.op is .DynUncheckedMul)
             if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
-                if (fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32) { return fact_f64() }
+                if allow_fp && ((fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32)) { return fact_f64() }
                 if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int))
                     || (fb.tag is .Bottom && (fa.tag is .Int)) {
                     return jolt.opt.ir.Fact.bottom()
@@ -5037,8 +5039,8 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
                     known_const: false, const_bits: 0u64, non_nil: true
                 }
             }
-            if ((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
-                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int)) {
+            if allow_fp && (((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
+                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int))) {
                 return fact_f64()
             }
             jolt.opt.ir.Fact.top()
@@ -6692,9 +6694,9 @@ priv fn specialize_dyn_op(
             if (af && (bf || is_int_like(w, want_rep, n.b)))
                 || (bf && is_int_like(w, want_rep, n.a)) {
                 let op_opt: Option<jolt.opt.ir.Opcode> = match n.op {
-                    .DynAdd | .DynAddPromote | .DynUncheckedAdd => .Some(.F64Add)
-                    .DynSub | .DynSubPromote | .DynUncheckedSub => .Some(.F64Sub)
-                    .DynMul | .DynMulPromote | .DynUncheckedMul => .Some(.F64Mul)
+                    .DynAdd | .DynAddPromote => .Some(.F64Add)
+                    .DynSub | .DynSubPromote => .Some(.F64Sub)
+                    .DynMul | .DynMulPromote => .Some(.F64Mul)
                     _ => .None
                 }
                 if op_opt is .Some(op) {

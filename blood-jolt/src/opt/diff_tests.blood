@@ -3412,14 +3412,31 @@ test "opt_groups_s1_s2_s4_diff_regressions" {
 (defn s2-f32-caller [^floats arr i]
   (s2-f32-add (aget arr i) (aget arr (+ i 1))))
 
-(defn s4-id-i64 [x] x)
+(defn s4-id-i64 [x]
+  (loop [i 0 r x]
+    (if (< i 1)
+      (recur (+ i 1) r)
+      r)))
 (defn s4-call-i64 [n]
   (+ (s4-id-i64 (+ n 1)) (s4-id-i64 (+ n 2))))
-(defn s4-id-f64 [x] x)
+(defn s4-id-f64 [x]
+  (loop [i 0 r x]
+    (if (< i 1)
+      (recur (+ i 1) r)
+      r)))
 (defn s4-call-f64 [x]
   (+ (s4-id-f64 (+ (double x) 1.0)) (s4-id-f64 (+ (double x) 2.0))))
 (defn s4-check-id-i64 [v] (identical? v (s4-id-i64 v)))
 (defn s4-check-id-f64 [v] (identical? v (s4-id-f64 v)))
+
+(defn s7-unchecked-f32-int [a b]
+  (unchecked-add a b))
+(defn s7-unchecked-caller [^floats arr i]
+  (s7-unchecked-f32-int (aget arr i) 1))
+(defn s7-unchecked-sub-f64 [a b]
+  (unchecked-subtract (+ (double a) 0.5) b))
+(defn s7-unchecked-mul-f64 [a b]
+  (unchecked-multiply (+ (double a) 0.5) b))
 """)
             let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
             let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
@@ -3446,7 +3463,44 @@ test "opt_groups_s1_s2_s4_diff_regressions" {
             assert_same_out(vm, rt, "s2-f32-caller", exp_s2, got_s2)
             assert got_s2 is .Ok(v2) && jolt.vm.ops.double_raw_bits(vm.heap, v2) == .Some(16777217.0f64.to_bits())
 
-            // S4: heap-backed Long64 and RawDouble retain object identity through VM entry dispatch.
+            // S4/S8: confirm non-inlineable identity helpers have live I64/F64 specializations
+            // attached to their retained generic entries, and heap-backed inputs keep object identity.
+            let .Some(vid_si) = jolt.vm.var_ns.find_var(vm.env, "user", "s4-id-i64") else { assert false; return }
+            let pid_si = match vm.heap.objs[vm.env.vars[vid_si.to_u64()].root.as_obj_id().to_u64()].obj {
+                .Closure { proto_id, .. } => proto_id
+                _ => { assert false; 0u32 }
+            }
+            let .Some(vid_sf) = jolt.vm.var_ns.find_var(vm.env, "user", "s4-id-f64") else { assert false; return }
+            let pid_sf = match vm.heap.objs[vm.env.vars[vid_sf.to_u64()].root.as_obj_id().to_u64()].obj {
+                .Closure { proto_id, .. } => proto_id
+                _ => { assert false; 0u32 }
+            }
+            let has_i64_spec = false
+            let has_f64_spec = false
+            for ui in 0u64..opt.units.len() {
+                let u = opt.units[ui]
+                if !u.disabled && (u.kind is .Function) && u.is_external_entry {
+                    if u.proto_id == pid_si {
+                        for sp_u in u.spec_uidxs {
+                            let su = sp_u.to_u64()
+                            if su < opt.units.len() && !opt.units[su].disabled && opt.units[su].param_reps.len() == 1u64 && (opt.units[su].param_reps[0] is .I64) {
+                                has_i64_spec = true
+                            }
+                        }
+                    }
+                    if u.proto_id == pid_sf {
+                        for sp_u in u.spec_uidxs {
+                            let su = sp_u.to_u64()
+                            if su < opt.units.len() && !opt.units[su].disabled && opt.units[su].param_reps.len() == 1u64 && (opt.units[su].param_reps[0] is .F64) {
+                                has_f64_spec = true
+                            }
+                        }
+                    }
+                }
+            }
+            assert has_i64_spec
+            assert has_f64_spec
+
             let big_i = eval_clj(mut vm, mut rt, "(* 100000000 100000000)")
             jolt.vm.heap.push_root(mut vm.heap, big_i)
             assert big_i.is_obj()
@@ -3460,6 +3514,22 @@ test "opt_groups_s1_s2_s4_diff_regressions" {
             let (got_id_d, _) = run_opt(mut opt, mut vm, mut rt, "user", "s4-id-f64", [raw_d], 100_000u64)
             assert got_id_d is .Ok(vd) && vd.word == raw_d.word
             assert_same_out(vm, rt, "s4-check-id-f64", run_interp(mut vm, mut rt, "user", "s4-check-id-f64", [raw_d]), run_opt(mut opt, mut vm, mut rt, "user", "s4-check-id-f64", [raw_d], 100_000u64).0)
+
+            // S7: unchecked-{add,sub,mul} on mixed float/int operands MUST throw ClassCastException.
+            let exp_s7a = run_interp(mut vm, mut rt, "user", "s7-unchecked-caller", [farr, i0])
+            let (got_s7a, _) = run_opt(mut opt, mut vm, mut rt, "user", "s7-unchecked-caller", [farr, i0], 100_000u64)
+            assert_same_out(vm, rt, "s7-unchecked-add-f32-int", exp_s7a, got_s7a)
+            assert exp_s7a is .Err { class_id: c7a, .. } && c7a == jolt.vm.var_ns.CLASS_CLASS_CAST
+
+            let exp_s7s = run_interp(mut vm, mut rt, "user", "s7-unchecked-sub-f64", [i4, i5])
+            let (got_s7s, _) = run_opt(mut opt, mut vm, mut rt, "user", "s7-unchecked-sub-f64", [i4, i5], 100_000u64)
+            assert_same_out(vm, rt, "s7-unchecked-sub-f64-int", exp_s7s, got_s7s)
+            assert exp_s7s is .Err { class_id: c7s, .. } && c7s == jolt.vm.var_ns.CLASS_CLASS_CAST
+
+            let exp_s7m = run_interp(mut vm, mut rt, "user", "s7-unchecked-mul-f64", [i4, i5])
+            let (got_s7m, _) = run_opt(mut opt, mut vm, mut rt, "user", "s7-unchecked-mul-f64", [i4, i5], 100_000u64)
+            assert_same_out(vm, rt, "s7-unchecked-mul-f64-int", exp_s7m, got_s7m)
+            assert exp_s7m is .Err { class_id: c7m, .. } && c7m == jolt.vm.var_ns.CLASS_CLASS_CAST
 
             jolt.vm.heap.pop_roots(mut vm.heap, saved)
         }

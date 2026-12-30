@@ -2820,6 +2820,25 @@ priv fn prepare_external_callees_for_staged_group(
     .Some(move pending)
 }
 
+priv fn rollback_group_transaction(
+    mut opt: OptEngine,
+    published: [u32],
+    saved_next_unit_id: u32,
+    saved_next_call_slot: u32,
+    saved_compiled: u64,
+    saved_func: u64,
+    saved_code_bytes: u64,
+    newly_reserved: [SigTargetKey]
+) needs { std.Unsafe } {
+    for pi in 0u64..published.len() {
+        retire_single_unit(mut opt, published[pi].to_u64())
+    }
+    opt.stats.compiled_regions = saved_compiled
+    opt.stats.func_regions = saved_func
+    opt.stats.code_bytes = saved_code_bytes
+    rollback_reserved_slots(mut opt, saved_next_unit_id, saved_next_call_slot, newly_reserved)
+}
+
 priv fn commit_staged_group(
     mut opt: OptEngine,
     move staged: StagedGroup
@@ -2838,13 +2857,7 @@ priv fn commit_staged_group(
                 new_spec_uidxs.push(su)
             }
             .Err(e) => {
-                for pi in 0u64..published.len() {
-                    retire_single_unit(mut opt, published[pi].to_u64())
-                }
-                opt.stats.compiled_regions = saved_compiled
-                opt.stats.func_regions = saved_func
-                opt.stats.code_bytes = saved_code_bytes
-                rollback_reserved_slots(mut opt, staged.saved_next_unit_id, staged.saved_next_call_slot, staged.newly_reserved.view_of())
+                rollback_group_transaction(mut opt, published.view_of(), staged.saved_next_unit_id, staged.saved_next_call_slot, saved_compiled, saved_func, saved_code_bytes, staged.newly_reserved.view_of())
                 return .Err(e)
             }
         }
@@ -2857,13 +2870,7 @@ priv fn commit_staged_group(
                 published.push(gu)
             }
             .Err(e) => {
-                for pi in 0u64..published.len() {
-                    retire_single_unit(mut opt, published[pi].to_u64())
-                }
-                opt.stats.compiled_regions = saved_compiled
-                opt.stats.func_regions = saved_func
-                opt.stats.code_bytes = saved_code_bytes
-                rollback_reserved_slots(mut opt, staged.saved_next_unit_id, staged.saved_next_call_slot, staged.newly_reserved.view_of())
+                rollback_group_transaction(mut opt, published.view_of(), staged.saved_next_unit_id, staged.saved_next_call_slot, saved_compiled, saved_func, saved_code_bytes, staged.newly_reserved.view_of())
                 return .Err(e)
             }
         }
@@ -3040,13 +3047,7 @@ priv fn compile_fn_region_with_module(
                                 ext_published.push(cu_idx)
                             }
                             .Err(_) => {
-                                for ei in 0u64..ext_published.len() {
-                                    retire_single_unit(mut opt, ext_published[ei].to_u64())
-                                }
-                                opt.stats.compiled_regions = outer_saved_compiled
-                                opt.stats.func_regions = outer_saved_func
-                                opt.stats.code_bytes = outer_saved_code_bytes
-                                rollback_staged_group(mut opt, staged)
+                                rollback_group_transaction(mut opt, ext_published.view_of(), staged.saved_next_unit_id, staged.saved_next_call_slot, outer_saved_compiled, outer_saved_func, outer_saved_code_bytes, staged.newly_reserved.view_of())
                                 break
                             }
                         }
@@ -6513,12 +6514,9 @@ test "opt_groups_s3_rollback_restores_slots_and_region_stats" {
         assert opt.stats.func_regions == saved_func + 1u64
         assert opt.stats.code_bytes == saved_code_bytes + 128u64
 
-        // Simulate transaction rollback after publication failure.
-        retire_single_unit(mut opt, pub_u.to_u64())
-        opt.stats.compiled_regions = saved_compiled
-        opt.stats.func_regions = saved_func
-        opt.stats.code_bytes = saved_code_bytes
-        rollback_reserved_slots(mut opt, saved_next_uid, saved_next_slot, newly_reserved.view_of())
+        // Roll back via the shared production transaction rollback helper.
+        let pub_slice: [u32] = [pub_u]
+        rollback_group_transaction(mut opt, pub_slice, saved_next_uid, saved_next_slot, saved_compiled, saved_func, saved_code_bytes, newly_reserved.view_of())
 
         assert opt.next_unit_id == saved_next_uid
         assert opt.next_call_slot == saved_next_slot
