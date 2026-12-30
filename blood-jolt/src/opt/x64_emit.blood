@@ -519,6 +519,17 @@ priv fn emit_internal_epilogue(
     a.ret()
 }
 
+priv fn intern_const_pool_word(mut pool: Vec<u64>, word: u64) -> u32 {
+    for i in 0u64..pool.len() {
+        if pool[i] == word {
+            return i.to_u32()
+        }
+    }
+    let idx = pool.len().to_u32()
+    pool.push(word)
+    idx
+}
+
 priv fn emit_spill_exit_recs(
     mut a: jolt.jit.x64_asm.AsmBuf,
     alloc: jolt.opt.regalloc.AllocatedLir,
@@ -560,7 +571,14 @@ priv fn emit_spill_exit_recs(
             }
             .Unassigned => {
                 if rec.kind is .ConstWord {
-                    emit_mov_imm64_compact(mut a, r10, rec.const_bits)
+                    // Never bake process-local JVal IDs into SEC_CODE; runtime recovery reads
+                    // rebound `.ConstWord` values from `CompiledUnit.exit_recs`.
+                    let bits = if (rec.rep is .JVal) && jolt.opt.arm64_emit.is_process_local_jval(rec.const_bits) {
+                        0u64
+                    } else {
+                        rec.const_bits
+                    }
+                    emit_mov_imm64_compact(mut a, r10, bits)
                     a.store_mem_r(dst_ptr_reg, slot_off, r10)
                 } else if rec.kind is .VirtualClosure {
                     if (rec.const_bits >> 32u64) == 0u64 {
@@ -852,6 +870,8 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
     let lir = alloc.lir
     let a = jolt.jit.x64_asm.AsmBuf.new()
     let call_fixups: Vec<(u32, u32)> = []
+    let const_pool_words: Vec<u64> = []
+    let relocs: Vec<jolt.opt.native_format.RelocEntry> = []
     let div_exits: Vec<DivExitPair> = []
     let callsite_unwinds: Vec<(u64, u32)> = []
     let saved_gp = collect_saved_gp(alloc.used_callee_gp_mask)
@@ -904,7 +924,14 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
     a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_STATUS).to_i32(), r11)
     a.mov_ri64(r10, jolt.opt.abi.EXIT_ID_PROLOGUE_DEPTH)
     a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_ID).to_i32(), r10)
-    emit_mov_imm64_compact(mut a, r10, lir.unit_id.to_u64())
+    let depth_uid_off = a.len().to_u32()
+    a.mov_ri64(r10, lir.unit_id.to_u64())
+    relocs.push(jolt.opt.native_format.RelocEntry {
+        code_off: depth_uid_off
+        kind: .UnitDescSlot
+        symbol_idx: 0u32
+        addend: jolt.opt.arm64_emit.UNIT_DESC_ADDEND_RAW
+    })
     a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_UNIT_ID).to_i32(), r10)
     a.add_ri8(r13, 1i8)
     emit_internal_epilogue(mut a, layout, saved_gp.view_of(), false)
@@ -913,16 +940,22 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
     // Switch CTX_ARRAY_DESCS_PTR to this unit's descriptor slice when CTX_UNIT_DESCS_PTR != 0.
     if layout.has_saved_descs {
         let unit_desc_off = lir.unit_id.to_u64() * 8u64
-        if unit_desc_off > 0x7FFF_FFFFu64 {
-            return .Err("x64_emit: unit_id descriptor offset overflow")
-        }
         a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR).to_i32())
         a.store_mem_r(jolt.jit.x64_asm.RSP, layout.saved_descs_off.to_i32(), r10)
         let skip_desc_switch = a.new_label()
         a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_UNIT_DESCS_PTR).to_i32())
         a.test_rr(r10, r10)
         let _ = a.jcc(jolt.jit.x64_asm.CC_E, skip_desc_switch)
-        a.load_r_mem(r10, r10, unit_desc_off.to_i32())
+        let udesc_off = a.len().to_u32()
+        a.mov_ri64(r11, unit_desc_off)
+        relocs.push(jolt.opt.native_format.RelocEntry {
+            code_off: udesc_off
+            kind: .UnitDescSlot
+            symbol_idx: 0u32
+            addend: jolt.opt.arm64_emit.UNIT_DESC_ADDEND_DESC_OFF
+        })
+        a.add_rr(r10, r11)
+        a.load_r_mem(r10, r10, 0)
         a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR).to_i32(), r10)
         a.bind_label(skip_desc_switch)
     }
@@ -970,8 +1003,28 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
                 }
                 .ConstImm64 => {
                     let dst = inst_loc(alloc, inst, 0u16)?
+                    let rep = inst_rep(lir, inst, 0u16)?
                     let rd = gp_dst_reg(dst, r10)?
-                    emit_mov_imm64_compact(mut a, rd, inst.aux_u64)
+                    if (rep is .JVal) && jolt.opt.arm64_emit.is_process_local_jval(inst.aux_u64) {
+                        let slot = intern_const_pool_word(mut const_pool_words, inst.aux_u64)
+                        let slot_off = slot.to_u64() * 8u64
+                        if slot_off > 0xFFFF_FFFFu64 {
+                            return .Err("x64_emit: const pool slot offset overflow")
+                        }
+                        a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_CONST_POOL_PTR).to_i32())
+                        let rel_off = a.len().to_u32()
+                        a.mov_ri32(r11, slot_off.to_u32())
+                        a.add_rr(r10, r11)
+                        a.load_r_mem(rd, r10, 0)
+                        relocs.push(jolt.opt.native_format.RelocEntry {
+                            code_off: rel_off
+                            kind: .ConstPoolSlot
+                            symbol_idx: slot
+                            addend: 0i64
+                        })
+                    } else {
+                        emit_mov_imm64_compact(mut a, rd, inst.aux_u64)
+                    }
                     commit_gp_dst(mut a, dst, rd)
                 }
                 .ConstF64Bits => {
@@ -2040,20 +2093,46 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
                 .MathCall1 => {
                     let dst = inst_loc(alloc, inst, 0u16)?
                     let arg0 = inst_loc(alloc, inst, 1u16)?
+                    if inst.imm.to_u64() >= jolt.opt.math.MATH_TABLE_SLOTS {
+                        return .Err("x64_emit: MathCall1 math_fn_id ${inst.imm} out of range")
+                    }
                     emit_single_move(mut a, .Fp, arg0, .Reg(jolt.jit.x64_asm.XMM0))?
-                    load_ctx_table_entry(mut a, r10, jolt.opt.abi.CTX_MATH_TABLE_PTR, inst.imm.to_u64() * 8u64)?
+                    a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_MATH_TABLE_PTR).to_i32())
+                    let rel_off = a.len().to_u32()
+                    a.mov_ri32(r11, (inst.imm.to_u64() * 8u64).to_u32())
+                    a.add_rr(r10, r11)
+                    a.load_r_mem(r10, r10, 0)
                     a.call_reg(r10)
+                    relocs.push(jolt.opt.native_format.RelocEntry {
+                        code_off: rel_off
+                        kind: .MathTableSlot
+                        symbol_idx: inst.imm
+                        addend: 0i64
+                    })
                     emit_single_move(mut a, .Fp, .Reg(jolt.jit.x64_asm.XMM0), dst)?
                 }
                 .MathCall2 => {
                     let dst = inst_loc(alloc, inst, 0u16)?
                     let arg0 = inst_loc(alloc, inst, 1u16)?
                     let arg1 = inst_loc(alloc, inst, 2u16)?
+                    if inst.imm.to_u64() >= jolt.opt.math.MATH_TABLE_SLOTS {
+                        return .Err("x64_emit: MathCall2 math_fn_id ${inst.imm} out of range")
+                    }
                     if !phys_eq(arg0, .Reg(jolt.jit.x64_asm.XMM0)) || !phys_eq(arg1, .Reg(jolt.jit.x64_asm.XMM1)) {
                         return .Err("x64_emit: MathCall2 requires fixed XMM0/XMM1 arg locations")
                     }
-                    load_ctx_table_entry(mut a, r10, jolt.opt.abi.CTX_MATH_TABLE_PTR, inst.imm.to_u64() * 8u64)?
+                    a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_MATH_TABLE_PTR).to_i32())
+                    let rel_off = a.len().to_u32()
+                    a.mov_ri32(r11, (inst.imm.to_u64() * 8u64).to_u32())
+                    a.add_rr(r10, r11)
+                    a.load_r_mem(r10, r10, 0)
                     a.call_reg(r10)
+                    relocs.push(jolt.opt.native_format.RelocEntry {
+                        code_off: rel_off
+                        kind: .MathTableSlot
+                        symbol_idx: inst.imm
+                        addend: 0i64
+                    })
                     emit_single_move(mut a, .Fp, .Reg(jolt.jit.x64_asm.XMM0), dst)?
                 }
                 .CallDirectNative => {
@@ -2077,10 +2156,24 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
                         } else {
                             table_slot
                         }
-                        load_ctx_table_entry(mut a, r10, jolt.opt.abi.CTX_CALL_TABLE_PTR, actual_slot * 8u64)?
+                        let call_off = actual_slot * 8u64
+                        if call_off > 0xFFFF_FFFFu64 {
+                            return .Err("x64_emit: call table byte offset overflow")
+                        }
+                        a.load_r_mem(r10, rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_CALL_TABLE_PTR).to_i32())
+                        let rel_off = a.len().to_u32()
+                        a.mov_ri32(r11, call_off.to_u32())
+                        a.add_rr(r10, r11)
+                        a.load_r_mem(r10, r10, 0)
                         let fix_off = a.len().to_u32()
                         a.call_reg(r10)
                         call_fixups.push((fix_off, target_proto))
+                        relocs.push(jolt.opt.native_format.RelocEntry {
+                            code_off: rel_off
+                            kind: .CallTableSlot
+                            symbol_idx: table_slot.to_u32()
+                            addend: 0i64
+                        })
                     }
                     // Immediately test r11 (REG_STATUS) BEFORE touching any scratch or result reg!
                     a.test_rr(r11, r11)
@@ -2240,7 +2333,14 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
         a.shl_ri(r11, 4u8)
         a.add_rr(rax, r11)
         let meta_word = (lir.unit_id.to_u64() << 32u64) | cs_eid.to_u64()
-        emit_mov_imm64_compact(mut a, r11, meta_word)
+        let meta_rel_off = a.len().to_u32()
+        a.mov_ri64(r11, meta_word)
+        relocs.push(jolt.opt.native_format.RelocEntry {
+            code_off: meta_rel_off
+            kind: .UnitDescSlot
+            symbol_idx: 0u32
+            addend: jolt.opt.arm64_emit.encode_unit_meta_addend(cs_eid)
+        })
         a.store_mem_r(rax, (jolt.opt.abi.REC_FRAME_META * 8u64).to_i32(), r11)
         a.store_mem_r(rax, (jolt.opt.abi.REC_FRAME_VAL_START * 8u64).to_i32(), rdx)
         // Advance rec_depth and rec_val_top.
@@ -2299,7 +2399,14 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
         a.bind_label(exit_body_labels[ei])
         emit_mov_imm64_compact(mut a, r10, ei)
         a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_ID).to_i32(), r10)
-        emit_mov_imm64_compact(mut a, r10, lir.unit_id.to_u64())
+        let exit_uid_off = a.len().to_u32()
+        a.mov_ri64(r10, lir.unit_id.to_u64())
+        relocs.push(jolt.opt.native_format.RelocEntry {
+            code_off: exit_uid_off
+            kind: .UnitDescSlot
+            symbol_idx: 0u32
+            addend: jolt.opt.arm64_emit.UNIT_DESC_ADDEND_RAW
+        })
         a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_UNIT_ID).to_i32(), r10)
         a.store_mem_r(rbx, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_EXIT_STATUS).to_i32(), r11)
 
@@ -2317,5 +2424,131 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
     }
 
     let code = a.try_finish()?
-    .Ok(jolt.opt.arm64_emit.EmittedCode { code, outer_entry_off, internal_entry_off, call_fixups, asm_text: asm })
+    .Ok(jolt.opt.arm64_emit.EmittedCode {
+        code
+        outer_entry_off
+        internal_entry_off
+        call_fixups
+        asm_text: asm
+        const_pool_words
+        relocs
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked, opcode-verified x86-64 relocation patcher (#19b)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn write_x64_u32(mut code: Vec<u8>, off: u64, v: u32) {
+    code[off] = (v & 0xFFu32).to_u8()
+    code[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    code[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    code[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn write_x64_u64(mut code: Vec<u8>, off: u64, v: u64) {
+    write_x64_u32(mut code, off, (v & 0xFFFF_FFFFu64).to_u32())
+    write_x64_u32(mut code, off + 4u64, (v >> 32u64).to_u32())
+}
+
+priv fn patch_x64_mov_ri32(mut code: Vec<u8>, off: u64, val32: u32, reloc_idx: u64) -> Result<(), str> {
+    if off >= code.len() {
+        return .Err("x64 reloc[$reloc_idx]: mov_ri32 offset $off out of bounds (code_len=${code.len()})")
+    }
+    let b0 = code[off]
+    if b0 == 0x41u8 {
+        if off + 6u64 > code.len() {
+            return .Err("x64 reloc[$reloc_idx]: 6B mov_ri32 at $off truncated (code_len=${code.len()})")
+        }
+        let op = code[off + 1u64]
+        if op < 0xB8u8 || op > 0xBFu8 {
+            return .Err("x64 reloc[$reloc_idx]: expected REX.B mov_ri32 opcode 0xB8..0xBF at ${off + 1u64}, got $op")
+        }
+        write_x64_u32(mut code, off + 2u64, val32)
+        return .Ok(())
+    }
+    if b0 >= 0xB8u8 && b0 <= 0xBFu8 {
+        if off + 5u64 > code.len() {
+            return .Err("x64 reloc[$reloc_idx]: 5B mov_ri32 at $off truncated (code_len=${code.len()})")
+        }
+        write_x64_u32(mut code, off + 1u64, val32)
+        return .Ok(())
+    }
+    .Err("x64 reloc[$reloc_idx]: unexpected mov_ri32 lead byte $b0 at $off")
+}
+
+priv fn patch_x64_mov_ri64(mut code: Vec<u8>, off: u64, val64: u64, reloc_idx: u64) -> Result<(), str> {
+    if off + 10u64 > code.len() {
+        return .Err("x64 reloc[$reloc_idx]: mov_ri64 at $off out of bounds (code_len=${code.len()})")
+    }
+    let rex = code[off]
+    let op = code[off + 1u64]
+    if (rex != 0x48u8 && rex != 0x49u8) || op < 0xB8u8 || op > 0xBFu8 {
+        return .Err("x64 reloc[$reloc_idx]: expected mov_ri64 (48|49 B8..BF) at $off, got ($rex, $op)")
+    }
+    write_x64_u64(mut code, off + 2u64, val64)
+    .Ok(())
+}
+
+pub fn patch_x64_relocs(
+    mut code: Vec<u8>,
+    relocs: [jolt.opt.native_format.RelocEntry],
+    const_pool_slots: [u32],
+    call_table_slots: [u32],
+    unit_id: u32
+) -> Result<(), str> {
+    for i in 0u64..relocs.len() {
+        let r = relocs[i]
+        let off = r.code_off.to_u64()
+        match r.kind {
+            .ConstPoolSlot => {
+                if r.addend != 0i64 {
+                    return .Err("x64 reloc[$i]: ConstPoolSlot addend ${r.addend} != 0")
+                }
+                let si = r.symbol_idx.to_u64()
+                if si >= const_pool_slots.len() {
+                    return .Err("x64 reloc[$i]: ConstPoolSlot index $si >= ${const_pool_slots.len()}")
+                }
+                let byte_off = const_pool_slots[si].to_u64() * 8u64
+                if byte_off > 0xFFFF_FFFFu64 {
+                    return .Err("x64 reloc[$i]: ConstPoolSlot byte_off overflow")
+                }
+                patch_x64_mov_ri32(mut code, off, byte_off.to_u32(), i)?
+            }
+            .CallTableSlot => {
+                if r.addend != 0i64 {
+                    return .Err("x64 reloc[$i]: CallTableSlot addend ${r.addend} != 0")
+                }
+                let si = r.symbol_idx.to_u64()
+                if si >= call_table_slots.len() {
+                    return .Err("x64 reloc[$i]: CallTableSlot index $si >= ${call_table_slots.len()}")
+                }
+                let byte_off = call_table_slots[si].to_u64() * 8u64
+                if byte_off > 0xFFFF_FFFFu64 {
+                    return .Err("x64 reloc[$i]: CallTableSlot byte_off overflow")
+                }
+                patch_x64_mov_ri32(mut code, off, byte_off.to_u32(), i)?
+            }
+            .MathTableSlot => {
+                if r.addend != 0i64 {
+                    return .Err("x64 reloc[$i]: MathTableSlot addend ${r.addend} != 0")
+                }
+                let si = r.symbol_idx.to_u64()
+                if si >= jolt.opt.math.MATH_TABLE_SLOTS {
+                    return .Err("x64 reloc[$i]: MathTableSlot index $si >= ${jolt.opt.math.MATH_TABLE_SLOTS}")
+                }
+                patch_x64_mov_ri32(mut code, off, (si * 8u64).to_u32(), i)?
+            }
+            .UnitDescSlot => {
+                if r.symbol_idx != 0u32 {
+                    return .Err("x64 reloc[$i]: UnitDescSlot symbol_idx ${r.symbol_idx} != 0")
+                }
+                let val64 = jolt.opt.arm64_emit.resolve_unit_desc_patch_value(unit_id, r.addend)?
+                patch_x64_mov_ri64(mut code, off, val64, i)?
+            }
+        }
+    }
+    .Ok(())
 }

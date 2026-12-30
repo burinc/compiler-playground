@@ -945,7 +945,7 @@ test "jolt_jit_tail_seq_primitive_resumes_request_arena" {
 
 priv fn opt_host_supported() -> bool {
     let target = jolt.jit.host.detect_target()
-    (target.arch is .Arm64) && target.is_supported()
+    ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported()
 }
 
 test "cli_compile_main_sum_squares_and_stats" {
@@ -1068,7 +1068,7 @@ test "cli_compile_dump_ir" {
         assert_msg(out == "", "expected empty stdout for --compile-only, got '$out'")
         assert_msg(err.contains("jir "), "missing HIR dump in stderr: $err")
         assert_msg(err.contains("lir "), "missing LIR dump in stderr: $err")
-        assert_msg(err.contains("arm64 "), "missing ASM dump in stderr: $err")
+        assert_msg(err.contains("arm64 ") || err.contains("x64 "), "missing ASM dump in stderr: $err")
         tmp.close()?
     }
     } }
@@ -1990,7 +1990,7 @@ test "jolt_cli_e2e_a1_lazy_tier2_promotion_flags_env_and_dynamic_load" {
 
         let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, true)
         let target = jolt.jit.host.detect_target()
-        let is_arm64_opt = (target.arch is .Arm64) && target.is_supported()
+        let is_arm64_opt = ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported()
 
         // 1. --help lists --tier2, --no-tier2, --stats, JOLT_TIER2, JOLT_TIER2_THRESHOLD.
         let (ch, oh, _) = run_captured(["--help"], tmp.path(), base_cfg, "")
@@ -2327,6 +2327,206 @@ test "jolt_cli_e2e_mapped_image_lifecycle_gc_and_fallback" {
         let _rw_res: Option<std.sys.Output> = try std.sys.Process.run(chmod_rw)
         assert_msg(cro == 0 && oro == "42\n", "read-only dir fallback failed o='$oro' e='$ero'")
         assert_msg(ero.contains("core_img=mapped_miss"), "expected mapped_miss for read-only dir: '$ero'")
+
+        tmp.close()?
+    }
+    } }
+}
+
+priv fn count_jnc1_in_dir(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).unwrap_or([])
+    let n: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].name.ends_with(".jnc1") {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn extract_ncache_u64(stderr: str, key: str) -> Option<u64> {
+    let prefix = "$key="
+    for line in stderr.lines() {
+        if !line.starts_with("opt ncache: ") {
+            continue
+        }
+        for tok in line.split(" ") {
+            if tok.starts_with(prefix) {
+                let tail: view str = tok[prefix.len()..tok.len()]
+                let parsed: Option<u64> = try std.num.parse_u64(tail)
+                if parsed is .Some(v) {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+test "jolt_cli_e2e_native_cache_fresh_process_restore_deopt_and_stats" {
+    if !opt_host_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_ncache_")?
+        let src_dir = std.path.join(tmp.path(), "src")
+        let _ = try std.sys.Fs.make_dir_all(src_dir)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+
+        // 1. --help documents --native-cache and JOLT_NATIVE_CACHE, and CliEnvConfig.from_env parses JOLT_NATIVE_CACHE.
+        let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache_base"), false, false, false)
+        let (ch, oh, _) = run_captured(["--help"], tmp.path(), base_cfg, "")
+        assert_msg(ch == 0, "help failed")
+        assert_msg(oh.contains("--native-cache DIR"), "help missing --native-cache DIR: '$oh'")
+        assert_msg(oh.contains("JOLT_NATIVE_CACHE=DIR"), "help missing JOLT_NATIVE_CACHE=DIR: '$oh'")
+
+        let em_nc = try std.sys.EnvMap.from([("JOLT_NATIVE_CACHE", "/tmp/jolt_nc_test")])
+        if em_nc is .Ok(m) {
+            provide { std.sys.Env.Fixed(move m) } {
+                let pe = jolt.jolt_cli.CliEnvConfig.from_env()
+                assert_msg(pe.native_cache_dir == .Some("/tmp/jolt_nc_test"), "expected parsed JOLT_NATIVE_CACHE")
+            }
+        } else {
+            assert_msg(false, "EnvMap.from failed for JOLT_NATIVE_CACHE")
+        }
+        let em_nc_empty = try std.sys.EnvMap.from([("JOLT_NATIVE_CACHE", "")])
+        if em_nc_empty is .Ok(m) {
+            provide { std.sys.Env.Fixed(move m) } {
+                let pe = jolt.jolt_cli.CliEnvConfig.from_env()
+                assert_msg(pe.native_cache_dir.is_none(), "empty JOLT_NATIVE_CACHE must parse as None")
+            }
+        } else {
+            assert_msg(false, "EnvMap.from failed for empty JOLT_NATIVE_CACHE")
+        }
+
+        // 2. Fresh-process compile --native-cache <dir>: Process 1 populates .jnc1; Process 2 restores with ssa_lifts=0!
+        write_text_checked(
+            std.path.join(src_dir, "ncdemo.clj"),
+            """
+            (ns ncdemo)
+            (defn helper-sq [x] (* x x))
+            (defn sum-sq [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (helper-sq i)))
+                  acc)))
+            (defn -main []
+              (let [tot (loop [k 0 acc 0]
+                          (if (< k 2)
+                            (recur (+ k 1) (+ acc (sum-sq 80)))
+                            acc))]
+                (try (prn tot :nc-ok "nc-str" 200000000000000)
+                     (catch Exception _ nil))))
+            """
+        )
+        let ncache_dir = std.path.join(tmp.path(), "ncache_comp")
+
+        let (c1, o1, e1) = run_captured(
+            ["compile", "--stats", "--require-native", "--native-cache", ncache_dir.clone(), "-m", "ncdemo"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(c1 == 0, "process 1 compile failed: '$e1'")
+        assert_msg(o1 == "334960 :nc-ok \"nc-str\" 200000000000000\n", "process 1 stdout='$o1' stderr='$e1'")
+        assert_msg(count_jnc1_in_dir(ncache_dir) >= 1u64, "process 1 must populate .jnc1 files in $ncache_dir; stderr=$e1")
+        assert_msg(e1.contains("ncache(hits=0 "), "process 1 expected ncache(hits=0 ...): '$e1'")
+        assert_msg(e1.contains("opt ncache: first_result_ns="), "process 1 missing opt ncache line: '$e1'")
+        assert_msg(e1.contains("warm_compile_ns=") && e1.contains("cache_bytes=") && e1.contains("load_ns=") && e1.contains("validate_ns="), "process 1 missing ncache metrics: '$e1'")
+        assert_msg((extract_ncache_u64(e1, "writes") ?? 0u64) >= 1u64, "process 1 expected writes>=1: '$e1'")
+
+        // Process 2: fresh VM + OptEngine restoring from populated cache dir.
+        let (c2, o2, e2) = run_captured(
+            ["compile", "--stats", "--require-native", "--native-cache", ncache_dir.clone(), "-m", "ncdemo"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(c2 == 0, "process 2 compile failed: '$e2'")
+        assert_msg(o2 == o1, "process 2 stdout mismatch: got '$o2' vs '$o1'")
+        assert_msg((extract_ncache_u64(e2, "hits") ?? 0u64) >= 1u64, "process 2 expected hits>=1: '$e2'")
+        assert_msg(e2.contains("ssa_lifts=0"), "process 2 expected ssa_lifts=0 on warm cache restore: '$e2'")
+        assert_msg(e2.contains("opt ncache: first_result_ns="), "process 2 missing first_result_ns: '$e2'")
+        assert_msg((extract_ncache_u64(e2, "cache_bytes") ?? 0u64) > 0u64, "process 2 expected cache_bytes>0: '$e2'")
+
+        // 3. Lazy `jolt run --stats` with `JOLT_NATIVE_CACHE=<dir>`: cold populate -> fresh warm restore!
+        let lazy_script = std.path.join(tmp.path(), "lazy_nc.clj")
+        write_text_checked(
+            lazy_script,
+            """
+            (defn hot-nc [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc i))
+                  acc)))
+            (println (hot-nc 2500))
+            """
+        )
+        let lazy_cache = std.path.join(tmp.path(), "ncache_lazy")
+        let cfg_lazy = mk_env_cfg(std.path.join(tmp.path(), "cache_l"), false, false, false)
+        cfg_lazy.native_cache_dir = .Some(lazy_cache.clone())
+
+        let (cl1, ol1, el1) = run_captured(["run", "--stats", lazy_script.clone()], tmp.path(), cfg_lazy, "")
+        assert_msg(cl1 == 0 && ol1 == "3123750\n", "lazy process 1 failed: o='$ol1' e='$el1'")
+        assert_msg(count_jnc1_in_dir(lazy_cache) >= 1u64, "lazy process 1 must write .jnc1 files")
+        assert_msg(el1.contains("opt ncache: first_result_ns="), "lazy process 1 missing opt ncache stats: '$el1'")
+
+        let (cl2, ol2, el2) = run_captured(["run", "--stats", lazy_script], tmp.path(), cfg_lazy, "")
+        assert_msg(cl2 == 0 && ol2 == "3123750\n", "lazy process 2 failed: o='$ol2' e='$el2'")
+        assert_msg((extract_ncache_u64(el2, "hits") ?? 0u64) >= 1u64, "lazy process 2 expected hits>=1: '$el2'")
+        assert_msg(el2.contains("ssa_lifts=0"), "lazy process 2 expected ssa_lifts=0: '$el2'")
+
+        // 4. Forced-deoptimization script running cleanly from the restored cache (including rebound heap consts + virtual record + GC).
+        let deopt_script = std.path.join(tmp.path(), "deopt_nc.clj")
+        write_text_checked(
+            deopt_script,
+            """
+            (defrecord Pair [a b])
+            (defn deopt-work [n bail?]
+              (let [p (->Pair (+ n 1) (+ n 2))
+                    f (fn [z] (+ z n))
+                    g f
+                    s (loop [i 0 acc 0]
+                        (if (< i n)
+                          (recur (+ i 1) (+ acc (f i)))
+                          acc))]
+                (if (= bail? 0)
+                  s
+                  (try [(identical? f g) :cli-deopt "cli-str" 250000000000000 (:a p) (:b p) (f 5) s]
+                       (catch Exception _ nil)))))
+            (System/gc)
+            (prn [(deopt-work 30 0) (deopt-work 30 1)])
+            """
+        )
+        let deopt_cache = std.path.join(tmp.path(), "ncache_deopt")
+
+        // Interpreter ground truth (--no-jit).
+        let cfg_nojit = mk_env_cfg(std.path.join(tmp.path(), "cache_nj"), false, false, false)
+        cfg_nojit.no_jit = true
+        let (cd_ref, od_ref, ed_ref) = run_captured(["run", deopt_script.clone()], tmp.path(), cfg_nojit, "")
+        assert_msg(cd_ref == 0, "deopt ref failed: '$ed_ref'")
+
+        // Process 1: populate deopt cache.
+        let (cd1, od1, ed1) = run_captured(
+            ["compile", "--stats", "--require-native", "--native-cache", deopt_cache.clone(), deopt_script.clone()],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cd1 == 0 && od1 == od_ref, "deopt process 1 mismatch: o='$od1' ref='$od_ref' e='$ed1'")
+        assert_msg(count_jnc1_in_dir(deopt_cache) >= 1u64, "deopt process 1 must write .jnc1")
+
+        // Process 2: restore from cache, trigger GC + native exit + forced deopt!
+        let (cd2, od2, ed2) = run_captured(
+            ["compile", "--stats", "--require-native", "--native-cache", deopt_cache, deopt_script],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cd2 == 0 && od2 == od_ref, "deopt process 2 mismatch: o='$od2' ref='$od_ref' e='$ed2'")
+        assert_msg((extract_ncache_u64(ed2, "hits") ?? 0u64) >= 1u64, "deopt process 2 expected cache hit: '$ed2'")
+        assert_msg((extract_ncache_u64(ed2, "writes") ?? 1u64) == 0u64, "deopt process 2 expected writes=0: '$ed2'")
+        assert_msg(ed2.contains("ra=0 emit=0"), "deopt process 2 expected zero regalloc/emit on restored unit: '$ed2'")
+        assert_msg(ed2.contains("exits(ok=1 deopt=1"), "deopt process 2 expected ok=1 and deopt=1: '$ed2'")
 
         tmp.close()?
     }

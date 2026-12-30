@@ -140,9 +140,9 @@ pub fn PromotionManager.new(
     opts: jolt.opt.runtime.OptCompileOpts
 ) -> PromotionManager {
     let target = jolt.jit.host.detect_target()
-    let host_supported = (target.arch is .Arm64) && target.is_supported()
+    let host_supported = ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported()
     let eff_threshold = if threshold < 1u64 { 1u64 } else { threshold }
-    let eff_opts = opts
+    let eff_opts = opts.clone()
     eff_opts.first_user_proto_id = first_user_proto_id
     PromotionManager {
         enabled: host_supported
@@ -495,31 +495,16 @@ priv fn find_matching_fixed_arity(
     best
 }
 
-priv fn try_compile_one_region(
+priv fn finish_region_compile_outcome(
     mut mgr: PromotionManager,
-    mut opt: jolt.opt.runtime.OptEngine,
-    vm: jolt.vm.eval.Vm,
+    opt: jolt.opt.runtime.OptEngine,
     req: jolt.opt.runtime.RegionRequest,
-    epochs: EpochStamp
-) -> Option<(u64, u32, u8)> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
-    let key = RegionKey { proto_id: req.proto_id, entry_pc: req.entry_pc, kind: req.kind }
-    if !can_consider(mgr, key, epochs) {
-        if state_of(mgr, key) is .Rejected { .. } {
-            mgr.stats.promote_already_rejected_skips += 1u64
-        }
-        return .None
-    }
-    if !mark_requested(mut mgr, key, epochs) {
-        return .None
-    }
-    if !begin_compiling(mut mgr, key) {
-        return .None
-    }
-    opt.opts = mgr.opts
-    let init_before = opt.engine_init_ns
-    let t0 = std.perf.now_ns()
-    let res = jolt.opt.runtime.compile_region(mut opt, vm, req, true)
-    let total_dt = std.perf.now_ns() - t0
+    key: RegionKey,
+    epochs: EpochStamp,
+    init_before: u64,
+    total_dt: u64,
+    res: jolt.opt.runtime.RegionCompileOutcome
+) -> Option<(u64, u32, u8)> {
     let init_dt = if opt.engine_init_ns >= init_before { opt.engine_init_ns - init_before } else { 0u64 }
     let region_dt = if total_dt > init_dt { total_dt - init_dt } else { 0u64 }
     mgr.stats.lazy_inited = opt.lazy_inited
@@ -553,6 +538,62 @@ priv fn try_compile_one_region(
             .None
         }
     }
+}
+
+priv fn try_compile_one_region(
+    mut mgr: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    req: jolt.opt.runtime.RegionRequest,
+    epochs: EpochStamp
+) -> Option<(u64, u32, u8)> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
+    let key = RegionKey { proto_id: req.proto_id, entry_pc: req.entry_pc, kind: req.kind }
+    if !can_consider(mgr, key, epochs) {
+        if state_of(mgr, key) is .Rejected { .. } {
+            mgr.stats.promote_already_rejected_skips += 1u64
+        }
+        return .None
+    }
+    if !mark_requested(mut mgr, key, epochs) {
+        return .None
+    }
+    if !begin_compiling(mut mgr, key) {
+        return .None
+    }
+    opt.opts = mgr.opts.clone()
+    let init_before = opt.engine_init_ns
+    let t0 = std.perf.now_ns()
+    let res = jolt.opt.runtime.compile_region(mut opt, vm, req, true)
+    let total_dt = std.perf.now_ns() - t0
+    finish_region_compile_outcome(mut mgr, opt, req, key, epochs, init_before, total_dt, res)
+}
+
+priv fn try_compile_one_region_cached(
+    mut mgr: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    req: jolt.opt.runtime.RegionRequest,
+    epochs: EpochStamp
+) -> Option<(u64, u32, u8)> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let key = RegionKey { proto_id: req.proto_id, entry_pc: req.entry_pc, kind: req.kind }
+    if !can_consider(mgr, key, epochs) {
+        if state_of(mgr, key) is .Rejected { .. } {
+            mgr.stats.promote_already_rejected_skips += 1u64
+        }
+        return .None
+    }
+    if !mark_requested(mut mgr, key, epochs) {
+        return .None
+    }
+    if !begin_compiling(mut mgr, key) {
+        return .None
+    }
+    opt.opts = mgr.opts.clone()
+    let init_before = opt.engine_init_ns
+    let t0 = std.perf.now_ns()
+    let res = jolt.opt.runtime.compile_region_cached(mut opt, mut vm, req, true)
+    let total_dt = std.perf.now_ns() - t0
+    finish_region_compile_outcome(mut mgr, opt, req, key, epochs, init_before, total_dt, res)
 }
 
 /// Handle a `DRIVER_EVENT_OPT_PROMOTE` trigger for `(proto_id, cur_pc, argc, promote_flags)`.
@@ -695,6 +736,179 @@ pub fn handle_promote_request(
                         kind: .NaturalLoop
                     }
                     if try_compile_one_region(mut mgr, mut opt, vm, lreq, epochs) is .Some(ent) {
+                        published.push(ent)
+                        loop_compiled = true
+                    } else if state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .NaturalLoop }) is .Ready { .. } {
+                        loop_already_ready = true
+                    }
+                }
+            }
+        }
+    }
+
+    let settle_bits: u64 = if !fn_compiled && !loop_compiled && !loop_already_ready {
+        if proto.arities.len() == 1u64 && (tried_all_loops || !jolt.opt.decode.proto_has_possible_loop(proto)) {
+            PROMOTE_RESULT_SETTLED_PROTO_REJECTED
+        } else {
+            PROMOTE_RESULT_SETTLED_REJECTED
+        }
+    } else if is_backedge && (!fn_compiled || cur_pc != fn_entry_pc) && !loop_compiled && !loop_already_ready {
+        PROMOTE_RESULT_SETTLED_REJECTED
+    } else if !fn_compiled && (loop_compiled || loop_already_ready) {
+        PROMOTE_RESULT_SETTLED_REJECTED
+    } else {
+        0u64
+    }
+
+    if !published.is_empty() {
+        for i in 0u64..published.len() {
+            vm.opt_sync_entries.push(published[i])
+        }
+        return PROMOTE_RESULT_PROMOTED | settle_bits
+    }
+
+    settle_bits
+}
+
+/// Native-cache-aware variant of `handle_promote_request`: probes the persistent JNC1
+/// cache before lifting/compiling hot regions and persists newly compiled regions.
+pub fn handle_promote_request_cached(
+    mut mgr: PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    cur_pc: u32,
+    argc: u32,
+    promote_flags: u64
+) -> u64 needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if !mgr.enabled || !mgr.host_supported || proto_id < mgr.first_user_proto_id {
+        return PROMOTE_RESULT_NONE
+    }
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return PROMOTE_RESULT_NONE
+    }
+    let proto = vm.protos[pu]
+    if proto.jit_disabled || proto.code.is_empty() {
+        return PROMOTE_RESULT_NONE
+    }
+
+    if mgr.last_proto_cache_epoch != 0u64 && mgr.last_proto_cache_epoch != vm.proto_cache_epoch {
+        clear_all_ready_states(mut mgr)
+    }
+    mgr.last_proto_cache_epoch = vm.proto_cache_epoch
+    let epochs = EpochStamp.from_vm(vm)
+
+    let published: Vec<(u64, u32, u8)> = []
+    let fn_compiled = false
+    let fn_entry_pc = jolt.opt.ir.NO_ID
+    let matched_arity = find_matching_fixed_arity(proto, cur_pc, argc)
+
+    if matched_arity is .Some((ai, ar_entry_pc, ar_param_count)) {
+        let req = jolt.opt.runtime.RegionRequest {
+            proto_id
+            entry_pc: ar_entry_pc
+            arity_idx: ai
+            param_count: ar_param_count
+            kind: .Function
+        }
+        if try_compile_one_region_cached(mut mgr, mut opt, mut vm, req, epochs) is .Some(ent) {
+            published.push(ent)
+            fn_compiled = true
+            fn_entry_pc = ar_entry_pc
+        } else if state_of(mgr, RegionKey { proto_id, entry_pc: ar_entry_pc, kind: .Function }) is .Ready { .. } {
+            fn_compiled = true
+            fn_entry_pc = ar_entry_pc
+        }
+    }
+
+    let is_backedge = (promote_flags & PROMOTE_FLAG_BACKEDGE) != 0u64
+    let loop_compiled = false
+    let loop_already_ready = false
+    let tried_all_loops = false
+    if is_backedge && (!fn_compiled || cur_pc != fn_entry_pc) {
+        let at_arity_entry = matched_arity is .Some((_, epc, _)) && cur_pc == epc
+        if !at_arity_entry {
+            let cur_lkey = RegionKey { proto_id, entry_pc: cur_pc, kind: .NaturalLoop }
+            let cur_lst = state_of(mgr, cur_lkey)
+            if cur_lst is .Ready { .. } {
+                loop_already_ready = true
+            } else if !can_consider(mgr, cur_lkey, epochs) {
+                if cur_lst is .Rejected { .. } {
+                    mgr.stats.promote_already_rejected_skips += 1u64
+                }
+            } else if resolve_loop_header_pc(proto, cur_pc) is .Some(hdr_pc) {
+                let hdr_fn_ready = (fn_compiled && hdr_pc == fn_entry_pc)
+                    || (state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .Function }) is .Ready { .. })
+                if hdr_fn_ready {
+                    loop_already_ready = true
+                } else {
+                    let hdr_key = RegionKey { proto_id, entry_pc: hdr_pc, kind: .NaturalLoop }
+                    let hdr_st = state_of(mgr, hdr_key)
+                    if hdr_st is .Ready { .. } {
+                        if cur_pc != hdr_pc {
+                            mgr.states.insert(to_map_key(cur_lkey), hdr_st)
+                        }
+                        loop_already_ready = true
+                    } else if !can_consider(mgr, hdr_key, epochs) {
+                        if hdr_st is .Rejected { .. } {
+                            mgr.stats.promote_already_rejected_skips += 1u64
+                            if cur_pc != hdr_pc {
+                                mgr.states.insert(to_map_key(cur_lkey), hdr_st)
+                            }
+                        }
+                    } else {
+                        let lreq = jolt.opt.runtime.RegionRequest {
+                            proto_id
+                            entry_pc: hdr_pc
+                            arity_idx: 0u16
+                            param_count: 0u16
+                            kind: .NaturalLoop
+                        }
+                        if try_compile_one_region_cached(mut mgr, mut opt, mut vm, lreq, epochs) is .Some(ent) {
+                            published.push(ent)
+                            loop_compiled = true
+                        }
+                        if cur_pc != hdr_pc {
+                            let new_hdr_st = state_of(mgr, hdr_key)
+                            mgr.states.insert(to_map_key(cur_lkey), new_hdr_st)
+                        }
+                    }
+                }
+            } else {
+                mgr.states.insert(to_map_key(cur_lkey), .Rejected {
+                    proto_cache_epoch: epochs.proto_cache_epoch
+                    var_epoch: epochs.var_epoch
+                    proto_epoch: epochs.proto_epoch
+                })
+            }
+        } else if !fn_compiled && jolt.opt.decode.proto_has_possible_loop(proto) {
+            tried_all_loops = true
+            if jolt.opt.decode.decode_proto(proto) is .Ok(insns) {
+                let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+                let multi_arity = proto.arities.len() > 1u64
+                let reach: Set<u32> = if multi_arity {
+                    collect_arity_reachable_pcs(insns, proto, cur_pc)
+                } else {
+                    Set.new()
+                }
+                for li in 0u64..loops.len() {
+                    let hdr_pc = loops[li].header_pc
+                    if multi_arity && !reach.contains(hdr_pc) {
+                        continue
+                    }
+                    if state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .Function }) is .Ready { .. } {
+                        loop_already_ready = true
+                        continue
+                    }
+                    let lreq = jolt.opt.runtime.RegionRequest {
+                        proto_id
+                        entry_pc: hdr_pc
+                        arity_idx: 0u16
+                        param_count: 0u16
+                        kind: .NaturalLoop
+                    }
+                    if try_compile_one_region_cached(mut mgr, mut opt, mut vm, lreq, epochs) is .Some(ent) {
                         published.push(ent)
                         loop_compiled = true
                     } else if state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .NaturalLoop }) is .Ready { .. } {

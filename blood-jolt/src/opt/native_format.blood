@@ -42,10 +42,7 @@ namespace jolt.opt.native_format
 // per-section checksums, and payload_checksum BEFORE checking format_version,
 // target_arch, cpu_features_mask, version tuple, or SourceIdentity.
 //
-// Blood 0.0.26 `unwired_export` discipline:
-//   This file defines 0 `pub fn` items. All 7 `#19b` public entrypoints are
-//   staged in `native_format_tests.blood` (same namespace) until Wave 9 wires
-//   them into `native_cache.blood`.
+// Container format and public entrypoints (#19a/#19b).
 
 // ---------------------------------------------------------------------------
 // Container constants & bounds
@@ -166,6 +163,7 @@ priv const EXIT_FLAG_HAS_CALLEE_PROTO: u8 = 4u8
 priv const EXIT_FLAGS_KNOWN_MASK: u8 = 7u8
 
 priv const CHILD_VM_REG_SENTINEL: u16 = 0xFFFFu16
+priv const REC_TABLE_EXIT_SENTINEL: u64 = std.u64.MAX
 
 // ---------------------------------------------------------------------------
 // Public container & symbolic relocatable types
@@ -1099,6 +1097,7 @@ priv fn validate_relocs(
     target_arch: u32,
     code_len: u64,
     const_pool_len: u64,
+    call_targets_len: u64,
     relocs: [RelocEntry]
 ) -> Result<(), NativeFormatError> {
     for i in 0u64..relocs.len() {
@@ -1109,18 +1108,41 @@ priv fn validate_relocs(
         if target_arch == ARCH_ARM64 && (r.code_off % 4u32) != 0u32 {
             return .Err(.InvalidReloc { index: i, detail: "ARM64 reloc code_off ${r.code_off} not 4-byte aligned" })
         }
-        if r.symbol_idx.to_u64() >= const_pool_len {
-            return .Err(.InvalidReloc { index: i, detail: "symbol_idx ${r.symbol_idx} >= const_pool_len $const_pool_len" })
+        match r.kind {
+            .ConstPoolSlot => {
+                if r.symbol_idx.to_u64() >= const_pool_len {
+                    return .Err(.InvalidReloc { index: i, detail: "ConstPoolSlot symbol_idx ${r.symbol_idx} >= const_pool_len $const_pool_len" })
+                }
+            }
+            .CallTableSlot => {
+                if r.symbol_idx.to_u64() >= call_targets_len {
+                    return .Err(.InvalidReloc { index: i, detail: "CallTableSlot symbol_idx ${r.symbol_idx} >= call_targets_len $call_targets_len" })
+                }
+            }
+            .MathTableSlot => {
+                if r.symbol_idx.to_u64() >= jolt.opt.math.MATH_TABLE_SLOTS {
+                    return .Err(.InvalidReloc { index: i, detail: "MathTableSlot symbol_idx ${r.symbol_idx} >= MATH_TABLE_SLOTS ${jolt.opt.math.MATH_TABLE_SLOTS}" })
+                }
+            }
+            .UnitDescSlot => {
+                if r.symbol_idx != 0u32 {
+                    return .Err(.InvalidReloc { index: i, detail: "UnitDescSlot symbol_idx ${r.symbol_idx} != 0" })
+                }
+            }
         }
     }
     .Ok(())
 }
 
-priv fn validate_rec_payload_matches_kind(rec: SymbolicResolvedRec, exit_idx: u64) -> Result<(), NativeFormatError> {
+priv fn validate_rec_payload_matches_kind_prefixed(
+    rec: SymbolicResolvedRec,
+    exit_idx: u64,
+    prefix: str
+) -> Result<(), NativeFormatError> {
     match rec.loc {
         .Reg(r) => {
             if r >= 32u8 {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "PhysLoc.Reg($r) out of range" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}PhysLoc.Reg($r) out of range" })
             }
         }
         _ => ()
@@ -1128,61 +1150,65 @@ priv fn validate_rec_payload_matches_kind(rec: SymbolicResolvedRec, exit_idx: u6
     match rec.kind {
         .NodeVal => {
             if !(rec.payload is .NodeVal { .. }) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "NodeVal must carry SymbolicRecPayload.NodeVal" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}NodeVal must carry SymbolicRecPayload.NodeVal" })
             }
             if rec.loc is .Unassigned {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "NodeVal must have assigned Reg or Spill PhysLoc" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}NodeVal must have assigned Reg or Spill PhysLoc" })
             }
         }
         .ConstWord => {
             if !(rec.payload is .Literal(_)) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "ConstWord must carry SymbolicRecPayload.Literal" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}ConstWord must carry SymbolicRecPayload.Literal" })
             }
             if !(rec.loc is .Unassigned) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "ConstWord must have PhysLoc.Unassigned" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}ConstWord must have PhysLoc.Unassigned" })
             }
         }
         .EntryReg => {
             if !(rec.payload is .EntrySlot(_)) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "EntryReg must carry SymbolicRecPayload.EntrySlot" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}EntryReg must carry SymbolicRecPayload.EntrySlot" })
             }
             if !(rec.loc is .Unassigned) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "EntryReg must have PhysLoc.Unassigned" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}EntryReg must have PhysLoc.Unassigned" })
             }
         }
         .VirtualVec3 => {
             if !(rec.payload is .VirtualVec { .. }) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "VirtualVec3 must carry SymbolicRecPayload.VirtualVec" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualVec3 must carry SymbolicRecPayload.VirtualVec" })
             }
             if !(rec.loc is .Unassigned) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "VirtualVec3 must have PhysLoc.Unassigned" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualVec3 must have PhysLoc.Unassigned" })
             }
         }
         .VirtualRecord => {
             if !(rec.payload is .VirtualRecord { .. }) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "VirtualRecord must carry SymbolicRecPayload.VirtualRecord" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualRecord must carry SymbolicRecPayload.VirtualRecord" })
             }
             if !(rec.loc is .Unassigned) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "VirtualRecord must have PhysLoc.Unassigned" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualRecord must have PhysLoc.Unassigned" })
             }
         }
         .VirtualClosure => {
             match rec.payload {
                 .VirtualClosure { identity_key, .. } => {
                     if identity_key == 0u32 {
-                        return .Err(.InvalidRecoveryStream { exit_idx, detail: "VirtualClosure identity_key must be non-zero" })
+                        return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualClosure identity_key must be non-zero" })
                     }
                 }
                 _ => {
-                    return .Err(.InvalidRecoveryStream { exit_idx, detail: "VirtualClosure must carry SymbolicRecPayload.VirtualClosure" })
+                    return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualClosure must carry SymbolicRecPayload.VirtualClosure" })
                 }
             }
             if !(rec.loc is .Unassigned) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "VirtualClosure must have PhysLoc.Unassigned" })
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "${prefix}VirtualClosure must have PhysLoc.Unassigned" })
             }
         }
     }
     .Ok(())
+}
+
+priv fn validate_rec_payload_matches_kind(rec: SymbolicResolvedRec, exit_idx: u64) -> Result<(), NativeFormatError> {
+    validate_rec_payload_matches_kind_prefixed(rec, exit_idx, "")
 }
 
 priv fn validate_symbolic_vclosure_stream(
@@ -1260,7 +1286,7 @@ priv fn validate_exit_recovery_streams(
     exit_recs: [SymbolicResolvedRec]
 ) -> Result<(), NativeFormatError> {
     for ri in 0u64..exit_recs.len() {
-        validate_rec_payload_matches_kind(exit_recs[ri], ri)?
+        validate_rec_payload_matches_kind_prefixed(exit_recs[ri], REC_TABLE_EXIT_SENTINEL, "record[$ri]: ")?
     }
     let total_visited: u64 = 0u64
     for ei in 0u64..exits.len() {
@@ -1359,6 +1385,7 @@ priv fn encode_relocs_section(
     target_arch: u32,
     code_len: u64,
     const_pool: [SymbolicLiteral],
+    call_targets_len: u64,
     relocs: [RelocEntry]
 ) -> Result<Vec<u8>, NativeFormatError> {
     if const_pool.len() > MAX_CONST_POOL_LEN {
@@ -1367,7 +1394,7 @@ priv fn encode_relocs_section(
     if relocs.len() > MAX_RELOCS_LEN {
         return .Err(.InvalidEncodeInput { detail: "relocs len ${relocs.len()} exceeds $MAX_RELOCS_LEN" })
     }
-    validate_relocs(target_arch, code_len, const_pool.len(), relocs)?
+    validate_relocs(target_arch, code_len, const_pool.len(), call_targets_len, relocs)?
 
     let out = BoundedEncoder.new(SEC_RELOCS, MAX_RELOCS_SECTION_BYTES, 256u64)
     out.push_u32_le(const_pool.len().to_u32())?
@@ -1715,6 +1742,7 @@ priv fn encode_native_unit_impl(unit: NativeUnitArtifact) -> Result<Vec<u8>, Nat
         unit.target_arch,
         unit.code.len(),
         unit.const_pool.view_of(),
+        unit.call_targets.len(),
         unit.relocs.view_of()
     )?
     let sec_deps = encode_deps_section(
@@ -2090,9 +2118,7 @@ priv fn decode_meta_section(sec: [u8]) -> Result<(NativeUnitMeta, SourceIdentity
 }
 
 priv fn decode_relocs_section(
-    sec: [u8],
-    target_arch: u32,
-    code_len: u64
+    sec: [u8]
 ) -> Result<(Vec<SymbolicLiteral>, Vec<RelocEntry>), NativeFormatError> {
     let at: u64 = 0u64
     let n_pool = read_count_bounded(sec, mut at, MAX_CONST_POOL_LEN, 1u64, "SEC_RELOCS", "const_pool")?
@@ -2115,7 +2141,6 @@ priv fn decode_relocs_section(
     if at != sec.len() {
         return .Err(.TrailingSectionBytes { kind: SEC_RELOCS, remaining: sec.len() - at })
     }
-    validate_relocs(target_arch, code_len, const_pool.len(), relocs.view_of())?
     .Ok((move const_pool, move relocs))
 }
 
@@ -2606,11 +2631,16 @@ priv fn decode_native_unit_impl(
     }
 
     let (const_pool, relocs) = decode_relocs_section(
-        bytes[d_relocs.offset..(d_relocs.offset + d_relocs.len)],
-        vc.header.target_arch,
-        d_code.len
+        bytes[d_relocs.offset..(d_relocs.offset + d_relocs.len)]
     )?
     let ddeps = decode_deps_section(bytes[d_deps.offset..(d_deps.offset + d_deps.len)])?
+    validate_relocs(
+        vc.header.target_arch,
+        d_code.len,
+        const_pool.len(),
+        ddeps.call_targets.len(),
+        relocs.view_of()
+    )?
     let (exits, exit_recs) = decode_exits_section(bytes[d_exits.offset..(d_exits.offset + d_exits.len)])?
 
     .Ok(NativeUnitArtifact {
@@ -2679,7 +2709,13 @@ priv fn format_native_format_error_impl(err: NativeFormatError) -> str {
         .CorruptSectionData { section, detail } => "JNC1 corrupt $section: $detail"
         .InvalidCodeEntryOffset { field, offset, code_len } => "JNC1 invalid code entry $field=$offset (code_len=$code_len)"
         .InvalidReloc { index, detail } => "JNC1 invalid reloc[$index]: $detail"
-        .InvalidRecoveryStream { exit_idx, detail } => "JNC1 invalid recovery stream in exit[$exit_idx]: $detail"
+        .InvalidRecoveryStream { exit_idx, detail } => {
+            if exit_idx == REC_TABLE_EXIT_SENTINEL {
+                "JNC1 invalid recovery record: $detail"
+            } else {
+                "JNC1 invalid recovery stream in exit[$exit_idx]: $detail"
+            }
+        }
         .InvalidEncodeInput { detail } => "JNC1 invalid encode input: $detail"
         .UnsupportedFormatVersion { found, expected } => "JNC1 unsupported format_version $found (expected $expected)"
         .UnsupportedArch { found } => "JNC1 unsupported target_arch $found"
@@ -2732,4 +2768,43 @@ priv fn compute_cache_key_hex_impl(key: NativeCacheKeyInput) -> str {
     let s = jolt.comp.cache.hex_u64(h0)
     s.push(jolt.comp.cache.hex_u64(h1))
     s
+}
+
+// ---------------------------------------------------------------------------
+// Public JNC1 entrypoints (#19b)
+// ---------------------------------------------------------------------------
+
+pub fn encode_native_unit(unit: NativeUnitArtifact) -> Result<Vec<u8>, NativeFormatError> {
+    encode_native_unit_impl(unit)
+}
+
+pub fn inspect_native_unit(bytes: [u8]) -> Result<NativeUnitInspection, NativeFormatError> {
+    inspect_native_unit_impl(bytes)
+}
+
+pub fn decode_native_unit(
+    bytes: [u8],
+    expected: Option<NativeCompatSpec>
+) -> Result<NativeUnitArtifact, NativeFormatError> {
+    decode_native_unit_impl(bytes, expected)
+}
+
+pub fn validate_native_unit_compat(
+    header: NativeHeader,
+    source: SourceIdentity,
+    expected: NativeCompatSpec
+) -> Result<(), NativeFormatError> {
+    validate_native_unit_compat_impl(header, source, expected)
+}
+
+pub fn format_native_format_error(err: NativeFormatError) -> str {
+    format_native_format_error_impl(err)
+}
+
+pub fn is_incompatible_or_stale_error(err: NativeFormatError) -> bool {
+    is_incompatible_or_stale_error_impl(err)
+}
+
+pub fn compute_cache_key_hex(key: NativeCacheKeyInput) -> str {
+    compute_cache_key_hex_impl(key)
 }

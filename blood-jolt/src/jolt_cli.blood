@@ -18,6 +18,7 @@ pub struct CliEnvConfig {
     pub tier2_enabled: bool = true
     pub tier2_threshold: u64 = jolt.opt.promotion.DEFAULT_TIER2_THRESHOLD
     pub tier2_threshold_err: Option<str> = .None
+    pub native_cache_dir: Option<str> = .None
 }
 
 priv fn env_is_falsy(val: str) -> bool {
@@ -79,6 +80,13 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
             }
         }
     }
+    let native_cache_dir: Option<str> = match std.sys.Env.var("JOLT_NATIVE_CACHE") {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() { .Some(move trimmed) } else { .None }
+        }
+        .None => .None
+    }
     CliEnvConfig {
         aot_cache_enabled: cache.enabled
         cache_dir: move cache.dir
@@ -92,6 +100,7 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         tier2_enabled
         tier2_threshold
         tier2_threshold_err: move tier2_threshold_err
+        native_cache_dir: move native_cache_dir
     }
 }
 
@@ -134,6 +143,7 @@ pub struct ParsedCli {
     pub opt_summaries: Option<bool> = .None
     pub tier2: Option<bool> = .None
     pub stats: bool = false
+    pub native_cache_dir: Option<str> = .None
 }
 
 priv fn path_list_sep() -> str {
@@ -462,6 +472,31 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                             j += 1
                             continue
                         }
+                        if ct == "--native-cache" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing directory path after '--native-cache'" }
+                                return move parsed
+                            }
+                            let dir_v = args[j + 1].trim()
+                            if dir_v.is_empty() {
+                                parsed.mode = .Error { message: "missing directory path after '--native-cache'" }
+                                return move parsed
+                            }
+                            parsed.native_cache_dir = .Some(move dir_v)
+                            j += 2
+                            continue
+                        }
+                        if ct.starts_with("--native-cache=") {
+                            let tail: view str = ct[15..ct.len()]
+                            let dir_v = tail.to_owned().trim()
+                            if dir_v.is_empty() {
+                                parsed.mode = .Error { message: "missing directory path after '--native-cache='" }
+                                return move parsed
+                            }
+                            parsed.native_cache_dir = .Some(move dir_v)
+                            j += 1
+                            continue
+                        }
                         if ct == "--bundle" {
                             if j + 1 >= args.len() {
                                 parsed.mode = .Error { message: "missing bundle path after '--bundle'" }
@@ -633,6 +668,31 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
             }
             if tok == "--stats" {
                 parsed.stats = true
+                i += 1
+                continue
+            }
+            if tok == "--native-cache" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing directory path after '--native-cache'" }
+                    return move parsed
+                }
+                let dir_v = args[i + 1].trim()
+                if dir_v.is_empty() {
+                    parsed.mode = .Error { message: "missing directory path after '--native-cache'" }
+                    return move parsed
+                }
+                parsed.native_cache_dir = .Some(move dir_v)
+                i += 2
+                continue
+            }
+            if tok.starts_with("--native-cache=") {
+                let tail: view str = tok[15..tok.len()]
+                let dir_v = tail.to_owned().trim()
+                if dir_v.is_empty() {
+                    parsed.mode = .Error { message: "missing directory path after '--native-cache='" }
+                    return move parsed
+                }
+                parsed.native_cache_dir = .Some(move dir_v)
                 i += 1
                 continue
             }
@@ -822,6 +882,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  --no-summary            Disable persisted per-arity optimizer summaries\n")
     text.push("  --tier2                 Enable lazy Tier 2 optimizing promotion for run (default)\n")
     text.push("  --no-tier2              Disable lazy Tier 2 optimizing promotion for run\n")
+    text.push("  --native-cache DIR      Directory for persistent relocatable JNC1 native code cache\n")
     text.push("  --stats                 Print runtime and Tier 2 promotion stats to stderr\n\n")
     text.push("Bundle options:\n")
     text.push("  --stdlib                Package eligible embedded stdlib namespaces\n")
@@ -833,6 +894,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  --stats                 Print optimizing compiler stats to stderr\n")
     text.push("  --compile-only          Compile -m NS without invoking -main\n")
     text.push("  --require-native        Fail if no regions compiled or entered\n")
+    text.push("  --native-cache DIR      Directory for persistent relocatable JNC1 native code cache\n")
     text.push("  --dump-ir=hir,lir,asm   Dump optimizing compiler IR/asm to stderr\n\n")
     text.push("Environment:\n")
     text.push("  JOLT_CACHE_DIR          Cache directory for JIMG/JBC1 files\n")
@@ -844,6 +906,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  JOLT_NO_JIT=1           Disable JIT engine flag\n")
     text.push("  JOLT_TIER2=0            Disable lazy Tier 2 optimizing promotion for run\n")
     text.push("  JOLT_TIER2_THRESHOLD=N  Hotness threshold for lazy Tier 2 promotion (default 1024)\n")
+    text.push("  JOLT_NATIVE_CACHE=DIR   Directory for persistent relocatable JNC1 native code cache\n")
     text.push("  JOLT_OPT_SUMMARIES=0    Disable persisted per-arity optimizer summaries\n")
     text.push("  JOLT_PROFILE_BOOT=1     Emit boot timing summary to stderr\n")
     let _ok: bool = try {
@@ -2165,13 +2228,22 @@ priv fn exec_proto_cli_with_opt(
             }
             .Return(packed)
         } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_PROMOTE {
-            let pres = jolt.opt.promotion.handle_promote_request(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+            let pres = if promo.opts.native_cache_dir.is_some() {
+                jolt.opt.promotion.handle_promote_request_cached(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+            } else {
+                jolt.opt.promotion.handle_promote_request(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+            }
             .Return(jolt.vm.value.JVal { word: pres })
         } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_SYNC {
             jolt.opt.promotion.sync_epoch_invalidations(mut promo, mut opt, mut vm2)
             if eager_opt && opt.enabled && vm2.protos.len() > opt.compiled_proto_watermark.to_u64() {
                 let prev_units = opt.units.len()
-                if jolt.opt.runtime.compile_new_protos(mut opt, vm2) is .Ok(_) {
+                let comp_res = if opt.opts.native_cache_dir.is_some() {
+                    jolt.opt.runtime.compile_new_protos_cached(mut opt, mut vm2)
+                } else {
+                    jolt.opt.runtime.compile_new_protos(mut opt, vm2)
+                }
+                if comp_res is .Ok(_) {
                     let added = jolt.opt.runtime.collect_external_entries_from_unit(opt, prev_units)
                     for ae in added {
                         vm2.opt_sync_entries.push(ae)
@@ -2181,16 +2253,24 @@ priv fn exec_proto_cli_with_opt(
             .Return(jolt.vm.value.JVal.nil())
         } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
             jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm2, pool_h)
+            let opt_rm = jolt.vm.heap.root_mark(vm2.heap)
+            jolt.opt.runtime.push_opt_roots(mut vm2, opt)
             let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            jolt.vm.heap.pop_roots(mut vm2.heap, opt_rm)
             if vm2.multicore_active { jolt.rt.domain_pool.collect_shared_if_idle(mut vm2, pool_h) }
             .Return(jolt.vm.value.JVal.nil())
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            let opt_host_rm = jolt.vm.heap.root_mark(vm2.heap)
+            let rooted_opt = opt.enabled && !opt.gc_roots.is_empty()
+            if rooted_opt {
+                jolt.opt.runtime.push_opt_roots(mut vm2, opt)
+            }
             if !vm2.multicore_active && jolt.rt.domain_pool.is_parallel_trigger_host(vm2, rt, hid, hargs) {
                 vm2.multicore_active = true
                 jolt.rt.domain_pool.transfer_active_local_monitors(mut vm2, pool_h)
                 jolt.rt.domain_pool.migrate_stm_clock_to_shared(rt, pool_h.world)
             }
-            if vm2.multicore_active {
+            let hstep = if vm2.multicore_active {
                 let intercepted = jolt.rt.domain_pool.try_intercept_multicore_host(
                     mut vm2, mut rt, mut pool_h, task_ch, false, 0u32, mut cli_synced_ep, hid, hargs
                 )
@@ -2201,6 +2281,10 @@ priv fn exec_proto_cli_with_opt(
             } else {
                 dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
             }
+            if rooted_opt {
+                jolt.vm.heap.pop_roots(mut vm2.heap, opt_host_rm)
+            }
+            move hstep
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
             jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
@@ -3115,10 +3199,16 @@ priv fn try_eval_cli_directive(
     .Ok(.None)
 }
 
-priv fn parse_opt_compile_opts(first_user_proto_id: u32, dump_ir: str, use_summaries: bool) -> jolt.opt.runtime.OptCompileOpts {
+priv fn parse_opt_compile_opts(
+    first_user_proto_id: u32,
+    dump_ir: str,
+    use_summaries: bool,
+    native_cache_dir: Option<str>
+) -> jolt.opt.runtime.OptCompileOpts {
     let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user_proto_id)
     opts.profitability_gate = true
     opts.use_summaries = use_summaries
+    opts.native_cache_dir = native_cache_dir.clone()
     if !dump_ir.is_empty() {
         let parts = dump_ir.split(",")
         for p in parts {
@@ -3133,6 +3223,10 @@ priv fn parse_opt_compile_opts(first_user_proto_id: u32, dump_ir: str, use_summa
         }
     }
     opts
+}
+
+priv fn format_ncache_cli_stats(first_result_ns: u64, s: jolt.opt.runtime.OptStats) -> str {
+    "opt ncache: first_result_ns=$first_result_ns warm_compile_ns=${s.compile_ns} hits=${s.ncache_hits} misses=${s.ncache_misses} writes=${s.ncache_writes} cache_bytes=${s.ncache_bytes} load_ns=${s.ncache_load_ns} validate_ns=${s.ncache_validate_ns}"
 }
 
 priv fn proto_has_def_var(proto: jolt.vm.bytecode.FnProto) -> bool {
@@ -3159,13 +3253,18 @@ priv fn proto_has_def_var(proto: jolt.vm.bytecode.FnProto) -> bool {
 priv fn compile_new_opt_protos_cli(
     mut opt: jolt.opt.runtime.OptEngine,
     mut jit_engine: jolt.jit.runtime.JitEngine,
-    vm: jolt.vm.eval.Vm,
+    mut vm: jolt.vm.eval.Vm,
     file: str
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     if !opt.enabled || vm.protos.len() <= opt.compiled_proto_watermark.to_u64() {
         return .Ok(())
     }
-    match jolt.opt.runtime.compile_new_protos(mut opt, vm) {
+    let res = if opt.opts.native_cache_dir.is_some() {
+        jolt.opt.runtime.compile_new_protos_cached(mut opt, mut vm)
+    } else {
+        jolt.opt.runtime.compile_new_protos(mut opt, vm)
+    }
+    match res {
         .Ok(_) => {
             jit_engine.opt_owned_protos = opt.owned_protos.clone()
             .Ok(())
@@ -3244,7 +3343,7 @@ priv fn eval_top_form_cli_with_opt(
     match move dir1 {
         .Ok(.Some(v)) => {
             if eager_opt {
-                match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
+                match compile_new_opt_protos_cli(mut opt, mut jit_engine, mut vm, file) {
                     .Ok(()) => {
                         jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
                         return .Ok(v)
@@ -3312,7 +3411,7 @@ priv fn eval_top_form_cli_with_opt(
         match move dir2 {
             .Ok(.Some(v)) => {
                 if eager_opt {
-                    match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
+                    match compile_new_opt_protos_cli(mut opt, mut jit_engine, mut vm, file) {
                         .Ok(()) => {
                             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
                             return .Ok(v)
@@ -3355,7 +3454,7 @@ priv fn eval_top_form_cli_with_opt(
 
     let is_def_form = eager_opt && opt.enabled && pid.to_u64() < vm.protos.len() && proto_has_def_var(vm.protos[pid.to_u64()])
     if eager_opt && opt.enabled && !is_def_form {
-        match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
+        match compile_new_opt_protos_cli(mut opt, mut jit_engine, mut vm, file) {
             .Ok(()) => ()
             .Err(d) => {
                 jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3371,7 +3470,7 @@ priv fn eval_top_form_cli_with_opt(
     match move run_res {
         .Ok(v) => {
             if eager_opt && opt.enabled {
-                match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
+                match compile_new_opt_protos_cli(mut opt, mut jit_engine, mut vm, file) {
                     .Ok(()) => ()
                     .Err(d) => {
                         jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3468,6 +3567,7 @@ priv fn eval_source_cli_with_opt(
         if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
             let lv_rm = jolt.vm.heap.root_mark(vm.heap)
             jolt.vm.heap.push_root(mut vm.heap, last_v)
+            jolt.opt.runtime.push_opt_roots(mut vm, opt)
             let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
             jolt.vm.heap.pop_roots(mut vm.heap, lv_rm)
         }
@@ -4039,10 +4139,18 @@ pub fn run_jolt_cli_in_dir(
     project_dir: str,
     env_cfg: CliEnvConfig
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
+    let cli_start_ns = std.perf.now_ns()
     let parsed = parse_cli_args(args.view_of())
     let effective_opt_summaries = match parsed.opt_summaries {
         .Some(v) => v
         .None => env_cfg.opt_summaries_enabled
+    }
+    let effective_native_cache_dir: Option<str> = match parsed.native_cache_dir {
+        .Some(raw_d) => .Some(resolve_cli_path(project_dir, raw_d))
+        .None => match env_cfg.native_cache_dir {
+            .Some(raw_d) => .Some(resolve_cli_path(project_dir, raw_d))
+            .None => .None
+        }
     }
     match parsed.mode {
         .Help => {
@@ -4156,8 +4264,8 @@ pub fn run_jolt_cli_in_dir(
     let lazy_tier2_active = false
     if !is_compile_mode && !env_cfg.no_jit && requested_tier2 {
         let host_t = jolt.jit.host.detect_target()
-        if (host_t.arch is .Arm64) && host_t.is_supported() {
-            let lazy_opts = parse_opt_compile_opts(first_user_proto_id, "", loader_opt_summaries)
+        if ((host_t.arch is .Arm64) || (host_t.arch is .X86_64)) && host_t.is_supported() {
+            let lazy_opts = parse_opt_compile_opts(first_user_proto_id, "", loader_opt_summaries, effective_native_cache_dir)
             let eff_threshold = if env_cfg.tier2_threshold >= 1u64 {
                 env_cfg.tier2_threshold
             } else {
@@ -4176,7 +4284,7 @@ pub fn run_jolt_cli_in_dir(
         jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
     }
     if parsed.mode is .Compile { dump_ir, .. } {
-        let opts = parse_opt_compile_opts(first_user_proto_id, dump_ir, effective_opt_summaries)
+        let opts = parse_opt_compile_opts(first_user_proto_id, dump_ir, effective_opt_summaries, effective_native_cache_dir)
         match jolt.opt.runtime.OptEngine.new(opts) {
             .Ok(e) => opt = move e
             .Err(msg) => {
@@ -4390,12 +4498,21 @@ pub fn run_jolt_cli_in_dir(
             if is_main {
                 match load_ns_cli(cfg, mut loader, mut vm, mut rt, target, false, false) {
                     .Ok(()) => {
-                        match jolt.opt.runtime.compile_all_reachable(mut opt, vm) {
+                        let comp_all_res = if opt.opts.native_cache_dir.is_some() {
+                            jolt.opt.runtime.compile_all_reachable_cached(mut opt, mut vm)
+                        } else {
+                            jolt.opt.runtime.compile_all_reachable(mut opt, vm)
+                        }
+                        match comp_all_res {
                             .Ok(_) => {
                                 jit_engine.opt_owned_protos = opt.owned_protos.clone()
                                 if compile_only {
+                                    let first_result_ns = std.perf.now_ns() - cli_start_ns
                                     if stats {
                                         std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+                                        if effective_native_cache_dir.is_some() {
+                                            std.sys.Stdio.eprintln(format_ncache_cli_stats(first_result_ns, opt.stats))
+                                        }
                                         std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
                                     }
                                     if require_native && opt.stats.compiled_regions == 0u64 {
@@ -4411,8 +4528,12 @@ pub fn run_jolt_cli_in_dir(
                                             exit_code = 1
                                         }
                                     }
+                                    let first_result_ns = std.perf.now_ns() - cli_start_ns
                                     if stats {
                                         std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+                                        if effective_native_cache_dir.is_some() {
+                                            std.sys.Stdio.eprintln(format_ncache_cli_stats(first_result_ns, opt.stats))
+                                        }
                                         std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
                                     }
                                     if exit_code == 0u8 && rt.exit_code.is_none() && require_native && opt.stats.entries == 0u64 {
@@ -4482,8 +4603,12 @@ pub fn run_jolt_cli_in_dir(
                                         exit_code = 1
                                     }
                                 }
+                                let first_result_ns = std.perf.now_ns() - cli_start_ns
                                 if stats {
                                     std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+                                    if effective_native_cache_dir.is_some() {
+                                        std.sys.Stdio.eprintln(format_ncache_cli_stats(first_result_ns, opt.stats))
+                                    }
                                     std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
                                 }
                                 if exit_code == 0u8 && rt.exit_code.is_none() && require_native && opt.stats.entries == 0u64 {
@@ -4629,8 +4754,12 @@ pub fn run_jolt_cli_in_dir(
 
     flush_init_trace(mut vm, env_cfg.trace_init)
     if parsed.stats && !is_compile_mode {
+        let first_result_ns = std.perf.now_ns() - cli_start_ns
         std.sys.Stdio.eprintln(jolt.opt.promotion.format_promotion_stats(promo.stats))
         std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+        if effective_native_cache_dir.is_some() {
+            std.sys.Stdio.eprintln(format_ncache_cli_stats(first_result_ns, opt.stats))
+        }
         std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
     }
     if env_cfg.profile_boot {

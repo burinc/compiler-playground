@@ -1,52 +1,7 @@
 namespace jolt.opt.native_format
 
-// Staged `#19b` public entrypoints and comprehensive test suite for the
-// standalone bounded "JNC1" v1 relocatable native format codec (#19a).
-//
-// Blood 0.0.26 `unwired_export` discipline:
-//   `native_format.blood` defines 0 `pub fn` items. The 7 `#19b` entrypoints
-//   below are staged in this test file (same namespace `jolt.opt.native_format`)
-//   so Wave 9 (`#19b`) can move them verbatim into `native_format.blood` once
-//   `native_cache.blood` calls them.
-
-// ============================================================================
-// Staged #19b Public Entrypoints (move verbatim to native_format.blood in #19b)
-// ============================================================================
-
-pub fn encode_native_unit(unit: NativeUnitArtifact) -> Result<Vec<u8>, NativeFormatError> {
-    encode_native_unit_impl(unit)
-}
-
-pub fn inspect_native_unit(bytes: [u8]) -> Result<NativeUnitInspection, NativeFormatError> {
-    inspect_native_unit_impl(bytes)
-}
-
-pub fn decode_native_unit(
-    bytes: [u8],
-    expected: Option<NativeCompatSpec>
-) -> Result<NativeUnitArtifact, NativeFormatError> {
-    decode_native_unit_impl(bytes, expected)
-}
-
-pub fn validate_native_unit_compat(
-    header: NativeHeader,
-    source: SourceIdentity,
-    expected: NativeCompatSpec
-) -> Result<(), NativeFormatError> {
-    validate_native_unit_compat_impl(header, source, expected)
-}
-
-pub fn format_native_format_error(err: NativeFormatError) -> str {
-    format_native_format_error_impl(err)
-}
-
-pub fn is_incompatible_or_stale_error(err: NativeFormatError) -> bool {
-    is_incompatible_or_stale_error_impl(err)
-}
-
-pub fn compute_cache_key_hex(key: NativeCacheKeyInput) -> str {
-    compute_cache_key_hex_impl(key)
-}
+// Comprehensive test suite for the standalone bounded "JNC1" v1 relocatable
+// native format codec (#19a/#19b).
 
 // ============================================================================
 // Test Helpers: binary patching, checksum recomputation, rich fixture builders
@@ -186,12 +141,12 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
         .ProtoRef { ns: "app.math.kernels", proto_idx: 8u32, bytecode_hash: 0x5555_6666_7777_8888u64 }
     ]
 
-    // Exercise ALL 4 RelocKind variants
+    // Exercise ALL 4 RelocKind variants with valid per-kind symbol_idx bounds
     let relocs: Vec<RelocEntry> = [
         RelocEntry { code_off: 0u32, kind: .ConstPoolSlot, symbol_idx: 0u32, addend: 0i64 },
-        RelocEntry { code_off: 4u32, kind: .CallTableSlot, symbol_idx: 14u32, addend: 8i64 },
+        RelocEntry { code_off: 4u32, kind: .CallTableSlot, symbol_idx: 0u32, addend: 8i64 },
         RelocEntry { code_off: 8u32, kind: .MathTableSlot, symbol_idx: 12u32, addend: -16i64 },
-        RelocEntry { code_off: 16u32, kind: .UnitDescSlot, symbol_idx: 14u32, addend: 32i64 }
+        RelocEntry { code_off: 16u32, kind: .UnitDescSlot, symbol_idx: 0u32, addend: 32i64 }
     ]
 
     // Exercise ALL 6 DepKind variants symbolically
@@ -1058,19 +1013,38 @@ test "jolt_opt_jnc1_invalid_entry_offsets_and_relocs" {
     u3.relocs[0].code_off = u3.code.len().to_u32()
     assert encode_native_unit(u3) is .Err(.InvalidReloc { .. })
 
-    // 5. Out-of-bounds reloc symbol_idx on encode
+    // 5. Out-of-bounds reloc symbol_idx per RelocKind on encode
     let u4 = sample_arm64_unit()
-    u4.relocs[0].symbol_idx = u4.const_pool.len().to_u32()
+    u4.relocs[0].symbol_idx = u4.const_pool.len().to_u32() // ConstPoolSlot >= const_pool.len()
     assert encode_native_unit(u4) is .Err(.InvalidReloc { .. })
+
+    let u4_call = sample_arm64_unit()
+    u4_call.relocs[1].symbol_idx = u4_call.call_targets.len().to_u32() // CallTableSlot >= call_targets.len()
+    assert encode_native_unit(u4_call) is .Err(.InvalidReloc { .. })
+
+    let u4_math = sample_arm64_unit()
+    u4_math.relocs[2].symbol_idx = jolt.opt.math.MATH_TABLE_SLOTS.to_u32() // MathTableSlot >= MATH_TABLE_SLOTS
+    assert encode_native_unit(u4_math) is .Err(.InvalidReloc { .. })
+
+    let u4_unit = sample_arm64_unit()
+    u4_unit.relocs[3].symbol_idx = 1u32 // UnitDescSlot != 0
+    assert encode_native_unit(u4_unit) is .Err(.InvalidReloc { .. })
 
     // 6. Patch reloc symbol_idx out-of-bounds in SEC_RELOCS + recompute checksums -> decode rejects!
     let bad_rel = good.clone()
     let rel_sec_end = insp.sections[2].offset + insp.sections[2].len
-    // Last reloc entry is 17 bytes: code_off(4) + kind(1) + symbol_idx(4) + addend(8)
+    // Last reloc entry is UnitDescSlot (17 bytes): code_off(4) + kind(1) + symbol_idx(4) + addend(8)
     let last_sym_off = rel_sec_end - 12u64
-    patch_u32_le(mut bad_rel, last_sym_off, 999u32)
+    patch_u32_le(mut bad_rel, last_sym_off, 1u32)
     recompute_all_checksums(mut bad_rel)
     assert decode_native_unit(bad_rel.view_of(), .None) is .Err(.InvalidReloc { .. })
+
+    // Also patch CallTableSlot (reloc[1]) symbol_idx out-of-bounds -> decode rejects against SEC_DEPS call_targets!
+    let bad_call_rel = good.clone()
+    let call_sym_off = rel_sec_end - 17u64 * 2u64 - 12u64
+    patch_u32_le(mut bad_call_rel, call_sym_off, 1u32)
+    recompute_all_checksums(mut bad_call_rel)
+    assert decode_native_unit(bad_call_rel.view_of(), .None) is .Err(.InvalidReloc { .. })
 }
 
 test "jolt_opt_jnc1_malformed_recovery_streams" {
@@ -1086,7 +1060,7 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
         _ => assert false
     }
 
-    // 2. VirtualClosure with identity_key == 0
+    // 2. VirtualClosure with identity_key == 0 (S6: record-table validation must not report exit[ri])
     let u2 = sample_x86_64_loop_unit()
     let r2 = build_nested_vclosure_recs(0u32)
     r2[0].payload = .VirtualClosure {
@@ -1097,7 +1071,15 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
     u2.exits[0].rec_count = r2.len().to_u16()
     u2.exit_recs = r2
     match encode_native_unit(u2) {
-        .Err(.InvalidRecoveryStream { .. }) => ()
+        .Err(err) => {
+            match err {
+                .InvalidRecoveryStream { exit_idx, .. } => assert exit_idx == std.u64.MAX
+                _ => assert false
+            }
+            let msg = format_native_format_error(err)
+            assert msg.contains("record[0]")
+            assert !msg.contains("exit[0]")
+        }
         _ => assert false
     }
 

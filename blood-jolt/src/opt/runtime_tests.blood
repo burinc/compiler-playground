@@ -2865,7 +2865,7 @@ test "opt_a1_hot_fn_promotes_and_evicts_sparkplug" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -2927,7 +2927,7 @@ test "opt_a1_single_call_never_returning_hot_loop_mid_execution_osr" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -2974,7 +2974,7 @@ test "opt_a1_nested_helpers_and_mixed_arities" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -3114,7 +3114,7 @@ test "opt_a1_rejected_preserves_sparkplug_and_no_thrash" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -3188,7 +3188,7 @@ test "opt_a1_reload_var_redef_invalidates_same_protos_len" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -3259,7 +3259,7 @@ test "opt_a1_unusable_internal_callee_rejects_without_evicting_sparkplug" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -3314,7 +3314,7 @@ test "opt_a1_fn_level_recur_mid_body_poll_keeps_fn_entry" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """

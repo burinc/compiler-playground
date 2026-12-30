@@ -1188,7 +1188,7 @@ test "opt_diff_invalidation_gc_preempt_recursion_callcc" {
                     cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 4u64)
                     cp.write_at(jolt.opt.abi.CTX_CALL_TABLE_PTR, opt.call_table.addr)
                     cp.write_at(jolt.opt.abi.CTX_CALL_TABLE_LEN, opt.call_table.slot_count)
-                    cp.write_at(jolt.opt.abi.CTX_CONST_POOL_PTR, 0u64)
+                    cp.write_at(jolt.opt.abi.CTX_CONST_POOL_PTR, opt.const_pool.addr)
                     let rc = jolt.jit.host.call_native(opt.units[ui].outer_entry_addr, opt.ctx.addr)
                     assert rc == jolt.opt.abi.EXIT_DEPTH_LIMIT
                     break
@@ -2185,7 +2185,7 @@ test "opt_a1_diff_lazy_promotion_parity" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
             let target = jolt.jit.host.detect_target()
-            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
             let (vm, rt) = boot_vm()
             let first_user = vm.protos.len().to_u32()
             let src = """
