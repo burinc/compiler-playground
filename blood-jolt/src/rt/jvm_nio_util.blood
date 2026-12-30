@@ -9786,7 +9786,11 @@ pub fn make_filled_object_array(
 ) -> jolt.vm.value.JVal {
     let data = Vec.filled(n, value)
     let pidx = alloc_obj_array_slot(mut store, move data)
-    alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx)
+    let arr = alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx)
+    // The heap slot only accounts for the handle. Charge the backing
+    // storage too, even when no intermediate collection was allocated.
+    heap.alloc_bytes_since_gc += n * std.mem.size_of<jolt.vm.value.JVal>()
+    arr
 }
 
 pub fn make_object_array_from(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, items: [jolt.vm.value.JVal], class_id: u32) -> jolt.vm.value.JVal {

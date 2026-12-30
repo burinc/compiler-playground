@@ -3313,10 +3313,10 @@ priv fn try_repeat_array(
         _ => return miss
     }
     let .Some(rid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "repeat") else { return miss }
-    if vm.env.vars[rid.to_u64()].name != "repeat" || jolt.vm.var_ns.guarded_root(vm.env, rid) != .Some(args[1]) { return miss }
+    if jolt.vm.var_ns.guarded_root(vm.env, rid) != .Some(args[1]) { return miss }
     let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "vec") else { return miss }
     let .Some(vec) = jolt.vm.var_ns.guarded_root(vm.env, vid) else { return miss }
-    if vm.env.vars[vid.to_u64()].name != "vec" || jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid) != vec { return miss }
+    if jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid) != vec { return miss }
     let len = if n > 0 { n.to_u64() } else { 0u64 }
     jolt.rt.jvm_nio_util.make_filled_object_array(mut vm.heap, mut rt.jvm, len, args[3], jolt.rt.jvm_classes.CLS_OBJECT)
 }

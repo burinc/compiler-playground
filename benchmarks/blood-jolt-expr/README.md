@@ -52,9 +52,9 @@ for mode in plain arena; do
 done
 ```
 
-At `980ea44e4`, automatic GC accounted for 48% of sampled worker scheduler stacks in plain mode and 35% in arena mode on macOS arm64. The corresponding samples after optimization were 30% and 23%. These are approximate shares from individual profiles.
+At `980ea44e4`, automatic GC accounted for 48% of sampled worker scheduler stacks in plain mode and 35% in arena mode on macOS arm64. The corresponding samples after optimization were 23% and 20%. These are approximate shares from individual profiles.
 
-Each request builds 64 arrays. Previously, finite `repeat` grew a vector and converted it to a list, then the array constructor called `vec` to realize the list. The compiler can now fill a fresh local reference array directly when the original functions are in use. A JVM array forces an arena commit, so committing at the allocation allows later allocations to reuse swept slots. Workers use adaptive GC with an 8 MiB allocation threshold per domain.
+Each request builds 64 arrays. Previously, finite `repeat` grew a vector and converted it to a list, then the array constructor called `vec` to realize the list. The compiler can now fill a fresh local reference array directly when the original functions are in use. A JVM array forces an arena commit, so committing at the allocation allows later allocations to reuse swept slots. Workers use adaptive GC with an 8 MiB allocation threshold per domain. The filled array's backing storage counts toward this threshold.
 
 To distinguish automatic collections from explicit ones, measure the change in `(jolt.host/gc-count)` inside each worker between warm-up and completion in a separate diagnostic run. In the 1,024-request latency case, the count fell from 261 to 8 per worker in plain mode and from 256 to 8 with arenas. The periodic case still collected 32 times per worker.
 
@@ -64,12 +64,12 @@ Five-process medians from two consecutive `bb benchmarks/chez-gaps.bb threaded` 
 
 | Runtime | Sustained req/s | Latency req/s | p99 ms | Periodic GC req/s | GC p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Blood before | 22,654 | 21,781 | 0.595 | 21,722 | 0.627 |
-| Blood after | 154,174 | 146,410 | 0.056 | 126,685 | 0.330 |
-| Blood arena before | 13,515 | 14,415 | 0.530 | 14,830 | 0.668 |
-| Blood arena after | 151,870 | 142,540 | 0.055 | 123,459 | 0.334 |
-| Chez, first run | 33,466 | 28,560 | 0.444 | 15,057 | 1.906 |
-| Chez, second run | 36,268 | 35,520 | 0.331 | 15,682 | 1.714 |
+| Blood before | 22,881 | 22,964 | 0.416 | 21,888 | 0.627 |
+| Blood after | 157,204 | 145,668 | 0.053 | 127,299 | 0.329 |
+| Blood arena before | 13,426 | 14,184 | 0.482 | 14,051 | 0.648 |
+| Blood arena after | 155,710 | 140,057 | 0.063 | 125,964 | 0.331 |
+| Chez, first run | 36,629 | 37,038 | 0.330 | 16,159 | 1.644 |
+| Chez, second run | 33,526 | 37,583 | 0.339 | 14,567 | 1.699 |
 
 ## Build & Run
 

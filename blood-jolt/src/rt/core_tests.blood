@@ -4917,9 +4917,11 @@ test "jolt_rt_repeat_array_does_not_allocate_intermediate_collections" {
     let start = vm.heap.total_allocs
     let one = jolt.rt.core_natives.call_with_host(mut vm, mut rt, run, [fx(1)])
     let middle = vm.heap.total_allocs
+    let before = vm.heap.alloc_bytes_since_gc
     let many = jolt.rt.core_natives.call_with_host(mut vm, mut rt, run, [fx(128)])
     assert one == .Ok(fx(1)) && many == .Ok(fx(128))
     assert vm.heap.total_allocs - middle == middle - start
+    assert vm.heap.alloc_bytes_since_gc >= before + 128 * std.mem.size_of<jolt.vm.value.JVal>()
 }
 
 test "jolt_rt_repeat_array_preserves_calls_and_bindings" {
