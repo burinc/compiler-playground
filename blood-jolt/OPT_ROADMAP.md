@@ -186,15 +186,16 @@ All 14 Epic #11 workstreams (`A1–A5` and `#13–#21`) have been implemented, i
 
 ## 4.2 Allocation and collection follow-up on Apple Silicon
 
-The baseline is a clean build of `72730fcc8` on `main`, including PR #42. Both builds used `make bloodbuild` with Blood 0.0.26 on macOS ARM64 (virtual Apple M3 Ultra). The comparison runtime was Chez Jolt 0.8.34. All measurements in this section were taken after the rebase.
+This experiment used a fixed snapshot of `main` at `0139ba68cd`, including PRs #42, #45 and #46. The initial PR changes and the revision were rebuilt on that same base as `8d3c77e104` and `f88429a313`. See [PR #44](https://github.com/jolt-lang/compiler-playground/pull/44) for verification after subsequent rebases. All three builds used `make bloodbuild` with Blood 0.0.26 on macOS ARM64 (virtual Apple M3 Ultra). The comparison runtime was Chez Jolt 0.8.34.
 
-### Where time went on main
+### Where time went
 
-A separate symbolized build of the baseline used macOS `sample` and `JOLT_PROFILE_BOOT=1`. A diagnostic build recorded the reason for each failed Tier 2 promotion. The timed builds had no extra instrumentation.
+The initial investigation used macOS `sample` on symbolized builds, `JOLT_PROFILE_BOOT=1` for GC accounting and a diagnostic build for Tier 2 rejection reasons. Release timings exclude this instrumentation.
 
-- In `partial`, Sparkplug's burst runner and three dispatch helpers accounted for 783 of 2,192 main-thread samples. GC used 43 ms over 7.03 seconds of work. The 200-iteration diagnostic rejected six regions during prescreening and seven during optimization or code generation. The string checksum loop calls `(int (.charAt s i))` for every character.
-- In `cons-chain`, publishing staged cells and allocating heap slots accounted for 1,024 of 2,251 main-thread samples. GC used 540 ms over 5.98 seconds. The inner loop failed optimization or code generation and the function failed prescreening. Frequent promotion polls forced live cells out of the staging area, even when the next outer iteration would discard the chain.
-- PR #42 moved object arrays into the heap. The collector now visits elements directly. The live-array benchmark repeats one vector 16 times per row, so the same marking operation still runs repeatedly.
+- Sparkplug dispatch dominated the `partial` string checksum loop. It calls `(int (.charAt s i))` for every character. Several regions failed Tier 2 prescreening or optimization.
+- In `cons-chain`, the runtime spent more time publishing staged cells and allocating heap slots than collecting garbage. The inner loop failed optimization and the function failed prescreening. Frequent promotion polls forced live cells out of the staging area, even when the next outer iteration would discard the chain.
+- PR #42 moved object arrays into the heap. The live-array benchmark repeats one vector 16 times per row. A scan optimized only for repetition added work to arrays of nils and integers.
+- The regex count benchmark spent most samples restarting the matcher for the next run of characters.
 
 ### Runtime changes
 
@@ -202,51 +203,83 @@ Sparkplug skips user-type probes on non-object receivers. ARM64 checks the recei
 
 The ARM64 `cons` shortcut checks the callee and uses the existing bounded staging area. After a poll publishes staged cells, a single fiber with the default quantum can resume for 100,000 steps if Tier 2 rejected the entire current function. The longer interval can delay discovery of a hot nested callee until the next poll. Custom quanta, ready peers, pending GC and promotion epoch changes retain their guards.
 
-The heap tracer marks a repeated prefix of an object array once, then scans the rest normally. It compares raw identities so distinct objects with equal contents survive. Plain sorts with a built-in comparator check every key before using signed fixnum comparisons. Mixed values retain general comparison, keyed sorts stay stable and user comparators still run on VM frames.
+Conditional edits with two to four active keyword pairs reuse the existing multi-assoc path when the result is guaranteed to fit an array map. The runtime keeps the pairs in order in an eight-slot buffer and avoids allocating a temporary vector.
+
+The heap tracer marks a repeated prefix of references once, using raw identity so distinct objects with equal contents survive. For arrays starting with a non-reference, it skips groups of four words only when their combined tag bits exclude every reference. The first uncertain group and any tail still get individual checks. The sweep borrows a contiguous slice of vector or hash trie nodes once per dead run.
+
+The CLI starts with an 11 MiB allocation window, down from 12 MiB. The 6 MiB minimum and the embedding API's fixed thresholds stay unchanged. Smaller windows reduced peak memory further but raised total collection time on the calibrated workload.
+
+Sparkplug avoids validating a single dynamic binding twice when the Var has no validator. For a positive ASCII character class with `+`, the regex counter detects the start of each matching run in one pass. Splits and negated classes keep the existing matcher. Plain sorts with a built-in comparator check every key before using signed fixnum comparisons. Mixed values retain general comparison, keyed sorts stay stable and user comparators still run on VM frames.
 
 ### Release measurements
 
 Both roadmap cases used `--strict-flags --strict-init --summary --tier2` and five batches. The harness used ten startup runs for `partial` and five for calibrated `50k` (seed 7, 102 worker namespaces). The other rows come from `bb benchmarks/chez-gaps.bb all`. Times are medians in milliseconds, per iteration for the roadmap cases and including final GC for `cons-chain` and `vector-sort`. Chez was measured alongside each build.
 
-| Workload | Main | Rebased | Chez with main | Chez with rebased |
+| Workload | Main | Revision | Chez with main | Chez with revision |
 |---|---:|---:|---:|---:|
-| `partial` | 0.2537 | 0.0878 | 0.0755 | 0.0750 |
-| `cons-chain` | 26.612 | 9.541 | 12.208 | 13.095 |
-| GC live object arrays 100k | 6.13 | 4.66 | 8.32 | 8.62 |
-| `vector-sort` | 3.099 | 2.734 | 2.865 | 3.008 |
-| Calibrated `50k` | 5.19 | 5.37 | 4.85 | 4.65 |
-| Dynamic binding 50k | 4.73 | 4.99 | 4.37 | 4.57 |
-| Edit chain with `update` and `cond->` 100k | 11.40 | 14.09 | 10.81 | 10.52 |
-| Map assoc 50k | 7.12 | 7.99 | 9.52 | 10.08 |
+| `partial` | 0.2998 | 0.0851 | 0.0800 | 0.0771 |
+| `cons-chain` | 26.861 | 9.650 | 12.783 | 12.837 |
+| GC live object arrays 100k | 5.56 | 3.73 | 8.66 | 8.27 |
+| `vector-sort` | 3.106 | 2.667 | 2.935 | 3.089 |
+| Calibrated `50k` | 5.29 | 5.49 | 4.39 | 4.99 |
+| Dynamic binding 50k | 4.72 | 4.58 | 4.69 | 4.53 |
+| Edit chain with `update` and `cond->` 100k | 10.87 | 11.73 | 10.84 | 10.42 |
+| Map assoc 50k | 9.50 | 6.18 | 9.43 | 10.14 |
 
-Blood beat Chez on 19 of the 22 warm expressions in both runs. The geometric mean of Blood time divided by Chez time stayed at 0.42 for warm expressions and fell from 0.62 to 0.57 for the 17 cases including final GC. All 39 checksums matched. With periodic GC, threaded p99 latency fell from 0.303 to 0.234 ms in plain mode and from 0.190 to 0.122 ms with arenas. Throughput without periodic GC moved from 161,365 to 163,468 requests/s in plain mode and from 203,267 to 201,560 with arenas.
+Blood beat Chez on 18 of 22 warm expressions on main and 19 on the revision. The geometric mean of Blood time divided by Chez time went from 0.42 to 0.40 for warm expressions and from 0.62 to 0.57 for the 17 cases including final GC. All 39 checksums matched.
 
-### Alternating processes
+The two suites ran at different times. Six workloads in `chez-gaps` took over 3% longer on the revision. In six alternating pairs of the full warm suite, sorted-map and fiber/channel times fell by 1.5% and 1.0%. Edit-chain went from 7.9% slower in the separate runs to 6.8% faster in those pairs. Map assoc was about a third faster in the full suite, but its time barely changed in the smaller group below. Both results are sensitive to which expressions run first.
 
-The two binaries ran in pairs, reversing order on successive pairs. Each number is the median of process medians. The runs used the same roadmap warmups, batch sizes and checksums, the same generated sources for `50k`, and the suite expressions for collections. The selected warm expression runs isolated dynamic binding, edit chain and map assoc from the rest of the suite.
+Across 12 alternating pairs of each final-GC case, vector reduction with `+` was 0.4% faster and persistent-set disj was 0.6% slower. Three cases won at most two of those pairs, so each ran for another 24. Across all 36 pairs, map reduce-kv took 0.6% longer, queue drain took 0.5% longer and vector rseq took 0.8% longer. The revision beat main in 14, 11 and 9 pairs respectively.
 
-| Workload | Pairs | Main (ms) | Rebased (ms) |
-|---|---:|---:|---:|
-| `partial` per iteration | 12 | 0.2626 | 0.0842 |
-| `cons-chain` including GC | 6 | 26.755 | 9.325 |
-| GC live object arrays 100k | 6 | 5.863 | 3.729 |
-| `vector-sort` including GC | 16 | 3.120 | 2.630 |
-| Calibrated `50k` per iteration | 36 | 5.236 | 5.268 |
-| Dynamic binding 50k | 16 | 4.713 | 4.786 |
-| Edit chain with `update` and `cond->` 100k | 16 | 10.994 | 10.910 |
-| Map assoc 50k | 16 | 5.924 | 6.024 |
+With periodic GC, threaded p99 latency fell from 0.311 to 0.226 ms in plain mode and from 0.202 to 0.114 ms with arenas. Six alternating pairs confirmed lower latency in both modes. Without periodic GC, throughput went from 155,521 to 155,458 requests/s in plain mode and from 198,620 to 199,874 with arenas.
 
-The patch reduced `partial` time in all 12 pairs. The large edit-chain slowdown from the full suite did not recur. Calibrated `50k` was 0.6% slower by median and improved in 16 of 36 pairs. The gap to Chez remains. Dynamic binding and map assoc were about 2% slower in isolation.
+### Comparison with the initial PR
+
+Each group ran main, the initial PR build and the revision in separate processes. Groups cycled through all six orders. The time columns show medians of process medians. For each group, we divided the revision time by the main time and subtracted one. The change column shows the median of these percentages, which can differ from the ratio of the column medians. The last column counts the groups in which the revision beat main.
+
+Roadmap runs used the same warmups and batch sizes as the harness. All three builds loaded the same generated `50k` project. The array tests timed 14 explicit collections after two warmups, with 100,000 rows of 16 slots. The distinct case shared a pool of 16 different vectors across rows. The warm expressions ran as a group of five with checksums enabled.
+
+| Workload | Groups | Main (ms) | Initial PR (ms) | Revised (ms) | Paired change vs main | Faster than main |
+|---|---:|---:|---:|---:|---:|---:|
+| `partial` per iteration | 12 | 0.2652 | 0.0850 | 0.0855 | -67.7% | 12/12 |
+| `cons-chain` including GC | 12 | 27.298 | 9.602 | 9.657 | -64.7% | 12/12 |
+| `vector-sort` including GC | 12 | 3.213 | 2.712 | 2.709 | -15.4% | 12/12 |
+| GC, repeated vectors | 12 | 5.380 | 3.551 | 3.487 | -35.3% | 12/12 |
+| GC, distinct references within each row | 12 | 3.888 | 3.934 | 3.003 | -23.6% | 12/12 |
+| GC, integers | 12 | 2.066 | 2.292 | 1.675 | -20.8% | 12/12 |
+| GC, nils | 12 | 1.900 | 2.037 | 1.556 | -19.3% | 12/12 |
+| Calibrated `50k` per iteration | 60 | 5.343 | 5.450 | 5.447 | +0.7% | 26/60 |
+| Dynamic binding 50k | 36 | 4.893 | 4.906 | 4.737 | -2.9% | 24/36 |
+| Edit chain with `update` and `cond->` 100k | 36 | 11.355 | 11.429 | 11.600 | +2.0% | 4/36 |
+| Map assoc 50k | 36 | 8.546 | 8.495 | 8.567 | +1.3% | 16/36 |
+| Regex and split 20k | 36 | 0.451 | 0.452 | 0.292 | -35.5% | 36/36 |
+| Vector conj 200k | 36 | 1.710 | 1.627 | 1.676 | -1.8% | 20/36 |
+
+The short edit-chain test took 2.0% longer than main in the five-expression group. The 95% bootstrap interval for the median paired change was 0.8% to 2.7% slower. Running edit-chain alone for four warmups and 40 measured calls per process gave a 0.1% slowdown across 18 groups, with an interval from 1.0% faster to 0.9% slower. The longer test uses the mean of the 40 calls so it includes every pause.
+
+The first 30 groups for `50k` took 2.0% longer on the revision. The second 30 were 0.1% faster. Across both sets the interval ranged from 0.6% faster to 2.4% slower. The 10-iteration worker probe was 5.5% slower and the five-iteration pipeline probe was 7.8% faster. These probes ran back to back after the main batches, so a GC pause could move between sections. In 12 alternating pairs with an explicit GC before each section, 120 iterations of the full workload took 0.5% longer, 60 worker iterations took 1.5% longer and 60 pipeline iterations took 0.7% less time. The intervals above resample complete groups and cannot account for changing load from other builds on this machine.
+
+Restoring only the 12 MiB CLI window in a separate build did not resolve the worker slowdown. In 18 groups, workers took 4.0% longer than main with 12 MiB and 4.3% longer with 11 MiB. Pipelines went from 4.3% slower with 12 MiB to 12.1% faster with 11 MiB. Overall `50k` went from 0.3% slower to 0.7% faster. The revision keeps 11 MiB at the cost of one extra collection in the standard session.
 
 ### Startup, memory and GC
 
-Warm `partial` startup fell from 6.67 to 6.54 ms across 36 pairs. In 16 pairs, `50k` cold load moved from 91.80 to 92.27 ms and warm load from 84.59 to 84.76 ms. Median peak RSS in persistent sessions increased from 27.13 to 27.45 MiB for `partial` and from 96.55 to 99.05 MiB for `50k`.
+Across 12 groups, median warm startup for `partial` went from 10.19 to 9.91 ms. Median peak RSS in its persistent session went from 27.71 to 27.41 MiB. Across 16 pairs each, cold load for `50k` moved from 106.97 to 105.69 ms and warm load from 99.56 to 101.86 ms. Peak RSS during its persistent run was 101.10 MiB on main and 102.04 MiB on the revision.
 
-Separate runs enabled `JOLT_PROFILE_BOOT=1`. In six pairs with one warmup and five measured `cons-chain` calls, median heap allocations fell from 8,456,306 to 675,854, collections from 89 to 11 and peak RSS from 27.47 to 20.31 MiB. The median of per-process maximum GC pauses fell from 0.475 to 0.270 ms for chains, 7.40 to 5.29 ms for live arrays and 0.269 to 0.245 ms for `partial`. Across 24 pairs of `50k`, both builds collected 20 times and median maximum pauses rose from 1.618 to 1.660 ms.
+Separate runs enabled `JOLT_PROFILE_BOOT=1` for 24 groups on `50k` and 12 on each other workload. The table reports the median of each process's longest pause. The chain probe ran one warmup and five measured calls. It allocated 675,854 objects on the revision, down from 8,456,306 on main, and peak RSS fell from 27.48 to 20.34 MiB. Total GC time on calibrated `50k` went from 24.21 to 24.43 ms.
 
-An additional 24 pairs used 100,000 object arrays of length 16 with one element pattern per run. Median time per explicit collection fell from 4.95 to 3.21 ms for repeated vectors. It rose from 3.52 to 3.55 ms for distinct references, from 1.70 to 1.77 ms for nils and from 1.75 to 1.83 ms for consecutive integers. These microbenchmarks show the cost of the prefix check when there is little marking work to save.
+| Workload | Collections on main | Collections on revision | Main max pause (ms) | Revised max pause (ms) |
+|---|---:|---:|---:|---:|
+| `partial` | 7 | 7 | 0.324 | 0.304 |
+| `cons-chain` | 89 | 11 | 0.794 | 0.518 |
+| GC live object arrays | 17 | 17 | 8.150 | 5.587 |
+| Calibrated `50k` | 20 | 21 | 2.036 | 1.988 |
 
-On macOS ARM64, `make bloodlint` reported zero findings, `make bloodtest` passed 898 tests, `make katamari-test` passed 13 tests and the benchmark harness passed 131 assertions. These local runs did not exercise the x86-64 probe on native hardware.
+### Verification
+
+On macOS ARM64, `make bloodlint` reported zero findings, `make bloodtest` passed 900 tests, `make katamari-test` passed 13 tests and the benchmark harness passed 131 assertions. The Katamari smoke checks passed.
+
+A separate run installed a validator after warming up nested bindings, checked rejection and restoration, and traced 5,000 mixed arrays across three collections. Both builds produced the same output. A further 160 conditional edit combinations matched sequential updates in result, metadata and key order, including identity checks for unchanged maps. After warming up scalar `str` and Class interop, both builds also agreed on class, interface, primitive and exception names. These local runs did not exercise the x86-64 probe on native hardware.
 
 ---
 
