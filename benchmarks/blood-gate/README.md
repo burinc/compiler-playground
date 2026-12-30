@@ -8,8 +8,9 @@ slowdown against Blood.
 ## Running it
 
 Use Babashka, Blood 0.0.26 with its standard library and native build tools,
-an installed Chez Jolt, Git, tar and `/usr/bin/time`. The reference host is
-macOS arm64. Run from a checkout containing the pinned commit and tree in
+libffi headers and library, an installed Chez Jolt, Git, tar and
+`/usr/bin/time`. The reference host is macOS arm64. Run from a checkout
+containing the pinned commit and tree in
 [`ci/blood-gate.edn`](../../ci/blood-gate.edn). Shallow CI checkouts need
 that history. Use `--chez /path/to/jolt` or `CHEZ_JOLT` to select Chez.
 

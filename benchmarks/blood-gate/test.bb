@@ -39,6 +39,7 @@
         (is (fs/regular-file? (fs/path dir pkg "package.blood")))
         (is (seq (fs/glob (fs/path dir pkg "src") "*.blood")))))
     (is (fs/regular-file? (fs/path dir "package.lock")))
+    (is (fs/regular-file? (fs/path dir "blood-jolt/native/ffi.c")))
     (is (not (fs/exists? (fs/path dir "light-cljs"))))))
 
 (deftest compiler-pins
