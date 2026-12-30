@@ -1753,6 +1753,16 @@ pub fn dispatch_jvm_static_pure(
     if cid == jolt.rt.jvm_classes.CLS_DEFLATER && args.is_empty() {
         return jolt.rt.jvm_io_zip_net.dispatch_deflater_static(member)
     }
+    if cid == jolt.rt.jvm_classes.CLS_URL_ENCODER && member == "encode" && (args.len() == 1 || args.len() == 2) {
+        let input = arg_str(heap, args[0])?
+        if args.len() == 2 {
+            let encoding = arg_str(heap, args[1])?.lower()
+            if encoding != "utf-8" && encoding != "utf8" { return .Err("UnsupportedEncodingException: $encoding") }
+        }
+        let encoded = ""
+        std.url.encode_form(mut encoded, input)
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, encoded))
+    }
     if cid == jolt.rt.jvm_classes.CLS_URI {
         return jolt.rt.jvm_io_zip_net.dispatch_uri_static(mut heap, mut store, member, args)
     }
@@ -1916,7 +1926,7 @@ pub fn dispatch_jvm_static_pure(
             if heap.arena_depth > 0u32 {
                 jolt.vm.arena.arena_commit_all(mut heap)
             }
-            return jolt.rt.jvm_lang_math.system_arraycopy(heap, mut store, args)
+            return jolt.rt.jvm_lang_math.system_arraycopy(mut heap, mut store, args)
         }
         if member == "gc" && args.is_empty() {
             store.gc_count += 1u64
@@ -2378,9 +2388,13 @@ priv fn dispatch_byte_buffer_method(mut heap: jolt.vm.heap.Heap, mut store: jolt
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_order_set(heap, mut store, recv, args[0]) }
     }
     if method == "put" || method == "putByte" {
+        if args.len() == 1 && jolt.rt.jvm_nio_util.is_byte_array(heap, args[0]) {
+            let n = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+            return jolt.rt.jvm_nio_util.bb_bulk_transfer(heap, mut store, recv, args[0], 0, n, true)
+        }
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_put_byte_rel(heap, mut store, recv, args[0]) }
         if args.len() == 2 { return jolt.rt.jvm_nio_util.bb_put_byte_abs(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
-        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_put(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
+        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_transfer(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?, true) }
     }
     if method == "putShort" {
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_put_short_rel(heap, mut store, recv, args[0]) }
@@ -2403,9 +2417,13 @@ priv fn dispatch_byte_buffer_method(mut heap: jolt.vm.heap.Heap, mut store: jolt
         if args.len() == 2 { return jolt.rt.jvm_nio_util.bb_put_double_abs(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
     }
     if method == "get" || method == "getByte" {
+        if args.len() == 1 && jolt.rt.jvm_nio_util.is_byte_array(heap, args[0]) {
+            let n = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+            return jolt.rt.jvm_nio_util.bb_bulk_transfer(heap, mut store, recv, args[0], 0, n, false)
+        }
         if args.is_empty() { return jolt.rt.jvm_nio_util.bb_get_byte_rel(heap, mut store, recv) }
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_get_byte_abs(heap, store, recv, arg_i64(heap, args[0])?) }
-        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_get(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
+        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_transfer(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?, false) }
     }
     if method == "getChar" {
         if args.is_empty() { return jolt.rt.jvm_nio_util.bb_get_char_rel(heap, mut store, recv) }
@@ -2928,7 +2946,7 @@ pub fn dispatch_jvm_method(
         {
             return jolt.rt.jvm_io_zip_net.dispatch_enum_opt_method(mut heap, kind, pidx, method, args)
         }
-        if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+        if jolt.rt.jvm_nio_util.is_array_kind(kind) {
             if method == "clone" && args.is_empty() {
                 return jolt.rt.jvm_nio_util.array_clone(mut heap, mut store, recv)
             }

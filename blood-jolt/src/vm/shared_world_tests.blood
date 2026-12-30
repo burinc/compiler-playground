@@ -20,9 +20,10 @@ test "c9_import_empty_collections_preserves_singletons_and_heap_slot_size" {
     let no_ref = jolt.vm.value.NO_ID
 
     // Export empty vector, empty map, empty list (nil meta) from h1.
-    let sv_vec = jolt.vm.shared_world.export_jval(mut h1, w, h1.empty_vec_val, no_ref)
-    let sv_map = jolt.vm.shared_world.export_jval(mut h1, w, h1.empty_map_val, no_ref)
-    let sv_list = jolt.vm.shared_world.export_jval(mut h1, w, h1.empty_list_val, no_ref)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let sv_vec = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, h1.empty_vec_val, no_ref)
+    let sv_map = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, h1.empty_map_val, no_ref)
+    let sv_list = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, h1.empty_list_val, no_ref)
 
     // Import into fresh h2.
     let iv = jolt.vm.shared_world.import_shared_val(mut h2, w, sv_vec, no_ref)
@@ -69,8 +70,9 @@ test "c10_exhaustive_value_conversion_unit" {
     let sm = jolt.vm.ops.sorted_map_from_sorted_entries(mut h1, nil_v, [(k1, kw_a), (k2, kw_b)], nil_v)
     let ss = jolt.vm.ops.sorted_set_from_sorted_keys(mut h1, nil_v, [k1, k2], nil_v)
 
-    let sv_sm = jolt.vm.shared_world.export_jval(mut h1, w, sm, no_ref)
-    let sv_ss = jolt.vm.shared_world.export_jval(mut h1, w, ss, no_ref)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let sv_sm = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, sm, no_ref)
+    let sv_ss = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, ss, no_ref)
     let imp_sm = jolt.vm.shared_world.import_shared_val(mut h2, w, sv_sm, no_ref)
     let imp_ss = jolt.vm.shared_world.import_shared_val(mut h2, w, sv_ss, no_ref)
 
@@ -90,8 +92,8 @@ test "c10_exhaustive_value_conversion_unit" {
     let sub_v = jolt.vm.heap.alloc_obj(mut h1, .SubVec { vec_val: base_v, start: 1u32, end: 3u32, meta: nil_v })
     let vseq = jolt.vm.heap.alloc_obj(mut h1, .VecSeq { vec_val: base_v, idx: 1u32, end: 4u32, rev: false, meta: nil_v })
 
-    let imp_sub = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, sub_v, no_ref), no_ref)
-    let imp_vseq = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, vseq, no_ref), no_ref)
+    let imp_sub = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, sub_v, no_ref), no_ref)
+    let imp_vseq = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, vseq, no_ref), no_ref)
     assert jolt.vm.ops.vec_count(h2, imp_sub) == 2u32
     assert (jolt.vm.ops.vec_nth(h2, imp_sub, 0u32).ok() ?? nil_v).word == jolt.vm.value.JVal.fixnum(20).word
     assert jolt.vm.ops.seq_first(mut h2, imp_vseq).word == jolt.vm.value.JVal.fixnum(20).word
@@ -109,14 +111,14 @@ test "c10_exhaustive_value_conversion_unit" {
     let s1 = jolt.vm.heap.alloc_string(mut h1, "xyz")
     let sseq = jolt.vm.heap.alloc_obj(mut h1, .StringSeq { str_val: s1, idx: 1u32 })
 
-    let imp_lr = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, lr, no_ref), no_ref)
-    let imp_rg = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, rg, no_ref), no_ref)
-    let imp_me = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, me, no_ref), no_ref)
-    let imp_red = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, red, no_ref), no_ref)
-    let imp_q = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, q2, no_ref), no_ref)
-    let imp_ac = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, ac, no_ref), no_ref)
-    let imp_cs = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, cs, no_ref), no_ref)
-    let imp_sseq = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, sseq, no_ref), no_ref)
+    let imp_lr = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, lr, no_ref), no_ref)
+    let imp_rg = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, rg, no_ref), no_ref)
+    let imp_me = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, me, no_ref), no_ref)
+    let imp_red = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, red, no_ref), no_ref)
+    let imp_q = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, q2, no_ref), no_ref)
+    let imp_ac = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, ac, no_ref), no_ref)
+    let imp_cs = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, cs, no_ref), no_ref)
+    let imp_sseq = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, sseq, no_ref), no_ref)
 
     assert h2.objs[imp_lr.as_obj_id().to_u64()].obj is .LongRange { cur: 2i64, end: 10i64, step: 2i64, .. }
     assert h2.objs[imp_rg.as_obj_id().to_u64()].obj is .Range { .. }
@@ -124,7 +126,7 @@ test "c10_exhaustive_value_conversion_unit" {
     assert h2.objs[imp_red.as_obj_id().to_u64()].obj is .Reduced(_)
     assert jolt.vm.ops.queue_peek(h2, imp_q).word == jolt.vm.value.JVal.fixnum(11).word
     assert h2.objs[imp_ac.as_obj_id().to_u64()].obj is .ArrayChunk { off: 0u32, end: 2u32, .. }
-    let imp_base = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, base_v, no_ref), no_ref)
+    let imp_base = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, base_v, no_ref), no_ref)
     match h2.objs[imp_cs.as_obj_id().to_u64()].obj {
         .ChunkedSeq { chunk_vec, offset, len, more, meta } => {
             assert chunk_vec.word == imp_base.word
@@ -139,7 +141,7 @@ test "c10_exhaustive_value_conversion_unit" {
 
     // 4. Delay (realized + unrealized)
     let d_real = jolt.vm.heap.alloc_obj(mut h1, .Delay { fn_val: nil_v, val: jolt.vm.value.JVal.fixnum(42), err: nil_v, realized: true })
-    let imp_d = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, w, d_real, no_ref), no_ref)
+    let imp_d = jolt.vm.shared_world.import_shared_val(mut h2, w, jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, d_real, no_ref), no_ref)
     match h2.objs[imp_d.as_obj_id().to_u64()].obj {
         .Delay { val, realized, .. } => {
             assert realized
@@ -150,9 +152,9 @@ test "c10_exhaustive_value_conversion_unit" {
 
     // 5. Unsupported value (ChannelHandle): NEVER silently turns into EmptyList!
     let ch = jolt.vm.heap.alloc_obj(mut h1, .ChannelHandle { chan_id: 7u32 })
-    let strict_res = jolt.vm.shared_world.export_jval_strict(mut h1, w, ch, no_ref)
+    let strict_res = jolt.vm.shared_world.export_jval_strict(mut h1, mut array_store, w, ch, no_ref)
     assert strict_res.is_err()
-    let sv_ch = jolt.vm.shared_world.export_jval(mut h1, w, ch, no_ref)
+    let sv_ch = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, ch, no_ref)
     assert jolt.vm.shared_world.shared_val_unsupported_reason(w, sv_ch).is_some()
     let imp_ch = jolt.vm.shared_world.import_shared_val(mut h2, w, sv_ch, no_ref)
     match h2.objs[imp_ch.as_obj_id().to_u64()].obj {
@@ -180,7 +182,8 @@ test "shared_queue_preserves_front_offset_and_rear_across_vector_slabs" {
     for i in 161u32..198u32 {
         q = jolt.vm.ops.queue_conj(mut h1, q, jolt.vm.value.JVal.fixnum(i.to_i64())).ok() ?? nil_v
     }
-    let exported = jolt.vm.shared_world.export_jval(mut h1, w, q, no_ref)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let exported = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, q, no_ref)
     let imported = jolt.vm.shared_world.import_shared_val(mut h2, w, exported, no_ref)
     let cur = imported
     for i in 33u32..198u32 {
@@ -201,8 +204,9 @@ test "c11_canonical_string_identity_and_atom_cas" {
     let nil_v = jolt.vm.value.JVal.nil()
 
     let s1 = jolt.vm.heap.alloc_string(mut h1, "canonical-atom-str")
-    let sv1 = jolt.vm.shared_world.export_jval(mut h1, w, s1, no_ref)
-    let sv2 = jolt.vm.shared_world.export_jval(mut h1, w, s1, no_ref)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let sv1 = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, s1, no_ref)
+    let sv2 = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, s1, no_ref)
     assert sv1 == sv2
 
     // Import into h2 twice: MUST return exact same local StringId!
@@ -211,7 +215,7 @@ test "c11_canonical_string_identity_and_atom_cas" {
     assert w_s1.word == w_s2.word
 
     // Re-export from h2 back to SharedWorld: MUST produce identical SharedVal!
-    let sv_back = jolt.vm.shared_world.export_jval(mut h2, w, w_s1, no_ref)
+    let sv_back = jolt.vm.shared_world.export_jval(mut h2, mut array_store, w, w_s1, no_ref)
     assert sv_back == sv1
 
     // Import back into h1: MUST recover exact original StringId (`identical?`)!
@@ -220,7 +224,7 @@ test "c11_canonical_string_identity_and_atom_cas" {
 
     // Shared Atom CAS with string value succeeds on 1st try!
     let atm = jolt.vm.heap.alloc_obj(mut h1, .Atom { val: s1, meta: nil_v, validator: nil_v, watches: nil_v })
-    let sv_atm = jolt.vm.shared_world.export_jval(mut h1, w, atm, no_ref)
+    let sv_atm = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, atm, no_ref)
     let w_atm = jolt.vm.shared_world.import_shared_val(mut h2, w, sv_atm, no_ref)
     let .Some((_, _, cid)) = jolt.vm.shared_world.lookup_shared_cell(h2, w, w_atm.as_obj_id()) else {
         assert false
@@ -233,7 +237,7 @@ test "c11_canonical_string_identity_and_atom_cas" {
         return
     }
     let read_local = jolt.vm.shared_world.import_shared_val(mut h2, w, read_sv, no_ref)
-    let exp_sv = jolt.vm.shared_world.export_jval(mut h2, w, read_local, no_ref)
+    let exp_sv = jolt.vm.shared_world.export_jval(mut h2, mut array_store, w, read_local, no_ref)
     let cas_ok = jolt.vm.shared_world.shared_atom_cas(w, cid, exp_sv, exp_sv)
     assert cas_ok
     let (_, version) = jolt.vm.shared_world.shared_atom_read(w, cid) ?? (sv1, std.u64.MAX)
@@ -245,7 +249,7 @@ test "c11_canonical_string_identity_and_atom_cas" {
 
     // GC sweeping an unrooted shared string cleans local_str_to_shared / shared_str_to_local.
     let tmp_s = jolt.vm.heap.alloc_string(mut h2, "ephemeral-gc-str")
-    let _ = jolt.vm.shared_world.export_jval(mut h2, w, tmp_s, no_ref)
+    let _ = jolt.vm.shared_world.export_jval(mut h2, mut array_store, w, tmp_s, no_ref)
     let gc = jolt.vm.gc.GcState.new()
     jolt.vm.gc.begin_mark(mut gc, mut h2)
     jolt.vm.gc.mark_value(mut gc, h2, h2.empty_vec_val)
@@ -276,9 +280,10 @@ test "c12_cross_domain_keyword_and_symbol_translation" {
     let w_sym = jolt.vm.heap.alloc_symbol(mut h_worker, .Some("w.ns"), "worker-sym")
     let m_sym = jolt.vm.heap.alloc_symbol(mut h_main, .Some("m.ns"), "main-sym")
 
-    let sv_wkw = jolt.vm.shared_world.export_jval(mut h_worker, w, w_kw, no_ref)
-    let sv_wqkw = jolt.vm.shared_world.export_jval(mut h_worker, w, w_qkw, no_ref)
-    let sv_wsym = jolt.vm.shared_world.export_jval(mut h_worker, w, w_sym, no_ref)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let sv_wkw = jolt.vm.shared_world.export_jval(mut h_worker, mut array_store, w, w_kw, no_ref)
+    let sv_wqkw = jolt.vm.shared_world.export_jval(mut h_worker, mut array_store, w, w_qkw, no_ref)
+    let sv_wsym = jolt.vm.shared_world.export_jval(mut h_worker, mut array_store, w, w_sym, no_ref)
 
     // Import into main: MUST re-intern into main's table without colliding with m_kw / m_sym!
     let imp_wkw = jolt.vm.shared_world.import_shared_val(mut h_main, w, sv_wkw, no_ref)
@@ -317,7 +322,8 @@ test "jolt_vm_shared_field_writes_keep_the_declared_field_index" {
     let none = jolt.vm.value.NO_ID
     // Two independent producers both start at local field cache slot zero.
     let _ = jolt.vm.bytecode.add_get_field_ic(mut other.ics)
-    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut other, none, none, none, w)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut other, mut array_store, none, none, none, w)
     let slot = jolt.vm.bytecode.add_get_field_ic(mut vm.ics)
     let pb = jolt.rt.seq_transduce.ProtoBuilder.new("write-and-read", "test", 3)
     pb.add_arity(2, false)
@@ -325,7 +331,7 @@ test "jolt_vm_shared_field_writes_keep_the_declared_field_index" {
     pb.emit_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, 2, 0, slot)
     pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
     let pid = pb.finish(mut vm)
-    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, none, none, none, w)
+    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, mut array_store, none, none, none, w)
     let shared_id = vm.heap.code_ids.protos.local_to_shared[pid.to_u64()]
     let (field, cache) = w.code.with_mutex { c =>
         let code = c.protos[shared_id.to_u64()].code
@@ -371,11 +377,12 @@ priv fn check_protocol_sync() {
     let stale_vid = jolt.vm.var_ns.intern_var(mut vm_stale.env, "user", "v-ver")
     jolt.vm.var_ns.set_var_root(mut vm_stale.env, stale_vid, jolt.vm.value.JVal.fixnum(1))
 
-    let ep1 = jolt.vm.shared_world.publish_vm_code_delta(mut vm_main, no_ref, no_ref, no_ref, w)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let ep1 = jolt.vm.shared_world.publish_vm_code_delta(mut vm_main, mut array_store, no_ref, no_ref, no_ref, w)
     assert ep1 >= 1u64
 
     // Publishing from stale VM MUST NOT clobber newer var root or decrease code_epoch!
-    let ep2 = jolt.vm.shared_world.publish_vm_code_delta(mut vm_stale, no_ref, no_ref, no_ref, w)
+    let ep2 = jolt.vm.shared_world.publish_vm_code_delta(mut vm_stale, mut array_store, no_ref, no_ref, no_ref, w)
     assert ep2 >= ep1
     let atomic_ep = w.code_epoch.with { a => a.load(.Acquire) }
     assert atomic_ep >= ep1
@@ -424,13 +431,15 @@ test "h10_large_string_dedup_and_completed_future_reclamation" {
     let first_sv = jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
     for i in 0..10 {
         let ls = jolt.vm.heap.alloc_string(mut h1, big_txt)
-        let sv = jolt.vm.shared_world.export_jval(mut h1, w, ls, no_ref)
+        let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+        let sv = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, ls, no_ref)
         if i == 0 { first_sv = sv } else {
             assert sv != first_sv
             let other = jolt.vm.shared_world.import_shared_val(mut h2, w, sv, no_ref)
             assert other.word != jolt.vm.shared_world.import_shared_val(mut h2, w, first_sv, no_ref).word
         }
-        assert sv == jolt.vm.shared_world.export_jval(mut h1, w, ls, no_ref)
+        let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+        assert sv == jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, ls, no_ref)
     }
     let (_, _, slab_cnt) = jolt.vm.shared_world.shared_world_reclaim_stats(w)
     assert slab_cnt == 1u64
@@ -438,9 +447,10 @@ test "h10_large_string_dedup_and_completed_future_reclamation" {
     let nil = jolt.vm.value.JVal.nil()
     let v = jolt.vm.shared_world.import_shared_val(mut h1, w, first_sv, no_ref)
     let a = jolt.vm.heap.alloc_obj(mut h1, .Atom { val: v, meta: nil, validator: nil, watches: nil })
-    let _ = jolt.vm.shared_world.export_jval(mut h1, w, a, no_ref)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let _ = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, a, no_ref)
     let other = jolt.vm.heap.alloc_string(mut h1, big_txt)
-    let diff = jolt.vm.shared_world.export_jval(mut h1, w, other, no_ref)
+    let diff = jolt.vm.shared_world.export_jval(mut h1, mut array_store, w, other, no_ref)
     let (_, _, ac) = jolt.vm.shared_world.lookup_shared_cell(h1, w, a.as_obj_id()) ?? (0u64, 0u8, 0u64)
     assert !jolt.vm.shared_world.shared_atom_cas(w, ac, diff, first_sv)
     assert jolt.vm.shared_world.shared_atom_cas(w, ac, first_sv, diff)
@@ -518,7 +528,8 @@ test "c17_concurrent_publish_vm_code_delta_monotonic_no_duplicates" {
                     let prev_ep: u64 = 0u64
                     for step in 0..10 {
                         jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.fixnum((idx * 100 + step).to_i64()))
-                        let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, no_ref, no_ref, no_ref, wl)
+                        let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+                        let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, mut array_store, no_ref, no_ref, no_ref, wl)
                         assert ep >= prev_ep
                         prev_ep = ep
                     }
@@ -648,7 +659,8 @@ test "jolt_review_ref_inflation_and_stale_transaction" {
     let stale = jolt.rt.core_natives.stm_txn_read_ref_local(mut vm, mut rt, tid, r)
     assert stale.word == jolt.vm.value.JVal.stm_retry().word
     let w = jolt.vm.shared_world.SharedWorld.new()
-    let _ = jolt.vm.shared_world.export_jval(mut vm.heap, w, r, 42u32)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let _ = jolt.vm.shared_world.export_jval(mut vm.heap, mut array_store, w, r, 42u32)
     let .Some((_, _, cid)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, w, r.as_obj_id()) else {
         assert false
         jolt.vm.shared_world.SharedWorld.release(move w)
@@ -681,7 +693,8 @@ test "jolt_review_quiescent_shared_graph_reclamation" {
             let xs: Vec<jolt.vm.value.JVal> = []
             for _ in 0..300 { xs.push(local) }
             let vec = jolt.vm.ops.vec_from_slice(mut h, xs.view_of())
-            let sv = jolt.vm.shared_world.export_jval(mut h, w, vec, jolt.vm.value.NO_ID)
+            let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+            let sv = jolt.vm.shared_world.export_jval(mut h, mut array_store, w, vec, jolt.vm.value.NO_ID)
             let cid = if i == 0 && round == 0 { keep } else { jolt.vm.shared_world.shared_future_alloc(w) }
             jolt.vm.shared_world.shared_future_complete(w, cid, false, sv)
         }
@@ -730,10 +743,11 @@ priv fn check_divergent_ids() {
     let f = make_return_fn(mut a, 11i16)
     let g = make_return_fn(mut b, 22i16)
     let no = jolt.vm.value.NO_ID
-    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut a, no, no, no, w)
-    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut b, no, no, no, w)
-    let sf = jolt.vm.shared_world.export_jval(mut a.heap, w, f, no)
-    let sg = jolt.vm.shared_world.export_jval(mut b.heap, w, g, no)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut a, mut array_store, no, no, no, w)
+    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut b, mut array_store, no, no, no, w)
+    let sf = jolt.vm.shared_world.export_jval(mut a.heap, mut array_store, w, f, no)
+    let sg = jolt.vm.shared_world.export_jval(mut b.heap, mut array_store, w, g, no)
     let epoch = 0u64
     let _ = jolt.vm.shared_world.sync_worker_vm_code(mut b, w, mut epoch)
     for pair in [(sf, 11i64), (sg, 22i64)] {

@@ -1626,7 +1626,7 @@ pub fn identity_hash_code_in_heap(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.
 }
 
 pub fn system_arraycopy(
-    heap: jolt.vm.heap.Heap,
+    mut heap: jolt.vm.heap.Heap,
     mut store: jolt.rt.jvm_nio_util.JvmStore,
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, str> {
@@ -1639,13 +1639,14 @@ pub fn system_arraycopy(
     let src_pos = arg_i32_int_value(heap, args[1])?.to_i64()
     let dst_pos = arg_i32_int_value(heap, args[3])?.to_i64()
     let len = arg_i32_int_value(heap, args[4])?.to_i64()
-    let .Some((_, sk, sp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
+    let .Some((sc, sk, sp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else {
         return .Err("ArrayStoreException: source is not an array")
     }
-    let .Some((_, dk, dp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[2]) else {
+    let .Some((dc, dk, dp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[2]) else {
         return .Err("ArrayStoreException: destination is not an array")
     }
-    if sk != dk {
+    let shared = sk == jolt.rt.jvm_nio_util.JVM_KIND_SHARED_ARRAY || dk == jolt.rt.jvm_nio_util.JVM_KIND_SHARED_ARRAY
+    if (shared && sc != dc) || (!shared && sk != dk) {
         return .Err("ArrayStoreException: incompatible array types")
     }
     let su = sp.to_u64()
@@ -1661,6 +1662,15 @@ pub fn system_arraycopy(
     let spu = src_pos.to_u64()
     let dpu = dst_pos.to_u64()
     let lu = len.to_u64()
+    if shared {
+        // A self-copy may overlap. Traverse backwards when shifting right.
+        for step in 0..len {
+            let i = if dst_pos > src_pos { len - step - 1 } else { step }
+            let v = jolt.rt.jvm_nio_util.array_get(mut heap, store, args[0], src_pos + i)?
+            let _ = jolt.rt.jvm_nio_util.array_set(heap, mut store, args[2], dst_pos + i, v)?
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
     match sk {
         jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY => {
             let tmp: Vec<i64> = Vec.with_capacity(lu)

@@ -35,7 +35,9 @@ test "jolt_comp_deps_parse_basic_deps_edn" {
 
     assert cfg.paths == ["src", "resources"]
     assert cfg.extra_paths == ["env/dev"]
-    assert cfg.local_roots == ["../local-lib", "../ns-local"]
+    assert cfg.deps.len() == 2
+    assert cfg.deps.get_view("my.org/local-lib") is .Some(.Local("../local-lib"))
+    assert cfg.deps.get_view("my.org/ns-local") is .Some(.Local("../ns-local"))
 
     let .Some(dev) = cfg.aliases.get_view("dev") else { assert false; return }
     assert dev.extra_paths == ["dev", "test"]
@@ -60,7 +62,7 @@ test "jolt_comp_deps_parse_errors_and_empty" {
         return
     }
     assert empty_cfg.paths.is_empty()
-    assert empty_cfg.local_roots.is_empty()
+    assert empty_cfg.deps.is_empty()
 
     assert jolt.comp.deps.parse_deps_edn("[1 2 3]").is_err()
     assert jolt.comp.deps.parse_deps_edn("{:paths [123]}").is_err()
@@ -73,7 +75,7 @@ test "jolt_comp_deps_parse_clj200k_fixture" {
     let .Ok(cfg) = jolt.comp.deps.parse_deps_edn(fixture) else { assert false; return }
     assert cfg.paths == ["src"]
     assert cfg.extra_paths.is_empty()
-    assert cfg.local_roots.is_empty()
+    assert cfg.deps.is_empty()
     assert cfg.aliases.len() == 0
 
     // Also validate live target/clj200k/deps.edn if accessible on this checkout.
@@ -137,12 +139,12 @@ test "jolt_comp_deps_resolve_roots_aliases_sdeps_and_local_roots" {
         )
 
         // Default project without deps.edn falls back to ["src"].
-        let bare_roots = jolt.comp.deps.resolve_source_roots(no_deps_proj, [], .None)
-        assert bare_roots == [std.path.join_in(flavor, no_deps_proj, "src")]
+        let .Ok(bare_roots) = jolt.comp.deps.resolve_project(no_deps_proj, .None, [], .None) else { assert false; return }
+        assert bare_roots.roots == [std.path.join_in(flavor, no_deps_proj, "src")]
 
         // Aliases prepend :extra-paths in order, followed by :paths, then transitive local roots.
-        let dev_test = jolt.comp.deps.resolve_source_roots(proj, [":dev", "test"], .None)
-        assert dev_test == [
+        let .Ok(dev_test) = jolt.comp.deps.resolve_project(proj, .None, [":dev", "test"], .None) else { assert false; return }
+        assert dev_test.roots == [
             std.path.join_in(flavor, proj, "dev"),
             std.path.join_in(flavor, proj, "test"),
             std.path.join_in(flavor, proj, "src"),
@@ -153,8 +155,8 @@ test "jolt_comp_deps_resolve_roots_aliases_sdeps_and_local_roots" {
         ]
 
         // :replace-paths replaces base :paths while still keeping :extra-paths first.
-        let replaced = jolt.comp.deps.resolve_source_roots(proj, ["dev", "replace"], .None)
-        assert replaced == [
+        let .Ok(replaced) = jolt.comp.deps.resolve_project(proj, .None, ["dev", "replace"], .None) else { assert false; return }
+        assert replaced.roots == [
             std.path.join_in(flavor, proj, "dev"),
             std.path.join_in(flavor, proj, "alt-src"),
             std.path.join_in(flavor, lib_a, "a-src"),
@@ -164,8 +166,8 @@ test "jolt_comp_deps_resolve_roots_aliases_sdeps_and_local_roots" {
 
         // -Sdeps override can override :paths and add extra aliases.
         let sdeps = "{:paths [\"override-src\"] :aliases {:extra {:extra-paths [\"sdeps-dev\"]}}}"
-        let overridden = jolt.comp.deps.resolve_source_roots(proj, [":extra"], .Some(sdeps))
-        assert overridden == [
+        let .Ok(overridden) = jolt.comp.deps.resolve_project(proj, .None, [":extra"], .Some(sdeps)) else { assert false; return }
+        assert overridden.roots == [
             std.path.join_in(flavor, proj, "sdeps-dev"),
             std.path.join_in(flavor, proj, "override-src"),
             std.path.join_in(flavor, lib_a, "a-src"),

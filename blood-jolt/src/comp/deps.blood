@@ -9,6 +9,7 @@ pub struct AliasConfig {
     pub extra_paths: Vec<str>
     pub replace_paths: Option<Vec<str>>
     pub main_opts: Vec<str>
+    pub has_main_opts: bool
     pub exec_fn: Option<str>
 }
 
@@ -17,23 +18,41 @@ priv fn empty_alias_config() -> AliasConfig {
         extra_paths: []
         replace_paths: .None
         main_opts: []
+        has_main_opts: false
         exec_fn: .None
     }
 }
 
+pub struct NativeSpec {
+    pub name: str
+    pub paths: Vec<str>
+    pub optional: bool
+}
+
+priv struct AliasDeps {
+    extra: Map<str, Dependency>
+    replacement: Option<Map<str, Dependency>>
+}
+
 pub struct DepsConfig {
+    pub natives: Vec<NativeSpec>
     pub paths: Vec<str>
     pub extra_paths: Vec<str>
     pub aliases: Map<str, AliasConfig>
-    pub local_roots: Vec<str>
+    has_paths: bool
+    pub deps: Map<str, Dependency>
+    alias_deps: Map<str, AliasDeps>
 }
 
-priv fn empty_deps_config() -> DepsConfig {
+priv fn DepsConfig.empty() -> DepsConfig {
     DepsConfig {
+        natives: []
         paths: []
         extra_paths: []
         aliases: Map.new()
-        local_roots: []
+        has_paths: false
+        deps: Map.new()
+        alias_deps: Map.new()
     }
 }
 
@@ -54,18 +73,9 @@ priv fn empty_ns_header() -> NsHeader {
     }
 }
 
-priv struct ParsedDeps {
-    config: DepsConfig
-    has_paths: bool
-    alias_local_roots: Map<str, Vec<str>>
-}
-
-priv fn ParsedDeps.empty() -> ParsedDeps {
-    ParsedDeps {
-        config: empty_deps_config()
-        has_paths: false
-        alias_local_roots: Map.new()
-    }
+pub enum Dependency {
+    Local(str)
+    Git(jolt.comp.git.Coordinate)
 }
 
 // ---------------------------------------------------------------------------
@@ -351,37 +361,123 @@ priv fn parse_string_vec(
     }
 }
 
-priv fn extract_local_roots_from_deps_map(
+priv fn parse_natives(tree: katamari.syntax.SyntaxTree, bytes: [u8], id: katamari.syntax.NodeId)
+    -> Result<Vec<NativeSpec>, str> {
+    let .Collection { kind, children } = tree.nodes[unwrap_meta(tree, id).index].kind else {
+        return .Err(":jolt/native must be a vector of library declarations")
+    }
+    if kind != katamari.syntax.CollectionKind.Vector && kind != katamari.syntax.CollectionKind.List {
+        return .Err(":jolt/native must be a vector of library declarations")
+    }
+    let items: Vec<katamari.syntax.NodeId> = []
+    expand_elements(tree, bytes, children.view_of(), mut items)
+    let specs: Vec<NativeSpec> = []
+    let platform = if std.os.macos() { "darwin" } else if std.os.linux() { "linux" } else { "windows" }
+    for item in items {
+        if string_text(tree, bytes, item)? is .Some(path) {
+            specs.push(NativeSpec { name: path.clone(), paths: [move path], optional: false })
+            continue
+        }
+        let .Some((fields, ns)) = map_entries(tree, bytes, item) else {
+            return .Err(":jolt/native entries must be maps or library paths")
+        }
+        if fields.len() % 2 != 0 { return .Err("odd number of forms in :jolt/native entry") }
+        let spec = NativeSpec { name: "", paths: [], optional: false }
+        let process = false
+        let i = 0u64
+        while i < fields.len() {
+            let key = keyword_text(tree, bytes, fields[i], ns) ?? ""
+            let value = fields[i + 1]
+            if key == "name" {
+                let .Some(name) = string_text(tree, bytes, value)? else { return .Err(":jolt/native :name must be a string") }
+                spec.name = move name
+            } else if key == "process" || key == "optional" {
+                let .Boolean(flag) = tree.nodes[unwrap_meta(tree, value).index].kind else {
+                    return .Err(":jolt/native :$key must be a boolean")
+                }
+                if key == "process" { process = flag } else { spec.optional = flag }
+            } else if key == platform || (key == "mac" && std.os.macos() && spec.paths.is_empty()) {
+                if string_text(tree, bytes, value)? is .Some(path) {
+                    spec.paths = [move path]
+                } else {
+                    spec.paths = parse_string_vec(tree, bytes, value, ":jolt/native :$key")?
+                }
+            }
+            i += 2
+        }
+        // :process uses symbols already visible through RTLD_DEFAULT.
+        if !process { specs.push(move spec) }
+    }
+    .Ok(move specs)
+}
+
+// Keep platform paths relative to the manifest that supplied them. A bare
+// soname has no slash and must go through the system loader's search path.
+priv fn collect_natives(mut out: Vec<NativeSpec>, base: str, specs: Vec<NativeSpec>) {
+    for spec in specs {
+        let paths: Vec<str> = []
+        for candidate in spec.paths {
+            let dyld = std.os.macos() && (candidate.starts_with("@loader_path/")
+                || candidate.starts_with("@executable_path/") || candidate.starts_with("@rpath/"))
+            if candidate.contains("/") && !dyld {
+                let path = resolve_against(base, candidate)
+                paths.push(if path.contains("/") { move path } else { "./$path" })
+            } else {
+                paths.push(candidate.clone())
+            }
+        }
+        for i in 0..out.len() {
+            if (!spec.name.is_empty() && out[i].name == spec.name) || (spec.name.is_empty() && out[i].paths == paths) {
+                if out[i].paths.is_empty() { out[i].paths = std.mem.take(mut paths) }
+                break
+            }
+        } else {
+            out.push(NativeSpec { name: spec.name.clone(), paths: move paths, optional: spec.optional })
+        }
+    }
+}
+
+priv fn extract_deps(
     tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
     id: katamari.syntax.NodeId,
-    mut out: Vec<str>
+    mut out: Map<str, Dependency>
 ) -> Result<(), str> {
-    let .Some((entries, _)) = map_entries(tree, bytes, id) else {
-        return .Err(":deps must be a map")
-    }
-    if (entries.len() & 1) != 0 {
-        return .Err(":deps map has an odd number of forms")
-    }
+    let .Some((entries, _)) = map_entries(tree, bytes, id) else { return .Err(":deps must be a map") }
+    if (entries.len() & 1) != 0 { return .Err(":deps map has an odd number of forms") }
     let i: u64 = 0
-    while i + 1 < entries.len() {
-        let coord_id = entries[i + 1]
-        if map_entries(tree, bytes, coord_id) is .Some((centries, cns)) {
-            let j: u64 = 0
-            while j + 1 < centries.len() {
-                if keyword_text(tree, bytes, centries[j], cns) is .Some(ckey) {
-                    if ckey == "local/root" {
-                        let s_opt = string_text(tree, bytes, centries[j + 1])?
-                        let .Some(root_str) = s_opt else {
-                            return .Err(":local/root must be a string")
-                        }
-                        push_unique(mut out, move root_str)
-                    }
-                }
-                j += 2
+    while i < entries.len() {
+        let key = entries[i]
+        let coord = entries[i + 1]
+        i += 2
+        let .Some(lib) = symbol_text(tree, bytes, key) else { continue }
+        let .Some((fields, ns)) = map_entries(tree, bytes, coord) else { continue }
+        let local: Option<str> = .None
+        let git = jolt.comp.git.Coordinate { lib: lib.clone(), url: "", sha: "", tag: "", root: "" }
+        let has_url = false
+        let has_pin = false
+        let j: u64 = 0
+        while j + 1 < fields.len() {
+            let k = fields[j]
+            let v = fields[j + 1]
+            j += 2
+            let .Some(field) = keyword_text(tree, bytes, k, ns) else { continue }
+            if field != "local/root" && field != "git/url" && field != "git/sha" && field != "git/tag" && field != "deps/root" { continue }
+            let .Some(value) = string_text(tree, bytes, v)? else { return .Err("$lib :$field must be a string") }
+            match field {
+                "local/root" => local = .Some(move value)
+                "git/url" => { has_url = true; git.url = move value }
+                "git/sha" => { has_pin = true; git.sha = move value }
+                "git/tag" => { has_pin = true; git.tag = move value }
+                _ => git.root = move value
             }
         }
-        i += 2
+        if local is .Some(root) {
+            out.insert(move lib, .Local(move root))
+        } else if has_url || has_pin {
+            if !has_url { git.url = jolt.comp.git.infer_url(lib) }
+            out.insert(move lib, .Git(move git))
+        }
     }
     .Ok(())
 }
@@ -390,7 +486,7 @@ priv fn parse_alias_entry(
     tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
     id: katamari.syntax.NodeId,
-    mut alias_local_roots: Vec<str>
+    mut alias_deps: AliasDeps
 ) -> Result<AliasConfig, str> {
     let cfg = empty_alias_config()
     let .Some((entries, default_ns)) = map_entries(tree, bytes, id) else {
@@ -418,6 +514,7 @@ priv fn parse_alias_entry(
                 cfg.replace_paths = .Some(move ps)
             } else if k == "main-opts" {
                 let opts = parse_string_vec(tree, bytes, val_id, ":main-opts")?
+                cfg.has_main_opts = true
                 cfg.main_opts = move opts
             } else if k == "exec-fn" {
                 if symbol_text(tree, bytes, val_id) is .Some(sym) {
@@ -430,8 +527,12 @@ priv fn parse_alias_entry(
                         return .Err(":exec-fn must be a symbol or string")
                     }
                 }
-            } else if k == "extra-deps" || k == "replace-deps" || k == "deps" {
-                extract_local_roots_from_deps_map(tree, bytes, val_id, mut alias_local_roots)?
+            } else if k == "extra-deps" {
+                extract_deps(tree, bytes, val_id, mut alias_deps.extra)?
+            } else if k == "replace-deps" || (k == "deps" && alias_deps.replacement.is_none()) {
+                let deps: Map<str, Dependency> = Map.new()
+                extract_deps(tree, bytes, val_id, mut deps)?
+                alias_deps.replacement = .Some(move deps)
             }
         }
         i += 2
@@ -439,7 +540,7 @@ priv fn parse_alias_entry(
     .Ok(move cfg)
 }
 
-priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
+pub fn parse_deps_edn(source: str) -> Result<DepsConfig, str> {
     let bytes: [u8] = source
     let tree = jolt.parser.parse_bytes(bytes) catch {
         err => return .Err(err.message())
@@ -447,7 +548,7 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
     let roots: Vec<katamari.syntax.NodeId> = []
     expand_elements(tree, bytes, tree.roots.view_of(), mut roots)
     if roots.is_empty() {
-        return .Ok(ParsedDeps.empty())
+        return .Ok(DepsConfig.empty())
     }
     if roots.len() > 1 {
         return .Err("deps.edn must contain a single top-level map")
@@ -458,20 +559,22 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
     if (entries.len() & 1) != 0 {
         return .Err("deps.edn root map has an odd number of forms")
     }
-    let parsed = ParsedDeps.empty()
+    let parsed = DepsConfig.empty()
     let i: u64 = 0
     while i + 1 < entries.len() {
         if keyword_text(tree, bytes, entries[i], default_ns) is .Some(k) {
             let val_id = entries[i + 1]
             if k == "paths" {
                 let ps = parse_string_vec(tree, bytes, val_id, ":paths")?
-                parsed.config.paths = move ps
+                parsed.paths = move ps
                 parsed.has_paths = true
             } else if k == "extra-paths" {
                 let ps = parse_string_vec(tree, bytes, val_id, ":extra-paths")?
-                extend_unique(mut parsed.config.extra_paths, ps.view_of())
+                extend_unique(mut parsed.extra_paths, ps.view_of())
+            } else if k == "jolt/native" {
+                parsed.natives = parse_natives(tree, bytes, val_id)?
             } else if k == "deps" {
-                extract_local_roots_from_deps_map(tree, bytes, val_id, mut parsed.config.local_roots)?
+                extract_deps(tree, bytes, val_id, mut parsed.deps)?
             } else if k == "aliases" {
                 let .Some((aentries, ans)) = map_entries(tree, bytes, val_id) else {
                     return .Err(":aliases must be a map")
@@ -482,12 +585,10 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
                 let j: u64 = 0
                 while j + 1 < aentries.len() {
                     if keyword_text(tree, bytes, aentries[j], ans) is .Some(aname) {
-                        let a_locals: Vec<str> = []
-                        let acfg = parse_alias_entry(tree, bytes, aentries[j + 1], mut a_locals)?
-                        if !a_locals.is_empty() {
-                            parsed.alias_local_roots.insert(aname.clone(), move a_locals)
-                        }
-                        parsed.config.aliases.insert(move aname, move acfg)
+                        let a_deps = AliasDeps { extra: Map.new(), replacement: .None }
+                        let acfg = parse_alias_entry(tree, bytes, aentries[j + 1], mut a_deps)?
+                        parsed.alias_deps.insert(aname.clone(), move a_deps)
+                        parsed.aliases.insert(move aname, move acfg)
                     }
                     j += 2
                 }
@@ -496,12 +597,6 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
         i += 2
     }
     .Ok(move parsed)
-}
-
-/// Parse a `deps.edn` source string into a `DepsConfig`.
-pub fn parse_deps_edn(source: str) -> Result<DepsConfig, str> {
-    let parsed = parse_deps_edn_raw(source)?
-    .Ok(move parsed.config)
 }
 
 // ---------------------------------------------------------------------------
@@ -600,85 +695,50 @@ priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn read_deps_file_if_present(dir: str) -> Option<ParsedDeps> needs { std.sys.Fs } {
-    let deps_path = resolve_against(dir, "deps.edn")
-    if !fs_exists(deps_path) {
-        return .None
+priv fn read_project_file(file: str) -> Result<DepsConfig, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { .. } => return .Err("cannot read $file")
+        std.Malformed { .. } => return .Err("invalid UTF-8 in $file")
     }
-    let text = std.sys.Fs.read_text(deps_path) catch {
-        std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
-    }
-    match parse_deps_edn_raw(text) {
-        .Ok(parsed) => .Some(move parsed)
-        .Err(_) => .None
+    match parse_deps_edn(text) {
+        .Ok(p) => .Ok(move p)
+        .Err(e) => .Err("$file: $e")
     }
 }
 
-priv fn clone_alias_config(a: AliasConfig) -> AliasConfig {
-    let ep: Vec<str> = Vec.with_capacity(a.extra_paths.len())
-    for i in 0..a.extra_paths.len() {
-        ep.push(a.extra_paths[i].clone())
-    }
-    let rp: Option<Vec<str>> = match a.replace_paths {
-        .Some(v) => {
-            let out: Vec<str> = Vec.with_capacity(v.len())
-            for i in 0..v.len() {
-                out.push(v[i].clone())
-            }
-            .Some(move out)
-        }
-        .None => .None
-    }
-    let mo: Vec<str> = Vec.with_capacity(a.main_opts.len())
-    for i in 0..a.main_opts.len() {
-        mo.push(a.main_opts[i].clone())
-    }
-    let ef: Option<str> = match a.exec_fn {
-        .Some(s) => .Some(s.clone())
-        .None => .None
-    }
-    AliasConfig {
-        extra_paths: move ep
-        replace_paths: move rp
-        main_opts: move mo
-        exec_fn: move ef
+priv fn merge_deps(mut dst: Map<str, Dependency>, move src: Map<str, Dependency>) {
+    let names: Vec<str> = []
+    for k in src.keys_view() { names.push(k.clone()) }
+    for k in names {
+        if src.remove(k) is .Some(dep) { dst.insert(k.clone(), move dep) }
     }
 }
 
-priv fn collect_local_root_paths(
-    local_dir: str,
-    mut visited: Set<str>,
-    mut out: Vec<str>
-) needs { std.sys.Fs } {
-    let norm_dir = normalize_path(local_dir)
-    if visited.contains(norm_dir) {
-        return
-    }
-    let _ = visited.insert(norm_dir.clone())
-    match read_deps_file_if_present(norm_dir) {
-        .Some(sub) => {
-            if sub.has_paths {
-                for i in 0..sub.config.paths.len() {
-                    push_unique(mut out, resolve_against(norm_dir, sub.config.paths[i]))
-                }
-            } else {
-                push_unique(mut out, resolve_against(norm_dir, "src"))
-            }
-            for i in 0..sub.config.extra_paths.len() {
-                push_unique(mut out, resolve_against(norm_dir, sub.config.extra_paths[i]))
-            }
-            for i in 0..sub.config.local_roots.len() {
-                let child_dir = resolve_against(norm_dir, sub.config.local_roots[i])
-                collect_local_root_paths(child_dir, mut visited, mut out)
-            }
-        }
-        .None => {
-            // Matches jolt.deps.library/manifest-info: a directory with no deps.edn
-            // contributes its default `src` path.
-            push_unique(mut out, resolve_against(norm_dir, "src"))
+// Visit direct coordinates before their children. Each library is selected
+// once, so a direct pin wins over a transitive one and cycles terminate.
+priv fn enqueue_deps(
+    base: str,
+    move deps: Map<str, Dependency>,
+    mut libs: Set<str>,
+    mut queue: Vec<str>
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let names: Vec<str> = []
+    for k in deps.keys_view() { names.push(k.clone()) }
+    for lib in names {
+        if !libs.insert(lib.clone()) { continue }
+        let .Some(dep) = deps.remove(lib) else { continue }
+        match move dep {
+            .Local(root) => queue.push(resolve_against(base, root))
+            .Git(c) => queue.push(normalize_path(jolt.comp.git.checkout(c)?))
         }
     }
+    .Ok(())
+}
+
+pub struct ResolvedProject {
+    pub natives: Vec<NativeSpec>
+    pub roots: Vec<str>
+    pub main_opts: Vec<str>
 }
 
 /// Resolve ordered, normalized source roots for `project_dir`, applying
@@ -688,50 +748,54 @@ priv fn collect_local_root_paths(
 /// 1. Selected aliases' `:extra-paths` (in alias order)
 /// 2. Top-level `:extra-paths`
 /// 3. Combined alias `:replace-paths` if present, else `:paths` (default `["src"]`)
-/// 4. Transitive `:local/root` dependency `:paths` (default `["src"]` per local root)
-pub fn resolve_source_roots(
+/// 4. Local and Git dependency `:paths` (default `["src"]` per dependency)
+pub fn resolve_project(
     project_dir: str,
+    deps_file: Option<str>,
     aliases: [str],
     sdeps_override: Option<str>
-) -> Vec<str> needs { std.sys.Fs } {
-    let merged = match read_deps_file_if_present(project_dir) {
-        .Some(p) => move p
-        .None => ParsedDeps.empty()
+) -> Result<ResolvedProject, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let file = match deps_file {
+        .Some(path) => resolve_against(project_dir, path)
+        .None => resolve_against(project_dir, "deps.edn")
     }
+    let base = std.path.parent(file) catch { NotFound { .. } => "." }
+    let merged = if deps_file.is_some() || fs_exists(file) {
+        read_project_file(file)?
+    } else { DepsConfig.empty() }
 
+    let natives: Vec<NativeSpec> = []
     if sdeps_override is .Some(sdeps_src) {
-        if parse_deps_edn_raw(sdeps_src) is .Ok(ov) {
-            if ov.has_paths {
-                merged.config.paths = move ov.config.paths
-                merged.has_paths = true
-            }
-            extend_unique(mut merged.config.extra_paths, ov.config.extra_paths.view_of())
-            extend_unique(mut merged.config.local_roots, ov.config.local_roots.view_of())
-            let akeys = ov.config.aliases.keys_view()
-            for i in 0..akeys.len() {
-                let k = akeys[i].clone()
-                if ov.config.aliases.get_view(k) is .Some(ac) {
-                    merged.config.aliases.insert(k.clone(), clone_alias_config(ac))
-                }
-                if ov.alias_local_roots.get_view(k) is .Some(alr) {
-                    let copy: Vec<str> = Vec.with_capacity(alr.len())
-                    for j in 0..alr.len() {
-                        copy.push(alr[j].clone())
-                    }
-                    merged.alias_local_roots.insert(move k, move copy)
-                }
-            }
+        let ov = parse_deps_edn(sdeps_src)?
+        collect_natives(mut natives, base, ov.natives)
+        if ov.has_paths {
+            merged.paths = move ov.paths
+            merged.has_paths = true
+        }
+        extend_unique(mut merged.extra_paths, ov.extra_paths.view_of())
+        merge_deps(mut merged.deps, move ov.deps)
+        let names: Vec<str> = []
+        for k in ov.aliases.keys_view() { names.push(k.clone()) }
+        for k in names {
+            if ov.aliases.remove(k) is .Some(ac) { merged.aliases.insert(k.clone(), move ac) }
+            if ov.alias_deps.remove(k) is .Some(deps) { merged.alias_deps.insert(k.clone(), move deps) }
         }
     }
 
+    let main_opts: Vec<str> = []
     let alias_extra_paths: Vec<str> = []
     let alias_replace_paths: Option<Vec<str>> = .None
-    let active_local_roots: Vec<str> = []
-    extend_unique(mut active_local_roots, merged.config.local_roots.view_of())
+    let alias_extra_deps: Map<str, Dependency> = Map.new()
+    let replaced = false
 
     for i in 0..aliases.len() {
         let key = strip_leading_colon(aliases[i])
-        if merged.config.aliases.get_view(key) is .Some(ac) {
+        if merged.aliases.get_view(key) is .Some(ac) {
+            // Paths accumulate, but the last alias that specifies :main-opts wins.
+            if ac.has_main_opts {
+                main_opts.clear()
+                for opt in ac.main_opts { main_opts.push(opt.clone()) }
+            }
             extend_unique(mut alias_extra_paths, ac.extra_paths.view_of())
             if ac.replace_paths is .Some(rp) {
                 match alias_replace_paths {
@@ -748,44 +812,62 @@ pub fn resolve_source_roots(
                     }
                 }
             }
-        }
-        if merged.alias_local_roots.get_view(key) is .Some(alr) {
-            extend_unique(mut active_local_roots, alr.view_of())
+        } else { return .Err("unknown alias :$key") }
+        if merged.alias_deps.remove(key) is .Some(deps) {
+            if deps.replacement is .Some(replacement) {
+                if !replaced { merged.deps = Map.new(); replaced = true }
+                merge_deps(mut merged.deps, move replacement)
+            }
+            merge_deps(mut alias_extra_deps, move deps.extra)
         }
     }
+    // Combine alias maps before applying extras to the selected base.
+    merge_deps(mut merged.deps, move alias_extra_deps)
 
     let roots: Vec<str> = []
     for i in 0..alias_extra_paths.len() {
-        push_unique(mut roots, resolve_against(project_dir, alias_extra_paths[i]))
+        push_unique(mut roots, resolve_against(base, alias_extra_paths[i]))
     }
-    for i in 0..merged.config.extra_paths.len() {
-        push_unique(mut roots, resolve_against(project_dir, merged.config.extra_paths[i]))
+    for i in 0..merged.extra_paths.len() {
+        push_unique(mut roots, resolve_against(base, merged.extra_paths[i]))
     }
     match alias_replace_paths {
         .Some(rp) => {
             for i in 0..rp.len() {
-                push_unique(mut roots, resolve_against(project_dir, rp[i]))
+                push_unique(mut roots, resolve_against(base, rp[i]))
             }
         }
         .None => {
             if merged.has_paths {
-                for i in 0..merged.config.paths.len() {
-                    push_unique(mut roots, resolve_against(project_dir, merged.config.paths[i]))
+                for i in 0..merged.paths.len() {
+                    push_unique(mut roots, resolve_against(base, merged.paths[i]))
                 }
             } else {
-                push_unique(mut roots, resolve_against(project_dir, "src"))
+                push_unique(mut roots, resolve_against(base, "src"))
             }
         }
     }
 
+    collect_natives(mut natives, base, merged.natives)
+    let libs: Set<str> = Set.new()
+    let queue: Vec<str> = []
     let visited: Set<str> = Set.new()
-    let _ = visited.insert(normalize_path(project_dir))
-    for i in 0..active_local_roots.len() {
-        let local_dir = resolve_against(project_dir, active_local_roots[i])
-        collect_local_root_paths(local_dir, mut visited, mut roots)
+    let _ = visited.insert(normalize_path(base))
+    enqueue_deps(base, move merged.deps, mut libs, mut queue)?
+    let pos: u64 = 0
+    while pos < queue.len() {
+        let dir = queue[pos].clone()
+        pos += 1
+        if !visited.insert(dir.clone()) { continue }
+        let manifest = resolve_against(dir, "deps.edn")
+        let sub = if fs_exists(manifest) { read_project_file(manifest)? } else { DepsConfig.empty() }
+        collect_natives(mut natives, dir, sub.natives)
+        if !sub.has_paths { push_unique(mut roots, resolve_against(dir, "src")) }
+        for path in sub.paths { push_unique(mut roots, resolve_against(dir, path)) }
+        for path in sub.extra_paths { push_unique(mut roots, resolve_against(dir, path)) }
+        enqueue_deps(dir, move sub.deps, mut libs, mut queue)?
     }
-
-    roots
+    .Ok(ResolvedProject { roots: move roots, main_opts: move main_opts, natives: move natives })
 }
 
 // ---------------------------------------------------------------------------

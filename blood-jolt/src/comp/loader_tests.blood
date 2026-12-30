@@ -330,7 +330,7 @@ priv fn var_str(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<str>
 // Test 1: Diamond DAG (main -> a, b -> boot) with defonce boot-count == 1
 // ============================================================================
 
-priv fn run_diamond_dag(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_diamond_dag(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
     let src = pjoin(base, "src")
     let app = pjoin(src, "app")
     mkdir_all(app)
@@ -367,7 +367,8 @@ priv fn run_diamond_dag(base: str) -> Result<(), str> needs { std.sys.Fs, std.sy
     )
 
     let vm = make_loader_vm()
-    let roots = jolt.comp.deps.resolve_source_roots(base, [], .None)
+    let project = jolt.comp.deps.resolve_project(base, .None, [], .None)?
+    let roots = move project.roots
     let loader = jolt.comp.loader.Loader.new(roots, jolt.comp.cache.CacheConfig.disabled())
     match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.main", loader_test_host_gc) {
         .Ok(()) => ()

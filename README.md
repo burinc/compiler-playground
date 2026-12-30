@@ -25,9 +25,10 @@ git submodule update --init --recursive
 
 ### Blood workspace
 
-With Blood 0.0.26, Clang 16+ and `jq` on your path, run these from the
-playground root. The workspace manifest and lockfile cover both compilers
-and their shared packages.
+Install Blood 0.0.26, Clang 16+ and `jq`. Blood Jolt also needs libffi
+(`libffi-dev` on Ubuntu, included with the macOS Command Line Tools).
+Run these commands from the playground root. The workspace manifest and
+lockfile cover both compilers and their shared packages.
 
 ```sh
 make bloodlint

@@ -621,7 +621,7 @@ test "jolt_rt_pr_regex_extra_types_and_edge_cases" {
     assert jolt.rt.print_read.pr_str(heap, ch) == "#object[jolt.ChannelHandle 7]"
     let cont = jolt.vm.heap.alloc_obj(mut heap, .MultiShotCont { snap_id: 8 })
     assert jolt.rt.print_read.pr_str(heap, cont) == "#object[jolt.MultiShotCont 8]"
-    let jvm = jolt.vm.heap.alloc_obj(mut heap, .JvmObj { class_id: 1, kind: 2, payload_idx: 3 })
+    let jvm = jolt.vm.heap.alloc_obj(mut heap, .JvmObj { class_id: 1, kind: 2, payload_idx: 3, shared_array: 0u64 })
     assert jolt.rt.print_read.pr_str(heap, jvm).contains("class=1 kind=2 idx=3")
 
     // format_str edge cases: BigInt, negative hex, positional args, NaN/Inf/-0.0

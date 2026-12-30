@@ -1,0 +1,382 @@
+namespace jolt.rt.ffi_memory
+
+// One code per scalar representation. Signatures use the same codes in
+// native/ffi.c, including distinct conversions for a C bool and a C string.
+pub fn scalar(heap: jolt.vm.heap.Heap, t: jolt.vm.value.JVal) -> Result<u8, str> {
+    if !t.is_keyword() { return .Err("expected a scalar type keyword") }
+    let name: view str = heap.intern.keywords.entries[t.as_keyword_id().to_u64()].name
+    let code: u32 = match name {
+        "void" => 'v'
+        "int8" | "i8" => 'c'
+        "uint8" | "u8" | "byte" => 'C'
+        "char" => 'a'
+        "int16" | "short" => 'h'
+        "uint16" | "ushort" => 'H'
+        "int" | "int32" => 'i'
+        "uint" | "uint32" => 'I'
+        "long" | "int64" | "ssize_t" | "iptr" => 'q'
+        "ulong" | "uint64" | "size_t" | "uptr" => 'Q'
+        "pointer" | "void*" => 'p'
+        "string" => 's'
+        "float" => 'f'
+        "double" => 'd'
+        "bool" => 'b'
+        _ => return .Err("unknown foreign type :$name")
+    }
+    .Ok(code.to_u8())
+}
+
+pub fn width(t: u8) -> u64 {
+    match t {
+        'c' | 'C' | 'a' | 'b' => 1u64
+        'h' | 'H' => 2u64
+        'i' | 'I' | 'f' => 4u64
+        'q' | 'Q' | 's' | 'p' | 'd' => 8u64
+        _ => 0u64
+    }
+}
+
+pub fn unsigned(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u64, str> {
+    if jolt.vm.ops.as_i64_exact(heap, v) is .Some(n) && n >= 0 { return .Ok(n.to_u64()) }
+    if jolt.vm.ops.is_bigint_obj(heap, v) && jolt.vm.ops.as_bigint_copy(heap, v) is .Some(b) && !b.negative && b.d.len() <= 4 {
+        let word = 0u64
+        let i = b.d.len()
+        while i > 0 {
+            i -= 1
+            word = (word << 16u64) | b.d[i].to_u64()
+        }
+        return .Ok(word)
+    }
+    .Err("expected a nonnegative integer")
+}
+
+pub fn address(heap: jolt.vm.heap.Heap, p: jolt.vm.value.JVal, off: u64, len: u64) -> Result<u64, str> {
+    let base = unsigned(heap, p)?
+    if base == 0u64 && len != 0u64 { return .Err("null pointer") }
+    if off > std.u64.MAX - base || len > std.u64.MAX - base - off { return .Err("pointer range overflow") }
+    .Ok(base + off)
+}
+
+pub fn word_val(mut heap: jolt.vm.heap.Heap, n: u64) -> jolt.vm.value.JVal {
+    if n <= std.i64.MAX.to_u64() { return jolt.vm.ops.make_long(mut heap, n.to_i64()) }
+    jolt.vm.ops.alloc_bigint(mut heap, jolt.vm.ops.bigint_from_u64(n))
+}
+
+pub fn c_string(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u64, str> needs { bbp.host.sys.BbpHostSys } {
+    if v.is_nil() { return .Ok(0u64) }
+    let text = jolt.rt.core_natives.get_str_arg(heap, v)?
+    let p = bbp.host.sys.BbpHostSys.ffi_string(text)
+    if p == 0u64 { return .Err("could not allocate C string") }
+    .Ok(p)
+}
+
+pub fn read_text(mut heap: jolt.vm.heap.Heap, p: u64, n: u64) -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
+    if n > std.i32.MAX.to_u64() { return .Err("string too large") }
+    let bytes: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { bytes.push(0u8) }
+    bbp.host.sys.BbpHostSys.ffi_transfer_u8(p, mut bytes, 0u64, n, 1i32)
+    let s = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => jolt.rt.jvm_io_zip_net.decode_bytes_charset(bytes, "ISO-8859-1")
+    }
+    .Ok(jolt.vm.heap.alloc_string(mut heap, s))
+}
+
+pub fn read_string(mut heap: jolt.vm.heap.Heap, p: u64, limit: u64) -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
+    if p == 0u64 { return .Ok(jolt.vm.value.JVal.nil()) }
+    let n = bbp.host.sys.BbpHostSys.ffi_length(p, limit)
+    if n == limit { return .Err("no NUL within the string limit") }
+    read_text(mut heap, p, n)
+}
+
+pub fn encode(heap: jolt.vm.heap.Heap, t: u8, v: jolt.vm.value.JVal, mut temps: Vec<u64>) -> Result<u64, str> needs { bbp.host.sys.BbpHostSys } {
+    match t {
+        'v' => .Ok(0u64)
+        'p' | 'Q' => unsigned(heap, v)
+        's' => {
+            let ptr = c_string(heap, v)?
+            if ptr != 0u64 { temps.push(ptr) }
+            .Ok(ptr)
+        }
+        'a' => {
+            if !v.is_char() || v.as_char() > 255u32 { return .Err("expected a byte-sized character") }
+            .Ok(v.as_char().to_u64())
+        }
+        'b' => {
+            if jolt.vm.ops.is_number(heap, v) { return .Err("expected :bool, got a number") }
+            .Ok(if jolt.vm.value.is_truthy(v) { 1u64 } else { 0u64 })
+        }
+        'f' | 'd' => {
+            let .Some(f) = jolt.vm.ops.num_to_f64(heap, v) else { return .Err("expected a number") }
+            .Ok(if t == 'f' { jolt.vm.value.f64_bits_to_f32_bits(f.to_bits()).to_u64() } else { f.to_bits() })
+        }
+        _ => {
+            let .Some(n) = jolt.vm.ops.as_i64_exact(heap, v) else { return .Err("expected an integer") }
+            .Ok(n.to_u64())
+        }
+    }
+}
+
+pub fn decode(mut heap: jolt.vm.heap.Heap, t: u8, bits: u64) -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
+    let v = match t {
+        'v' => jolt.vm.value.JVal.nil()
+        's' => return read_string(mut heap, bits, std.u64.MAX)
+        'b' => jolt.vm.value.JVal.bool_val(bits.to_u8() != 0u8)
+        'a' => jolt.vm.value.JVal.char_val(bits.to_u8().to_u32())
+        'c' => jolt.vm.value.JVal.fixnum(bits.to_i8().to_i64())
+        'C' => jolt.vm.value.JVal.fixnum(bits.to_u8().to_i64())
+        'h' => jolt.vm.value.JVal.fixnum(bits.to_i16().to_i64())
+        'H' => jolt.vm.value.JVal.fixnum(bits.to_u16().to_i64())
+        'i' => jolt.vm.value.JVal.fixnum(bits.to_i32().to_i64())
+        'I' => jolt.vm.value.JVal.fixnum(bits.to_u32().to_i64())
+        'q' => jolt.vm.ops.make_long(mut heap, bits.to_i64())
+        'p' | 'Q' => word_val(mut heap, bits)
+        'd' => jolt.vm.ops.make_double_raw(mut heap, bits, false)
+        'f' => jolt.vm.value.JVal.float32_bits(bits.to_u32())
+        _ => return .Err("invalid native result type")
+    }
+    .Ok(v)
+}
+
+// Transfer entire slices in one native copy. A published array stays claimed
+// for the duration of that copy, which cannot invoke guest code or collect.
+pub fn transfer(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore,
+    ptr: jolt.vm.value.JVal, code: u8, arr: jolt.vm.value.JVal, start: u64, n: u64, into: bool
+) -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
+    let len = jolt.rt.jvm_nio_util.array_length(heap, store, arr)?.to_u64()
+    if start > len || n > len - start { return .Err("range outside the array") }
+    let .JvmObj { class_id, payload_idx, shared_array, .. } = heap.objs[arr.as_obj_id().to_u64()].obj else { return .Err("expected an array") }
+    let u = payload_idx.to_u64()
+    let step = width(code)
+    let p = address(heap, ptr, 0u64, n * step)?
+    let mode = if into { 1i32 } else { 0i32 }
+    let carrier: u8 = match class_id {
+        jolt.rt.jvm_classes.CLS_BYTE_ARRAY => 'C'
+        jolt.rt.jvm_classes.CLS_SHORT_ARRAY => 'h'
+        jolt.rt.jvm_classes.CLS_INT_ARRAY => 'i'
+        jolt.rt.jvm_classes.CLS_LONG_ARRAY => 'q'
+        jolt.rt.jvm_classes.CLS_FLOAT_ARRAY => 'f'
+        jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY => 'd'
+        _ => return .Err("unsupported array type")
+    }
+    if carrier != code {
+        if (carrier != 'd' && carrier != 'f') || (code != 'f' && code != 'd') {
+            return .Err("array does not match the foreign element type")
+        }
+        // The public wrapper handles the narrowing/widening write fallback.
+        if !into { return .Ok(jolt.vm.value.JVal.false_val()) }
+        for i in 0..n {
+            let bits = bbp.host.sys.BbpHostSys.ffi_read(p + i * step, step)
+            let val = decode(mut heap, code, bits)?
+            let _ = jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, (start + i).to_i64(), val)?
+        }
+        return .Ok(word_val(mut heap, n))
+    }
+    match code {
+        'C' => {
+            if shared_array != 0u64 {
+                let values = jolt.rt.shared_arrays.claim<u8>(shared_array)
+                bbp.host.sys.BbpHostSys.ffi_transfer_u8(p, mut values, start, n, mode)
+                std.hot.box_put(shared_array, move values)
+            } else {
+                bbp.host.sys.BbpHostSys.ffi_transfer_u8(p, mut store.byte_arrays[u], start, n, mode)
+            }
+        }
+        'h' => {
+            if shared_array != 0u64 {
+                let values = jolt.rt.shared_arrays.claim<i16>(shared_array)
+                bbp.host.sys.BbpHostSys.ffi_transfer_i16(p, mut values, start, n, mode)
+                std.hot.box_put(shared_array, move values)
+            } else {
+                bbp.host.sys.BbpHostSys.ffi_transfer_i16(p, mut store.short_arrays[u], start, n, mode)
+            }
+        }
+        'i' => {
+            if shared_array != 0u64 {
+                let values = jolt.rt.shared_arrays.claim<i32>(shared_array)
+                bbp.host.sys.BbpHostSys.ffi_transfer_i32(p, mut values, start, n, mode)
+                std.hot.box_put(shared_array, move values)
+            } else {
+                bbp.host.sys.BbpHostSys.ffi_transfer_i32(p, mut store.int_arrays[u], start, n, mode)
+            }
+        }
+        'q' => {
+            if shared_array != 0u64 {
+                let values = jolt.rt.shared_arrays.claim<i64>(shared_array)
+                bbp.host.sys.BbpHostSys.ffi_transfer_i64(p, mut values, start, n, mode)
+                std.hot.box_put(shared_array, move values)
+            } else {
+                bbp.host.sys.BbpHostSys.ffi_transfer_i64(p, mut store.long_arrays[u], start, n, mode)
+            }
+        }
+        'f' => {
+            if shared_array != 0u64 {
+                let values = jolt.rt.shared_arrays.claim<u32>(shared_array)
+                bbp.host.sys.BbpHostSys.ffi_transfer_u32(p, mut values, start, n, mode)
+                std.hot.box_put(shared_array, move values)
+            } else {
+                bbp.host.sys.BbpHostSys.ffi_transfer_u32(p, mut store.float_arrays[u], start, n, mode)
+            }
+        }
+        'd' => {
+            if shared_array != 0u64 {
+                let values = jolt.rt.shared_arrays.claim<u64>(shared_array)
+                bbp.host.sys.BbpHostSys.ffi_transfer_u64(p, mut values, start, n, mode)
+                std.hot.box_put(shared_array, move values)
+            } else {
+                bbp.host.sys.BbpHostSys.ffi_transfer_u64(p, mut store.double_arrays[u], start, n, mode)
+            }
+        }
+        _ => return .Err("unsupported array element type")
+    }
+    .Ok(word_val(mut heap, n))
+}
+
+// Size belongs to the address, even when an arena is closed on another
+// worker. Keep claims short and never call a guest function under the claim.
+priv fn pointer_size(handle: u64, p: u64, update: Option<u64>) -> u64 {
+    loop {
+        match std.hot.try_box_claim<Map<u64, u64>>(handle) {
+            .Claimed { value } => {
+                let size = if update is .Some(n) {
+                    if n == 0u64 { let _ = value.remove(p) } else { value.insert(p, n) }
+                    n
+                } else { value.lookup(p) ?? 0u64 }
+                std.hot.box_put(handle, move value)
+                return size
+            }
+            .Busy => continue
+            .Invalid => { assert false; return 0u64 }
+        }
+    }
+}
+
+pub fn operation(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, name: str, args: [jolt.vm.value.JVal])
+    -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let n = args.len()
+    if name == "null?" && n == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) == .Some(0)))
+    }
+    if name == "__sizeof" && n == 1 {
+        let size = width(scalar(vm.heap, args[0])?)
+        if size == 0 { return .Err("void is not a memory type") }
+        return .Ok(word_val(mut vm.heap, size))
+    }
+    if name == "__calloc" && n == 1 {
+        let size = unsigned(vm.heap, args[0])?
+        let p = bbp.host.sys.BbpHostSys.ffi_allocate(size)
+        if p == 0u64 { return .Err("could not allocate $size bytes") }
+        return .Ok(word_val(mut vm.heap, p))
+    }
+    if name == "__free" && n == 1 {
+        bbp.host.sys.BbpHostSys.ffi_free(unsigned(vm.heap, args[0])?)
+        return .Ok(nil_v)
+    }
+    if name == "__copy" && n == 3 {
+        let size = unsigned(vm.heap, args[2])?
+        let src = address(vm.heap, args[0], 0u64, size)?
+        let dst = address(vm.heap, args[1], 0u64, size)?
+        bbp.host.sys.BbpHostSys.ffi_copy(src, dst, size)
+        return .Ok(nil_v)
+    }
+    if name == "__remember-size!" && n == 2 {
+        let _ = pointer_size(rt.ffi.sizes, unsigned(vm.heap, args[0])?, .Some(unsigned(vm.heap, args[1])?))
+        return .Ok(args[0])
+    }
+    if name == "__forget-size!" && n == 1 {
+        let _ = pointer_size(rt.ffi.sizes, unsigned(vm.heap, args[0])?, .Some(0u64))
+        return .Ok(nil_v)
+    }
+    if name == "__forget-sizes!" && n == 1 {
+        let .Ok(pointers) = jolt.rt.core_natives.realize_seq_items(mut vm, mut rt, args[0]) else { return .Err("expected pointer list") }
+        for v in pointers {
+            let _ = pointer_size(rt.ffi.sizes, unsigned(vm.heap, v)?, .Some(0u64))
+        }
+        return .Ok(nil_v)
+    }
+    if name == "__size" && n == 1 {
+        let size = pointer_size(rt.ffi.sizes, unsigned(vm.heap, args[0])?, .None)
+        return .Ok(word_val(mut vm.heap, size))
+    }
+    if (name == "__string->ptr" || name == "__utf8-length") && n == 1 {
+        let v = args[0]
+        if v.is_nil() { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        // string->ptr copies a value. Unlike a :string call argument, it
+        // accepts arbitrary octets or the str rendering of a non-string.
+        let p = if jolt.rt.jvm_nio_util.is_byte_array(vm.heap, v) {
+            let .JvmObj { shared_array, payload_idx, .. } = vm.heap.objs[v.as_obj_id().to_u64()].obj else { return .Err("expected byte[]") }
+            if name == "__utf8-length" {
+                return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.array_length(vm.heap, rt.jvm, v)?))
+            }
+            if shared_array == 0u64 {
+                bbp.host.sys.BbpHostSys.ffi_string(rt.jvm.byte_arrays[payload_idx.to_u64()])
+            } else {
+                let buf = jolt.rt.shared_arrays.claim<u8>(shared_array)
+                let ptr = bbp.host.sys.BbpHostSys.ffi_string(buf)
+                std.hot.box_put(shared_array, move buf)
+                ptr
+            }
+        } else {
+            let text = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, v)
+            if name == "__utf8-length" { return .Ok(word_val(mut vm.heap, text.len())) }
+            bbp.host.sys.BbpHostSys.ffi_string(text)
+        }
+        if p == 0u64 { return .Err("could not allocate C string") }
+        return .Ok(word_val(mut vm.heap, p))
+    }
+    if name == "ptr->string" && (n == 1 || n == 2) {
+        let p = unsigned(vm.heap, args[0])?
+        let limit = if n == 2 { unsigned(vm.heap, args[1])? } else { std.u64.MAX }
+        return read_string(mut vm.heap, p, limit)
+    }
+    if name == "__write-bytes" && n == 2 {
+        if args[1].is_nil() { return .Err("cannot write nil") }
+        let text = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, args[1])
+        let dst = address(vm.heap, args[0], 0u64, text.len())?
+        bbp.host.sys.BbpHostSys.ffi_write_text(dst, text)
+        return .Ok(word_val(mut vm.heap, text.len()))
+    }
+    if (name == "__read-array" || name == "__read-bytes") && n == 2 {
+        let count = unsigned(vm.heap, args[1])?
+        if count > std.i32.MAX.to_u64() { return .Err("array too large") }
+        let src = address(vm.heap, args[0], 0u64, count)?
+        if name == "__read-bytes" { return read_text(mut vm.heap, src, count) }
+        let arr = jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, count.to_i64())?
+        let _ = transfer(mut vm.heap, mut rt.jvm, args[0], 'C', arr, 0u64, count, true)?
+        return .Ok(arr)
+    }
+    if name == "__write-array" && n == 2 {
+        let count = jolt.rt.jvm_nio_util.array_length(vm.heap, rt.jvm, args[1])?.to_u64()
+        return transfer(mut vm.heap, mut rt.jvm, args[0], 'C', args[1], 0u64, count, false)
+    }
+    if (name == "__write-array" || name == "__read-into!") && n == 4 {
+        let start = unsigned(vm.heap, args[2])?
+        let count = unsigned(vm.heap, args[3])?
+        return transfer(mut vm.heap, mut rt.jvm, args[0], 'C', args[1], start, count, name == "__read-into!")
+    }
+    if (name == "__write-array-typed" || name == "__read-into-typed!") && n == 5 {
+        let code = scalar(vm.heap, args[1])?
+        if name == "__write-array-typed" && !(jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[2]) is .Some((_, kind, _))
+            && jolt.rt.jvm_nio_util.is_array_kind(kind)) {
+            // Let write-array-typed use its element-wise fallback.
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
+        let start = unsigned(vm.heap, args[3])?
+        let count = unsigned(vm.heap, args[4])?
+        return transfer(mut vm.heap, mut rt.jvm, args[0], code, args[2], start, count, name == "__read-into-typed!")
+    }
+    if (name == "__read" && n == 3) || (name == "__write" && n == 4) {
+        let code = scalar(vm.heap, args[1])?
+        let len = width(code)
+        if len == 0 { return .Err("void is not a memory type") }
+        let off = unsigned(vm.heap, args[n - 1])?
+        let p = address(vm.heap, args[0], off, len)?
+        if name == "__read" { return decode(mut vm.heap, code, bbp.host.sys.BbpHostSys.ffi_read(p, len)) }
+        if code == 's' { return .Err("use string->ptr and write a :pointer for a retained string") }
+        let temps: Vec<u64> = []
+        let bits = encode(vm.heap, code, args[2], mut temps)?
+        bbp.host.sys.BbpHostSys.ffi_write(p, len, bits)
+        return .Ok(nil_v)
+    }
+    .Err("unsupported operation or wrong arity: jolt.ffi/$name")
+}

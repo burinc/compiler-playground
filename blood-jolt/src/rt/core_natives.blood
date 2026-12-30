@@ -89,6 +89,7 @@ pub struct StmTxnState {
 }
 
 pub struct RuntimeHost {
+    pub ffi: jolt.rt.ffi.State
     pub classes: jolt.rt.jvm_classes.ClassRegistry
     pub jvm: jolt.rt.jvm_nio_util.JvmStore
     pub regex: jolt.rt.regex.RegexCache
@@ -166,8 +167,13 @@ pub struct RuntimeHost {
 }
 
 pub fn RuntimeHost.new() -> RuntimeHost {
+    RuntimeHost.with_classes(jolt.rt.jvm_classes.ClassRegistry.new())
+}
+
+pub fn RuntimeHost.with_classes(move classes: jolt.rt.jvm_classes.ClassRegistry) -> RuntimeHost {
     RuntimeHost {
-        classes: jolt.rt.jvm_classes.ClassRegistry.new()
+        ffi: jolt.rt.ffi.State.new()
+        classes: move classes
         jvm: jolt.rt.jvm_nio_util.JvmStore.new()
         regex: jolt.rt.regex.RegexCache.new()
         hierarchy: jolt.vm.value.JVal.nil()
@@ -242,7 +248,7 @@ pub fn RuntimeHost.new() -> RuntimeHost {
 // Common helpers
 // ============================================================================
 
-priv fn err_val(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
+pub fn err_val(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
     jolt.vm.eval.make_throwable(mut vm, class_id, msg, jolt.vm.value.JVal.nil())
 }
 
@@ -518,7 +524,7 @@ priv fn reg_ns_fn(mut vm: jolt.vm.eval.Vm, ns_name: str, name: str) -> u32 {
     jolt.rt.seq_transduce.reg_bind_host(mut vm, ns_name, name)
 }
 
-priv fn get_str_arg(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
+pub fn get_str_arg(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
     if v.is_string() {
         return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
     }
@@ -2153,6 +2159,7 @@ priv fn is_prim_array_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> boo
             || k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY
             || k == jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY
             || k == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY
+            || k == jolt.rt.jvm_nio_util.JVM_KIND_SHARED_ARRAY
             || k == jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY
             || k == jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY
             || k == jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY
@@ -3250,32 +3257,74 @@ priv fn apply_default_data_readers(
     }
 }
 
-priv fn fill_or_copy_array(
+priv fn array_constructor(name: view str) -> bool {
+    match name {
+        "int-array" | "long-array" | "short-array" | "byte-array" | "double-array" | "float-array"
+        | "char-array" | "boolean-array" | "object-array" | "to-array" | "into-array" => true
+        _ => false
+    }
+}
+
+pub fn array_host(full: view str) -> bool {
+    full.starts_with("clojure.core/") && array_constructor(full[13..full.len()])
+}
+
+// Return the collection to realize. A size or scalar initializer needs no
+// callback. Bound the prefix before realization, since it may be infinite.
+priv fn array_source(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, name: str, args: [jolt.vm.value.JVal])
+    -> Result<Option<jolt.vm.value.JVal>, jolt.vm.value.JVal> {
+    if name == "to-array" || name == "into-array" {
+        if args.len() != 1 && !(name == "into-array" && args.len() == 2) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects a collection"))
+        }
+        return .Ok(.Some(args[args.len() - 1]))
+    }
+    if args.is_empty() || args.len() > 2 {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects a collection or a size and optional initializer"))
+    }
+    let .Some(size) = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) else {
+        if args.len() == 1 { return .Ok(.Some(args[0])) }
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "$name requires an integer size"))
+    }
+    if size <= 0 || args.len() == 1 || args[1].is_nil() { return .Ok(.None) }
+    let init = args[1]
+    if !jolt.rt.seq_transduce.is_seqable_val(vm.heap, init) && !val_implements_iface(vm, init, "clojure.lang.Seqable") {
+        return .Ok(.None)
+    }
+    if jolt.vm.ops.is_persistent_vector(vm.heap, init) { return .Ok(.Some(init)) }
+    .Ok(.Some(eval_var_call(mut vm, mut rt, "clojure.core", "take", [args[0], init])?))
+}
+
+priv fn construct_array(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
-    arr: jolt.vm.value.JVal,
-    n: i64,
-    init_v: jolt.vm.value.JVal
-) {
-    if n <= 0 { return }
-    let is_seq = init_v.is_obj() && {
-        let u = init_v.as_obj_id().to_u64()
-        u < vm.heap.objs.len() && vm.heap.objs[u].alive && match vm.heap.objs[u].obj {
-            .Vector { .. } | .SubVec { .. } | .List { .. } | .Cons { .. } | .EmptyList { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .HashSet { .. } | .SortedSet { .. } => true
-            _ => false
-        }
+    name: str,
+    args: [jolt.vm.value.JVal],
+    source: Option<jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let items = if source is .Some(xs) { realize_seq_items(mut vm, mut rt, xs)? } else { [] }
+    if name == "to-array" || name == "into-array" {
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT))
     }
-    if is_seq {
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, init_v)
-        let lim = if items.len() < n.to_u64() { items.len() } else { n.to_u64() }
-        for i in 0..lim {
-            let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i])
-        }
-    } else {
-        for i in 0..n {
-            let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i, init_v)
-        }
+    let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? items.len().to_i64()
+    let fill = source.is_none() && args.len() == 2 && !args[1].is_nil()
+    let arr = map_str_err(mut vm, match name {
+        "long-array" => jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, n)
+        "int-array" => jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, n)
+        "short-array" => jolt.rt.jvm_nio_util.make_short_array(mut vm.heap, mut rt.jvm, n)
+        "byte-array" => jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, n)
+        "double-array" => jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, n)
+        "float-array" => jolt.rt.jvm_nio_util.make_float_array(mut vm.heap, mut rt.jvm, n)
+        "char-array" => jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, n)
+        "boolean-array" => jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n)
+        _ => jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, jolt.rt.jvm_classes.CLS_OBJECT)
+    })?
+    let count = if fill || n.to_u64() < items.len() { n.to_u64() } else { items.len() }
+    for i in 0..count {
+        let v = if fill { args[1] } else { items[i] }
+        let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), v))?
     }
+    .Ok(arr)
 }
 
 priv fn is_special_symbol_name(s: str) -> bool {
@@ -4030,6 +4079,7 @@ pub fn read_stdin_line(mut rt: RuntimeHost) -> Option<str> needs { std.sys.Stdio
 pub fn push_runtime_roots(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost) -> u64 {
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, rt.hierarchy)
+    for cb in rt.ffi.callbacks.values_view() { jolt.vm.heap.push_root(mut vm.heap, cb.callee) }
     for v in rt.scheme_env.values_view() {
         jolt.vm.heap.push_root(mut vm.heap, v)
     }
@@ -4132,6 +4182,7 @@ pub const RT_CONT_FUTURE_GET_TIMED: u32 = 32u32
 pub const RT_CONT_FOREIGN_CALLBACK: u32 = 33u32
 pub const RT_CONT_DOSYNC: u32 = 34u32
 pub const RT_CONT_SHARED_FORCE: u32 = 35u32
+pub const RT_CONT_ARRAY: u32 = 36u32
 pub const RT_CONT_STDLIB_EXTRA_BASE: u32 = 100u32
 pub const RT_CONT_MAP_BASE: u32 = 200u32
 pub const RT_CONT_MAP_HM: u32 = 200u32
@@ -4489,6 +4540,20 @@ pub fn call_with_host(
             }
         }
     }
+    call_in_fiber(mut vm, mut rt, callee, args, false, run_vm)
+}
+
+// Native callbacks use the same scheduler suspension and GC roots as a
+// regular host re-entry, with a driver that also services nested FFI calls.
+pub fn call_in_fiber(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    callee: jolt.vm.value.JVal,
+    args: [jolt.vm.value.JVal],
+    foreign: bool,
+    drive: (mut jolt.vm.eval.Vm, mut RuntimeHost) -> ()
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nil_v = jolt.vm.value.JVal.nil()
     // Re-enter VM via pre-registered trampoline proto on a temporary fiber slot,
     // saving/restoring outer scheduler state so concurrent ready fibers are untouched.
     let saved_cur = vm.cur_fiber_slot
@@ -4515,6 +4580,7 @@ pub fn call_with_host(
 
     let su = slot.to_u64()
     vm.fibers[su].pm_depth = parent_pm
+    vm.fibers[su].in_foreign_callback = foreign
     vm.fibers[su].regs = [callee, args_vec, nil_v]
     vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
         proto_id: rt.tramp_proto_id
@@ -4536,7 +4602,7 @@ pub fn call_with_host(
     vm.saved_ready_queues.push(move suspended_slots)
 
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
-    run_vm(mut vm, mut rt)
+    drive(mut vm, mut rt)
 
     let sq_len = vm.saved_ready_queues.len()
     if sq_len > 0 {
@@ -4600,6 +4666,7 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
     }
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, rt.hierarchy)
+    for cb in rt.ffi.callbacks.values_view() { jolt.vm.heap.push_root(mut vm.heap, cb.callee) }
     for v in rt.scheme_env.values_view() {
         jolt.vm.heap.push_root(mut vm.heap, v)
     }
@@ -5088,7 +5155,7 @@ priv fn is_ws_cp(cp: u32) -> bool {
     false
 }
 
-priv fn realize_seq_items(
+pub fn realize_seq_items(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
     coll: jolt.vm.value.JVal
@@ -6494,6 +6561,8 @@ pub fn dispatch_host(
         return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
     }
     let full = vm.host_fns[hu].name.clone()
+    if full == "jolt.png/image" { return map_str_err(mut vm, jolt.rt.png.image(mut vm.heap, mut rt.jvm, args)) }
+    if full == "jolt.png/put!" { return map_str_err(mut vm, jolt.rt.png.put(vm.heap, mut rt.jvm, args)) }
     // 10. Direct `System/*` static bindings (pure subset)
     if full.starts_with("System/") {
         let sub: view str = full[7..full.len()]
@@ -6775,6 +6844,7 @@ pub fn dispatch_host_io(
         let nr = jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, cname, rest)
         return map_str_err_rt(mut vm, mut rt, nr)
     }
+    if full == "jolt.png/write" { return map_str_err(mut vm, jolt.rt.png.write(vm.heap, rt.jvm, args)) }
     if full == "jolt.host/delete-file!" {
         if !args.is_empty() {
             if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some()
@@ -8714,6 +8784,15 @@ priv fn dispatch_jolt_host(
     name: str,
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if name == "find-var" && args.len() == 2 {
+        let .Ok(ns) = get_str_arg(vm.heap, args[0]) else { return .Ok(jolt.vm.value.JVal.nil()) }
+        let .Ok(sym) = get_str_arg(vm.heap, args[1]) else { return .Ok(jolt.vm.value.JVal.nil()) }
+        if jolt.vm.var_ns.find_var(vm.env, ns, sym) is .Some(vid) { return .Ok(jolt.vm.value.JVal.var_id(vid)) }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if name == "thread-id" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut vm.heap, vm.heap.domain_id.to_i64()))
+    }
     if name == "bytes-allocated" || name == "current-memory-bytes" || name == "static-memory-bytes" {
         let live = jolt.rt.jvm_lang_math.approx_heap_live_bytes_with_jvm(vm.heap, rt.jvm)
         return .Ok(jolt.vm.ops.make_long(mut vm.heap, live))
@@ -9093,6 +9172,12 @@ priv fn dispatch_clojure_core(
     if name == "unchecked-subtract" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_sub(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0, jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0))) }
     if name == "unchecked-multiply" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_mul(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0, jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0))) }
     if name == "unchecked-negate" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_neg(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
+    if name == "unchecked-inc-int" && args.len() == 1 {
+        let .Some(n) = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) else {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer"))
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.unchecked_inc(n).to_i32().to_i64()))
+    }
     if name == "unchecked-inc" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_inc(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
     if name == "unchecked-dec" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_dec(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
     if name == "max" || name == "min" {
@@ -10587,97 +10672,9 @@ priv fn dispatch_clojure_core(
         return .Ok(jolt.vm.value.JVal.fixnum(len))
     }
     if name == "aclone" { return map_str_err(mut vm, jolt.rt.jvm_nio_util.array_clone(mut vm.heap, mut rt.jvm, args[0])) }
-    if name == "object-array" || name == "to-array" {
-        if args.len() == 1 || (name == "object-array" && args.len() == 2) {
-            if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-                if name == "object-array" {
-                    let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, jolt.rt.jvm_classes.CLS_OBJECT))?
-                    if args.len() == 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-                    return .Ok(arr)
-                }
-            }
-            let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-            return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT))
-        }
-        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects 1 arg"))
-    }
-    if name == "into-array" {
-        let coll = if args.len() == 1 { args[0] } else { args[1] }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, coll)
-        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT))
-    }
-    if name == "long-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "int-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "short-array" {
-        let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_short_array(mut vm.heap, mut rt.jvm, n))?
-        if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-        return .Ok(arr)
-    }
-    if name == "double-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "float-array" {
-        let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_float_array(mut vm.heap, mut rt.jvm, n))?
-        if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-        return .Ok(arr)
-    }
-    if name == "byte-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "char-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "boolean-array" {
-        let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n))?
-        if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-        return .Ok(arr)
+    if array_constructor(name) {
+        let source = array_source(mut vm, mut rt, name, args)?
+        return construct_array(mut vm, mut rt, name, args, source)
     }
 
     // --- Misc ---
@@ -11575,11 +11572,7 @@ priv fn dispatch_clojure_core(
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "inst-ms expects an instant"))
     }
     if name == "bytes?" {
-        let ok = if !args.is_empty() {
-            if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, k, _)) {
-                k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY
-            } else { false }
-        } else { false }
+        let ok = !args.is_empty() && jolt.rt.jvm_nio_util.is_byte_array(vm.heap, args[0])
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }
     if name == "printf" {
@@ -12369,7 +12362,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     // 7. Install `clojure.core` natives
     let core_names: Vec<str> = [
         "+", "-", "*", "/", "+'", "-'", "*'",
-        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-dec",
+        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-inc-int", "unchecked-dec",
         "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs",
         "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
         "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
@@ -12677,9 +12670,12 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         "reset-maximum-memory-bytes!", "static-memory-bytes",
         "gc-count", "gc-trip-bytes", "gc-old-growth-bytes",
         "mutex-allocations", "set-source-roots!", "delete-file!", "drain-cleaners!",
-        "offload-sleep", "offload-hash"
+        "offload-sleep", "offload-hash", "find-var", "thread-id"
     ]
     for nm in jhost_names { let _ = reg_ns_fn(mut vm, "jolt.host", nm) }
+    for nm in ["image", "put!", "write"] { let _ = reg_ns_fn(mut vm, "jolt.png", nm) }
+    for nm in jolt.rt.ffi.host_names() { let _ = reg_ns_fn(mut vm, "jolt.ffi", nm) }
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.ffi", "null", jolt.vm.value.JVal.fixnum(0))
     init_default_java_lang_imports(mut vm.env, vm.env.user_ns_id)
     init_default_java_lang_imports(mut vm.env, vm.env.core_ns_id)
 
@@ -12709,7 +12705,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     }
     // 2. seq_transduce bound `clojure.core/*` (host fn name is `__st/$nm`)
     let st_core: [str] = [
-        "seqable?", "counted?", "sequential?", "coll?", "vector?", "list?",
+        "seqable?", "array?", "counted?", "sequential?", "coll?", "vector?", "list?",
         "map?", "set?", "seq?", "record?", "associative?", "indexed?",
         "reversible?", "reduced?", "reduced", "unreduced", "ensure-reduced",
         "cons", "conj", "empty", "get", "get-in", "contains?", "find",
@@ -12750,7 +12746,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     // 5. `clojure.core/*`
     let core_names: [str] = [
         "+", "-", "*", "/", "+'", "-'", "*'",
-        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-dec",
+        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-inc-int", "unchecked-dec",
         "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs",
         "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
         "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
@@ -12823,9 +12819,11 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "reset-maximum-memory-bytes!", "static-memory-bytes",
         "gc-count", "gc-trip-bytes", "gc-old-growth-bytes",
         "mutex-allocations", "set-source-roots!", "delete-file!", "drain-cleaners!",
-        "offload-sleep", "offload-hash"
+        "offload-sleep", "offload-hash", "find-var", "thread-id"
     ]
     for nm in jhost_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.host/$nm") }
+    for nm in ["image", "put!", "write"] { let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.png/$nm") }
+    for nm in jolt.rt.ffi.host_names() { let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.ffi/$nm") }
     // 8. Compiler / interop host fns (exact 35 registered by `ensure_compiler_runtime`)
     let comp_names: [str] = [
         "jolt.comp/record-get", "jolt.comp/record-assoc",
@@ -13226,6 +13224,16 @@ priv fn dispatch_interop_resumable(
     for i in 2..args.len() { rest.push(args[i]) }
     let nil_v = jolt.vm.value.JVal.nil()
 
+    // jolt.ffi arenas expose their close operation as a function in the
+    // arena map. Keep it on the active driver so it can release native blocks.
+    if mname == "close" && rest.is_empty() && jolt.vm.ops.is_map_val(vm.heap, recv) {
+        let marker = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt.ffi"), "arena")
+        if jolt.vm.ops.map_get(vm.heap, recv, marker, nil_v).is_true() {
+            let key = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "close")
+            let close = jolt.vm.ops.map_get(vm.heap, recv, key, nil_v)
+            return .Some(.TailCall { callee: close, args: [] })
+        }
+    }
     if recv.is_var() {
         let vid = recv.as_var_id()
         let vu = vid.to_u64()
@@ -13445,6 +13453,7 @@ pub fn is_resumable_host_name(full: view str) -> bool {
         || full == "clojure.string/replace"
         || full == "clojure.string/replace-first"
         || full == "clojure.string/join"
+        || array_host(full)
         || full == "clojure.set/select"
         || full == "clojure.walk/walk"
         || full == "clojure.walk/postwalk"
@@ -13992,6 +14001,31 @@ pub fn dispatch_host_resumable(
         }
         return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
     }
+    if array_host(full) {
+        let name = full[13..full.len()]
+        let source = match array_source(mut vm, mut rt, name, args) {
+            .Ok(val) => val
+            .Err(e) => return .Throw(e)
+        }
+        // The scheduler driving this fiber also services FFI, I/O and worker
+        // requests raised by a map function while realizing a lazy source.
+        if source is .Some(xs) && !xs.is_nil() && !jolt.vm.ops.is_persistent_vector(vm.heap, xs)
+            && jolt.vm.var_ns.find_var(vm.env, "clojure.core", "vec") is .Some(vid) {
+            return .CallAndResume {
+                cont_kind: RT_CONT_ARRAY
+                step: 0u32
+                meta0: hu
+                meta1: 0u64
+                state_regs: [args[0]]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
+                args: [xs]
+            }
+        }
+        return res_to_step(construct_array(mut vm, mut rt, name, args, source))
+    }
     if full == "clojure.string/join" {
         if args.len() == 1 || args.len() == 2 {
             let coll = if args.len() == 1 { args[0] } else { args[1] }
@@ -14266,6 +14300,7 @@ pub fn dispatch_host_io_resumable(
         || full == "clojure.string/replace"
         || full == "clojure.string/replace-first"
         || full == "clojure.string/join"
+        || array_host(full)
         || full == "clojure.set/select"
         || full == "clojure.walk/walk"
         || full == "clojure.walk/postwalk"
@@ -14473,6 +14508,11 @@ pub fn resume_host_cont(
                 return .Return(jolt.vm.heap.alloc_string(mut vm.heap, out.to_str() ?? ""))
             }
             step_str_replace_resumable(mut vm, mut rt, text_v, pat_v, r_arg, out.to_str() ?? "", last_byte, search_cp, false)
+        }
+        RT_CONT_ARRAY => {
+            let full = vm.host_fns[ri.meta0].name.clone()
+            let name = full[13..full.len()]
+            res_to_step(construct_array(mut vm, mut rt, name, state, .Some(ri.val)))
         }
         RT_CONT_STR_JOIN => {
             let opts = jolt.rt.print_read.PrintOpts.print_defaults()

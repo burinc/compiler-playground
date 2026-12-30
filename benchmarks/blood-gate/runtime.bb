@@ -9,9 +9,10 @@
 (def root (-> *file* fs/absolutize fs/parent fs/parent fs/parent))
 (def source "blood-jolt")
 (def candidate-packages [source "katamari/prims" "katamari/syntax"])
-(def candidate-inputs
-  (into ["workspace.blood" "package.lock"]
+(def candidate-sources
+  (into ["package.lock" (str source "/native/ffi.c")]
         (for [pkg candidate-packages file ["package.blood" "src"]] (str pkg "/" file))))
+(def candidate-inputs (into ["workspace.blood"] candidate-sources))
 (def flags ["build" "jolt.cli.main" "--opt" "3" "--lto" "thin"])
 
 (defn command!
@@ -60,11 +61,12 @@
     (spit (fs/file candidate "workspace.blood")
           (str "Workspace { toolchain: " (pr-str pin)
                ", members: " (json/generate-string candidate-packages) " }\n")))
-  (fs/copy (fs/path root "package.lock") (fs/path candidate "package.lock"))
-  (doseq [pkg candidate-packages]
-    (fs/create-dirs (fs/path candidate pkg))
-    (fs/copy (fs/path root pkg "package.blood") (fs/path candidate pkg "package.blood"))
-    (fs/copy-tree (fs/path root pkg "src") (fs/path candidate pkg "src"))))
+  (doseq [path candidate-sources
+          :let [from (fs/path root path) to (fs/path candidate path)]]
+    (fs/create-dirs (fs/parent to))
+    (if (fs/directory? from)
+      (fs/copy-tree from to)
+      (fs/copy from to))))
 
 (defn prepare! [tmp config]
   (verify-pin! config)

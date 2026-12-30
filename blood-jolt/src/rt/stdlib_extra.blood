@@ -3303,7 +3303,7 @@ priv fn dispatch_data(
             if kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_SET || kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_SET {
                 return .Ok(mk_kw(mut vm.heap, .None, "set"))
             }
-            if (kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY) || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE {
+            if (jolt.rt.jvm_nio_util.is_array_kind(kind)) || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE {
                 return .Ok(mk_kw(mut vm.heap, .None, "sequential"))
             }
             return .Ok(mk_kw(mut vm.heap, .None, "atom"))
@@ -3489,7 +3489,7 @@ priv fn data_to_seq_vec(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.Ru
             Vec.append_copy(mut out, rt.jvm.array_lists[pidx.to_u64()])
             return move out
         }
-        if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+        if jolt.rt.jvm_nio_util.is_array_kind(kind) {
             let n = jolt.rt.jvm_nio_util.array_length(vm.heap, rt.jvm, v).ok() ?? 0
             let out: Vec<jolt.vm.value.JVal> = []
             for i in 0..n {

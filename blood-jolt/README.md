@@ -2,9 +2,11 @@
 
 Experimental Blood-hosted Jolt compiler, explicit-stack Scheme-style register bytecode VM (Tier 0), Sparkplug-style ARM64/x86-64 baseline JIT (Tier 1), and experimental optimizing SSA IR -> ARM64 compiler spike (`compile`, `src/opt/`).
 
-Build, check, test, and run from this directory with **Blood `0.0.26`**.
+Build, check, test, and run from this directory with **Blood `0.0.26`**, a C compiler and libffi.
 The [workspace](../workspace.blood) resolves the shared reader, numbers
 and regex code from [Katamari](../katamari/README.md).
+On macOS the Command Line Tools SDK supplies libffi. On Ubuntu install `libffi-dev`.
+Git dependencies also need `git` for uncached checkouts.
 
 ```sh
 blood pkg fetch
@@ -16,6 +18,32 @@ mkdir -p ../target/blood-jolt
 blood build jolt.cli.main --opt 3 --lto thin -o ../target/blood-jolt/jolt
 ../target/blood-jolt/jolt -e '(+ 1 (* 2 3))'
 ```
+
+### Running a project
+
+Run `jolt -M:dev:check arg` in the project directory to combine the aliases' source paths and dependencies. The last selected `:main-opts` supplies the entry point. Arguments following `-M:…` go to that entry point. Use `-A:dev` to select an alias alongside an explicit command. An alias with `:replace-deps` replaces the project dependencies before the resolver adds `:extra-deps` from the selected aliases.
+
+The resolver follows `:local/root` and pinned Git dependencies, including their own `deps.edn` files and optional `:deps/root`. Use a full `:git/sha`, or a prefix with `:git/tag`. Supply `:git/url` explicitly or use a host-prefixed library name such as `io.github.owner/repo`. The resolver reuses matching checkouts under `~/.gitlibs/libs` and writes new ones under `~/.jolt/gitlibs`. Set `JOLT_GITLIBS_DIR` to change the latter location.
+
+### Native calls
+
+Only run projects and dependencies you trust. The CLI opens shared libraries declared in `:jolt/native` before executing project code. Relative paths containing a slash resolve against the declaring manifest. The system loader handles bare library names and macOS paths starting with `@rpath/`, `@loader_path/` or `@executable_path/`. Candidates for the current platform are tried in order. A missing required library stops startup. Use `:optional true` for optional libraries and `:process true` for process symbols.
+
+```clojure
+{:jolt/native [{:name "image"
+                :darwin ["native/libimage.dylib"]
+                :linux  ["native/libimage.so" "libimage.so"]}]}
+```
+
+Blood uses the shared `jolt.ffi` Clojure API with libffi for scalar, string and pointer signatures. Pass structs by pointer. Use `with-open` with a confined arena or explicitly release caller-owned buffers with `free`. Raw native addresses and C signatures are unchecked.
+
+```clojure
+(require '[jolt.ffi :as ffi])
+(ffi/defcfn c-length "strlen" [:string] :size_t)
+(c-length "héllo") ; 6 UTF-8 bytes
+```
+
+Callbacks run synchronously on the calling VM thread, as with a `qsort` comparator. Release them with `free-callable` once C has finished using them. Calls from foreign threads or after returning from C, automatic arenas, and by-value aggregate signatures are unsupported. A `:blocking` call occupies the calling domain.
 
 From the repository root, run `bb benchmarks/blood-gate.bb quick` to check
 performance against pinned Blood and Chez. The [performance gate guide](../benchmarks/blood-gate/README.md)
