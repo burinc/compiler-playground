@@ -1316,6 +1316,7 @@ pub fn cast_char_boxed(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result
 }
 
 pub fn cast_int(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if v.is_char() { return .Ok(jolt.vm.value.JVal.fixnum(v.as_char().to_i64())) }
     if is_boxed_double(heap, v) {
         return cast_int_boxed(mut heap, v)
     }

@@ -544,7 +544,12 @@ test "jolt_rt_jvm_gc_traces_only_reachable_payloads" {
     let keep_hs = jolt.rt.jvm_nio_util.hash_set_new(mut vm.heap, mut rt.jvm)
     assert jolt.rt.jvm_nio_util.hash_set_add(vm.heap, mut rt.jvm, keep_hs, s_hs).is_ok()
     let keep_ar = jolt.rt.jvm_nio_util.atomic_ref_new(mut vm.heap, mut rt.jvm, s_ar)
-    let keep_oa = jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, [s_oa], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
+    let deep = jolt.vm.heap.alloc_string(mut vm.heap, "nested-obj-arr")
+    let nil_v = jolt.vm.value.JVal.nil()
+    let cell = jolt.vm.heap.alloc_obj(mut vm.heap, .Cons { first: deep, more: nil_v, meta: nil_v })
+    let other = jolt.vm.heap.alloc_obj(mut vm.heap, .Cons { first: deep, more: nil_v, meta: nil_v })
+    let keep_oa = jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm,
+        [cell, cell, other, nil_v, jolt.vm.value.JVal.fixnum(42), s_oa, s_oa], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
 
     // A detached payload in the pool must release its contents.
     let dropped = jolt.vm.heap.alloc_string(mut vm.heap, "detached-list-element")
@@ -565,6 +570,9 @@ test "jolt_rt_jvm_gc_traces_only_reachable_payloads" {
     assert expect_str(vm.heap, s_hs) == "keep-hs"
     assert expect_str(vm.heap, s_ar) == "keep-atomic-ref"
     assert expect_str(vm.heap, s_oa) == "keep-obj-arr"
+    assert vm.heap.objs[cell.as_obj_id().to_u64()].alive
+    assert vm.heap.objs[other.as_obj_id().to_u64()].alive
+    assert expect_str(vm.heap, deep) == "nested-obj-arr"
 }
 
 // ============================================================================

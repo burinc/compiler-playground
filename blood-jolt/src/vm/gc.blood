@@ -613,6 +613,19 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
     let _ = trace_heap_edges(mut gc, heap, obj_id)
 }
 
+// A filled array starts with a run of identical edges. Leave its last
+// element for the ordinary scan, including any distinct values after it.
+// Compare raw identities and avoid a second test per item in mixed arrays.
+@inline(always)
+@overflow(wrap)
+priv fn mark_object_array(mut gc: GcState, heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) {
+    let first = 0u64
+    while first + 1 < items.len() && items[first + 1] == items[0] {
+        first += 1
+    }
+    for i in first..items.len() { mark_value(mut gc, heap, items[i]) }
+}
+
 // Trace the ordinary heap edges once. A true result tells the VM to follow
 // additional scheduler, continuation or host edges for this same object.
 @inline(always)
@@ -626,7 +639,7 @@ pub fn trace_heap_edges(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) -
         | .RegexObj { .. } | .SchemeProc { .. } => ()
 
         .JvmObj { kind, payload_idx, .. } if kind == jolt.vm.heap.JVM_KIND_OBJ_ARRAY => {
-            for v in heap.obj_arrays.slots[payload_idx.to_u64()] { mark_value(mut gc, heap, v) }
+            mark_object_array(mut gc, heap, heap.obj_arrays.slots[payload_idx.to_u64()])
         }
         .MultiShotCont { .. } | .FiberHandle { .. } | .ChannelHandle { .. }
         | .JvmObj { .. } => return true
