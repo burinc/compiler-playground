@@ -73,3 +73,43 @@ jobs:
             sudo apt-get install -y lld
           fi
           make light-cljs-wasm
+
+  # macOS links against the SDK's libffi and maps JIT code with MAP_JIT,
+  # so build both compilers and run compiled code there as well.
+  blood-jolt-macos:
+    name: Blood Jolt (macOS 26, ARM64)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Probe per-thread JIT write protection
+        run: |
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          xcrun clang -x c -o "$RUNNER_TEMP/jit-probe" - <<'EOF'
+          #include <pthread.h>
+          #include <stdio.h>
+          int main(void) {
+              printf("%d\n", pthread_jit_write_protect_supported_np());
+              return 0;
+          }
+          EOF
+          supported=$("$RUNNER_TEMP/jit-probe")
+          echo "::notice::pthread_jit_write_protect_supported_np() = $supported"
+          if [ "$supported" = 0 ]; then
+            echo "This runner cannot detect execution from writable MAP_JIT pages."
+          fi
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.26
+        run: ci/install-blood.sh
+      - name: Build and exercise both compilers
+        run: make katamari-smoke
+      - name: Smoke test the Tier 1 JIT
+        run: |
+          count=$(./target/blood-jolt/jolt -e '(count [1 2 3])')
+          test "$count" = "3"
+          sum=$(./target/blood-jolt/jolt -e '(reduce + (range 100000))')
+          test "$sum" = "4999950000"
+      - name: Test Blood Jolt
+        run: make bloodtest
