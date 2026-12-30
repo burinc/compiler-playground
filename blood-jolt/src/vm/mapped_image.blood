@@ -4277,6 +4277,85 @@ priv fn check_vec_nodes_acyclic(nodes: [jolt.vm.heap.VecNodeSlot]) -> Result<(),
 }
 
 // Iterative 3-color cycle check for persistent HamtNode trie.
+priv fn validate_vec_subtree(
+    vec_nodes: [jolt.vm.heap.VecNodeSlot],
+    node_id: u32,
+    level: u8,
+    mut memo: Map<u64, u64>
+) -> Result<u64, str> {
+    let nu = node_id.to_u64()
+    if node_id == jolt.vm.value.NO_ID || nu >= vec_nodes.len() || !vec_nodes[nu].alive {
+        return .Err("Vector tree node $node_id out of bounds or dead at level $level")
+    }
+    let mkey = (nu << 8u64) | level.to_u64()
+    if memo.get_view(mkey) is .Some(cached) {
+        return .Ok(cached)
+    }
+    if level == 0u8 {
+        match vec_nodes[nu].kind {
+            .Leaf { len, .. } => {
+                if len > 32u8 {
+                    return .Err("Vector Leaf node $node_id has invalid len $len")
+                }
+                let cnt = len.to_u64()
+                memo.insert(mkey, cnt)
+                return .Ok(cnt)
+            }
+            _ => return .Err("Vector tree node $node_id at level 0 is not a Leaf")
+        }
+    }
+    if level < 5u8 || level > 30u8 || (level % 5u8) != 0u8 {
+        return .Err("Vector tree invalid level $level at node $node_id")
+    }
+    let child_level = level - 5u8
+    let full_child_cap = 1u64 << level.to_u64()
+    let max_node_cap = 1u64 << (level.to_u64() + 5u64)
+    let total: u64 = match vec_nodes[nu].kind {
+        .Internal { children } => {
+            if children.is_empty() || children.len() > 32u64 {
+                return .Err("Vector Internal node $node_id has invalid child count ${children.len()}")
+            }
+            let acc: u64 = 0u64
+            let n_ch = children.len()
+            for k in 0..n_ch {
+                let c = validate_vec_subtree(vec_nodes, children[k], child_level, mut memo)?
+                if k + 1u64 < n_ch {
+                    if c != full_child_cap {
+                        return .Err("Vector Internal node $node_id non-last child $k has count $c != $full_child_cap")
+                    }
+                } else if c == 0u64 || c > full_child_cap {
+                    return .Err("Vector Internal node $node_id last child has invalid count $c (cap=$full_child_cap)")
+                }
+                acc += c
+            }
+            acc
+        }
+        .RrbBranch { sizes, children } => {
+            if children.is_empty() || children.len() > 32u64 || sizes.len() != children.len() {
+                return .Err("Vector RrbBranch node $node_id has invalid sizes/children lengths")
+            }
+            let acc: u64 = 0u64
+            for k in 0..children.len() {
+                let c = validate_vec_subtree(vec_nodes, children[k], child_level, mut memo)?
+                if c == 0u64 || c > full_child_cap {
+                    return .Err("Vector RrbBranch node $node_id child $k has invalid count $c (cap=$full_child_cap)")
+                }
+                acc += c
+                if sizes[k].to_u64() != acc {
+                    return .Err("Vector RrbBranch node $node_id size[$k]=${sizes[k]} != cumulative count $acc")
+                }
+            }
+            if acc > max_node_cap {
+                return .Err("Vector RrbBranch node $node_id total $acc exceeds capacity $max_node_cap")
+            }
+            acc
+        }
+        _ => return .Err("Vector tree node $node_id at level $level is not an Internal or RrbBranch")
+    }
+    memo.insert(mkey, total)
+    .Ok(total)
+}
+
 priv fn check_hamt_nodes_acyclic(nodes: [jolt.vm.heap.HamtNodeSlot], slab: [u64]) -> Result<(), str> {
     let color: Vec<u8> = Vec.filled(nodes.len(), 0u8)
     let stack_node: Vec<u64> = []
@@ -4733,6 +4812,7 @@ priv fn validate_and_remap_heap_objs(
     check_hamt_nodes_acyclic(heap.hamt_nodes.view_of(), heap.hamt_entry_slab.view_of())?
 
     // Pass 2C: HeapObj slots (cycle-safe iterative pass over every slot).
+    let vec_tree_memo: Map<u64, u64> = Map.new()
     for i in 0..heap.objs.len() {
         if !heap.objs[i].alive {
             continue
@@ -4760,6 +4840,10 @@ priv fn validate_and_remap_heap_objs(
                 if tree_count > 0u32 {
                     if root == jolt.vm.value.NO_ID || shift < 5u8 || shift > 30u8 || (shift % 5u8) != 0u8 {
                         return .Err("Vector[$i] inconsistent tree state (count=$count tail_len=$tail_len root=$root shift=$shift)")
+                    }
+                    let covered = validate_vec_subtree(heap.vec_nodes.view_of(), root, shift, mut vec_tree_memo)?
+                    if covered != tree_count.to_u64() {
+                        return .Err("Vector[$i] tree coverage $covered != count - tail_len ($tree_count)")
                     }
                 } else if root != jolt.vm.value.NO_ID {
                     return .Err("tail-only Vector[$i] has non-NO_ID root $root")
@@ -5450,8 +5534,29 @@ priv fn thaw_mapped_image_impl(
         host_rewritten_sites
         zero_copy_inspected_bytes: bytes.len()
     }
+    let child_req_regs: Vec<u32> = Vec.with_capacity(vm.protos.len())
+    let child_req_upvals: Vec<u64> = Vec.with_capacity(vm.protos.len())
+    for p in 0..vm.protos.len() {
+        let req_r: u32 = 0u32
+        let req_u: u64 = 0u64
+        for spec in vm.protos[p].upvalues {
+            if spec.is_local {
+                let need = spec.index.to_u32() + 1u32
+                if need > req_r {
+                    req_r = need
+                }
+            } else {
+                let need = spec.index.to_u64() + 1u64
+                if need > req_u {
+                    req_u = need
+                }
+            }
+        }
+        child_req_regs.push(req_r)
+        child_req_upvals.push(req_u)
+    }
     for i in 0..vm.protos.len() {
-        verify_thawed_proto_in_vm(vm, vm.protos[i])?
+        verify_thawed_proto_in_vm(vm, vm.protos[i], child_req_regs.view_of(), child_req_upvals.view_of())?
     }
     .Ok((move vm, move stats))
 }
@@ -5459,6 +5564,8 @@ priv fn thaw_mapped_image_impl(
 priv fn verify_thawed_inner_op_in_vm(
     vm: jolt.vm.eval.Vm,
     proto: jolt.vm.bytecode.FnProto,
+    child_req_regs: [u32],
+    child_req_upvals: [u64],
     pc: u32,
     op: u8,
     b: u32,
@@ -5512,16 +5619,11 @@ priv fn verify_thawed_inner_op_in_vm(
             if child_pu >= vm.protos.len() {
                 return .Err("verify_thawed_proto_in_vm pc=$pc: closure proto id $bx out of bounds (${vm.protos.len()})")
             }
-            let child = vm.protos[child_pu]
-            for i in 0..child.upvalues.len() {
-                let spec = child.upvalues[i]
-                if spec.is_local {
-                    if spec.index.to_u32() >= proto.max_regs.to_u32() {
-                        return .Err("verify_thawed_proto_in_vm pc=$pc: closure proto $bx local capture ${spec.index} out of bounds (max_regs=${proto.max_regs})")
-                    }
-                } else if spec.index.to_u64() >= proto.upvalues.len() {
-                    return .Err("verify_thawed_proto_in_vm pc=$pc: closure proto $bx upvalue capture ${spec.index} out of bounds (parent upvalues=${proto.upvalues.len()})")
-                }
+            if child_req_regs[child_pu] > proto.max_regs.to_u32() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: closure proto $bx local capture exceeds max_regs (${proto.max_regs})")
+            }
+            if child_req_upvals[child_pu] > proto.upvalues.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: closure proto $bx upvalue capture exceeds parent upvalues (${proto.upvalues.len()})")
             }
         }
         _ => ()
@@ -5531,7 +5633,9 @@ priv fn verify_thawed_inner_op_in_vm(
 
 priv fn verify_thawed_proto_in_vm(
     vm: jolt.vm.eval.Vm,
-    proto: jolt.vm.bytecode.FnProto
+    proto: jolt.vm.bytecode.FnProto,
+    child_req_regs: [u32],
+    child_req_upvals: [u64]
 ) -> Result<(), str> {
     let pc: u64 = 0
     while pc < proto.code.len() {
@@ -5548,13 +5652,15 @@ priv fn verify_thawed_proto_in_vm(
                 let w2 = proto.code[pc + 2]
                 let wb = jolt.vm.bytecode.dec_u16_lo(w1).to_u32()
                 let wc = jolt.vm.bytecode.dec_u16_lo(w2).to_u32()
-                verify_thawed_inner_op_in_vm(vm, proto, pc32, inner_op, wb, wc, w2)?
+                verify_thawed_inner_op_in_vm(vm, proto, child_req_regs, child_req_upvals, pc32, inner_op, wb, wc, w2)?
                 pc += 3
             }
             _ => {
                 verify_thawed_inner_op_in_vm(
                     vm,
                     proto,
+                    child_req_regs,
+                    child_req_upvals,
                     pc32,
                     op,
                     jolt.vm.bytecode.dec_b(word).to_u32(),

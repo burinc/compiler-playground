@@ -1524,6 +1524,39 @@ test "jolt_mapped_image_review_regressions_s2_s6" {
         let .Ok(bad_v_bytes) = freeze_mapped_vm(vm_v, TEST_FP) else { tmp.close_quiet(); assert false; return }
         expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_vec.jimg"), bad_v_bytes.view_of(), TEST_FP, "inconsistent tree state")
 
+        // S3c: 33-element vector whose count is corrupted to 34 (leaf covers 32 + tail 1 != 34).
+        let vm_v33 = jolt.vm.eval.Vm.new()
+        let v33 = jolt.vm.ops.vec_empty(vm_v33.heap)
+        for vi in 0..33 {
+            let .Ok(nv) = jolt.vm.ops.vec_conj(mut vm_v33.heap, v33, jolt.vm.value.JVal.fixnum(vi.to_i64())) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            v33 = nv
+        }
+        let v33_oid = v33.as_obj_id().to_u64()
+        if vm_v33.heap.objs[v33_oid].obj is .Vector { meta, root, tail_off, hash_cache, shift, tail_len, has_hash, .. } {
+            vm_v33.heap.objs[v33_oid].obj = .Vector {
+                meta
+                count: 34u32
+                root
+                tail_off
+                hash_cache
+                shift
+                tail_len
+                has_hash
+            }
+        } else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
+        let vv33 = jolt.vm.var_ns.intern_var(mut vm_v33.env, "user", "v33")
+        jolt.vm.var_ns.set_var_root(mut vm_v33.env, vv33, v33)
+        let .Ok(v33_bytes) = freeze_mapped_vm(vm_v33, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_vec33.jimg"), v33_bytes.view_of(), TEST_FP, "tree coverage")
+
         // S3b: Out-of-bounds SubVec (end > Vector count) and inverted SubVec (start > end).
         let vm_sv = jolt.vm.eval.Vm.new()
         let backing = jolt.vm.ops.vec_from_slice(mut vm_sv.heap, [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)])
