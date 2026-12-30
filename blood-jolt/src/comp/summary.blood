@@ -145,6 +145,7 @@ pub struct NamespaceSummary {
     pub ns_name: str
     pub source_hash: u64
     pub dep_macro_hash: u64
+    pub jbc1_payload_checksum: u64
     pub encoded_bytes_len: u64
     pub var_refs: Vec<(str, str)>
     pub host_fn_refs: Vec<str>
@@ -560,6 +561,7 @@ pub fn build_namespace_summary(
     ns_name: str,
     source_hash: u64,
     dep_macro_hash: u64,
+    jbc1_payload_checksum: u64,
     captured_pids: [u32],
     live_to_local: Map<u32, u32>,
     body_spans: [ProtoBodySpan]
@@ -779,6 +781,7 @@ pub fn build_namespace_summary(
         ns_name: ns_name.clone()
         source_hash
         dep_macro_hash
+        jbc1_payload_checksum
         encoded_bytes_len: 0u64
         var_refs: move syms.var_refs
         host_fn_refs: move syms.host_fn_refs
@@ -800,8 +803,9 @@ pub fn encode_namespace_summary(s: NamespaceSummary) -> Result<Vec<u8>, str> {
     }
 
     // Section 1: metadata
-    let sec_meta = std.bytes.Bytes.with_capacity(s.ns_name.len() + 16)
+    let sec_meta = std.bytes.Bytes.with_capacity(s.ns_name.len() + 24)
     push_str(mut sec_meta, s.ns_name)?
+    sec_meta.push_u64_le(s.jbc1_payload_checksum)
 
     // Section 2: symbolic reference pools
     let sec_syms = std.bytes.Bytes.with_capacity(256)
@@ -1015,6 +1019,7 @@ pub fn decode_namespace_summary(
     if ns_name.is_empty() {
         return .Err("JOS1 empty namespace name")
     }
+    let jbc1_payload_checksum = read_u64(meta_sec, mut mat, "meta.jbc1_payload_checksum")?
     if mat != meta_sec.len() {
         return .Err("JOS1 trailing bytes in meta section")
     }
@@ -1095,6 +1100,7 @@ pub fn decode_namespace_summary(
         return .Err("truncated JOS1 protos section")
     }
     let protos: Vec<ProtoSummary> = Vec.with_capacity(np)
+    let prev_span_end: u64 = 0u64
     for i in 0..np {
         let local_proto_idx = read_u32(proto_sec, mut prat, "proto.local_proto_idx")?
         if local_proto_idx.to_u64() != i {
@@ -1102,6 +1108,13 @@ pub fn decode_namespace_summary(
         }
         let body_offset = read_u64(proto_sec, mut prat, "proto.body_offset")?
         let body_len = read_u64(proto_sec, mut prat, "proto.body_len")?
+        if body_offset < prev_span_end {
+            return .Err("JOS1 overlapping proto body span at proto $i ($body_offset < $prev_span_end)")
+        }
+        if body_len > 0xFFFF_FFFF_FFFF_FFFFu64 - body_offset {
+            return .Err("JOS1 proto body span overflow at proto $i")
+        }
+        prev_span_end = body_offset + body_len
         let code_len = read_u32(proto_sec, mut prat, "proto.code_len")?
         let max_regs = read_u16(proto_sec, mut prat, "proto.max_regs")?
         let upvalue_count = read_u16(proto_sec, mut prat, "proto.upvalue_count")?
@@ -1189,8 +1202,17 @@ pub fn decode_namespace_summary(
         let dep_indices = read_u32_vec(arity_sec, mut aat, "arity.dep_indices")?
 
         let ps = protos[local_proto_idx.to_u64()]
-        if ps.code_len > 0u32 && entry_pc >= ps.code_len {
+        if ps.code_len == 0u32 {
+            if entry_pc != 0u32 {
+                return .Err("JOS1 arity entry_pc $entry_pc != 0 for empty proto")
+            }
+        } else if entry_pc >= ps.code_len {
             return .Err("JOS1 arity entry_pc $entry_pc >= code_len ${ps.code_len}")
+        }
+        for hpc in loop_header_pcs {
+            if hpc >= ps.code_len {
+                return .Err("JOS1 loop header pc $hpc >= code_len ${ps.code_len}")
+            }
         }
         validate_u32_bounds(live_var_loads.view_of(), var_refs.len(), "live_var_loads")?
         validate_call_site_bounds(var_calls.view_of(), var_refs.len(), "var_calls")?
@@ -1251,6 +1273,7 @@ pub fn decode_namespace_summary(
         ns_name: move ns_name
         source_hash
         dep_macro_hash
+        jbc1_payload_checksum
         encoded_bytes_len: bytes.len()
         var_refs: move var_refs
         host_fn_refs: move host_fn_refs

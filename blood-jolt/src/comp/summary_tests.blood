@@ -271,7 +271,7 @@ test "jos1_shared_tail_across_arities_computes_per_arity_reachability" {
     let spans: Vec<jolt.comp.summary.ProtoBodySpan> = [
         jolt.comp.summary.ProtoBodySpan { local_proto_idx: 0u32, body_offset: 8u64, body_len: 120u64 }
     ]
-    let .Ok(sum) = jolt.comp.summary.build_namespace_summary(vm, "tail.ns", 77u64, 0u64, [pid], live_to_local, spans.view_of()) else {
+    let .Ok(sum) = jolt.comp.summary.build_namespace_summary(vm, "tail.ns", 77u64, 0u64, 99u64, [pid], live_to_local, spans.view_of()) else {
         assert false
         return
     }
@@ -347,6 +347,75 @@ test "jos1_validation_rejects_corrupt_truncated_bad_version_and_mismatches" {
     assert jolt.comp.summary.decode_namespace_summary(valid.view_of(), .Some("other.ns"), .Some(src_hash), .Some(99u64)).is_err()
     assert jolt.comp.summary.decode_namespace_summary(valid.view_of(), .Some("sum.bad"), .Some(src_hash ^ 1u64), .Some(99u64)).is_err()
     assert jolt.comp.summary.decode_namespace_summary(valid.view_of(), .Some("sum.bad"), .Some(src_hash), .Some(100u64)).is_err()
+
+    // S2: Recomputed valid JOS1 checksums with overflowing/overlapping proto spans or out-of-range loop header PC.
+    let .Ok(valid_sum) = jolt.comp.summary.decode_namespace_summary(valid.view_of(), .None, .None, .None) else {
+        assert false
+        return
+    }
+    if valid_sum.protos.len() >= 1u64 {
+        let ovf_sum = jolt.comp.summary.NamespaceSummary {
+            ns_name: valid_sum.ns_name.clone()
+            source_hash: valid_sum.source_hash
+            dep_macro_hash: valid_sum.dep_macro_hash
+            jbc1_payload_checksum: valid_sum.jbc1_payload_checksum
+            encoded_bytes_len: 0u64
+            var_refs: valid_sum.var_refs.clone()
+            host_fn_refs: valid_sum.host_fn_refs.clone()
+            protocol_method_refs: valid_sum.protocol_method_refs.clone()
+            static_call_refs: valid_sum.static_call_refs.clone()
+            dep_identities: valid_sum.dep_identities.clone()
+            protos: valid_sum.protos.clone()
+            arities: valid_sum.arities.clone()
+        }
+        ovf_sum.protos[0].body_offset = 0xFFFF_FFFF_FFFF_FFF0u64
+        ovf_sum.protos[0].body_len = 0x20u64
+        let .Ok(ovf_bytes) = jolt.comp.summary.encode_namespace_summary(ovf_sum) else { assert false; return }
+        assert jolt.comp.summary.decode_namespace_summary(ovf_bytes.view_of(), .None, .None, .None).is_err()
+    }
+    if valid_sum.protos.len() >= 2u64 {
+        let ovl_sum = jolt.comp.summary.NamespaceSummary {
+            ns_name: valid_sum.ns_name.clone()
+            source_hash: valid_sum.source_hash
+            dep_macro_hash: valid_sum.dep_macro_hash
+            jbc1_payload_checksum: valid_sum.jbc1_payload_checksum
+            encoded_bytes_len: 0u64
+            var_refs: valid_sum.var_refs.clone()
+            host_fn_refs: valid_sum.host_fn_refs.clone()
+            protocol_method_refs: valid_sum.protocol_method_refs.clone()
+            static_call_refs: valid_sum.static_call_refs.clone()
+            dep_identities: valid_sum.dep_identities.clone()
+            protos: valid_sum.protos.clone()
+            arities: valid_sum.arities.clone()
+        }
+        ovl_sum.protos[0].body_offset = 0u64
+        ovl_sum.protos[0].body_len = 16u64
+        ovl_sum.protos[1].body_offset = 8u64
+        ovl_sum.protos[1].body_len = 16u64
+        let .Ok(ovl_bytes) = jolt.comp.summary.encode_namespace_summary(ovl_sum) else { assert false; return }
+        assert jolt.comp.summary.decode_namespace_summary(ovl_bytes.view_of(), .None, .None, .None).is_err()
+    }
+    if !valid_sum.arities.is_empty() {
+        let bad_lp_sum = jolt.comp.summary.NamespaceSummary {
+            ns_name: valid_sum.ns_name.clone()
+            source_hash: valid_sum.source_hash
+            dep_macro_hash: valid_sum.dep_macro_hash
+            jbc1_payload_checksum: valid_sum.jbc1_payload_checksum
+            encoded_bytes_len: 0u64
+            var_refs: valid_sum.var_refs.clone()
+            host_fn_refs: valid_sum.host_fn_refs.clone()
+            protocol_method_refs: valid_sum.protocol_method_refs.clone()
+            static_call_refs: valid_sum.static_call_refs.clone()
+            dep_identities: valid_sum.dep_identities.clone()
+            protos: valid_sum.protos.clone()
+            arities: valid_sum.arities.clone()
+        }
+        let target_p = bad_lp_sum.arities[0].local_proto_idx.to_u64()
+        let oob_pc = bad_lp_sum.protos[target_p].code_len + 1u32
+        bad_lp_sum.arities[0].loop_header_pcs = [oob_pc]
+        let .Ok(bad_lp_bytes) = jolt.comp.summary.encode_namespace_summary(bad_lp_sum) else { assert false; return }
+        assert jolt.comp.summary.decode_namespace_summary(bad_lp_bytes.view_of(), .None, .None, .None).is_err()
+    }
 }
 
 test "jos1_sidecar_write_read_missing_corrupt_and_directory_fallback" {

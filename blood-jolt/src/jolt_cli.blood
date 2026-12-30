@@ -3740,7 +3740,8 @@ priv fn run_bundle_cmd(
     out_path: str,
     main_ns: Option<str>,
     includes: [str],
-    stats: bool
+    stats: bool,
+    write_opt_summaries: bool
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let resolved_out = resolve_cli_path(project_dir, out_path)
     let roots: Vec<str> = if stdlib && !parsed.has_source_paths_flag && main_ns.is_none() && includes.is_empty() {
@@ -3755,6 +3756,7 @@ priv fn run_bundle_cmd(
         env_map: move env_map
         bundles: []
         trace_init: env_cfg.trace_init
+        write_opt_summaries
     }
     let boot = boot_vm(env_cfg)
     let vm = move boot.vm
@@ -3849,6 +3851,10 @@ pub fn run_jolt_cli_in_dir(
     env_cfg: CliEnvConfig
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let parsed = parse_cli_args(args.view_of())
+    let effective_opt_summaries = match parsed.opt_summaries {
+        .Some(v) => v
+        .None => env_cfg.opt_summaries_enabled
+    }
     match parsed.mode {
         .Help => {
             print_help()
@@ -3868,7 +3874,7 @@ pub fn run_jolt_cli_in_dir(
             return 0
         }
         .Bundle { stdlib, out_path, main_ns, includes, stats } => {
-            return run_bundle_cmd(project_dir, parsed, env_cfg, stdlib, out_path, main_ns, includes.view_of(), stats)
+            return run_bundle_cmd(project_dir, parsed, env_cfg, stdlib, out_path, main_ns, includes.view_of(), stats, effective_opt_summaries)
         }
         _ => ()
     }
@@ -3897,10 +3903,6 @@ pub fn run_jolt_cli_in_dir(
                 return 1
             }
         }
-    }
-    let effective_opt_summaries = match parsed.opt_summaries {
-        .Some(v) => v
-        .None => env_cfg.opt_summaries_enabled
     }
     let loader_opt_summaries = match parsed.mode {
         .Compile { .. } => effective_opt_summaries

@@ -59,6 +59,7 @@ pub struct ParsedUnit {
     pub bundle_source_avoided: u64 = 0
     pub bundle_checksum_failures: u64 = 0
     pub bundle_fallbacks: u64 = 0
+    pub decoded_bodies: u64 = 0
     pub summary: Option<jolt.comp.summary.NamespaceSummary> = .None
 }
 
@@ -2161,6 +2162,7 @@ priv fn parse_source_text_to_unit(
             } else {
                 .None
             }
+            let decoded_bodies = entry.protos.len()
             return ParsedUnit {
                 ns_name: meta.ns_name.clone()
                 file: meta.file.clone()
@@ -2180,6 +2182,7 @@ priv fn parse_source_text_to_unit(
                 bundle_source_avoided: 0
                 bundle_checksum_failures: meta.bundle_checksum_failures
                 bundle_fallbacks: meta.bundle_fallbacks
+                decoded_bodies
                 summary: move summary_opt
             }
         }
@@ -2377,6 +2380,7 @@ priv fn build_sealed_bundle_unit(
         .Some(s) => (1u64, s.encoded_bytes_len)
         .None => (0u64, 0u64)
     }
+    let decoded_bodies = decoded.protos.len()
     ParsedUnit {
         ns_name: ns_name.clone()
         file: file_label.clone()
@@ -2394,6 +2398,7 @@ priv fn build_sealed_bundle_unit(
         bundle_summary_reads: sum_reads
         bundle_summary_bytes: sum_bytes
         bundle_source_avoided: 0
+        decoded_bodies
         summary: move summary_opt
     }
 }
@@ -2839,6 +2844,10 @@ priv fn discover_transitive(
             }
             let unit = std.mem.replace(mut units[u_idx], move placeholder)
             record_bundle_unit_stats(mut loader, mut vm, unit)
+            if unit.decoded_bodies > 0u64 {
+                loader.stats.vm_decoded_bodies += unit.decoded_bodies
+                vm.load_state.vm_decoded_bodies += unit.decoded_bodies
+            }
             for j in 0..unit.static_requires.len() {
                 let dep = unit.static_requires[j]
                 if !loader.parsed.contains(dep)
@@ -3572,7 +3581,7 @@ priv fn compile_and_exec_tree(
                 def_var_ids.push(vid)
             }
         }
-        if loader.write_opt_summaries || capturing {
+        if loader.write_opt_summaries {
             if jolt.comp.cache.encode_cached_ns_with_summary(
                 vm,
                 spec,
@@ -3594,7 +3603,7 @@ priv fn compile_and_exec_tree(
                             let diag_msg = "jolt cache write failed ($ns_name): $msg"
                             loader.cache_write_diagnostics.push(diag_msg)
                         }
-                    } else if loader.write_opt_summaries && !encoded.summary_bytes.is_empty() {
+                    } else if !encoded.summary_bytes.is_empty() {
                         if jolt.comp.summary.write_summary_entry(
                             loader.cache,
                             ns_name,
@@ -3636,6 +3645,9 @@ priv fn compile_and_exec_tree(
                         loader.cache_write_diagnostics.push(diag_msg)
                     }
                 }
+            }
+            if capturing {
+                captured_encoded = .Some(move encoded_bytes)
             }
         }
         loader.stats.write_cache_ns += (std.perf.now_ns() - t_wc)
@@ -3736,9 +3748,6 @@ priv fn load_cached_entry_after_deps(
     loader.stats.cache_hits += 1
     loader.stats.ns_count += 1
     loader.stats.form_count += entry.ns_spec.form_count
-    let decoded_n = installed_res.proto_count.to_u64()
-    loader.stats.vm_decoded_bodies += decoded_n
-    vm.load_state.vm_decoded_bodies += decoded_n
     let dep_src_hash = compute_dep_source_hash(loader, vm, entry.ns_spec)
     let my_src_fp = compute_ns_source_fingerprint(ns_name, source_hash, dep_src_hash)
     let my_fp = compute_ns_macro_fingerprint(
@@ -3755,6 +3764,7 @@ priv fn load_cached_entry_after_deps(
         if vm.load_state.register_ns_summary(
             ns_name,
             installed_res.base_proto_id,
+            entry.payload_checksum,
             move installed_res.local_to_live_protos,
             move ns_summary
         ) {
@@ -3932,6 +3942,9 @@ priv fn load_ns_claimed(
                     }
                 } else {
                     if jolt.comp.cache.read_cache_entry(loader.cache, ns_name, unit.source_hash, actual_dep_hash) is .Ok(alt_entry) {
+                        let alt_decoded_n = alt_entry.protos.len()
+                        loader.stats.vm_decoded_bodies += alt_decoded_n
+                        vm.load_state.vm_decoded_bodies += alt_decoded_n
                         let alt_summary: Option<jolt.comp.summary.NamespaceSummary> = if loader.opt_summaries_enabled {
                             match jolt.comp.summary.read_summary_entry(loader.cache, ns_name, unit.source_hash, actual_dep_hash) {
                                 .Ok(s) => .Some(move s)

@@ -221,6 +221,7 @@ pub fn VmLoadState.register_ns_summary(
     mut st: VmLoadState,
     ns_name: str,
     base_proto_id: u32,
+    jbc1_payload_checksum: u64,
     move local_to_live_protos: Vec<u32>,
     move summary: jolt.comp.summary.NamespaceSummary
 ) -> bool {
@@ -233,6 +234,7 @@ pub fn VmLoadState.register_ns_summary(
     if summary.ns_name != ns_name
         || summary.source_hash != ident.source_hash
         || summary.dep_macro_hash != ident.dep_macro_hash
+        || summary.jbc1_payload_checksum != jbc1_payload_checksum
         || summary.protos.len() != local_to_live_protos.len()
     {
         return false

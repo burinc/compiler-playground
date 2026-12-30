@@ -4660,6 +4660,93 @@ priv fn run_opt_summary_loader_scenarios(base: str) -> Result<(), str> needs { s
         return .Err("corrupt summary slice must not break sealed JBC1 bundle hits")
     }
 
+    // S1: Replacing .jbc1 under the SAME cache key (source_hash + dep_macro_hash) with a different
+    // payload checksum invalidates the stale .jos1 sidecar and falls back cleanly without registering it.
+    let stale_cache = pjoin(base, "stale_chk_cache")
+    mkdir_all(stale_cache)
+    let stale_cfg = jolt.comp.cache.CacheConfig.at(stale_cache)
+    let vm_s1a = make_loader_vm()
+    let l_s1a = jolt.comp.loader.Loader.new([src.clone()], stale_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l_s1a, mut vm_s1a, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("S1 initial load failed: ${d.message}")
+    }
+    let src_app_bytes = std.sys.Fs.read(pjoin(pjoin(src, "sumld"), "app.clj")) catch { err => return .Err("read app failed: ${err.path}") }
+    let app_src_hash = jolt.comp.cache.hash_source_bytes(src_app_bytes.view_of())
+    let vm_s1_read = make_loader_vm()
+    let l_s1_read = jolt.comp.loader.Loader.new([src.clone()], stale_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l_s1_read, mut vm_s1_read, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("S1 warm check failed: ${d.message}")
+    }
+    if !vm_s1_read.load_state.ns_summary_by_name.contains("sumld.app") {
+        return .Err("S1 expected initial warm summary registered")
+    }
+    let .Some(s1_ident) = vm_s1_read.load_state.identities.get_view("sumld.app") else {
+        return .Err("S1 missing sumld.app identity")
+    }
+    let s1_dep_hash = s1_ident.dep_macro_hash
+    let .Ok(orig_jbc_entry) = jolt.comp.cache.read_cache_entry(stale_cfg, "sumld.app", app_src_hash, s1_dep_hash) else {
+        return .Err("S1 failed to read original JBC1 entry")
+    }
+    // Verify register_ns_summary rejects mismatched jbc1_payload_checksum directly AND via loader.
+    let .Ok(orig_sum) = jolt.comp.summary.read_summary_entry(stale_cfg, "sumld.app", app_src_hash, s1_dep_hash) else {
+        return .Err("S1 failed to read original JOS1 sidecar")
+    }
+    let bad_chk = orig_jbc_entry.payload_checksum ^ 0xDEAD_BEEFu64
+    let stale_sum = jolt.comp.summary.NamespaceSummary {
+        ns_name: orig_sum.ns_name.clone()
+        source_hash: orig_sum.source_hash
+        dep_macro_hash: orig_sum.dep_macro_hash
+        jbc1_payload_checksum: bad_chk
+        encoded_bytes_len: 0u64
+        var_refs: orig_sum.var_refs.clone()
+        host_fn_refs: orig_sum.host_fn_refs.clone()
+        protocol_method_refs: orig_sum.protocol_method_refs.clone()
+        static_call_refs: orig_sum.static_call_refs.clone()
+        dep_identities: orig_sum.dep_identities.clone()
+        protos: orig_sum.protos.clone()
+        arities: orig_sum.arities.clone()
+    }
+    let fake_map: Vec<u32> = []
+    for _ in 0..orig_jbc_entry.protos.len() { fake_map.push(0u32) }
+    let reg_bad = vm_s1_read.load_state.register_ns_summary("sumld.app", 0u32, orig_jbc_entry.payload_checksum, move fake_map, stale_sum)
+    if reg_bad {
+        return .Err("S1 register_ns_summary accepted mismatched jbc1_payload_checksum")
+    }
+    // Overwrite .jos1 with a valid-checksum summary whose jbc1_payload_checksum does not match the JBC1 artifact.
+    let stale_sum2 = jolt.comp.summary.NamespaceSummary {
+        ns_name: orig_sum.ns_name.clone()
+        source_hash: orig_sum.source_hash
+        dep_macro_hash: orig_sum.dep_macro_hash
+        jbc1_payload_checksum: bad_chk
+        encoded_bytes_len: 0u64
+        var_refs: orig_sum.var_refs.clone()
+        host_fn_refs: orig_sum.host_fn_refs.clone()
+        protocol_method_refs: orig_sum.protocol_method_refs.clone()
+        static_call_refs: orig_sum.static_call_refs.clone()
+        dep_identities: orig_sum.dep_identities.clone()
+        protos: orig_sum.protos.clone()
+        arities: orig_sum.arities.clone()
+    }
+    let .Ok(stale_sum_bytes) = jolt.comp.summary.encode_namespace_summary(stale_sum2) else {
+        return .Err("S1 encode stale summary failed")
+    }
+    let .Ok(_) = jolt.comp.summary.write_summary_entry(stale_cfg, "sumld.app", app_src_hash, s1_dep_hash, stale_sum_bytes.view_of()) else {
+        return .Err("S1 write stale summary failed")
+    }
+
+    // S1 + S3: Warm load rejects the mismatched-checksum .jos1 sidecar cleanly AND counts decoded bodies!
+    let vm_s3 = make_loader_vm()
+    let l_s3 = jolt.comp.loader.Loader.new([src.clone()], stale_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l_s3, mut vm_s3, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("S1/S3 load failed: ${d.message}")
+    }
+    if vm_s3.load_state.ns_summary_by_name.contains("sumld.app") {
+        return .Err("S1 loader registered stale .jos1 whose jbc1_payload_checksum mismatched")
+    }
+    if l_s3.stats.vm_decoded_bodies == 0u64 || vm_s3.load_state.vm_decoded_bodies != l_s3.stats.vm_decoded_bodies {
+        return .Err("S3 expected vm_decoded_bodies > 0 and synced to load_state")
+    }
+
     .Ok(())
 }
 

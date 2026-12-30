@@ -1484,7 +1484,7 @@ test "opt_summary_prescreen_parity_shared_tail_and_var_revalidation" {
         }
     }
 
-    let .Ok(summary) = jolt.comp.summary.build_namespace_summary(vm, ns, 42u64, 0u64, captured_pids.view_of(), live_to_local, spans.view_of()) else {
+    let .Ok(summary) = jolt.comp.summary.build_namespace_summary(vm, ns, 42u64, 0u64, 12345u64, captured_pids.view_of(), live_to_local, spans.view_of()) else {
         assert false
         return
     }
@@ -1495,7 +1495,7 @@ test "opt_summary_prescreen_parity_shared_tail_and_var_revalidation" {
     }
 
     vm.load_state.record_loaded(ns, .Cache, "front.clj", 42u64, 42u64, 1u64, 0u64)
-    assert vm.load_state.register_ns_summary(ns, captured_pids[0], captured_pids.clone(), move decoded)
+    assert vm.load_state.register_ns_summary(ns, captured_pids[0], 12345u64, captured_pids.clone(), move decoded)
 
     let m = jolt.opt.module.ModuleIndex.build(vm)
     let counters = jolt.opt.decode.SummaryScreenCounters.zero()

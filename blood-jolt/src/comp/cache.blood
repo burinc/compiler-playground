@@ -384,6 +384,7 @@ pub struct EncodedNsWithSummary {
 pub struct CachedNsEntry {
     pub source_hash: u64
     pub dep_macro_hash: u64
+    pub payload_checksum: u64 = 0u64
     pub ns_spec: CachedNsSpec
     pub def_vars: Vec<CachedVarDecl>
     pub var_refs: Vec<(str, str)>
@@ -1760,6 +1761,7 @@ priv fn encode_cached_ns_core(
             ns_spec.name,
             source_hash,
             dep_macro_hash,
+            checksum,
             captured_pids.view_of(),
             proto_map,
             body_spans.view_of()
@@ -2612,6 +2614,7 @@ pub fn decode_cached_ns(
     .Ok(CachedNsEntry {
         source_hash
         dep_macro_hash
+        payload_checksum: stored_checksum
         ns_spec: move ns_spec
         def_vars: move def_vars
         var_refs: move symtab.var_refs

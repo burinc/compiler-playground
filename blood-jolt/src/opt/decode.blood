@@ -1587,7 +1587,8 @@ priv fn is_viable_direct_or_inline_target(
     target_pid: u32,
     argc: u16,
     min_direct_proto_id: u32,
-    mut callee_cache: Map<u64, bool>
+    mut callee_cache: Map<u64, bool>,
+    mut counters: SummaryScreenCounters
 ) -> bool {
     let tu = target_pid.to_u64()
     if tu >= vm.protos.len() {
@@ -1607,6 +1608,7 @@ priv fn is_viable_direct_or_inline_target(
     if callee_cache.get_view(ck) is .Some(v) {
         return v
     }
+    counters.opt_examined_bodies += 1u64
     let ok = if target_pid < min_direct_proto_id {
         prescreen_inline_linear_candidate(cproto, ai, vm.protos.view_of(), 128u32)
     } else {
@@ -1692,7 +1694,8 @@ priv fn classify_var_call_profit(
     vid: u32,
     argc: u16,
     min_direct_proto_id: u32,
-    mut callee_cache: Map<u64, bool>
+    mut callee_cache: Map<u64, bool>,
+    mut counters: SummaryScreenCounters
 ) -> CallProfit {
     let .Some(vinfo) = jolt.opt.module.lookup_var(m, vid) else {
         return .None
@@ -1718,7 +1721,7 @@ priv fn classify_var_call_profit(
         }
         if winfo.impl_count == 1u32 {
             if winfo.single_impl_proto_id != jolt.opt.ir.NO_ID
-                && is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, winfo.single_impl_proto_id, argc, min_direct_proto_id, mut callee_cache) {
+                && is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, winfo.single_impl_proto_id, argc, min_direct_proto_id, mut callee_cache, mut counters) {
                 return .Profitable
             }
             return .None
@@ -1728,7 +1731,7 @@ priv fn classify_var_call_profit(
         }
         return .None
     }
-    if is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, target_pid, argc, min_direct_proto_id, mut callee_cache) {
+    if is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, target_pid, argc, min_direct_proto_id, mut callee_cache, mut counters) {
         .Profitable
     } else {
         .None
@@ -1743,7 +1746,8 @@ priv fn classify_protocol_ic_profit(
     ic_idx: u16,
     argc: u16,
     min_direct_proto_id: u32,
-    mut callee_cache: Map<u64, bool>
+    mut callee_cache: Map<u64, bool>,
+    mut counters: SummaryScreenCounters
 ) -> CallProfit {
     if argc < 1u16 || ic_idx.to_u64() >= vm.ics.protocol_call.len() {
         return .None
@@ -1757,14 +1761,14 @@ priv fn classify_protocol_ic_profit(
     }
     if ic.type_id != jolt.opt.ir.NO_ID {
         if jolt.opt.module.resolve_mono_proto_impl(m, vm, winfo.wrapper_proto_id, ic.type_id) is .Some((impl_pid, _poid, _pver)) {
-            if is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, impl_pid, argc, min_direct_proto_id, mut callee_cache) {
+            if is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, impl_pid, argc, min_direct_proto_id, mut callee_cache, mut counters) {
                 return .Profitable
             }
         }
     }
     if winfo.impl_count == 1u32 {
         if winfo.single_impl_proto_id != jolt.opt.ir.NO_ID
-            && is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, winfo.single_impl_proto_id, argc, min_direct_proto_id, mut callee_cache) {
+            && is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, winfo.single_impl_proto_id, argc, min_direct_proto_id, mut callee_cache, mut counters) {
             return .Profitable
         }
         return .None
@@ -2263,7 +2267,8 @@ priv fn prescreen_reaching_calls_profitable(
     vm: jolt.vm.eval.Vm,
     init_arith_count: u64,
     min_direct_proto_id: u32,
-    mut callee_cache: Map<u64, bool>
+    mut callee_cache: Map<u64, bool>,
+    mut counters: SummaryScreenCounters
 ) -> bool {
     let .Some(cfg) = build_screen_cfg(proto, entry_pc, reach_insns) else {
         return false
@@ -2342,7 +2347,7 @@ priv fn prescreen_reaching_calls_profitable(
                     let tag = reg_def_tag(cdef)
                     if tag == REG_TAG_VAR {
                         let vid = reg_def_payload(cdef)
-                        match classify_var_call_profit(m, vm, proto.id, caller_argc, vid, insn.c, min_direct_proto_id, mut callee_cache) {
+                        match classify_var_call_profit(m, vm, proto.id, caller_argc, vid, insn.c, min_direct_proto_id, mut callee_cache, mut counters) {
                             .Profitable => return true
                             .Arith => {
                                 arith_count += 1u64
@@ -2392,6 +2397,20 @@ pub fn prescreen_arity_reachable_cached(
     require_profitable: bool,
     min_direct_proto_id: u32,
     mut callee_cache: Map<u64, bool>
+) -> bool {
+    let dummy = SummaryScreenCounters.zero()
+    prescreen_arity_reachable_cached_counted(proto, arity_idx, m, vm, require_profitable, min_direct_proto_id, mut callee_cache, mut dummy)
+}
+
+priv fn prescreen_arity_reachable_cached_counted(
+    proto: jolt.vm.bytecode.FnProto,
+    arity_idx: u16,
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    require_profitable: bool,
+    min_direct_proto_id: u32,
+    mut callee_cache: Map<u64, bool>,
+    mut counters: SummaryScreenCounters
 ) -> bool {
     if !require_profitable {
         return prescreen_structural_only(proto, arity_idx, m, vm, false)
@@ -2458,7 +2477,7 @@ pub fn prescreen_arity_reachable_cached(
             } else if op == jolt.vm.bytecode.OP_CALL_DIRECT_IC {
                 if insn.b.to_u64() < vm.ics.call_direct.len() {
                     let vid = vm.ics.call_direct[insn.b.to_u64()].var_id
-                    match classify_var_call_profit(m, vm, proto.id, ar.param_count, vid, insn.c, min_direct_proto_id, mut callee_cache) {
+                    match classify_var_call_profit(m, vm, proto.id, ar.param_count, vid, insn.c, min_direct_proto_id, mut callee_cache, mut counters) {
                         .Profitable => has_profitable_signal = true
                         .Arith => {
                             arith_count += 1u64
@@ -2468,7 +2487,7 @@ pub fn prescreen_arity_reachable_cached(
                     }
                 }
             } else if op == jolt.vm.bytecode.OP_PROTOCOL_CALL_IC {
-                match classify_protocol_ic_profit(m, vm, proto.id, ar.param_count, insn.b, insn.c, min_direct_proto_id, mut callee_cache) {
+                match classify_protocol_ic_profit(m, vm, proto.id, ar.param_count, insn.b, insn.c, min_direct_proto_id, mut callee_cache, mut counters) {
                     .Profitable => has_profitable_signal = true
                     .Arith => {
                         arith_count += 1u64
@@ -2546,7 +2565,7 @@ pub fn prescreen_arity_reachable_cached(
             if a.pc < b.pc { .Less } else if a.pc > b.pc { .Greater } else { .Equal }
         }
     }
-    prescreen_reaching_calls_profitable(proto, arity_idx, entry_pc, reach_insns.view_of(), m, vm, arith_count, min_direct_proto_id, mut callee_cache)
+    prescreen_reaching_calls_profitable(proto, arity_idx, entry_pc, reach_insns.view_of(), m, vm, arith_count, min_direct_proto_id, mut callee_cache, mut counters)
 }
 
 priv fn step_reg_def_no_vm(insn: DecodedInsn, mut state: Vec<u64>) {
@@ -3708,7 +3727,7 @@ pub fn prescreen_arity_with_summaries(
     if !opts.require_profitable {
         return prescreen_arity_reachable(proto, arity_idx, m, vm, false)
     }
-    prescreen_arity_reachable_cached(proto, arity_idx, m, vm, true, opts.min_direct_proto_id, mut callee_cache)
+    prescreen_arity_reachable_cached_counted(proto, arity_idx, m, vm, true, opts.min_direct_proto_id, mut callee_cache, mut counters)
 }
 
 pub fn proto_has_possible_loop_with_summaries(

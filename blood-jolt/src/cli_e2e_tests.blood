@@ -1904,6 +1904,29 @@ test "jolt_cli_e2e_opt_summaries_parity_flags_sidecar_and_bundle" {
         assert_msg((extract_profile_u64(ebr, "summary_bytes") ?? 0u64) > 0u64, "expected bundle summary bytes in '$ebr'")
         assert_msg((extract_profile_u64(ebr, "opt_examined_bodies") ?? 999u64) == exam_on, "expected bundle examined bodies == sidecar examined bodies")
 
+        // 5. S5: --no-summary and JOLT_OPT_SUMMARIES=0 disable summary generation in `jolt bundle`.
+        let bpath_nosum = std.path.join(tmp.path(), "csum_nosum.jbl1")
+        let (cbn, _obn, ebn) = run_captured(
+            ["--no-deps", "--no-summary", "--source-paths", src_dir.clone(), "bundle", "--stats", "-o", bpath_nosum, "-m", "csum.main"],
+            tmp.path(),
+            bcfg,
+            ""
+        )
+        assert_msg(cbn == 0, "bundle --no-summary failed: '$ebn'")
+        assert_msg(ebn.contains("compiled=2") && ebn.contains("summaries=0") && ebn.contains("summary_bytes=0"), "expected sealed bundle with 0 summaries in '$ebn'")
+
+        let bpath_env0 = std.path.join(tmp.path(), "csum_env0.jbl1")
+        let bcfg_env0 = mk_env_cfg(std.path.join(tmp.path(), "bcache3"), false, false, false)
+        bcfg_env0.opt_summaries_enabled = false
+        let (cbe, _obe, ebe) = run_captured(
+            ["--no-deps", "--source-paths", src_dir, "bundle", "--stats", "-o", bpath_env0, "-m", "csum.main"],
+            tmp.path(),
+            bcfg_env0,
+            ""
+        )
+        assert_msg(cbe == 0, "bundle JOLT_OPT_SUMMARIES=0 failed: '$ebe'")
+        assert_msg(ebe.contains("compiled=2") && ebe.contains("summaries=0") && ebe.contains("summary_bytes=0"), "expected env0 sealed bundle with 0 summaries in '$ebe'")
+
         tmp.close()?
     }
     } }
