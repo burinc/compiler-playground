@@ -894,6 +894,111 @@ test "jtr1_field_ic_canonical_hash_cold_vs_warm_and_set_literal_idx" {
     assert pg1.records[0u64].proto_bytecode_hash == pg2.records[0u64].proto_bytecode_hash
 }
 
+test "jtr1_switch_and_handler_hash_keys_classes_and_table_indices" {
+    let vm1 = jolt.vm.eval.Vm.new()
+    let vm2 = jolt.vm.eval.Vm.new()
+    let b1 = vm1.protos.len().to_u32()
+    let b2 = vm2.protos.len().to_u32()
+
+    let sw_kw_a1 = jolt.vm.intern.intern_keyword(mut vm1.heap.intern.keywords, .None, "alpha")
+    let _ = jolt.vm.intern.intern_keyword(mut vm2.heap.intern.keywords, .None, "pad-sw")
+    let sw_kw_a2 = jolt.vm.intern.intern_keyword(mut vm2.heap.intern.keywords, .None, "alpha")
+    let sw_kw_b1 = jolt.vm.intern.intern_keyword(mut vm1.heap.intern.keywords, .None, "beta")
+    assert sw_kw_a1 != sw_kw_a2
+
+    // Identical destinations, different sparse keys (and different table index bx).
+    let sw_tbl_a1 = jolt.vm.bytecode.SwitchTableEntry {
+        keys: [jolt.vm.value.JVal.keyword_id(sw_kw_a1)], targets: [1u32], default_pc: 1u32,
+        is_int_dense: false, min_int: 0i64, dense_targets: []
+    }
+    let sw_tbl_b1 = jolt.vm.bytecode.SwitchTableEntry {
+        keys: [jolt.vm.value.JVal.keyword_id(sw_kw_b1)], targets: [1u32], default_pc: 1u32,
+        is_int_dense: false, min_int: 0i64, dense_targets: []
+    }
+    let sw_tbl_a2 = jolt.vm.bytecode.SwitchTableEntry {
+        keys: [jolt.vm.value.JVal.keyword_id(sw_kw_a2)], targets: [1u32], default_pc: 1u32,
+        is_int_dense: false, min_int: 0i64, dense_targets: []
+    }
+    let sw_code0: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let sw_code1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1, name: "sw-a", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: sw_code0.clone(), consts: [], upvalues: [],
+        switches: [sw_tbl_a1.clone(), sw_tbl_b1.clone()], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 1u32, name: "sw-b", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: sw_code1, consts: [], upvalues: [],
+        switches: [sw_tbl_a1, sw_tbl_b1], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: b2, name: "sw-a", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: sw_code0, consts: [], upvalues: [],
+        switches: [sw_tbl_a2], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+
+    // Identical catch/finally destinations, different catch_class and handler table index.
+    let h_exc = jolt.vm.bytecode.HandlerSpec {
+        catch_class: jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
+        catch_pc: 1u32, finally_pc: 1u32, exc_reg: 0u16, has_catch: true, has_finally: false
+    }
+    let h_arith = jolt.vm.bytecode.HandlerSpec {
+        catch_class: jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_ARITHMETIC)
+        catch_pc: 1u32, finally_pc: 1u32, exc_reg: 0u16, has_catch: true, has_finally: false
+    }
+    let h_code0: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let h_code1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 2u32, name: "h-arg", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: h_code0, consts: [], upvalues: [],
+        switches: [], handlers: [h_exc, h_arith], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 3u32, name: "h-arith", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: h_code1, consts: [], upvalues: [],
+        switches: [], handlers: [h_exc, h_arith], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+
+    let p1 = collect_training_profile_from_vm(vm1, b1, 1u64, 100u64)
+    let p2 = collect_training_profile_from_vm(vm2, b2, 1u64, 100u64)
+    assert p1.records.len() == 4u64 && p2.records.len() == 1u64
+    let h_sw_a1 = 0u64
+    let h_sw_b1 = 0u64
+    let h_h0 = 0u64
+    let h_h1 = 0u64
+    for r in p1.records {
+        if r.proto_name == "sw-a" { h_sw_a1 = r.proto_bytecode_hash }
+        if r.proto_name == "sw-b" { h_sw_b1 = r.proto_bytecode_hash }
+        if r.proto_name == "h-arg" { h_h0 = r.proto_bytecode_hash }
+        if r.proto_name == "h-arith" { h_h1 = r.proto_bytecode_hash }
+    }
+    assert h_sw_a1 != h_sw_b1
+    assert h_sw_a1 == p2.records[0u64].proto_bytecode_hash
+    assert h_h0 != h_h1
+}
+
 // ============================================================================
 // 6. Atomic File Write / Read Round-Trip & Error Paths
 // ============================================================================
