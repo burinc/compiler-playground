@@ -1899,6 +1899,7 @@ priv struct ResolvedUpval {
     field_type_id: u32
     field_idx: u16
     field_mutable: bool
+    is_prim: bool
 }
 
 priv struct NamedLocal {
@@ -1924,6 +1925,7 @@ priv struct FnBuilder {
     code: Vec<u32>
     consts: Vec<jolt.vm.value.JVal>
     upvalues: Vec<jolt.vm.bytecode.UpvalueSpec>
+    upval_is_prim: Vec<bool>
     switches: Vec<jolt.vm.bytecode.SwitchTableEntry>
     handlers: Vec<jolt.vm.bytecode.HandlerSpec>
     arities: Vec<jolt.vm.bytecode.FnArity>
@@ -1945,6 +1947,7 @@ priv fn FnBuilder.new(name: str, ns_name: str) -> FnBuilder {
         code: []
         consts: []
         upvalues: []
+        upval_is_prim: []
         switches: []
         handlers: []
         arities: []
@@ -2253,15 +2256,19 @@ priv fn find_local_in_frame(fb: FnBuilder, name: str) -> Option<LocalSlot> {
     .None
 }
 
-priv fn add_upvalue(mut fb: FnBuilder, is_local: bool, index: u16) -> u16 {
+priv fn add_upvalue(mut fb: FnBuilder, is_local: bool, index: u16, is_prim: bool) -> u16 {
     for i in 0..fb.upvalues.len() {
         let u = fb.upvalues[i]
         if u.is_local == is_local && u.index == index {
+            if !is_prim {
+                fb.upval_is_prim[i] = false
+            }
             return i.to_u16()
         }
     }
     let idx = fb.upvalues.len().to_u16()
     fb.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local, index })
+    fb.upval_is_prim.push(is_prim)
     idx
 }
 
@@ -2274,7 +2281,7 @@ priv fn resolve_upvalue_at(mut cs: CompState, frame_idx: u64, name: str) -> Opti
     if find_local_in_frame(cs.frames[parent], name) is .Some(slot) {
         if slot.is_field {
             // Capture the `self` register and preserve field metadata for nested closures.
-            let uv = add_upvalue(mut cs.frames[frame_idx], true, slot.self_reg)
+            let uv = add_upvalue(mut cs.frames[frame_idx], true, slot.self_reg, false)
             return .Some(ResolvedUpval {
                 uv_idx: uv
                 is_mut_cell: false
@@ -2282,9 +2289,11 @@ priv fn resolve_upvalue_at(mut cs: CompState, frame_idx: u64, name: str) -> Opti
                 field_type_id: slot.field_type_id
                 field_idx: slot.field_idx
                 field_mutable: slot.field_mutable
+                is_prim: false
             })
         }
-        let uv = add_upvalue(mut cs.frames[frame_idx], true, slot.reg)
+        let is_prim = !slot.is_mut_cell && (slot.expr_type is .PrimLong | .PrimDouble)
+        let uv = add_upvalue(mut cs.frames[frame_idx], true, slot.reg, is_prim)
         return .Some(ResolvedUpval {
             uv_idx: uv
             is_mut_cell: slot.is_mut_cell
@@ -2292,6 +2301,7 @@ priv fn resolve_upvalue_at(mut cs: CompState, frame_idx: u64, name: str) -> Opti
             field_type_id: 0
             field_idx: 0
             field_mutable: false
+            is_prim
         })
     }
     // Self-name of parent fn* lazily captured as MutCell!
@@ -2300,7 +2310,7 @@ priv fn resolve_upvalue_at(mut cs: CompState, frame_idx: u64, name: str) -> Opti
             if !cs.frames[parent].self_captured {
                 cs.frames[parent].self_captured = true
             }
-            let uv = add_upvalue(mut cs.frames[frame_idx], true, cs.frames[parent].self_mut_reg)
+            let uv = add_upvalue(mut cs.frames[frame_idx], true, cs.frames[parent].self_mut_reg, false)
             return .Some(ResolvedUpval {
                 uv_idx: uv
                 is_mut_cell: true
@@ -2308,12 +2318,13 @@ priv fn resolve_upvalue_at(mut cs: CompState, frame_idx: u64, name: str) -> Opti
                 field_type_id: 0
                 field_idx: 0
                 field_mutable: false
+                is_prim: false
             })
         }
     }
     // Recursively resolve in grandparent.
     if resolve_upvalue_at(mut cs, parent, name) is .Some(ru) {
-        let uv = add_upvalue(mut cs.frames[frame_idx], false, ru.uv_idx)
+        let uv = add_upvalue(mut cs.frames[frame_idx], false, ru.uv_idx, ru.is_prim)
         return .Some(ResolvedUpval {
             uv_idx: uv
             is_mut_cell: ru.is_mut_cell
@@ -2321,6 +2332,7 @@ priv fn resolve_upvalue_at(mut cs: CompState, frame_idx: u64, name: str) -> Opti
             field_type_id: ru.field_type_id
             field_idx: ru.field_idx
             field_mutable: ru.field_mutable
+            is_prim: ru.is_prim
         })
     }
     .None
@@ -2886,7 +2898,7 @@ priv fn compile_symbol(
     }
     let found_ru = ResolvedUpval {
         uv_idx: 0u16, is_mut_cell: false, is_field: false,
-        field_type_id: 0u32, field_idx: 0u16, field_mutable: false
+        field_type_id: 0u32, field_idx: 0u16, field_mutable: false, is_prim: false
     }
     let found_vid: u32 = jolt.vm.value.NO_ID
     let static_tag: u8 = 0u8
@@ -3335,7 +3347,7 @@ priv fn compile_list(
             4u8 => return compile_do_body(mut vm, mut cs, host_dispatch, args, dst, in_tail, in_recur_tail)
             5u8 => return compile_let_star(mut vm, mut cs, host_dispatch, form, args, dst, in_tail, in_recur_tail)
             6u8 => return compile_letfn_star(mut vm, mut cs, host_dispatch, form, args, dst, in_tail, in_recur_tail)
-            7u8 => return compile_fn_star(mut vm, mut cs, host_dispatch, form, args, dst)
+            7u8 => return compile_fn_star(mut vm, mut cs, host_dispatch, form, head, args, dst)
             8u8 => return compile_loop_star(mut vm, mut cs, host_dispatch, form, args, dst, in_tail, in_recur_tail)
             9u8 => return compile_recur(mut vm, mut cs, host_dispatch, form, args, dst, in_recur_tail)
             10u8 => {
@@ -4681,7 +4693,9 @@ priv fn compile_fn_star_with_fields(
     args: [jolt.vm.value.JVal],
     dst: u16,
     name_hint: str,
-    bind_fields_type: Option<u32>
+    bind_fields_type: Option<u32>,
+    is_once: bool,
+    self_cell_reg: Option<u16>
 ) -> Result<(), CompileDiag> {
     if args.is_empty() {
         return .Err(mk_diag_from_form(vm.heap, form, cs.file, "fn* requires params or arity clauses"))
@@ -4954,6 +4968,28 @@ priv fn compile_fn_star_with_fields(
     let .Ok(finished) = try cs.frames.pop() else {
         return .Err(mk_diag_from_form(vm.heap, form, cs.file, "internal compiler frame underflow"))
     }
+    if is_once && !cs.has_wide_jump_overflow && !finished.upvalues.is_empty() {
+        if self_cell_reg is .Some(scr) {
+            for ui in 0..finished.upvalues.len() {
+                let uv = finished.upvalues[ui]
+                if uv.is_local && uv.index == scr {
+                    finished.upval_is_prim[ui] = true
+                }
+            }
+        }
+        if jolt.comp.once.apply_once_clearing(
+            mut finished.code,
+            mut finished.arities,
+            mut finished.switches,
+            mut finished.handlers,
+            mut finished.max_regs,
+            finished.upvalues.view_of(),
+            finished.upval_is_prim.view_of(),
+            mut vm.protos
+        ) {
+            cs.has_wide_jump_overflow = true
+        }
+    }
 
     let proto = jolt.vm.bytecode.FnProto {
         id: 0
@@ -4985,30 +5021,47 @@ priv fn compile_fn_star(
     mut cs: CompState,
     host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>,
     form: jolt.vm.value.JVal,
+    head: jolt.vm.value.JVal,
     args: [jolt.vm.value.JVal],
     dst: u16
 ) -> Result<(), CompileDiag> {
+    let is_once = jolt.comp.expander.meta_has_once(vm.heap, jolt.vm.ops.coll_meta(vm.heap, head))
+        || jolt.comp.expander.meta_has_once(vm.heap, jolt.vm.ops.coll_meta(vm.heap, form))
     if !args.is_empty() {
         if jolt.comp.form.symbol_name(vm.heap, args[0]) is .Some(sn) {
-            // Desugar named `(fn* name ...)` into `(letfn* [name (fn* ...)] name)` so
-            // self-recursion works seamlessly across closures AND nested upvalues!
-            let anon_args: Vec<jolt.vm.value.JVal> = [jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "fn*")]
-            for i in 1..args.len() {
-                anon_args.push(args[i])
-            }
-            let anon_fn = jolt.vm.ops.list_from_slice(mut vm.heap, anon_args)
-            let name_sym = args[0]
-            let binds = jolt.vm.ops.vec_from_slice(mut vm.heap, [name_sym, anon_fn])
-            let lfn = jolt.vm.ops.list_from_slice(mut vm.heap, [
-                jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "letfn*"),
-                binds,
-                name_sym
-            ])
-            let _ = sn
-            return compile_expr(mut vm, mut cs, host_dispatch, lfn, dst, false, false)
+            // Bind named `(fn* sn ...)` via a MutCell in the enclosing frame so
+            // self-recursion works across closures and nested upvalues, while
+            // marking that self cell non-clearable for `^:once`.
+            let saved = saved_regs(cs)
+            let saved_locals_len = cs.frames[cur_top(cs)].locals.len()
+            let undo_list: Vec<(str, Option<bool>)> = []
+            let tmp_nil = alloc_reg(mut cs)
+            emit_load_nil(mut cs, tmp_nil)
+            let cr = alloc_reg(mut cs)
+            emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_MAKE_MUT_CELL, cr, tmp_nil, 0u16)
+            push_local_slot(mut cs, sn, LocalSlot {
+                reg: cr
+                is_mut_cell: true
+                is_field: false
+                field_type_id: 0
+                field_idx: 0
+                field_mutable: false
+                self_reg: 0
+                expr_type: .Unknown
+            })
+            jolt.comp.expander.push_local_one(mut cs.exp, sn, mut undo_list)
+            let res = compile_fn_star_with_fields(
+                mut vm, mut cs, host_dispatch, form, args[1..args.len()], dst, sn, .None, is_once, .Some(cr)
+            )
+            jolt.comp.expander.pop_locals(mut cs.exp, undo_list)
+            cs.frames[cur_top(cs)].locals.truncate(saved_locals_len)
+            res?
+            emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_STORE_MUT_CELL, cr, dst, 0u16)
+            reset_regs_to(mut cs, saved)
+            return .Ok(())
         }
     }
-    compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, args, dst, "fn", .None)
+    compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, args, dst, "fn", .None, is_once, .None)
 }
 
 // ============================================================================
@@ -5960,7 +6013,7 @@ priv fn compile_defrecord_or_deftype(
             let mn = groups[gi].0
             let clauses = expand_method_clauses(mut vm, mut cs, form, groups[gi].1)?
             emit_load_const(mut cs, mbase + (gi * 2).to_u16(), jolt.vm.heap.alloc_string(mut vm.heap, mn))
-            compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, clauses, mbase + (gi * 2 + 1).to_u16(), mn, .Some(tid))?
+            compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, clauses, mbase + (gi * 2 + 1).to_u16(), mn, .Some(tid), false, .None)?
         }
         let map_r = alloc_reg(mut cs)
         emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_MAP, jolt.vm.bytecode.WIDE_ARG_MAKE_MAP, map_r, mbase, groups.len().to_u16())
@@ -6013,7 +6066,7 @@ priv fn compile_reify(
             let method_idx = closures.len().to_u16()
             let cl_r = alloc_reg(mut cs)
             // Capture lexical environment inside the instance closure!
-            compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, clauses, cl_r, mn, .None)?
+            compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, clauses, cl_r, mn, .None, false, .None)?
             closures.push(cl_r)
 
             // Build static trampoline: reads this.__methods[method_idx], tail-calls it with all args!
@@ -6244,7 +6297,7 @@ priv fn compile_proxy(
             let clauses = expand_method_clauses(mut vm, mut cs, form, groups[gi].1)?
             let method_idx = closures.len().to_u16()
             let cl_r = alloc_reg(mut cs)
-            compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, clauses, cl_r, mn, .None)?
+            compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, clauses, cl_r, mn, .None, false, .None)?
             closures.push(cl_r)
 
             let max_ac: u16 = 1
@@ -6391,7 +6444,7 @@ priv fn compile_extend_type(
             let mn = groups[gi].0
             let clauses = expand_method_clauses(mut vm, mut cs, form, groups[gi].1)?
             emit_load_const(mut cs, mbase + (gi * 2).to_u16(), jolt.vm.heap.alloc_string(mut vm.heap, mn))
-            compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, clauses, mbase + (gi * 2 + 1).to_u16(), mn, .None)?
+            compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, clauses, mbase + (gi * 2 + 1).to_u16(), mn, .None, false, .None)?
         }
         let map_r = alloc_reg(mut cs)
         emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_MAP, jolt.vm.bytecode.WIDE_ARG_MAKE_MAP, map_r, mbase, groups.len().to_u16())
@@ -6624,7 +6677,7 @@ priv fn compile_defmethod(
         expand_method_clauses(mut vm, mut cs, form, fn_args)?
     }
     let mname = full_sym_name(vm.heap, args[0])
-    compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, exp_fn_args, fn_r, mname, .None)?
+    compile_fn_star_with_fields(mut vm, mut cs, host_dispatch, form, exp_fn_args, fn_r, mname, .None, false, .None)?
     emit_host_call(mut vm, mut cs, "jolt.comp/mm-add-method", dst, [mm_r, dv_r, fn_r])
     reset_regs_to(mut cs, saved)
     .Ok(())
