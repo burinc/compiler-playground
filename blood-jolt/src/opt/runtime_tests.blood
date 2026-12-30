@@ -1230,3 +1230,34 @@ test "opt_runtime_differential_screening_callee_cache_and_phase_stats" {
     }
     }
 }
+
+test "opt_runtime_protocol_ic_stale_type_falls_through_in_prescreen" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let (vm, rt) = boot_vm()
+            let _ = eval_clj(mut vm, mut rt, """
+(defprotocol PScore
+  (pscore [x]))
+(defrecord BadRec [v]
+  PScore
+  (pscore [x] (def _stale-side (:v x)) 0))
+(defrecord GoodRec [v]
+  PScore
+  (pscore [x] (+ (:v x) 1)))
+(defn call-pscore [x]
+  (pscore x))
+(def bad-inst (->BadRec 1))
+(def good-inst (->GoodRec 41))
+(call-pscore bad-inst)
+""")
+            let pid = find_var_proto_id(vm, "user", "call-pscore")
+            assert pid != jolt.opt.ir.NO_ID
+            let m = jolt.opt.module.ModuleIndex.build(vm)
+            // Populate/verify IC caches BadRec whose impl has DEF_VAR (non-viable),
+            // yet GoodRec has a viable capture-free impl so prescreen must fall through and accept.
+            assert jolt.opt.decode.prescreen_arity_reachable(vm.protos[pid.to_u64()], 0u16, m, vm, true)
+        }
+    }
+    }
+}

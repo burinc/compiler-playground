@@ -549,22 +549,6 @@ priv fn is_graph_profitable(g: jolt.opt.ir.Graph) -> bool {
     false
 }
 
-priv fn is_inlineable_callee_template(g: jolt.opt.ir.Graph, max_inline_nodes: u32) -> bool {
-    if g.blocks.is_empty() || g.blocks.len() > 2u64 || !g.entry_binds.is_empty() {
-        return false
-    }
-    if g.nodes.len().to_u32() > max_inline_nodes {
-        return false
-    }
-    for i in 0u64..g.nodes.len() {
-        let op = g.nodes[i].op
-        if op is .BailUnsupported || op is .Deopt {
-            return false
-        }
-    }
-    true
-}
-
 priv fn lift_callee_for_inliner(
     mut opt: OptEngine,
     vm: jolt.vm.eval.Vm,
@@ -601,7 +585,7 @@ priv fn lift_callee_for_inliner(
             opt.stats.inline_lift_ns += (std.perf.now_ns() - t0)
             match lifted {
                 .Ok(g) => {
-                    if is_inlineable_callee_template(g, max_inline_nodes) {
+                    if jolt.opt.optimize.is_inlineable_callee_template(g, max_inline_nodes) {
                         let out = g.clone()
                         opt.callee_cache.insert(ckey, .Some(move g))
                         return .Some(move out)

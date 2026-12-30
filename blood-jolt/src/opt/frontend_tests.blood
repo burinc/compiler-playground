@@ -1153,6 +1153,25 @@ test "opt_frontend_prescreen_live_module_dataflow_and_differential" {
     ], [], [])
     assert jolt.opt.decode.prescreen_arity_reachable(p_dead_map, 0u16, m, vm, true)
 
+    // Dead OP_MAKE_MAP whose destination register is overwritten and then read (register reuse).
+    let p_dead_map_reuse = mk_proto(725u32, "dead-map-reuse", ar1, 6u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_MAP, 1u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, -3i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_dead_map_reuse, 0u16, m, vm, true)
+
+    // Dead OP_MAKE_MAP followed by overwrite only on one branch, read on the other -> still live.
+    let p_live_map_branch = mk_proto(726u32, "live-map-branch", ar1, 6u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_MAP, 1u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, -4i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_live_map_branch, 0u16, m, vm, true)
+
     let p_unbound_var = mk_proto(724u32, "unbound-var", ar1, 6u16, [
         jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, vid_unbound.to_u16()),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3u8, 1u8, 1u8),

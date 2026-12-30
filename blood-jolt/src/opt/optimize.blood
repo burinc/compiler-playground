@@ -2661,10 +2661,9 @@ priv fn find_wrapper_for_sub_pid(m: jolt.opt.module.ModuleIndex, sub_pid: u32) -
     jolt.opt.module.lookup_proto_wrapper_by_sub_pid(m, sub_pid)
 }
 
-priv fn can_inline_callee_budget(callee: jolt.opt.ir.Graph, cur_live: u32, cfg: OptConfig) -> bool {
-    if callee.blocks.is_empty() || !callee.entry_binds.is_empty() { return false }
-    if callee.nodes.len().to_u32() > cfg.max_inline_nodes { return false }
-    if cur_live + callee.nodes.len().to_u32() > cfg.max_region_nodes { return false }
+pub fn is_inlineable_callee_template(callee: jolt.opt.ir.Graph, max_inline_nodes: u32) -> bool {
+    if inlineable_linear_body_blk(callee).is_none() || !callee.entry_binds.is_empty() { return false }
+    if callee.nodes.len().to_u32() > max_inline_nodes { return false }
     for i in 0..callee.nodes.len() {
         let op = callee.nodes[i].op
         if op is .BailUnsupported || op is .Deopt {
@@ -2672,6 +2671,11 @@ priv fn can_inline_callee_budget(callee: jolt.opt.ir.Graph, cur_live: u32, cfg: 
         }
     }
     true
+}
+
+priv fn can_inline_callee_budget(callee: jolt.opt.ir.Graph, cur_live: u32, cfg: OptConfig) -> bool {
+    if cur_live + callee.nodes.len().to_u32() > cfg.max_region_nodes { return false }
+    is_inlineable_callee_template(callee, cfg.max_inline_nodes)
 }
 
 priv fn inlineable_linear_body_blk(callee: jolt.opt.ir.Graph) -> Option<u32> {

@@ -1037,8 +1037,7 @@ priv fn is_pure_unlowerable_op(op: u8) -> bool {
     }
 }
 
-priv fn mark_insn_read_regs(insn: DecodedInsn, mut read_regs: Vec<bool>) {
-    let n = read_regs.len()
+priv fn insn_reads_reg(insn: DecodedInsn, reg: u64) -> bool {
     let op = insn.op
     let a = insn.a.to_u64()
     let b = insn.b.to_u64()
@@ -1050,67 +1049,48 @@ priv fn mark_insn_read_regs(insn: DecodedInsn, mut read_regs: Vec<bool>) {
         | jolt.vm.bytecode.OP_NEXT | jolt.vm.bytecode.OP_REST | jolt.vm.bytecode.OP_SEQ
         | jolt.vm.bytecode.OP_DEREF | jolt.vm.bytecode.OP_MAKE_MUT_CELL | jolt.vm.bytecode.OP_LOAD_MUT_CELL
         | jolt.vm.bytecode.OP_GET_KEYWORD_IC | jolt.vm.bytecode.OP_GET_FIELD_IC
-        | jolt.vm.bytecode.OP_CALL_CC_ONESHOT | jolt.vm.bytecode.OP_CALL_CC_MULTISHOT => {
-            if b < n { read_regs[b] = true }
-        }
+        | jolt.vm.bytecode.OP_CALL_CC_ONESHOT | jolt.vm.bytecode.OP_CALL_CC_MULTISHOT => reg == b
         jolt.vm.bytecode.OP_RETURN | jolt.vm.bytecode.OP_THROW
         | jolt.vm.bytecode.OP_SET_VAR | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE
         | jolt.vm.bytecode.OP_SET_UPVAL | jolt.vm.bytecode.OP_SWITCH_TABLE
         | jolt.vm.bytecode.OP_JUMP_IF_FALSY | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY
-        | jolt.vm.bytecode.OP_JUMP_IF_NIL | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => {
-            if a < n { read_regs[a] = true }
-        }
+        | jolt.vm.bytecode.OP_JUMP_IF_NIL | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => reg == a
         jolt.vm.bytecode.OP_JUMP_IF_LT | jolt.vm.bytecode.OP_JUMP_IF_EQ
-        | jolt.vm.bytecode.OP_SET_FIELD_IC | jolt.vm.bytecode.OP_STORE_MUT_CELL => {
-            if a < n { read_regs[a] = true }
-            if b < n { read_regs[b] = true }
-        }
+        | jolt.vm.bytecode.OP_SET_FIELD_IC | jolt.vm.bytecode.OP_STORE_MUT_CELL => reg == a || reg == b
         jolt.vm.bytecode.OP_NTH_DEFAULT | jolt.vm.bytecode.OP_GET_DEFAULT | jolt.vm.bytecode.OP_ASSOC => {
-            if b < n { read_regs[b] = true }
-            if c < n { read_regs[c] = true }
-            if c + 1u64 < n { read_regs[c + 1u64] = true }
+            reg == b || reg == c || reg == c + 1u64
         }
         jolt.vm.bytecode.OP_CALL | jolt.vm.bytecode.OP_TAIL_CALL | jolt.vm.bytecode.OP_APPLY => {
-            for k in 0u64..(c + 1u64) {
-                if b + k < n { read_regs[b + k] = true }
-            }
+            reg >= b && reg <= b + c
         }
         jolt.vm.bytecode.OP_CALL_DIRECT_IC | jolt.vm.bytecode.OP_PROTOCOL_CALL_IC
         | jolt.vm.bytecode.OP_INVOKE_STATIC | jolt.vm.bytecode.OP_INVOKE_METHOD_IC
         | jolt.vm.bytecode.OP_NEW_INSTANCE | jolt.vm.bytecode.OP_CALL_HOST
         | jolt.vm.bytecode.OP_NEW_RECORD | jolt.vm.bytecode.OP_NEW_DEFTYPE => {
-            for k in 1u64..(c + 1u64) {
-                if a + k < n { read_regs[a + k] = true }
-            }
+            reg >= a + 1u64 && reg <= a + c
         }
-        jolt.vm.bytecode.OP_RECUR => {
-            for k in 0u64..b {
-                if a + k < n { read_regs[a + k] = true }
-            }
-        }
+        jolt.vm.bytecode.OP_RECUR => reg >= a && reg < a + b
         jolt.vm.bytecode.OP_MAKE_VEC | jolt.vm.bytecode.OP_MAKE_SET | jolt.vm.bytecode.OP_MAKE_LIST => {
-            for k in 0u64..c {
-                if b + k < n { read_regs[b + k] = true }
-            }
+            reg >= b && reg < b + c
         }
-        jolt.vm.bytecode.OP_MAKE_MAP => {
-            for k in 0u64..(c * 2u64) {
-                if b + k < n { read_regs[b + k] = true }
-            }
-        }
-        jolt.vm.bytecode.OP_PUSH_BINDING => {
-            for k in 0u64..(b * 2u64) {
-                if a + k < n { read_regs[a + k] = true }
-            }
-        }
+        jolt.vm.bytecode.OP_MAKE_MAP => reg >= b && reg < b + c * 2u64
+        jolt.vm.bytecode.OP_PUSH_BINDING => reg >= a && reg < a + b * 2u64
         _ => {
             if (op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_CONJ)
                 || op == jolt.vm.bytecode.OP_INSTANCE_OF {
-                if b < n { read_regs[b] = true }
-                if c < n { read_regs[c] = true }
+                reg == b || reg == c
+            } else {
+                false
             }
         }
     }
+}
+
+priv fn insn_kills_reg(insn: DecodedInsn, reg: u64) -> bool {
+    if op_writes_reg_a(insn.op) && insn.a.to_u64() == reg {
+        return true
+    }
+    insn.op == jolt.vm.bytecode.OP_RECUR && reg < insn.b.to_u64()
 }
 
 priv fn is_non_direct_var_load(insn: DecodedInsn, m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm) -> bool {
@@ -1133,8 +1113,9 @@ priv fn is_non_direct_var_load(insn: DecodedInsn, m: jolt.opt.module.ModuleIndex
 }
 
 priv fn has_live_unlowerable_op(
-    reach_insns: [DecodedInsn],
-    max_regs: u16,
+    proto: jolt.vm.bytecode.FnProto,
+    entry_pc: u32,
+    mut reach_insns: Vec<DecodedInsn>,
     m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm
 ) -> bool {
@@ -1146,21 +1127,65 @@ priv fn has_live_unlowerable_op(
     } else {
         return false
     }
-    let nregs = max_regs.to_u64()
-    for i in 0u64..reach_insns.len() {
-        let a = reach_insns[i].a.to_u64() + 1u64
-        if a > nregs { nregs = a }
+    reach_insns.sort_by { a, b =>
+        if a.pc < b.pc { .Less } else if a.pc > b.pc { .Greater } else { .Equal }
     }
-    let read_regs = make_bool_filled(nregs, false)
-    for i in 0u64..reach_insns.len() {
-        mark_insn_read_regs(reach_insns[i], mut read_regs)
+    let .Some(cfg) = build_screen_cfg(proto, entry_pc, reach_insns.view_of()) else {
+        return false
     }
-    for i in 0u64..reach_insns.len() {
-        let insn = reach_insns[i]
-        if is_pure_unlowerable_op(insn.op) || is_non_direct_var_load(insn, m, vm) {
+    let nb = cfg.blks.len()
+    for bi in 0u64..nb {
+        let s_i = cfg.blks[bi].start_i.to_u64()
+        let e_i = cfg.blks[bi].end_i.to_u64()
+        for ii in s_i..e_i {
+            let insn = reach_insns[ii]
+            if !is_pure_unlowerable_op(insn.op) && !is_non_direct_var_load(insn, m, vm) {
+                continue
+            }
             let dst = insn.a.to_u64()
-            if dst < nregs && read_regs[dst] {
-                return true
+            for jj in (ii + 1u64)..e_i {
+                let next_i = reach_insns[jj]
+                if insn_reads_reg(next_i, dst) {
+                    return true
+                }
+                if insn_kills_reg(next_i, dst) {
+                    break
+                }
+            } else {
+                let visited = make_bool_filled(nb, false)
+                let work: Vec<u32> = []
+                for si in 0u64..cfg.blks[bi].succs.len() {
+                    let succ = cfg.blks[bi].succs[si]
+                    let su = succ.to_u64()
+                    if !visited[su] {
+                        visited[su] = true
+                        work.push(succ)
+                    }
+                }
+                while !work.is_empty() {
+                    let b = work.pop() ?? 0u32
+                    let bu = b.to_u64()
+                    let bs = cfg.blks[bu].start_i.to_u64()
+                    let be = cfg.blks[bu].end_i.to_u64()
+                    for jj in bs..be {
+                        let next_i = reach_insns[jj]
+                        if insn_reads_reg(next_i, dst) {
+                            return true
+                        }
+                        if insn_kills_reg(next_i, dst) {
+                            break
+                        }
+                    } else {
+                        for si in 0u64..cfg.blks[bu].succs.len() {
+                            let succ = cfg.blks[bu].succs[si]
+                            let su = succ.to_u64()
+                            if !visited[su] {
+                                visited[su] = true
+                                work.push(succ)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1546,13 +1571,11 @@ priv fn classify_protocol_ic_profit(
         return .None
     }
     if ic.type_id != jolt.opt.ir.NO_ID {
-        let .Some((impl_pid, _poid, _pver)) = jolt.opt.module.resolve_mono_proto_impl(m, vm, winfo.wrapper_proto_id, ic.type_id) else {
-            return .None
+        if jolt.opt.module.resolve_mono_proto_impl(m, vm, winfo.wrapper_proto_id, ic.type_id) is .Some((impl_pid, _poid, _pver)) {
+            if is_viable_direct_or_inline_target(vm, caller_proto_id, caller_argc, impl_pid, argc, min_direct_proto_id, mut callee_cache) {
+                return .Profitable
+            }
         }
-        if is_viable_direct_or_inline_target(vm, caller_proto_id, caller_argc, impl_pid, argc, min_direct_proto_id, mut callee_cache) {
-            return .Profitable
-        }
-        return .None
     }
     if winfo.impl_count == 1u32 {
         if winfo.single_impl_proto_id != jolt.opt.ir.NO_ID
@@ -1695,28 +1718,26 @@ struct ScreenBlk {
     succs: Vec<u32>
 }
 
-priv fn prescreen_reaching_calls_profitable(
+struct ScreenCfg {
+    blks: Vec<ScreenBlk>
+    entry_blk: u32
+}
+
+priv fn build_screen_cfg(
     proto: jolt.vm.bytecode.FnProto,
-    arity_idx: u16,
     entry_pc: u32,
-    reach_insns: [DecodedInsn],
-    m: jolt.opt.module.ModuleIndex,
-    vm: jolt.vm.eval.Vm,
-    init_arith_count: u64,
-    min_direct_proto_id: u32,
-    mut callee_cache: Map<u64, bool>
-) -> bool {
+    reach_insns: [DecodedInsn]
+) -> Option<ScreenCfg> {
     let n = reach_insns.len()
     if n == 0u64 {
-        return false
+        return .None
     }
-    let caller_argc = proto.arities[arity_idx.to_u64()].param_count
     let pc_to_i: Map<u32, u32> = Map.new()
     for i in 0u64..n {
         pc_to_i.insert(reach_insns[i].pc, i.to_u32())
     }
     let .Some(entry_i_u32) = pc_to_i.lookup(entry_pc) else {
-        return false
+        return .None
     }
     let is_leader = make_bool_filled(n, false)
     is_leader[entry_i_u32.to_u64()] = true
@@ -1805,6 +1826,27 @@ priv fn prescreen_reaching_calls_profitable(
             }
         }
     }
+    .Some(ScreenCfg { blks: move blks, entry_blk: insn_to_blk[entry_i_u32.to_u64()] })
+}
+
+priv fn prescreen_reaching_calls_profitable(
+    proto: jolt.vm.bytecode.FnProto,
+    arity_idx: u16,
+    entry_pc: u32,
+    reach_insns: [DecodedInsn],
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    init_arith_count: u64,
+    min_direct_proto_id: u32,
+    mut callee_cache: Map<u64, bool>
+) -> bool {
+    let n = reach_insns.len()
+    let .Some(cfg) = build_screen_cfg(proto, entry_pc, reach_insns) else {
+        return false
+    }
+    let caller_argc = proto.arities[arity_idx.to_u64()].param_count
+    let blks = cfg.blks
+    let nb = blks.len()
 
     let nregs = proto.max_regs.to_u64()
     for i in 0u64..n {
@@ -1823,7 +1865,7 @@ priv fn prescreen_reaching_calls_profitable(
         }
     }
 
-    let entry_blk = insn_to_blk[entry_i_u32.to_u64()]
+    let entry_blk = cfg.entry_blk
     let in_states: Vec<Vec<u64>> = Vec.with_capacity(nb)
     let in_queue = make_bool_filled(nb, false)
     for bi in 0u64..nb {
@@ -1868,6 +1910,9 @@ priv fn prescreen_reaching_calls_profitable(
                 in_queue[su] = true
             }
         }
+    }
+    if qhead < queue.len() {
+        return true
     }
 
     // Evaluate OP_CALL / OP_TAIL_CALL / OP_INVOKE_STATIC against converged states.
@@ -2063,7 +2108,7 @@ pub fn prescreen_arity_reachable_cached(
             }
         }
     }
-    if has_live_unlowerable_op(reach_insns.view_of(), proto.max_regs, m, vm) {
+    if has_live_unlowerable_op(proto, entry_pc, mut reach_insns, m, vm) {
         return false
     }
     if has_profitable_signal {
