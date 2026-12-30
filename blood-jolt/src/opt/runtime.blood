@@ -8,8 +8,43 @@ namespace jolt.opt.runtime
 // `call_table`.
 
 pub const MAX_UNIT_BAILOUTS: u32 = 8u32
+pub const OPT_ENTRY_KIND_RETIRE: u8 = 0u8
 pub const OPT_ENTRY_KIND_FN: u8 = 1u8
 pub const OPT_ENTRY_KIND_LOOP: u8 = 2u8
+pub const OPT_ENTRY_KIND_CLEAR_ALL: u8 = 255u8
+
+pub const RETIRE_REASON_NONE: u8 = 0u8
+pub const RETIRE_REASON_DEP_OR_EPOCH: u8 = 1u8
+pub const RETIRE_REASON_BAILOUT_OR_UNSAFE: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub struct RegionRequest {
+    pub proto_id: u32
+    pub entry_pc: u32
+    pub arity_idx: u16
+    pub param_count: u16
+    pub kind: jolt.opt.ir.OptRegionKind
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegionRejectCode {
+    EngineDisabled
+    UnsupportedHost
+    InvalidProto
+    CoreProtoExcluded
+    BudgetExhausted
+    PrescreenFailed
+    LiftFailed
+    OptimizeOrCodegenFailed
+    PublishFailed
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegionCompileOutcome {
+    Compiled { uidx: u32, entry_pc: u32, kind: jolt.opt.ir.OptRegionKind, internal_callees_compiled: u64 }
+    AlreadyCompiled { uidx: u32, entry_pc: u32, kind: jolt.opt.ir.OptRegionKind }
+    Rejected { code: RegionRejectCode }
+}
 
 const INITIAL_CALL_TABLE_SLOTS: u64 = 64u64
 const INITIAL_ENTRY_SLOTS: u64 = 64u64
@@ -222,10 +257,24 @@ pub struct OptEngine {
     pub unit_mutation_gen: u64
     callee_cache: Map<u64, Option<jolt.opt.ir.Graph>>
     callee_cache_epoch: u64
+    cached_module: Option<jolt.opt.module.ModuleIndex>
+    cached_module_protos_len: u64
+    cached_module_vars_len: u64
+    cached_module_var_epoch: u64
+    cached_module_protocol_epoch: u64
+    cached_module_protocols_len: u64
+    cached_module_types_len: u64
+    cached_module_host_fns_len: u64
+    cached_module_proto_cache_epoch: u64
+    screen_callee_cache: Map<u64, bool>
     last_prepared_uidx: u64
     last_prepared_gen: u64
     ctx_static_ready: bool
+    pub lazy_inited: bool
+    pub engine_init_ns: u64
     pub last_enter_disabled: bool
+    pub last_enter_invalidated_all: bool
+    pub last_retire_reason: u8
     pub opts: OptCompileOpts
 }
 
@@ -274,15 +323,40 @@ pub fn OptEngine.disabled() -> OptEngine {
         unit_mutation_gen: 1u64
         callee_cache: Map.new()
         callee_cache_epoch: 0u64
+        cached_module: .None
+        cached_module_protos_len: 0u64
+        cached_module_vars_len: 0u64
+        cached_module_var_epoch: 0u64
+        cached_module_protocol_epoch: 0u64
+        cached_module_protocols_len: 0u64
+        cached_module_types_len: 0u64
+        cached_module_host_fns_len: 0u64
+        cached_module_proto_cache_epoch: 0u64
+        screen_callee_cache: Map.new()
         last_prepared_uidx: 0xFFFF_FFFF_FFFF_FFFFu64
         last_prepared_gen: 0u64
         ctx_static_ready: false
+        lazy_inited: false
+        engine_init_ns: 0u64
         last_enter_disabled: false
+        last_enter_invalidated_all: false
+        last_retire_reason: RETIRE_REASON_NONE
         opts: OptCompileOpts.default_opts(0u32)
     }
 }
 
-pub fn OptEngine.new(opts: OptCompileOpts) -> Result<OptEngine, str> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
+priv struct OptRuntimeResources {
+    pool: jolt.jit.host.CodePool
+    math_tbl: jolt.opt.math.OptMathTable
+    ctx: jolt.jit.host.RawU64Buf
+    call_table: jolt.jit.host.RawU64Buf
+    unit_call_buf: jolt.jit.host.RawU64Buf
+    entry_buf: jolt.jit.host.RawU64Buf
+    array_descs: jolt.jit.host.RawU64Buf
+    exit_buf: jolt.jit.host.RawU64Buf
+}
+
+priv fn alloc_opt_runtime_resources() -> Result<OptRuntimeResources, str> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let target = jolt.jit.host.detect_target()
     if !(target.arch is .Arm64) || !target.is_supported() {
         return .Err("opt runtime: optimizing compiler requires supported ARM64 host")
@@ -349,10 +423,49 @@ pub fn OptEngine.new(opts: OptCompileOpts) -> Result<OptEngine, str> needs { bbp
         ctp.write_at(i, 0u64)
     }
 
+    .Ok(OptRuntimeResources {
+        pool: move pool
+        math_tbl
+        ctx
+        call_table
+        unit_call_buf
+        entry_buf
+        array_descs
+        exit_buf
+    })
+}
+
+pub fn OptEngine.materialize_runtime(mut opt: OptEngine, opts: OptCompileOpts) -> Result<(), str> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
+    opt.opts = opts
+    if opt.enabled && opt.pool.is_some() {
+        return .Ok(())
+    }
+    let t0 = std.perf.now_ns()
+    let res = alloc_opt_runtime_resources()?
+    opt.pool = .Some(move res.pool)
+    opt.math_tbl = res.math_tbl
+    opt.ctx = res.ctx
+    opt.call_table = res.call_table
+    opt.unit_call_buf = res.unit_call_buf
+    opt.entry_buf = res.entry_buf
+    opt.array_descs = res.array_descs
+    opt.exit_buf = res.exit_buf
+    opt.enabled = true
+    opt.compiled_proto_watermark = opts.first_user_proto_id
+    opt.ctx_static_ready = false
+    opt.lazy_inited = true
+    opt.engine_init_ns += (std.perf.now_ns() - t0)
+    .Ok(())
+}
+
+pub fn OptEngine.new(opts: OptCompileOpts) -> Result<OptEngine, str> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
+    let t0 = std.perf.now_ns()
+    let res = alloc_opt_runtime_resources()?
+    let init_ns = std.perf.now_ns() - t0
     .Ok(OptEngine {
         enabled: true
-        pool: .Some(move pool)
-        math_tbl
+        pool: .Some(move res.pool)
+        math_tbl: res.math_tbl
         units: []
         entry_map: Map.new()
         entry_keys: []
@@ -362,22 +475,36 @@ pub fn OptEngine.new(opts: OptCompileOpts) -> Result<OptEngine, str> needs { bbp
         proto_call_slot: Map.new()
         proto_fn_unit: Map.new()
         next_call_slot: 0u32
-        call_table
-        unit_call_buf
-        ctx
-        entry_buf
-        array_descs
-        exit_buf
+        call_table: res.call_table
+        unit_call_buf: res.unit_call_buf
+        ctx: res.ctx
+        entry_buf: res.entry_buf
+        array_descs: res.array_descs
+        exit_buf: res.exit_buf
         stats: OptStats.empty()
         compiled_proto_watermark: opts.first_user_proto_id
         compiled_proto_cache_epoch: 0u64
         unit_mutation_gen: 1u64
         callee_cache: Map.new()
         callee_cache_epoch: 0u64
+        cached_module: .None
+        cached_module_protos_len: 0u64
+        cached_module_vars_len: 0u64
+        cached_module_var_epoch: 0u64
+        cached_module_protocol_epoch: 0u64
+        cached_module_protocols_len: 0u64
+        cached_module_types_len: 0u64
+        cached_module_host_fns_len: 0u64
+        cached_module_proto_cache_epoch: 0u64
+        screen_callee_cache: Map.new()
         last_prepared_uidx: 0xFFFF_FFFF_FFFF_FFFFu64
         last_prepared_gen: 0u64
         ctx_static_ready: false
+        lazy_inited: false
+        engine_init_ns: init_ns
         last_enter_disabled: false
+        last_enter_invalidated_all: false
+        last_retire_reason: RETIRE_REASON_NONE
         opts
     })
 }
@@ -407,10 +534,24 @@ pub fn OptEngine.destroy(mut opt: OptEngine) needs { bbp.host.sys.BbpHostSys } {
     opt.unit_mutation_gen = 1u64
     opt.callee_cache.clear()
     opt.callee_cache_epoch = 0u64
+    opt.cached_module = .None
+    opt.cached_module_protos_len = 0u64
+    opt.cached_module_vars_len = 0u64
+    opt.cached_module_var_epoch = 0u64
+    opt.cached_module_protocol_epoch = 0u64
+    opt.cached_module_protocols_len = 0u64
+    opt.cached_module_types_len = 0u64
+    opt.cached_module_host_fns_len = 0u64
+    opt.cached_module_proto_cache_epoch = 0u64
+    opt.screen_callee_cache.clear()
     opt.last_prepared_uidx = 0xFFFF_FFFF_FFFF_FFFFu64
     opt.last_prepared_gen = 0u64
     opt.ctx_static_ready = false
+    opt.lazy_inited = false
+    opt.engine_init_ns = 0u64
     opt.last_enter_disabled = false
+    opt.last_enter_invalidated_all = false
+    opt.last_retire_reason = RETIRE_REASON_NONE
 }
 
 // ---------------------------------------------------------------------------
@@ -852,7 +993,34 @@ priv fn compute_has_non_self_calls(
     false
 }
 
-priv fn compile_graph_to_unit(
+priv struct EmittedUnitParts {
+    proto_id: u32
+    entry_pc: u32
+    exit_pc: u32
+    kind: jolt.opt.ir.OptRegionKind
+    arity_idx: u16
+    param_count: u16
+    max_regs: u16
+    code: Vec<u8>
+    outer_entry_off: u32
+    internal_entry_off: u32
+    param_reps: Vec<jolt.opt.ir.Rep>
+    return_rep: jolt.opt.ir.Rep
+    loop_header_regs: Vec<u16>
+    deps: Vec<jolt.opt.ir.Dep>
+    entry_binds: Vec<jolt.opt.ir.EntryBind>
+    exits: Vec<jolt.opt.lir.LirExit>
+    exit_recs: Vec<jolt.opt.regalloc.ResolvedRec>
+    operands: Vec<u32>
+    call_target_protos: Vec<u32>
+    call_target_argcs: Vec<u16>
+    is_external_entry: bool
+    has_side_effects: bool
+    has_bail_unsupported: bool
+    has_non_self_calls: bool
+}
+
+priv fn compile_graph_to_emitted(
     mut opt: OptEngine,
     m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm,
@@ -861,7 +1029,7 @@ priv fn compile_graph_to_unit(
     param_count: u16,
     require_profitable: bool,
     is_external_entry: bool
-) -> Result<CompiledUnit, str> needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
+) -> Result<EmittedUnitParts, str> needs { std.sys.Stdio } {
     if entry_immediately_bails(lifted) {
         return .Err("immediate bailout")
     }
@@ -933,20 +1101,54 @@ priv fn compile_graph_to_unit(
     if opt.opts.dump_asm {
         std.sys.Stdio.eprintln(emitted.asm_text)
     }
+    opt.stats.emit_ns += (std.perf.now_ns() - t_emit0)
 
+    .Ok(EmittedUnitParts {
+        proto_id: g_opt.proto_id
+        entry_pc: g_opt.entry_pc
+        exit_pc: g_opt.exit_pc
+        kind: g_opt.kind
+        arity_idx: g_opt.arity_idx
+        param_count
+        max_regs
+        code: move emitted.code
+        outer_entry_off: emitted.outer_entry_off
+        internal_entry_off: emitted.internal_entry_off
+        param_reps: move g_opt.param_reps
+        return_rep: g_opt.return_rep
+        loop_header_regs: move g_opt.loop_header_regs
+        deps: move g_opt.deps
+        entry_binds: move g_opt.entry_binds
+        exits: move alloc.lir.exits
+        exit_recs: move alloc.exit_recs_resolved
+        operands: move g_opt.operands
+        call_target_protos: move alloc.lir.call_target_protos
+        call_target_argcs: move alloc.lir.call_target_argcs
+        is_external_entry
+        has_side_effects: alloc.lir.has_side_effects
+        has_bail_unsupported
+        has_non_self_calls
+    })
+}
+
+priv fn finalize_emitted_unit(
+    mut opt: OptEngine,
+    move parts: EmittedUnitParts
+) -> Result<CompiledUnit, str> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let t_pub0 = std.perf.now_ns()
     let .Some(pool) = std.mem.replace(mut opt.pool, .None) else {
         return .Err("opt runtime: CodePool not initialized")
     }
-    let (base_addr, chunk_id) = pool.publish_code_with_chunk(emitted.code.view_of())
+    let (base_addr, chunk_id) = pool.publish_code_with_chunk(parts.code.view_of())
     opt.pool = .Some(move pool)
-    opt.stats.emit_ns += (std.perf.now_ns() - t_emit0)
+    opt.stats.emit_ns += (std.perf.now_ns() - t_pub0)
 
     if base_addr == 0u64 {
         return .Err("opt runtime: failed to publish emitted ARM64 code")
     }
 
-    let call_target_slots: Vec<u32> = Vec.with_capacity(alloc.lir.call_target_protos.len())
-    for _ in 0u64..alloc.lir.call_target_protos.len() {
+    let call_target_slots: Vec<u32> = Vec.with_capacity(parts.call_target_protos.len())
+    for _ in 0u64..parts.call_target_protos.len() {
         call_target_slots.push(jolt.opt.ir.NO_ID)
     }
 
@@ -955,8 +1157,8 @@ priv fn compile_graph_to_unit(
     let has_builtin_dep = false
     let has_shape_dep = false
     let has_proto_dep = false
-    for di in 0u64..g_opt.deps.len() {
-        match g_opt.deps[di].kind {
+    for di in 0u64..parts.deps.len() {
+        match parts.deps[di].kind {
             .VarDep => has_var_dep = true
             .ProtocolDep => has_protocol_dep = true
             .BuiltinDep => has_builtin_dep = true
@@ -966,40 +1168,40 @@ priv fn compile_graph_to_unit(
     }
 
     let max_exit_recs: u64 = 0u64
-    for ei in 0u64..alloc.lir.exits.len() {
-        let rc_cnt = alloc.lir.exits[ei].rec_count.to_u64()
+    for ei in 0u64..parts.exits.len() {
+        let rc_cnt = parts.exits[ei].rec_count.to_u64()
         if rc_cnt > max_exit_recs {
             max_exit_recs = rc_cnt
         }
     }
 
     .Ok(CompiledUnit {
-        proto_id: g_opt.proto_id
-        entry_pc: g_opt.entry_pc
-        exit_pc: g_opt.exit_pc
-        kind: g_opt.kind
-        arity_idx: g_opt.arity_idx
-        param_count
-        max_regs
-        outer_entry_addr: base_addr + emitted.outer_entry_off.to_u64()
-        internal_entry_addr: base_addr + emitted.internal_entry_off.to_u64()
+        proto_id: parts.proto_id
+        entry_pc: parts.entry_pc
+        exit_pc: parts.exit_pc
+        kind: parts.kind
+        arity_idx: parts.arity_idx
+        param_count: parts.param_count
+        max_regs: parts.max_regs
+        outer_entry_addr: base_addr + parts.outer_entry_off.to_u64()
+        internal_entry_addr: base_addr + parts.internal_entry_off.to_u64()
         chunk_id
-        code_bytes: emitted.code.len()
-        param_reps: g_opt.param_reps.clone()
-        return_rep: g_opt.return_rep
-        loop_header_regs: g_opt.loop_header_regs.clone()
-        deps: g_opt.deps.clone()
-        entry_binds: g_opt.entry_binds.clone()
-        exits: alloc.lir.exits.clone()
-        exit_recs: alloc.exit_recs_resolved.clone()
-        operands: g_opt.operands.clone()
-        call_target_protos: alloc.lir.call_target_protos.clone()
-        call_target_argcs: alloc.lir.call_target_argcs.clone()
+        code_bytes: parts.code.len()
+        param_reps: move parts.param_reps
+        return_rep: parts.return_rep
+        loop_header_regs: move parts.loop_header_regs
+        deps: move parts.deps
+        entry_binds: move parts.entry_binds
+        exits: move parts.exits
+        exit_recs: move parts.exit_recs
+        operands: move parts.operands
+        call_target_protos: move parts.call_target_protos
+        call_target_argcs: move parts.call_target_argcs
         call_target_slots: move call_target_slots
-        is_external_entry
-        has_side_effects: alloc.lir.has_side_effects
-        has_bail_unsupported
-        has_non_self_calls
+        is_external_entry: parts.is_external_entry
+        has_side_effects: parts.has_side_effects
+        has_bail_unsupported: parts.has_bail_unsupported
+        has_non_self_calls: parts.has_non_self_calls
         has_var_dep
         has_protocol_dep
         has_builtin_dep
@@ -1105,195 +1307,160 @@ priv fn link_call_table(mut opt: OptEngine) needs { bbp.host.sys.BbpHostSys, std
     opt.unit_mutation_gen += 1u64
 }
 
-pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64, str> needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
-    if !opt.enabled {
-        return .Ok(0u64)
-    }
-    let t_total0 = std.perf.now_ns()
-    opt.stats.vm_decoded_bodies = vm.load_state.vm_decoded_bodies
-    opt.stats.summary_bytes = if opt.opts.use_summaries { vm.load_state.summary_bytes } else { 0u64 }
-    let total_protos = vm.protos.len()
-    ensure_owned_protos_len(mut opt, total_protos)
+priv fn module_index_is_fresh(opt: OptEngine, vm: jolt.vm.eval.Vm) -> bool {
+    opt.cached_module.is_some()
+        && opt.cached_module_protos_len == vm.protos.len()
+        && opt.cached_module_vars_len == vm.env.vars.len()
+        && opt.cached_module_var_epoch == vm.env.var_epoch
+        && opt.cached_module_protocol_epoch == vm.env.protocol_epoch
+        && opt.cached_module_protocols_len == vm.env.protocols.len()
+        && opt.cached_module_types_len == vm.env.types.len()
+        && opt.cached_module_host_fns_len == vm.host_fns.len()
+        && opt.cached_module_proto_cache_epoch == vm.proto_cache_epoch
+}
 
-    let start_pid = opt.compiled_proto_watermark.to_u64()
-    if opt.compiled_proto_cache_epoch != 0u64 && opt.compiled_proto_cache_epoch != vm.proto_cache_epoch {
-        invalidate_all_units(mut opt)
-        start_pid = opt.opts.first_user_proto_id.to_u64()
-    }
-    if start_pid < opt.opts.first_user_proto_id.to_u64() {
-        start_pid = opt.opts.first_user_proto_id.to_u64()
-    }
-    if start_pid >= total_protos {
-        opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
-        opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
-        return .Ok(0u64)
-    }
-
-    if opt.callee_cache_epoch != vm.proto_cache_epoch {
-        opt.callee_cache.clear()
-        opt.callee_cache_epoch = vm.proto_cache_epoch
+priv fn take_or_refresh_module_index(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> jolt.opt.module.ModuleIndex {
+    if module_index_is_fresh(opt, vm) {
+        if std.mem.replace(mut opt.cached_module, .None) is .Some(m) {
+            return move m
+        }
     }
     let t_mod0 = std.perf.now_ns()
     let m = jolt.opt.module.ModuleIndex.build(vm)
     opt.stats.module_ns += (std.perf.now_ns() - t_mod0)
-    let screen_callee_cache: Map<u64, bool> = Map.new()
-    let screen_counters = jolt.opt.decode.SummaryScreenCounters.zero()
-    let compiled_in_batch: u64 = 0u64
-    let units_before_batch = opt.units.len()
-    let max_regions = opt.opts.max_regions.to_u64()
+    opt.cached_module_protos_len = vm.protos.len()
+    opt.cached_module_vars_len = vm.env.vars.len()
+    opt.cached_module_var_epoch = vm.env.var_epoch
+    opt.cached_module_protocol_epoch = vm.env.protocol_epoch
+    opt.cached_module_protocols_len = vm.env.protocols.len()
+    opt.cached_module_types_len = vm.env.types.len()
+    opt.cached_module_host_fns_len = vm.host_fns.len()
+    opt.cached_module_proto_cache_epoch = vm.proto_cache_epoch
+    opt.screen_callee_cache.clear()
+    move m
+}
 
-    for pu in start_pid..total_protos {
-        if opt.stats.compiled_regions >= max_regions {
-            break
-        }
-        let proto = vm.protos[pu]
-        if proto.id < opt.opts.first_user_proto_id || proto.jit_disabled || proto.code.is_empty() {
-            continue
-        }
-
-        let all_fixed_compiled = !proto.arities.is_empty()
-        for ai in 0u64..proto.arities.len() {
-            if opt.stats.compiled_regions >= max_regions {
-                all_fixed_compiled = false
-                break
-            }
-            let ar = proto.arities[ai]
-            if ar.is_variadic {
-                opt.stats.skipped_regions += 1u64
-                all_fixed_compiled = false
-                continue
-            }
-            let ekey = entry_key(proto.id, ar.entry_pc)
-            if opt.entry_map.get_view(ekey) is .Some(existing_uidx) {
-                let eu = existing_uidx.to_u64()
-                if eu >= opt.units.len() || !(opt.units[eu].kind is .Function) || opt.units[eu].disabled || opt.units[eu].has_bail_unsupported {
-                    all_fixed_compiled = false
-                }
-                continue
-            }
-            let t_scr0 = std.perf.now_ns()
-            let screen_opts = jolt.opt.decode.PrescreenOpts {
-                require_profitable: opt.opts.profitability_gate
-                use_summaries: opt.opts.use_summaries
-                min_direct_proto_id: opt.opts.first_user_proto_id
-            }
-            let pass_screen = jolt.opt.decode.prescreen_arity_with_summaries(
-                proto,
-                ai.to_u16(),
-                m,
-                vm,
-                screen_opts,
-                mut screen_callee_cache,
-                mut screen_counters
-            )
-            opt.stats.screen_ns += (std.perf.now_ns() - t_scr0)
-            if !pass_screen {
-                opt.stats.skipped_regions += 1u64
-                all_fixed_compiled = false
-                continue
-            }
-
-            opt.stats.opt_examined_bodies += 1u64
-            opt.stats.opt_ssa_lifts += 1u64
-            let t_ssa0 = std.perf.now_ns()
-            let lifted_res = jolt.opt.ssa.lift_function(proto, ai.to_u16(), vm.protos.view_of())
-            opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa0)
-            match lifted_res {
-                .Ok(g) => {
-                    match compile_graph_to_unit(mut opt, m, vm, move g, proto.max_regs, ar.param_count, opt.opts.profitability_gate, true) {
-                        .Ok(unit) => {
-                            if unit.has_bail_unsupported {
-                                all_fixed_compiled = false
-                            }
-                            let _ = publish_unit(mut opt, move unit)
-                            compiled_in_batch += 1u64
-                        }
-                        .Err(err) => {
-                            opt.stats.skipped_regions += 1u64
-                            all_fixed_compiled = false
-                            if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
-                                std.sys.Stdio.eprintln("opt skip fn proto=${proto.id} (${proto.name}) arity=$ai: $err")
-                            }
-                        }
-                    }
-                }
-                .Err(err) => {
-                    opt.stats.skipped_regions += 1u64
-                    all_fixed_compiled = false
-                    if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
-                        std.sys.Stdio.eprintln("opt skip lift_fn proto=${proto.id} (${proto.name}) arity=$ai: $err")
-                    }
-                }
-            }
-        }
-
-        // Also compile natural-loop re-entry units when not all fixed arities compiled as functions.
-        let t_lchk0 = std.perf.now_ns()
-        let has_ploop = opt.stats.compiled_regions < max_regions
-            && !all_fixed_compiled
-            && jolt.opt.decode.proto_has_possible_loop_with_summaries(proto, vm, opt.opts.use_summaries, mut screen_counters)
-        opt.stats.screen_ns += (std.perf.now_ns() - t_lchk0)
-        if has_ploop {
-            opt.stats.opt_examined_bodies += 1u64
-            let t_dec0 = std.perf.now_ns()
-            let dec_res = jolt.opt.decode.decode_proto(proto)
-            if dec_res is .Ok(insns) {
-                let loops = jolt.opt.decode.find_natural_loops(insns, proto)
-                opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
-                for li in 0u64..loops.len() {
-                    if opt.stats.compiled_regions >= max_regions {
-                        break
-                    }
-                    let lp = loops[li]
-                    if !lp.is_reducible || lp.has_handler {
-                        opt.stats.skipped_regions += 1u64
-                        continue
-                    }
-                    let lkey = entry_key(proto.id, lp.header_pc)
-                    if opt.entry_map.get_view(lkey) is .Some(_) {
-                        continue
-                    }
-                    let t_lscr = std.perf.now_ns()
-                    let lp_ok = jolt.opt.decode.prescreen_loop_body(proto, insns.view_of(), lp.body_pcs.view_of(), vm.protos.view_of())
-                    opt.stats.screen_ns += (std.perf.now_ns() - t_lscr)
-                    if !lp_ok {
-                        opt.stats.skipped_regions += 1u64
-                        continue
-                    }
-                    opt.stats.opt_ssa_lifts += 1u64
-                    let t_ssa1 = std.perf.now_ns()
-                    let lg_res = jolt.opt.ssa.lift_loop(proto, lp.header_pc, vm.protos.view_of())
-                    opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa1)
-                    match lg_res {
-                        .Ok(lg) => {
-                            match compile_graph_to_unit(mut opt, m, vm, move lg, proto.max_regs, 0u16, opt.opts.profitability_gate, true) {
-                                .Ok(unit) => {
-                                    let _ = publish_unit(mut opt, move unit)
-                                    compiled_in_batch += 1u64
-                                }
-                                .Err(err) => {
-                                    opt.stats.skipped_regions += 1u64
-                                    if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
-                                        std.sys.Stdio.eprintln("opt skip loop proto=${proto.id} (${proto.name}) pc=${lp.header_pc}: $err")
-                                    }
-                                }
-                            }
-                        }
-                        .Err(err) => {
-                            opt.stats.skipped_regions += 1u64
-                            if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
-                                std.sys.Stdio.eprintln("opt skip lift_loop proto=${proto.id} (${proto.name}) pc=${lp.header_pc}: $err")
-                            }
-                        }
-                    }
-                }
-            } else {
-                opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
-            }
-        }
+priv fn compile_fn_arity_to_emitted(
+    mut opt: OptEngine,
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    proto: jolt.vm.bytecode.FnProto,
+    ai: u64,
+    require_profitable: bool,
+    is_external_entry: bool,
+    mut screen_callee_cache: Map<u64, bool>,
+    mut screen_counters: jolt.opt.decode.SummaryScreenCounters
+) -> Result<EmittedUnitParts, RegionRejectCode> needs { std.sys.Stdio } {
+    let ar = proto.arities[ai]
+    let t_scr0 = std.perf.now_ns()
+    let screen_opts = jolt.opt.decode.PrescreenOpts {
+        require_profitable
+        use_summaries: opt.opts.use_summaries
+        min_direct_proto_id: opt.opts.first_user_proto_id
+    }
+    let pass_screen = jolt.opt.decode.prescreen_arity_with_summaries(
+        proto,
+        ai.to_u16(),
+        m,
+        vm,
+        screen_opts,
+        mut screen_callee_cache,
+        mut screen_counters
+    )
+    opt.stats.screen_ns += (std.perf.now_ns() - t_scr0)
+    if !pass_screen {
+        opt.stats.skipped_regions += 1u64
+        return .Err(.PrescreenFailed)
     }
 
-    // On-demand internal-only compilation for pure leaf/self-recursive callees skipped by the profitability gate.
+    opt.stats.opt_examined_bodies += 1u64
+    opt.stats.opt_ssa_lifts += 1u64
+    let t_ssa0 = std.perf.now_ns()
+    let lifted_res = jolt.opt.ssa.lift_function(proto, ai.to_u16(), vm.protos.view_of())
+    opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa0)
+    match lifted_res {
+        .Ok(g) => {
+            match compile_graph_to_emitted(mut opt, m, vm, move g, proto.max_regs, ar.param_count, require_profitable, is_external_entry) {
+                .Ok(parts) => .Ok(move parts)
+                .Err(err) => {
+                    opt.stats.skipped_regions += 1u64
+                    if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
+                        std.sys.Stdio.eprintln("opt skip fn proto=${proto.id} (${proto.name}) arity=$ai: $err")
+                    }
+                    .Err(.OptimizeOrCodegenFailed)
+                }
+            }
+        }
+        .Err(err) => {
+            opt.stats.skipped_regions += 1u64
+            if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
+                std.sys.Stdio.eprintln("opt skip lift_fn proto=${proto.id} (${proto.name}) arity=$ai: $err")
+            }
+            .Err(.LiftFailed)
+        }
+    }
+}
+
+priv fn compile_loop_to_emitted(
+    mut opt: OptEngine,
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    proto: jolt.vm.bytecode.FnProto,
+    insns: [jolt.opt.decode.DecodedInsn],
+    lp: jolt.opt.decode.NaturalLoop,
+    already_prescreened: bool
+) -> Result<EmittedUnitParts, RegionRejectCode> needs { std.sys.Stdio } {
+    if !already_prescreened {
+        if !lp.is_reducible || lp.has_handler {
+            opt.stats.skipped_regions += 1u64
+            return .Err(.PrescreenFailed)
+        }
+        let t_lscr = std.perf.now_ns()
+        let lp_ok = jolt.opt.decode.prescreen_loop_body(proto, insns, lp.body_pcs.view_of(), vm.protos.view_of())
+        opt.stats.screen_ns += (std.perf.now_ns() - t_lscr)
+        if !lp_ok {
+            opt.stats.skipped_regions += 1u64
+            return .Err(.PrescreenFailed)
+        }
+    }
+    opt.stats.opt_ssa_lifts += 1u64
+    let t_ssa1 = std.perf.now_ns()
+    let lg_res = jolt.opt.ssa.lift_loop(proto, lp.header_pc, vm.protos.view_of())
+    opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa1)
+    match lg_res {
+        .Ok(lg) => {
+            match compile_graph_to_emitted(mut opt, m, vm, move lg, proto.max_regs, 0u16, opt.opts.profitability_gate, true) {
+                .Ok(parts) => .Ok(move parts)
+                .Err(err) => {
+                    opt.stats.skipped_regions += 1u64
+                    if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
+                        std.sys.Stdio.eprintln("opt skip loop proto=${proto.id} (${proto.name}) pc=${lp.header_pc}: $err")
+                    }
+                    .Err(.OptimizeOrCodegenFailed)
+                }
+            }
+        }
+        .Err(err) => {
+            opt.stats.skipped_regions += 1u64
+            if opt.opts.dump_hir || opt.opts.dump_lir || opt.opts.dump_asm {
+                std.sys.Stdio.eprintln("opt skip lift_loop proto=${proto.id} (${proto.name}) pc=${lp.header_pc}: $err")
+            }
+            .Err(.LiftFailed)
+        }
+    }
+}
+
+// On-demand internal-only compilation for pure leaf/self-recursive callees skipped by the profitability gate.
+priv fn compile_missing_internal_callees(
+    mut opt: OptEngine,
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    units_before_batch: u64,
+    mut screen_callee_cache: Map<u64, bool>,
+    mut screen_counters: jolt.opt.decode.SummaryScreenCounters
+) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
+    let compiled: u64 = 0u64
+    let max_regions = opt.opts.max_regions.to_u64()
     let attempted_internal: Set<u64> = Set.new()
     let scan_end = opt.units.len()
     for ui in units_before_batch..scan_end {
@@ -1337,44 +1504,21 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
             for ai in 0u64..cproto.arities.len() {
                 let ar = cproto.arities[ai]
                 if !ar.is_variadic && ar.param_count == targc {
-                    let t_iscr = std.perf.now_ns()
-                    let int_opts = jolt.opt.decode.PrescreenOpts {
-                        require_profitable: false
-                        use_summaries: opt.opts.use_summaries
-                        min_direct_proto_id: opt.opts.first_user_proto_id
-                    }
-                    let pass_int = jolt.opt.decode.prescreen_arity_with_summaries(
-                        cproto,
-                        ai.to_u16(),
+                    if compile_fn_arity_to_emitted(
+                        mut opt,
                         m,
                         vm,
-                        int_opts,
+                        cproto,
+                        ai,
+                        false,
+                        false,
                         mut screen_callee_cache,
                         mut screen_counters
-                    )
-                    opt.stats.screen_ns += (std.perf.now_ns() - t_iscr)
-                    if !pass_int {
-                        opt.stats.skipped_regions += 1u64
-                        break
-                    }
-                    opt.stats.opt_examined_bodies += 1u64
-                    opt.stats.opt_ssa_lifts += 1u64
-                    let t_ssa2 = std.perf.now_ns()
-                    let clift = jolt.opt.ssa.lift_function(cproto, ai.to_u16(), vm.protos.view_of())
-                    opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa2)
-                    match clift {
-                        .Ok(cg) => {
-                            match compile_graph_to_unit(mut opt, m, vm, move cg, cproto.max_regs, ar.param_count, false, false) {
-                                .Ok(cunit) => {
-                                    let _ = publish_unit(mut opt, move cunit)
-                                    compiled_in_batch += 1u64
-                                }
-                                .Err(_) => {
-                                    opt.stats.skipped_regions += 1u64
-                                }
-                            }
-                        }
-                        .Err(_) => {
+                    ) is .Ok(cparts) {
+                        if finalize_emitted_unit(mut opt, move cparts) is .Ok(cunit) {
+                            let _ = publish_unit(mut opt, move cunit)
+                            compiled += 1u64
+                        } else {
                             opt.stats.skipped_regions += 1u64
                         }
                     }
@@ -1383,14 +1527,560 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
             }
         }
     }
+    compiled
+}
+
+priv fn finalize_published_batch(mut opt: OptEngine) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    link_call_table(mut opt)
+    sort_and_dedup_entries(mut opt.entry_keys, mut opt.entry_units, mut opt.entry_kinds)
+}
+
+priv fn resolve_fn_arity_for_region(proto: jolt.vm.bytecode.FnProto, req: RegionRequest) -> Option<u64> {
+    let ai_u = req.arity_idx.to_u64()
+    if ai_u < proto.arities.len() {
+        let ar = proto.arities[ai_u]
+        if !ar.is_variadic && ar.entry_pc == req.entry_pc {
+            return .Some(ai_u)
+        }
+    }
+    for i in 0u64..proto.arities.len() {
+        let ar = proto.arities[i]
+        if !ar.is_variadic && ar.entry_pc == req.entry_pc {
+            return .Some(i)
+        }
+    }
+    for i in 0u64..proto.arities.len() {
+        let ar = proto.arities[i]
+        if !ar.is_variadic && ar.param_count == req.param_count {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_target_natural_loop(loops: [jolt.opt.decode.NaturalLoop], target_pc: u32) -> Option<u64> {
+    for li in 0u64..loops.len() {
+        if loops[li].header_pc == target_pc {
+            return .Some(li)
+        }
+    }
+    let best: Option<u64> = .None
+    let best_len: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for li in 0u64..loops.len() {
+        let lp = loops[li]
+        let contains = lp.body_pcs.contains(target_pc)
+        if contains && lp.body_pcs.len() < best_len {
+            best = .Some(li)
+            best_len = lp.body_pcs.len()
+        }
+    }
+    best
+}
+
+priv fn parts_has_uncompilable_call_target(
+    opt: OptEngine,
+    vm: jolt.vm.eval.Vm,
+    parts: EmittedUnitParts
+) -> bool needs { std.Unsafe } {
+    if !parts.has_non_self_calls {
+        return false
+    }
+    if parts.has_side_effects {
+        return true
+    }
+    for k in 0u64..parts.call_target_protos.len() {
+        let tp = parts.call_target_protos[k]
+        let targc = parts.call_target_argcs[k]
+        if (parts.kind is .Function) && tp == parts.proto_id && targc == parts.param_count {
+            continue
+        }
+        if find_live_fn_unit_by_key(opt, tp, targc).is_some() {
+            continue
+        }
+        if tp < opt.opts.first_user_proto_id || tp.to_u64() >= vm.protos.len() || vm.protos[tp.to_u64()].jit_disabled {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compile_fn_region_with_module(
+    mut opt: OptEngine,
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    proto: jolt.vm.bytecode.FnProto,
+    ai: u64,
+    lazy_materialize: bool,
+    mut screen_callee_cache: Map<u64, bool>,
+    mut screen_counters: jolt.opt.decode.SummaryScreenCounters
+) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
+    let ar = proto.arities[ai]
+    let ekey = entry_key(proto.id, ar.entry_pc)
+    if opt.entry_map.get_view(ekey) is .Some(existing_uidx) {
+        let eu = existing_uidx.to_u64()
+        if eu < opt.units.len() && !opt.units[eu].disabled && (opt.units[eu].kind is .Function) {
+            return .AlreadyCompiled { uidx: existing_uidx, entry_pc: ar.entry_pc, kind: .Function }
+        }
+    }
+    let parts = match compile_fn_arity_to_emitted(
+        mut opt,
+        m,
+        vm,
+        proto,
+        ai,
+        opt.opts.profitability_gate,
+        true,
+        mut screen_callee_cache,
+        mut screen_counters
+    ) {
+        .Ok(p) => move p
+        .Err(code) => return .Rejected { code }
+    }
+    if parts_has_uncompilable_call_target(opt, vm, parts) {
+        opt.stats.skipped_regions += 1u64
+        return .Rejected { code: .OptimizeOrCodegenFailed }
+    }
+    if opt.pool is .None {
+        if !lazy_materialize {
+            return .Rejected { code: .EngineDisabled }
+        }
+        let opts_copy = opt.opts
+        if OptEngine.materialize_runtime(mut opt, opts_copy) is .Err(_) {
+            return .Rejected { code: .PublishFailed }
+        }
+    }
+    let unit = match finalize_emitted_unit(mut opt, move parts) {
+        .Ok(u) => move u
+        .Err(_) => {
+            opt.stats.skipped_regions += 1u64
+            return .Rejected { code: .PublishFailed }
+        }
+    }
+    let units_before = opt.units.len()
+    let uidx = publish_unit(mut opt, move unit)
+    let internal_n = compile_missing_internal_callees(mut opt, m, vm, units_before, mut screen_callee_cache, mut screen_counters)
+    finalize_published_batch(mut opt)
+    opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
+    .Compiled { uidx, entry_pc: ar.entry_pc, kind: .Function, internal_callees_compiled: internal_n }
+}
+
+priv fn compile_loop_region_with_module(
+    mut opt: OptEngine,
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    proto: jolt.vm.bytecode.FnProto,
+    insns: [jolt.opt.decode.DecodedInsn],
+    lp: jolt.opt.decode.NaturalLoop,
+    lazy_materialize: bool,
+    mut screen_callee_cache: Map<u64, bool>,
+    mut screen_counters: jolt.opt.decode.SummaryScreenCounters
+) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
+    let header_pc = lp.header_pc
+    let parts = match compile_loop_to_emitted(mut opt, m, vm, proto, insns, lp, true) {
+        .Ok(p) => move p
+        .Err(code) => return .Rejected { code }
+    }
+    if parts_has_uncompilable_call_target(opt, vm, parts) {
+        opt.stats.skipped_regions += 1u64
+        return .Rejected { code: .OptimizeOrCodegenFailed }
+    }
+    if opt.pool is .None {
+        if !lazy_materialize {
+            return .Rejected { code: .EngineDisabled }
+        }
+        let opts_copy = opt.opts
+        if OptEngine.materialize_runtime(mut opt, opts_copy) is .Err(_) {
+            return .Rejected { code: .PublishFailed }
+        }
+    }
+    let unit = match finalize_emitted_unit(mut opt, move parts) {
+        .Ok(u) => move u
+        .Err(_) => {
+            opt.stats.skipped_regions += 1u64
+            return .Rejected { code: .PublishFailed }
+        }
+    }
+    let units_before = opt.units.len()
+    let uidx = publish_unit(mut opt, move unit)
+    let internal_n = compile_missing_internal_callees(mut opt, m, vm, units_before, mut screen_callee_cache, mut screen_counters)
+    finalize_published_batch(mut opt)
+    opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
+    .Compiled { uidx, entry_pc: header_pc, kind: .NaturalLoop, internal_callees_compiled: internal_n }
+}
+
+/// On-demand compilation of a single region (`.Function` arity or `.NaturalLoop`),
+/// decoupled from eager watermark scans (`compile_new_protos`).
+/// When `lazy_materialize` is true and `opt` was created with `OptEngine.disabled()`,
+/// `CodePool` / `OptCtx` / `OptMathTable` executable memory are ONLY allocated once
+/// the region passes screening, optimization, profitability, regalloc, and emission.
+pub fn compile_region(
+    mut opt: OptEngine,
+    vm: jolt.vm.eval.Vm,
+    req: RegionRequest,
+    lazy_materialize: bool
+) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
+    if !opt.enabled && !lazy_materialize {
+        return .Rejected { code: .EngineDisabled }
+    }
+    if !opt.enabled {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() {
+            return .Rejected { code: .UnsupportedHost }
+        }
+    }
+    if req.proto_id < opt.opts.first_user_proto_id {
+        return .Rejected { code: .CoreProtoExcluded }
+    }
+    let pu = req.proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return .Rejected { code: .InvalidProto }
+    }
+    let proto = vm.protos[pu]
+    if proto.id != req.proto_id || proto.jit_disabled || proto.code.is_empty() {
+        return .Rejected { code: .InvalidProto }
+    }
+
+    let t_total0 = std.perf.now_ns()
+    opt.stats.vm_decoded_bodies = vm.load_state.vm_decoded_bodies
+    opt.stats.summary_bytes = if opt.opts.use_summaries { vm.load_state.summary_bytes } else { 0u64 }
+
+    if opt.compiled_proto_cache_epoch != 0u64 && opt.compiled_proto_cache_epoch != vm.proto_cache_epoch {
+        invalidate_all_units(mut opt)
+        opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
+    }
+    if opt.callee_cache_epoch != vm.proto_cache_epoch {
+        opt.callee_cache.clear()
+        opt.callee_cache_epoch = vm.proto_cache_epoch
+    }
+
+    let req_ekey = entry_key(req.proto_id, req.entry_pc)
+    if opt.entry_map.get_view(req_ekey) is .Some(existing_uidx) {
+        let eu = existing_uidx.to_u64()
+        if eu < opt.units.len() && !opt.units[eu].disabled && opt.units[eu].kind == req.kind {
+            return .AlreadyCompiled { uidx: existing_uidx, entry_pc: opt.units[eu].entry_pc, kind: opt.units[eu].kind }
+        }
+    }
+    if opt.stats.compiled_regions >= opt.opts.max_regions.to_u64() {
+        return .Rejected { code: .BudgetExhausted }
+    }
+
+    let screen_counters = jolt.opt.decode.SummaryScreenCounters.zero()
+    let outcome: RegionCompileOutcome = match req.kind {
+        .Function => {
+            let .Some(ai) = resolve_fn_arity_for_region(proto, req) else {
+                opt.stats.skipped_regions += 1u64
+                opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+                return .Rejected { code: .InvalidProto }
+            }
+            let m = take_or_refresh_module_index(mut opt, vm)
+            let sc = std.mem.replace(mut opt.screen_callee_cache, Map.new())
+            let res = compile_fn_region_with_module(mut opt, m, vm, proto, ai, lazy_materialize, mut sc, mut screen_counters)
+            opt.screen_callee_cache = move sc
+            opt.cached_module = .Some(move m)
+            res
+        }
+        .NaturalLoop => {
+            // Fast pre-module loop discovery & prescreen: rejects ineligible loops
+            // (e.g. host interop / .charAt) WITHOUT building ModuleIndex or OptEngine.
+            let t_lchk0 = std.perf.now_ns()
+            let has_ploop = jolt.opt.decode.proto_has_possible_loop_with_summaries(proto, vm, opt.opts.use_summaries, mut screen_counters)
+            opt.stats.screen_ns += (std.perf.now_ns() - t_lchk0)
+            if !has_ploop {
+                opt.stats.skipped_regions += 1u64
+                opt.stats.summary_hits += screen_counters.summary_hits
+                opt.stats.summary_misses += screen_counters.summary_misses
+                opt.stats.opt_examined_bodies += screen_counters.opt_examined_bodies
+                opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+                return .Rejected { code: .PrescreenFailed }
+            }
+            opt.stats.opt_examined_bodies += 1u64
+            let t_dec0 = std.perf.now_ns()
+            let dec_res = jolt.opt.decode.decode_proto(proto)
+            let insns = match dec_res {
+                .Ok(iv) => move iv
+                .Err(_) => {
+                    opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
+                    opt.stats.skipped_regions += 1u64
+                    opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+                    return .Rejected { code: .PrescreenFailed }
+                }
+            }
+            let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+            opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
+            let .Some(li) = find_target_natural_loop(loops.view_of(), req.entry_pc) else {
+                opt.stats.skipped_regions += 1u64
+                opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+                return .Rejected { code: .PrescreenFailed }
+            }
+            let lp = loops[li]
+            let lkey = entry_key(proto.id, lp.header_pc)
+            if opt.entry_map.get_view(lkey) is .Some(existing_uidx) {
+                let eu = existing_uidx.to_u64()
+                if eu < opt.units.len() && !opt.units[eu].disabled && (opt.units[eu].kind is .NaturalLoop) {
+                    opt.stats.summary_hits += screen_counters.summary_hits
+                    opt.stats.summary_misses += screen_counters.summary_misses
+                    opt.stats.opt_examined_bodies += screen_counters.opt_examined_bodies
+                    opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+                    return .AlreadyCompiled { uidx: existing_uidx, entry_pc: lp.header_pc, kind: .NaturalLoop }
+                }
+            }
+            if !lp.is_reducible || lp.has_handler {
+                opt.stats.skipped_regions += 1u64
+                opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+                return .Rejected { code: .PrescreenFailed }
+            }
+            let t_lscr = std.perf.now_ns()
+            let lp_ok = jolt.opt.decode.prescreen_loop_body(proto, insns.view_of(), lp.body_pcs.view_of(), vm.protos.view_of())
+            opt.stats.screen_ns += (std.perf.now_ns() - t_lscr)
+            if !lp_ok {
+                opt.stats.skipped_regions += 1u64
+                opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+                return .Rejected { code: .PrescreenFailed }
+            }
+            let m = take_or_refresh_module_index(mut opt, vm)
+            let sc = std.mem.replace(mut opt.screen_callee_cache, Map.new())
+            let res = compile_loop_region_with_module(mut opt, m, vm, proto, insns.view_of(), lp, lazy_materialize, mut sc, mut screen_counters)
+            opt.screen_callee_cache = move sc
+            opt.cached_module = .Some(move m)
+            res
+        }
+    }
+
+    opt.stats.summary_hits += screen_counters.summary_hits
+    opt.stats.summary_misses += screen_counters.summary_misses
+    opt.stats.opt_examined_bodies += screen_counters.opt_examined_bodies
+    opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+    outcome
+}
+
+/// Synchronize live compiled units against current VM epochs (`proto_cache_epoch`,
+/// `var_epoch`, `protocol_epoch`) even when `vm.protos.len()` is unchanged.
+/// Returns retirement sync entries (`OPT_ENTRY_KIND_RETIRE` / `OPT_ENTRY_KIND_CLEAR_ALL`)
+/// to deliver into `vm.opt_sync_entries`.
+pub fn invalidate_stale_units_for_epochs(
+    mut opt: OptEngine,
+    vm: jolt.vm.eval.Vm
+) -> Vec<(u64, u32, u8)> needs { std.Unsafe } {
+    if !opt.enabled {
+        return []
+    }
+    let out: Vec<(u64, u32, u8)> = []
+    if opt.compiled_proto_cache_epoch != 0u64 && opt.compiled_proto_cache_epoch != vm.proto_cache_epoch {
+        invalidate_all_units(mut opt)
+        opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
+        out.push((0u64, 0u32, OPT_ENTRY_KIND_CLEAR_ALL))
+        return out
+    }
+    let any_retired = false
+    for ui in 0u64..opt.units.len() {
+        if opt.units[ui].disabled {
+            continue
+        }
+        if !validate_unit_deps(mut opt, ui, vm) {
+            let pid = opt.units[ui].proto_id
+            let epc = opt.units[ui].entry_pc
+            let is_ext = opt.units[ui].is_external_entry
+            retire_unit(mut opt, ui)
+            opt.stats.exits_dep_invalid += 1u64
+            any_retired = true
+            if is_ext {
+                out.push((entry_key(pid, epc), ui.to_u32(), OPT_ENTRY_KIND_RETIRE))
+            }
+        }
+    }
+    // Cascade-retire callers referencing a direct callee unit that was just retired.
+    let changed = any_retired
+    while changed {
+        changed = false
+        for ui in 0u64..opt.units.len() {
+            if opt.units[ui].disabled || !opt.units[ui].has_non_self_calls {
+                continue
+            }
+            let broken = false
+            let tcount = opt.units[ui].call_target_protos.len()
+            for k in 0u64..tcount {
+                let tp = opt.units[ui].call_target_protos[k]
+                let targc = opt.units[ui].call_target_argcs[k]
+                if is_self_target(opt.units[ui], tp, targc) {
+                    continue
+                }
+                if find_live_fn_unit_by_key(opt, tp, targc).is_none() {
+                    broken = true
+                    break
+                }
+            }
+            if broken {
+                let pid = opt.units[ui].proto_id
+                let epc = opt.units[ui].entry_pc
+                let is_ext = opt.units[ui].is_external_entry
+                retire_unit(mut opt, ui)
+                opt.stats.exits_dep_invalid += 1u64
+                changed = true
+                if is_ext {
+                    out.push((entry_key(pid, epc), ui.to_u32(), OPT_ENTRY_KIND_RETIRE))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn compile_new_protos_with_module(
+    mut opt: OptEngine,
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    start_pid: u64,
+    total_protos: u64,
+    mut screen_callee_cache: Map<u64, bool>,
+    mut screen_counters: jolt.opt.decode.SummaryScreenCounters
+) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
+    let compiled_in_batch: u64 = 0u64
+    let units_before_batch = opt.units.len()
+    let max_regions = opt.opts.max_regions.to_u64()
+
+    for pu in start_pid..total_protos {
+        if opt.stats.compiled_regions >= max_regions {
+            break
+        }
+        let proto = vm.protos[pu]
+        if proto.id < opt.opts.first_user_proto_id || proto.jit_disabled || proto.code.is_empty() {
+            continue
+        }
+
+        let all_fixed_compiled = !proto.arities.is_empty()
+        for ai in 0u64..proto.arities.len() {
+            if opt.stats.compiled_regions >= max_regions {
+                all_fixed_compiled = false
+                break
+            }
+            let ar = proto.arities[ai]
+            if ar.is_variadic {
+                opt.stats.skipped_regions += 1u64
+                all_fixed_compiled = false
+                continue
+            }
+            let ekey = entry_key(proto.id, ar.entry_pc)
+            if opt.entry_map.get_view(ekey) is .Some(existing_uidx) {
+                let eu = existing_uidx.to_u64()
+                if eu >= opt.units.len() || !(opt.units[eu].kind is .Function) || opt.units[eu].disabled || opt.units[eu].has_bail_unsupported {
+                    all_fixed_compiled = false
+                }
+                continue
+            }
+            match compile_fn_arity_to_emitted(
+                mut opt,
+                m,
+                vm,
+                proto,
+                ai,
+                opt.opts.profitability_gate,
+                true,
+                mut screen_callee_cache,
+                mut screen_counters
+            ) {
+                .Ok(parts) => {
+                    match finalize_emitted_unit(mut opt, move parts) {
+                        .Ok(unit) => {
+                            if unit.has_bail_unsupported {
+                                all_fixed_compiled = false
+                            }
+                            let _ = publish_unit(mut opt, move unit)
+                            compiled_in_batch += 1u64
+                        }
+                        .Err(_) => {
+                            opt.stats.skipped_regions += 1u64
+                            all_fixed_compiled = false
+                        }
+                    }
+                }
+                .Err(_) => {
+                    all_fixed_compiled = false
+                }
+            }
+        }
+
+        // Also compile natural-loop re-entry units when not all fixed arities compiled as functions.
+        let t_lchk0 = std.perf.now_ns()
+        let has_ploop = opt.stats.compiled_regions < max_regions
+            && !all_fixed_compiled
+            && jolt.opt.decode.proto_has_possible_loop_with_summaries(proto, vm, opt.opts.use_summaries, mut screen_counters)
+        opt.stats.screen_ns += (std.perf.now_ns() - t_lchk0)
+        if has_ploop {
+            opt.stats.opt_examined_bodies += 1u64
+            let t_dec0 = std.perf.now_ns()
+            let dec_res = jolt.opt.decode.decode_proto(proto)
+            if dec_res is .Ok(insns) {
+                let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+                opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
+                for li in 0u64..loops.len() {
+                    if opt.stats.compiled_regions >= max_regions {
+                        break
+                    }
+                    let lp = loops[li]
+                    let lkey = entry_key(proto.id, lp.header_pc)
+                    if opt.entry_map.get_view(lkey) is .Some(_) {
+                        continue
+                    }
+                    if compile_loop_to_emitted(mut opt, m, vm, proto, insns.view_of(), lp, false) is .Ok(parts) {
+                        if finalize_emitted_unit(mut opt, move parts) is .Ok(unit) {
+                            let _ = publish_unit(mut opt, move unit)
+                            compiled_in_batch += 1u64
+                        } else {
+                            opt.stats.skipped_regions += 1u64
+                        }
+                    }
+                }
+            } else {
+                opt.stats.decode_ns += (std.perf.now_ns() - t_dec0)
+            }
+        }
+    }
+
+    compiled_in_batch += compile_missing_internal_callees(mut opt, m, vm, units_before_batch, mut screen_callee_cache, mut screen_counters)
+    compiled_in_batch
+}
+
+pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64, str> needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
+    if !opt.enabled {
+        return .Ok(0u64)
+    }
+    let t_total0 = std.perf.now_ns()
+    opt.stats.vm_decoded_bodies = vm.load_state.vm_decoded_bodies
+    opt.stats.summary_bytes = if opt.opts.use_summaries { vm.load_state.summary_bytes } else { 0u64 }
+    let total_protos = vm.protos.len()
+    ensure_owned_protos_len(mut opt, total_protos)
+
+    let start_pid = opt.compiled_proto_watermark.to_u64()
+    if opt.compiled_proto_cache_epoch != 0u64 && opt.compiled_proto_cache_epoch != vm.proto_cache_epoch {
+        invalidate_all_units(mut opt)
+        start_pid = opt.opts.first_user_proto_id.to_u64()
+    }
+    if start_pid < opt.opts.first_user_proto_id.to_u64() {
+        start_pid = opt.opts.first_user_proto_id.to_u64()
+    }
+    if start_pid >= total_protos {
+        opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
+        opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
+        return .Ok(0u64)
+    }
+
+    if opt.callee_cache_epoch != vm.proto_cache_epoch {
+        opt.callee_cache.clear()
+        opt.callee_cache_epoch = vm.proto_cache_epoch
+    }
+    let m = take_or_refresh_module_index(mut opt, vm)
+    let sc = std.mem.replace(mut opt.screen_callee_cache, Map.new())
+    let screen_counters = jolt.opt.decode.SummaryScreenCounters.zero()
+    let compiled_in_batch = compile_new_protos_with_module(mut opt, m, vm, start_pid, total_protos, mut sc, mut screen_counters)
+    opt.screen_callee_cache = move sc
+    opt.cached_module = .Some(move m)
 
     opt.stats.summary_hits += screen_counters.summary_hits
     opt.stats.summary_misses += screen_counters.summary_misses
     opt.stats.opt_examined_bodies += screen_counters.opt_examined_bodies
 
     // Pass 2: link call_table after all units in the batch are published.
-    link_call_table(mut opt)
-    sort_and_dedup_entries(mut opt.entry_keys, mut opt.entry_units, mut opt.entry_kinds)
+    finalize_published_batch(mut opt)
     opt.compiled_proto_watermark = total_protos.to_u32()
     opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
     opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
@@ -1561,6 +2251,7 @@ priv fn prepare_call_table_for_unit(mut opt: OptEngine, uidx: u64, vm: jolt.vm.e
     }
     if opt.units[uidx].has_side_effects {
         retire_unit(mut opt, uidx)
+        opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
         return .None
     }
     if !opt.units[uidx].has_non_self_calls {
@@ -1576,15 +2267,18 @@ priv fn prepare_call_table_for_unit(mut opt: OptEngine, uidx: u64, vm: jolt.vm.e
             }
             if tp.to_u64() >= vm.protos.len() || vm.protos[tp.to_u64()].jit_disabled {
                 retire_unit(mut opt, uidx)
+                opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
                 return .None
             }
             let .Some(t_uidx) = find_live_fn_unit_by_key(opt, tp, targc) else {
                 retire_unit(mut opt, uidx)
+                opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
                 return .None
             }
             if !validate_unit_deps(mut opt, t_uidx, vm) {
                 retire_unit(mut opt, t_uidx)
                 retire_unit(mut opt, uidx)
+                opt.last_retire_reason = RETIRE_REASON_DEP_OR_EPOCH
                 return .None
             }
         }
@@ -1607,19 +2301,23 @@ priv fn prepare_call_table_for_unit(mut opt: OptEngine, uidx: u64, vm: jolt.vm.e
         }
         if tp.to_u64() >= vm.protos.len() || vm.protos[tp.to_u64()].jit_disabled {
             retire_unit(mut opt, uidx)
+            opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
             return .None
         }
         let .Some(t_uidx) = find_live_fn_unit_by_key(opt, tp, targc) else {
             retire_unit(mut opt, uidx)
+            opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
             return .None
         }
         if opt.units[t_uidx].has_non_self_calls || opt.units[t_uidx].has_side_effects || !opt.units[t_uidx].entry_binds.is_empty() {
             retire_unit(mut opt, uidx)
+            opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
             return .None
         }
         if !validate_unit_deps(mut opt, t_uidx, vm) {
             retire_unit(mut opt, t_uidx)
             retire_unit(mut opt, uidx)
+            opt.last_retire_reason = RETIRE_REASON_DEP_OR_EPOCH
             return .None
         }
         if opt.units[t_uidx].max_exit_recs > eff_max {
@@ -2294,6 +2992,8 @@ priv fn enter_and_run_opt_native(
     hint_uidx: u32
 ) -> OptNativeCall needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     opt.last_enter_disabled = false
+    opt.last_enter_invalidated_all = false
+    opt.last_retire_reason = RETIRE_REASON_NONE
     if !opt.enabled || opt.ctx.addr == 0u64 {
         return .Early(.NotEntered)
     }
@@ -2301,6 +3001,8 @@ priv fn enter_and_run_opt_native(
         invalidate_all_units(mut opt)
         opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
         opt.last_enter_disabled = true
+        opt.last_enter_invalidated_all = true
+        opt.last_retire_reason = RETIRE_REASON_DEP_OR_EPOCH
         opt.stats.exits_dep_invalid += 1u64
         return .Early(.FallbackOne { steps_used: 0u64 })
     }
@@ -2357,6 +3059,7 @@ priv fn enter_and_run_opt_native(
     // Validate all runtime dependencies (O(1) via epochs when unchanged).
     if !validate_unit_deps(mut opt, uidx, vm) {
         retire_unit(mut opt, uidx)
+        opt.last_retire_reason = RETIRE_REASON_DEP_OR_EPOCH
         opt.stats.exits_dep_invalid += 1u64
         return .Early(.FallbackOne { steps_used: 0u64 })
     }
@@ -2483,6 +3186,7 @@ priv fn finish_opt_native_call(
             opt.units[uidx].bailout_count += 1u32
             if opt.units[uidx].bailout_count >= MAX_UNIT_BAILOUTS {
                 retire_unit(mut opt, uidx)
+                opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
             }
         }
         return .FallbackOne { steps_used }
@@ -2495,6 +3199,7 @@ priv fn finish_opt_native_call(
 
     if !restore_exit_snapshot(opt, uidx, exit_id, mut vm, su, top, base, on_recovery_gc) {
         retire_unit(mut opt, uidx)
+        opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
         return .FallbackOne { steps_used }
     }
 
@@ -2508,6 +3213,7 @@ priv fn finish_opt_native_call(
         opt.units[uidx].bailout_count += 1u32
         if opt.units[uidx].bailout_count >= MAX_UNIT_BAILOUTS {
             retire_unit(mut opt, uidx)
+            opt.last_retire_reason = RETIRE_REASON_BAILOUT_OR_UNSAFE
         }
     }
     if rc == jolt.opt.abi.EXIT_PREEMPT {

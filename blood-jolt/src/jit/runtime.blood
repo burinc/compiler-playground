@@ -117,6 +117,7 @@ priv enum SparkplugBurstOutcome {
     Returned { val: jolt.vm.value.JVal, steps_used: u64 }
     ReturnedToInterp { steps_used: u64 }
     OptHeaderHandoff { steps_used: u64 }
+    Tier2Promote { steps_used: u64, proto_id: u32, pc: u32, argc: u32, flags: u64 }
     Preempt { steps_used: u64 }
     GcSafepoint { steps_used: u64 }
     UnwindThrow { exc: jolt.vm.value.JVal, steps_used: u64 }
@@ -276,6 +277,19 @@ pub struct JitEngine {
     pub opt_owned_protos: Vec<u8>
     pub opt_loop_headers: Map<u32, Vec<u32>>
     opt_state_gen: u64
+    opt_has_live: bool
+    pub tier2_promote_enabled: bool
+    pub tier2_threshold: u64
+    pub tier2_first_user_proto_id: u32
+    tier2_settled_protos: Vec<u8>
+    tier2_settled_keys: Set<u64>
+    tier2_has_settled: bool
+    tier2_settled_var_epoch: u64
+    tier2_settled_protocol_epoch: u64
+    tier2_settled_proto_cache_epoch: u64
+    tier2_unsettled_sp_bits: Vec<u64>
+    tier2_unsettled_sp_count: u64
+    tier2_scan_word_cursor: u64
 }
 
 pub const PT_WORDS: u64 = 8u64
@@ -613,6 +627,19 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         opt_owned_protos: []
         opt_loop_headers: Map.new()
         opt_state_gen: 0u64
+        opt_has_live: false
+        tier2_promote_enabled: false
+        tier2_threshold: 1024u64
+        tier2_first_user_proto_id: 0u32
+        tier2_settled_protos: []
+        tier2_settled_keys: Set.new()
+        tier2_has_settled: false
+        tier2_settled_var_epoch: 0u64
+        tier2_settled_protocol_epoch: 0u64
+        tier2_settled_proto_cache_epoch: 0u64
+        tier2_unsettled_sp_bits: []
+        tier2_unsettled_sp_count: 0u64
+        tier2_scan_word_cursor: 0u64
     }
 }
 
@@ -766,6 +793,19 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         opt_owned_protos: []
         opt_loop_headers: Map.new()
         opt_state_gen: 0u64
+        opt_has_live: false
+        tier2_promote_enabled: false
+        tier2_threshold: 1024u64
+        tier2_first_user_proto_id: 0u32
+        tier2_settled_protos: []
+        tier2_settled_keys: Set.new()
+        tier2_has_settled: false
+        tier2_settled_var_epoch: 0u64
+        tier2_settled_protocol_epoch: 0u64
+        tier2_settled_proto_cache_epoch: 0u64
+        tier2_unsettled_sp_bits: []
+        tier2_unsettled_sp_count: 0u64
+        tier2_scan_word_cursor: 0u64
     }
 }
 
@@ -779,6 +819,17 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.opt_owned_protos.clear()
     engine.opt_loop_headers.clear()
     engine.opt_state_gen = 0u64
+    engine.opt_has_live = false
+    engine.tier2_promote_enabled = false
+    engine.tier2_settled_protos.clear()
+    engine.tier2_settled_keys.clear()
+    engine.tier2_has_settled = false
+    engine.tier2_settled_var_epoch = 0u64
+    engine.tier2_settled_protocol_epoch = 0u64
+    engine.tier2_settled_proto_cache_epoch = 0u64
+    engine.tier2_unsettled_sp_bits.clear()
+    engine.tier2_unsettled_sp_count = 0u64
+    engine.tier2_scan_word_cursor = 0u64
     engine.pc_backoff.clear()
     engine.disabled_pcs.clear()
     engine.ctx_buf.destroy()
@@ -1993,6 +2044,7 @@ priv enum FastSliceResult {
     FinishDone(jolt.vm.value.JVal)
     JitReady { proto_id: u32 }
     JitCompile { proto_id: u32 }
+    Tier2Promote { proto_id: u32, pc: u32, argc: u32, flags: u64 }
     ExternalHost { host_fn_id: u32, arg_base: u64, argc: u16, ret_reg: u16, is_tail: bool }
     FallbackOne
     UnwindThrow(jolt.vm.value.JVal)
@@ -3383,6 +3435,9 @@ priv fn run_jit_fast_slice(
         return (.FinishDone(jolt.vm.value.JVal.nil()), 0u64)
     }
     let hot_threshold = engine.hot_threshold
+    let t2_on = engine.tier2_promote_enabled
+    let t2_thresh = engine.tier2_threshold
+    let t2_first = engine.tier2_first_user_proto_id
     let sp_eligible = engine.enabled
         && engine.sparkplug_enabled
         && engine.immutable_protos
@@ -3867,6 +3922,17 @@ priv fn run_jit_fast_slice(
                 pc = dest
                 if is_back {
                     vm.protos[pu].backedge_count += 1u64
+                    if t2_on
+                        && pu >= t2_first.to_u64()
+                        && !vm.protos[pu].jit_disabled
+                        && vm.protos[pu].backedge_count >= t2_thresh
+                        && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), dest.to_u32()).is_some())
+                        && !tier2_is_settled(mut engine, vm, pu.to_u32(), dest.to_u32())
+                    {
+                        ticks += 1u64
+                        exit_res = .Tier2Promote { proto_id: vm.protos[pu].id, pc: dest.to_u32(), argc: frames[fidx].argc.to_u32(), flags: OPT_PROMOTE_FLAG_BACKEDGE }
+                        break
+                    }
                     if !cur_jit_blocked
                         && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), dest.to_u32()).is_some())
                         && hot_threshold > 0u64
@@ -3903,6 +3969,17 @@ priv fn run_jit_fast_slice(
                     pc = dest
                     if is_back {
                         vm.protos[pu].backedge_count += 1u64
+                        if t2_on
+                            && pu >= t2_first.to_u64()
+                            && !vm.protos[pu].jit_disabled
+                            && vm.protos[pu].backedge_count >= t2_thresh
+                            && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), dest.to_u32()).is_some())
+                            && !tier2_is_settled(mut engine, vm, pu.to_u32(), dest.to_u32())
+                        {
+                            ticks += 1u64
+                            exit_res = .Tier2Promote { proto_id: vm.protos[pu].id, pc: dest.to_u32(), argc: frames[fidx].argc.to_u32(), flags: OPT_PROMOTE_FLAG_BACKEDGE }
+                            break
+                        }
                         if !cur_jit_blocked
                             && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), dest.to_u32()).is_some())
                             && hot_threshold > 0u64
@@ -3941,6 +4018,17 @@ priv fn run_jit_fast_slice(
                     pc = dest
                     if is_back {
                         vm.protos[pu].backedge_count += 1u64
+                        if t2_on
+                            && pu >= t2_first.to_u64()
+                            && !vm.protos[pu].jit_disabled
+                            && vm.protos[pu].backedge_count >= t2_thresh
+                            && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), dest.to_u32()).is_some())
+                            && !tier2_is_settled(mut engine, vm, pu.to_u32(), dest.to_u32())
+                        {
+                            ticks += 1u64
+                            exit_res = .Tier2Promote { proto_id: vm.protos[pu].id, pc: dest.to_u32(), argc: frames[fidx].argc.to_u32(), flags: OPT_PROMOTE_FLAG_BACKEDGE }
+                            break
+                        }
                         if !cur_jit_blocked
                             && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), dest.to_u32()).is_some())
                             && hot_threshold > 0u64
@@ -3987,6 +4075,17 @@ priv fn run_jit_fast_slice(
                     pc = dest
                     if is_back {
                         vm.protos[pu].backedge_count += 1u64
+                        if t2_on
+                            && pu >= t2_first.to_u64()
+                            && !vm.protos[pu].jit_disabled
+                            && vm.protos[pu].backedge_count >= t2_thresh
+                            && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), dest.to_u32()).is_some())
+                            && !tier2_is_settled(mut engine, vm, pu.to_u32(), dest.to_u32())
+                        {
+                            ticks += 1u64
+                            exit_res = .Tier2Promote { proto_id: vm.protos[pu].id, pc: dest.to_u32(), argc: frames[fidx].argc.to_u32(), flags: OPT_PROMOTE_FLAG_BACKEDGE }
+                            break
+                        }
                         if !cur_jit_blocked
                             && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), dest.to_u32()).is_some())
                             && hot_threshold > 0u64
@@ -4035,6 +4134,17 @@ priv fn run_jit_fast_slice(
                     pc = target
                     if is_back {
                         vm.protos[pu].backedge_count += 1u64
+                        if t2_on
+                            && pu >= t2_first.to_u64()
+                            && !vm.protos[pu].jit_disabled
+                            && vm.protos[pu].backedge_count >= t2_thresh
+                            && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), target.to_u32()).is_some())
+                            && !tier2_is_settled(mut engine, vm, pu.to_u32(), target.to_u32())
+                        {
+                            ticks += 1u64
+                            exit_res = .Tier2Promote { proto_id: vm.protos[pu].id, pc: target.to_u32(), argc: frames[fidx].argc.to_u32(), flags: OPT_PROMOTE_FLAG_BACKEDGE }
+                            break
+                        }
                         if !cur_jit_blocked
                             && !(cur_opt_owned && opt_live_lookup(opt_live, pu.to_u32(), target.to_u32()).is_some())
                             && hot_threshold > 0u64
@@ -4178,7 +4288,15 @@ priv fn run_jit_fast_slice(
                                             callee_epc = a2 >> 32u64
                                         }
                                     }
+                                    let t2_want_promote = t2_on
+                                        && c_proto_id >= t2_first
+                                        && !tier2_is_settled(mut engine, vm, c_proto_id, callee_epc.to_u32())
+                                        && {
+                                            let (cc, bc) = aggregated_proto_hotness(engine, vm, c_pu)
+                                            (cc + 1u64) >= t2_thresh || bc >= t2_thresh
+                                        }
                                     if entry_addr != 0u64
+                                        && !t2_want_promote
                                         && !(opt_owned_callee && opt_live_lookup(opt_live, c_proto_id, callee_epc.to_u32()).is_some())
                                         && c <= callee_max_r
                                         && callee_max_r <= engine.burst_regs.len()
@@ -4823,6 +4941,20 @@ priv fn run_jit_fast_slice(
                         need_sync_pc = false
                         break
                     }
+                    if t2_on
+                        && pending_proto_id >= t2_first
+                        && !vm.protos[c_pu].jit_disabled
+                        && !tier2_is_settled(mut engine, vm, pending_proto_id, a0.entry_pc)
+                    {
+                        let (cc, bc) = aggregated_proto_hotness(engine, vm, c_pu)
+                        if cc >= t2_thresh || bc >= t2_thresh {
+                            let pflags = (if bc >= t2_thresh { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
+                                | (if cc >= t2_thresh { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
+                            exit_res = .Tier2Promote { proto_id: pending_proto_id, pc: a0.entry_pc, argc: pending_argc.to_u32(), flags: pflags }
+                            need_sync_pc = false
+                            break
+                        }
+                    }
                     if !callee_jit_blocked && hot_threshold > 0u64 && !vm.protos[c_pu].jit_disabled {
                         if vm.protos[c_pu].jit_entry != 0u64 {
                             if !is_pc_disabled_fast(vm, c_pu, a0.entry_pc, engine.disabled_pcs, engine.disabled_pcs_ver, cache) {
@@ -4896,6 +5028,21 @@ priv fn run_jit_fast_slice(
                     need_sync_pc = false
                     break
                 }
+                if t2_on
+                    && nf.proto_id >= t2_first
+                    && n_pu < vm.protos.len()
+                    && !vm.protos[n_pu].jit_disabled
+                    && !tier2_is_settled(mut engine, vm, nf.proto_id, nf.pc)
+                {
+                    let (cc, bc) = aggregated_proto_hotness(engine, vm, n_pu)
+                    if cc >= t2_thresh || bc >= t2_thresh {
+                        let pflags = (if bc >= t2_thresh { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
+                            | (if cc >= t2_thresh { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
+                        exit_res = .Tier2Promote { proto_id: nf.proto_id, pc: nf.pc, argc: nf.argc.to_u32(), flags: pflags }
+                        need_sync_pc = false
+                        break
+                    }
+                }
                 if st == 2u8 && !n_jit_blocked {
                     exit_res = .JitReady { proto_id: nf.proto_id }
                     need_sync_pc = false
@@ -4965,6 +5112,7 @@ priv fn run_jit_fast_slice(
                         .Returned { steps_used, .. } => steps_used
                         .ReturnedToInterp { steps_used } => steps_used
                         .OptHeaderHandoff { steps_used } => steps_used
+                        .Tier2Promote { steps_used, .. } => steps_used
                         .Preempt { steps_used } => steps_used
                         .GcSafepoint { steps_used } => steps_used
                         .UnwindThrow { steps_used, .. } => steps_used
@@ -7153,6 +7301,7 @@ priv fn compile_sparkplug(
     // Keep invalidated rows until pending call and backedge counts
     // have been flushed. Recompiling the same id is idempotent.
     jolt.vm.intern.bit_set(mut engine.sparkplug_compiled_bits, pid.to_u64())
+    tier2_note_sp_compiled(mut engine, pid)
     engine.stats.compiled += 1
     engine.stats.jit_ns += (std.perf.now_ns() - t0)
     .Compiled(base_addr)
@@ -13433,8 +13582,9 @@ priv fn try_sp_single_fiber_continue(
             sync_sparkplug_ctx_static(mut engine, vm)
         }
         sync_sparkplug_slab_ptrs(mut engine, vm.heap)
-        cur_budget = 100_000u64
-        engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = 100_000u64
+        let next_b = if engine.tier2_promote_enabled { tier2_poll_budget(engine) } else { 100_000u64 }
+        cur_budget = next_b
+        engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = next_b
         engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = next_resume_addr
         return 1u8
     }
@@ -13539,7 +13689,9 @@ priv fn sparkplug_run_seeded_burst(
     let su = slot.to_u64()
     let base_reg_offset = if add_steps_to_vm { vm.fibers[su].frames[base_frame_idx].base.to_u64() } else { 0u64 }
     let frame_base_ptr = engine.burst_frames_addr
-    let cur_budget: u64 = clamped_budget
+    let outer_budget: u64 = clamped_budget
+    let poll_cap: u64 = if engine.tier2_promote_enabled { tier2_poll_budget(engine) } else { outer_budget }
+    let cur_budget: u64 = if poll_cap < outer_budget { poll_cap } else { outer_budget }
     let charged_steps: u64 = 0u64
     engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR] = engine.burst_regs_addr
     engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = cur_budget
@@ -13709,6 +13861,43 @@ priv fn sparkplug_run_seeded_burst(
                 let need_gc = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
                 if need_gc || next_rem == 0u64 {
                     if !need_gc && next_rem == 0u64 {
+                        if engine.tier2_promote_enabled {
+                            let fc_t2 = ((cur_fp - frame_base_ptr) / NF_BYTES) + 1u64
+                            let to_t2 = (fc_t2 - 1u64) * NF_WORDS
+                            let cpid_t2 = (engine.burst_frames[to_t2 + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
+                            let npc_t2 = yield_pc + jolt.vm.bytecode.instr_word_len(vm.protos[cpid_t2.to_u64()].code[yield_pc.to_u64()])
+                            if sp_find_hot_tier2_candidate(mut engine, vm, fc_t2, cpid_t2, npc_t2) is .Some((h_pid, h_pc, h_argc, h_flags)) {
+                                last_fc = fc_t2
+                                let argc_hi = engine.burst_frames[to_t2 + NF_PC_ARGC] & 0xFFFF_FFFF_0000_0000u64
+                                engine.burst_frames[to_t2 + NF_PC_ARGC] = argc_hi | npc_t2.to_u64()
+                                engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = 0u64
+                                if add_steps_to_vm {
+                                    materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, fc_t2, base_reg_offset, true)
+                                    vm.step_count += used_now
+                                }
+                                let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+                                engine.stats.native_steps += used_now
+                                if entry_was_loop_only { engine.stats.sp_loop_only_steps += used_now }
+                                engine.stats.native_backedges += backedges
+                                out = .Tier2Promote { steps_used: charged_steps + used_now, proto_id: h_pid, pc: h_pc, argc: h_argc, flags: h_flags }
+                                break
+                            }
+                            let total_now = charged_steps + used_now
+                            if cur_budget < outer_budget && total_now < outer_budget && resume_addr != 0u64 {
+                                let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+                                if add_steps_to_vm { vm.step_count += used_now }
+                                engine.stats.native_steps += used_now
+                                if entry_was_loop_only { engine.stats.sp_loop_only_steps += used_now }
+                                engine.stats.native_backedges += backedges
+                                engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] = 0u64
+                                charged_steps = total_now
+                                let rem_outer = outer_budget - total_now
+                                cur_budget = if rem_outer > poll_cap { poll_cap } else { rem_outer }
+                                engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = cur_budget
+                                engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = resume_addr
+                                continue
+                            }
+                        }
                         let cont_rc = try_sp_single_fiber_continue(
                             mut engine, mut vm, slot, su, add_steps_to_vm, entry_was_loop_only, used_now, resume_addr,
                             mut cur_budget, mut charged_steps, driver
@@ -13759,6 +13948,9 @@ priv fn sparkplug_run_seeded_burst(
             // Fast VM-only leaves cannot touch the external array store.
             engine.sp_ctx[jolt.jit.host.CTX_AGET_LEN] = 0
             let opt_gen_before = engine.opt_state_gen
+            let pce_before = vm.proto_cache_epoch
+            let ve_before = vm.env.var_epoch
+            let pe_before = vm.env.protocol_epoch
             let (hout, new_fc) = dispatch_sparkplug_helper(
                 mut engine,
                 mut vm,
@@ -13786,7 +13978,11 @@ priv fn sparkplug_run_seeded_burst(
                 sync_sparkplug_ctx_static(mut engine, vm)
             }
             sync_sparkplug_slab_ptrs(mut engine, vm.heap)
-            let opt_invalidated_in_helper = engine.opt_state_gen != opt_gen_before
+            let epoch_changed_in_helper = (vm.proto_cache_epoch != pce_before
+                || vm.env.var_epoch != ve_before
+                || vm.env.protocol_epoch != pe_before)
+                && (engine.opt_has_live || engine.tier2_has_settled)
+            let opt_invalidated_in_helper = engine.opt_state_gen != opt_gen_before || epoch_changed_in_helper
             match hout {
                 .Completed => {
                     let next_rem = if rem_steps > 0u64 { rem_steps - 1u64 } else { 0u64 }
@@ -13812,6 +14008,41 @@ priv fn sparkplug_run_seeded_burst(
                     let need_gc = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
                     if need_gc || next_rem == 0u64 {
                         if !need_gc && next_rem == 0u64 {
+                            if engine.tier2_promote_enabled {
+                                let to_t2 = (new_fc - 1u64) * NF_WORDS
+                                let cpid_t2 = (engine.burst_frames[to_t2 + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
+                                let npc_t2 = yield_pc + jolt.vm.bytecode.instr_word_len(vm.protos[cpid_t2.to_u64()].code[yield_pc.to_u64()])
+                                if sp_find_hot_tier2_candidate(mut engine, vm, new_fc, cpid_t2, npc_t2) is .Some((h_pid, h_pc, h_argc, h_flags)) {
+                                    let argc_hi = engine.burst_frames[to_t2 + NF_PC_ARGC] & 0xFFFF_FFFF_0000_0000u64
+                                    engine.burst_frames[to_t2 + NF_PC_ARGC] = argc_hi | npc_t2.to_u64()
+                                    engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = 0u64
+                                    if add_steps_to_vm {
+                                        materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, new_fc, base_reg_offset, true)
+                                        vm.step_count += used_now
+                                    }
+                                    let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+                                    engine.stats.native_steps += used_now
+                                    if entry_was_loop_only { engine.stats.sp_loop_only_steps += used_now }
+                                    engine.stats.native_backedges += backedges
+                                    out = .Tier2Promote { steps_used: charged_steps + used_now, proto_id: h_pid, pc: h_pc, argc: h_argc, flags: h_flags }
+                                    break
+                                }
+                                let total_now = charged_steps + used_now
+                                if cur_budget < outer_budget && total_now < outer_budget && resume_addr != 0u64 {
+                                    let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+                                    if add_steps_to_vm { vm.step_count += used_now }
+                                    engine.stats.native_steps += used_now
+                                    if entry_was_loop_only { engine.stats.sp_loop_only_steps += used_now }
+                                    engine.stats.native_backedges += backedges
+                                    engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] = 0u64
+                                    charged_steps = total_now
+                                    let rem_outer = outer_budget - total_now
+                                    cur_budget = if rem_outer > poll_cap { poll_cap } else { rem_outer }
+                                    engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = cur_budget
+                                    engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = resume_addr
+                                    continue
+                                }
+                            }
                             let cont_rc = try_sp_single_fiber_continue(
                                 mut engine, mut vm, slot, su, add_steps_to_vm, entry_was_loop_only, used_now, resume_addr,
                                 mut cur_budget, mut charged_steps, driver
@@ -13881,6 +14112,38 @@ priv fn sparkplug_run_seeded_burst(
                         break
                     }
                     if next_rem == 0u64 {
+                        if engine.tier2_promote_enabled {
+                            let to_t2 = (new_fc - 1u64) * NF_WORDS
+                            let cpid_t2 = (engine.burst_frames[to_t2 + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
+                            let cpc_t2 = (engine.burst_frames[to_t2 + NF_PC_ARGC] & 0xFFFF_FFFFu64).to_u32()
+                            if sp_find_hot_tier2_candidate(mut engine, vm, new_fc, cpid_t2, cpc_t2) is .Some((h_pid, h_pc, h_argc, h_flags)) {
+                                if add_steps_to_vm {
+                                    materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, new_fc, base_reg_offset, true)
+                                    vm.step_count += used_now
+                                }
+                                let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+                                engine.stats.native_steps += used_now
+                                if entry_was_loop_only { engine.stats.sp_loop_only_steps += used_now }
+                                engine.stats.native_backedges += backedges
+                                out = .Tier2Promote { steps_used: charged_steps + used_now, proto_id: h_pid, pc: h_pc, argc: h_argc, flags: h_flags }
+                                break
+                            }
+                            let total_now = charged_steps + used_now
+                            if cur_budget < outer_budget && total_now < outer_budget && entry_addr != 0u64 {
+                                let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+                                if add_steps_to_vm { vm.step_count += used_now }
+                                engine.stats.native_steps += used_now
+                                if entry_was_loop_only { engine.stats.sp_loop_only_steps += used_now }
+                                engine.stats.native_backedges += backedges
+                                engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] = 0u64
+                                charged_steps = total_now
+                                let rem_outer = outer_budget - total_now
+                                cur_budget = if rem_outer > poll_cap { poll_cap } else { rem_outer }
+                                engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = cur_budget
+                                engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = entry_addr
+                                continue
+                            }
+                        }
                         let cont_rc = try_sp_single_fiber_continue(
                             mut engine, mut vm, slot, su, add_steps_to_vm, entry_was_loop_only, used_now, entry_addr,
                             mut cur_budget, mut charged_steps, driver
@@ -13984,6 +14247,41 @@ priv fn sparkplug_run_seeded_burst(
             let top_pid = (engine.burst_frames[top_off + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
             let bail_pc = engine.sp_ctx[jolt.jit.host.CTX_BAIL_PC].to_u32()
             let bail_resume = lookup_sparkplug_resume_addr(engine, vm, top_pid, bail_pc)
+            if engine.tier2_promote_enabled {
+                if sp_find_hot_tier2_candidate(mut engine, vm, frame_count, top_pid, bail_pc) is .Some((h_pid, h_pc, h_argc, h_flags)) {
+                    if add_steps_to_vm {
+                        materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, frame_count, base_reg_offset, true)
+                        vm.step_count += steps_used
+                    }
+                    let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+                    engine.stats.native_steps += steps_used
+                    if entry_was_loop_only { engine.stats.sp_loop_only_steps += steps_used }
+                    engine.stats.native_backedges += backedges
+                    out = .Tier2Promote { steps_used: charged_steps + steps_used, proto_id: h_pid, pc: h_pc, argc: h_argc, flags: h_flags }
+                    break
+                }
+                let total_now = charged_steps + steps_used
+                if cur_budget < outer_budget
+                    && total_now < outer_budget
+                    && steps_used > 0u64
+                    && bail_resume != 0u64
+                    && !jolt.vm.heap.should_gc(vm.heap)
+                    && !vm.gc_requested
+                {
+                    let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+                    if add_steps_to_vm { vm.step_count += steps_used }
+                    engine.stats.native_steps += steps_used
+                    if entry_was_loop_only { engine.stats.sp_loop_only_steps += steps_used }
+                    engine.stats.native_backedges += backedges
+                    engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] = 0u64
+                    charged_steps = total_now
+                    let rem_outer = outer_budget - total_now
+                    cur_budget = if rem_outer > poll_cap { poll_cap } else { rem_outer }
+                    engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = cur_budget
+                    engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = bail_resume
+                    continue
+                }
+            }
             let cont_rc = try_sp_single_fiber_continue(
                 mut engine, mut vm, slot, su, add_steps_to_vm, entry_was_loop_only, steps_used, bail_resume,
                 mut cur_budget, mut charged_steps, driver
@@ -14154,7 +14452,9 @@ priv fn handle_sparkplug_burst_outcome(
     su: u64,
     move spout: SparkplugBurstOutcome,
     charge_in_budget: bool,
-    live: OptLiveIndex,
+    mut live: OptLiveIndex,
+    mut opt_active: bool,
+    mut my_opt_gen: u64,
     mut slice_budget: u64,
     mut next_gc_poll_step: u64,
     mut cache_epoch: u64,
@@ -14176,6 +14476,39 @@ priv fn handle_sparkplug_burst_outcome(
             if charge_in_budget {
                 slice_budget = if steps_used >= slice_budget { 0u64 } else { slice_budget - steps_used }
             }
+            if vm.step_count >= next_gc_poll_step || slice_budget == 0u64 {
+                poll_gc_driver(mut vm, slot, su, engine.immutable_protos, mut next_gc_poll_step, mut cache_epoch, driver)
+            }
+            if !jolt.vm.fiber.can_resume_fiber(vm, slot) {
+                return false
+            }
+            if slice_budget == 0u64 {
+                jolt.vm.fiber.enqueue_preempted(mut vm, slot)
+                return false
+            }
+            skip_jit_once = false
+            pending_res = .Continue
+            true
+        }
+        .Tier2Promote { steps_used, proto_id, pc, argc, flags } => {
+            if charge_in_budget {
+                slice_budget = if steps_used >= slice_budget { 0u64 } else { slice_budget - steps_used }
+            }
+            let empty_ri = jolt.vm.eval.empty_host_resume_info()
+            let _ = invoke_tier2_promote_driver(
+                mut engine,
+                mut vm,
+                mut live,
+                mut opt_active,
+                mut cache_epoch,
+                mut my_opt_gen,
+                proto_id,
+                pc,
+                argc,
+                flags,
+                empty_ri,
+                driver
+            )
             if vm.step_count >= next_gc_poll_step || slice_budget == 0u64 {
                 poll_gc_driver(mut vm, slot, su, engine.immutable_protos, mut next_gc_poll_step, mut cache_epoch, driver)
             }
@@ -14291,6 +14624,15 @@ priv fn try_compile_hot_proto(
 
 pub const DRIVER_EVENT_OPT_ENTER: u8 = 5u8
 pub const DRIVER_EVENT_OPT_SYNC: u8 = 6u8
+pub const DRIVER_EVENT_OPT_PROMOTE: u8 = 7u8
+pub const OPT_PROMOTE_FLAG_BACKEDGE: u64 = 1u64
+pub const OPT_PROMOTE_FLAG_CALL: u64 = 2u64
+pub const OPT_PROMOTE_RES_NONE: u64 = 0u64
+pub const OPT_PROMOTE_RES_PROMOTED: u64 = 1u64
+pub const OPT_PROMOTE_RES_SETTLED_REJECTED: u64 = 2u64
+pub const OPT_PROMOTE_RES_SETTLED_PROTO_REJECTED: u64 = 4u64
+const OPT_SYNC_KIND_RETIRE: u8 = 0u8
+const OPT_SYNC_KIND_CLEAR_ALL: u8 = 255u8
 pub const OPT_RES_CONTINUE: u64 = 0u64
 pub const OPT_RES_PREEMPT: u64 = 1u64
 pub const OPT_RES_FALLBACK_ONE: u64 = 2u64
@@ -14332,6 +14674,316 @@ priv fn u32_slices_eq(a: [u32], b: [u32]) -> bool {
         }
     }
     true
+}
+
+priv fn aggregated_proto_hotness(engine: JitEngine, vm: jolt.vm.eval.Vm, pu: u64) -> (u64, u64) {
+    if pu >= vm.protos.len() {
+        return (0u64, 0u64)
+    }
+    let calls = vm.protos[pu].call_count
+    let backedges = vm.protos[pu].backedge_count
+    if pu < engine.proto_tbl_len {
+        let deltas = engine.proto_tbl[pu * PT_WORDS + PT_DELTAS]
+        if deltas != 0u64 {
+            calls += deltas & 0xFFFF_FFFFu64
+            backedges += deltas >> 32u64
+        }
+    }
+    (calls, backedges)
+}
+
+priv fn flush_sparkplug_proto_delta_one(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm, pu: u64) {
+    if pu < engine.proto_tbl_len && pu < vm.protos.len() {
+        let off = pu * PT_WORDS
+        let deltas = engine.proto_tbl[off + PT_DELTAS]
+        if deltas != 0u64 {
+            let cd = deltas & 0xFFFF_FFFFu64
+            let bd = deltas >> 32u64
+            if cd != 0u64 {
+                vm.protos[pu].call_count += cd
+                engine.sparkplug_native_calls += cd
+            }
+            if bd != 0u64 {
+                vm.protos[pu].backedge_count += bd
+            }
+            engine.proto_tbl[off + PT_DELTAS] = 0u64
+        }
+    }
+}
+
+priv fn tier2_poll_budget(engine: JitEngine) -> u64 {
+    let cap = engine.tier2_threshold * 4u64
+    if cap < 128u64 {
+        128u64
+    } else if cap > 8192u64 {
+        8192u64
+    } else {
+        cap
+    }
+}
+
+priv fn tier2_note_sp_compiled(mut engine: JitEngine, pid: u32) {
+    if !engine.tier2_promote_enabled || pid < engine.tier2_first_user_proto_id {
+        return
+    }
+    let pu = pid.to_u64()
+    if opt_blocks_sparkplug(engine.opt_owned_protos.view_of(), pid) {
+        return
+    }
+    if pu < engine.tier2_settled_protos.len() && engine.tier2_settled_protos[pu] == 1u8 {
+        return
+    }
+    let wi = pu >> 6u64
+    let mask = 1u64 << (pu & 63u64)
+    let cur_len = engine.tier2_unsettled_sp_bits.len()
+    if wi >= cur_len {
+        engine.tier2_unsettled_sp_bits.reserve(wi + 1u64 - cur_len)
+        for _ in cur_len..=wi {
+            engine.tier2_unsettled_sp_bits.push(0u64)
+        }
+    }
+    if (engine.tier2_unsettled_sp_bits[wi] & mask) == 0u64 {
+        engine.tier2_unsettled_sp_bits[wi] |= mask
+        engine.tier2_unsettled_sp_count += 1u64
+    }
+}
+
+priv fn tier2_clear_sp_unsettled_bit(mut engine: JitEngine, pid: u32) {
+    let pu = pid.to_u64()
+    let wi = pu >> 6u64
+    if wi >= engine.tier2_unsettled_sp_bits.len() {
+        return
+    }
+    let mask = 1u64 << (pu & 63u64)
+    if (engine.tier2_unsettled_sp_bits[wi] & mask) != 0u64 {
+        engine.tier2_unsettled_sp_bits[wi] &= ~mask
+        if engine.tier2_unsettled_sp_count > 0u64 {
+            engine.tier2_unsettled_sp_count -= 1u64
+        }
+    }
+}
+
+priv fn tier2_rebuild_unsettled_sp_bits(mut engine: JitEngine) {
+    for i in 0u64..engine.tier2_unsettled_sp_bits.len() {
+        engine.tier2_unsettled_sp_bits[i] = 0u64
+    }
+    engine.tier2_unsettled_sp_count = 0u64
+    if !engine.tier2_promote_enabled {
+        return
+    }
+    let first_u = engine.tier2_first_user_proto_id.to_u64()
+    for wi in 0u64..engine.sparkplug_compiled_bits.len() {
+        let bits = engine.sparkplug_compiled_bits[wi]
+        while bits != 0u64 {
+            let pu = wi * 64u64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            if pu >= first_u {
+                let pid = pu.to_u32()
+                if !opt_blocks_sparkplug(engine.opt_owned_protos.view_of(), pid) {
+                    tier2_note_sp_compiled(mut engine, pid)
+                }
+            }
+        }
+    }
+}
+
+priv fn tier2_sync_settled_epochs(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
+    if vm.env.var_epoch == engine.tier2_settled_var_epoch
+        && vm.env.protocol_epoch == engine.tier2_settled_protocol_epoch
+        && vm.proto_cache_epoch == engine.tier2_settled_proto_cache_epoch
+    {
+        return
+    }
+    for i in 0u64..engine.tier2_settled_protos.len() {
+        engine.tier2_settled_protos[i] = 0u8
+    }
+    engine.tier2_settled_keys.clear()
+    engine.tier2_has_settled = false
+    engine.tier2_settled_var_epoch = vm.env.var_epoch
+    engine.tier2_settled_protocol_epoch = vm.env.protocol_epoch
+    engine.tier2_settled_proto_cache_epoch = vm.proto_cache_epoch
+    tier2_rebuild_unsettled_sp_bits(mut engine)
+}
+
+priv fn tier2_is_settled(mut engine: JitEngine, vm: jolt.vm.eval.Vm, pid: u32, pc: u32) -> bool {
+    tier2_sync_settled_epochs(mut engine, vm)
+    if !engine.tier2_has_settled {
+        return false
+    }
+    let pu = pid.to_u64()
+    if pu >= engine.tier2_settled_protos.len() {
+        return false
+    }
+    let st = engine.tier2_settled_protos[pu]
+    if st == 1u8 {
+        return true
+    }
+    if st == 2u8 {
+        return engine.tier2_settled_keys.contains((pu << 32u64) | pc.to_u64())
+    }
+    false
+}
+
+priv fn tier2_mark_settled(mut engine: JitEngine, vm: jolt.vm.eval.Vm, pid: u32, pc: u32, whole_proto: bool) {
+    tier2_sync_settled_epochs(mut engine, vm)
+    let pu = pid.to_u64()
+    let cur_len = engine.tier2_settled_protos.len()
+    if pu >= cur_len {
+        engine.tier2_settled_protos.reserve(pu + 1u64 - cur_len)
+        for _ in cur_len..=pu {
+            engine.tier2_settled_protos.push(0u8)
+        }
+    }
+    if whole_proto {
+        engine.tier2_settled_protos[pu] = 1u8
+        tier2_clear_sp_unsettled_bit(mut engine, pid)
+    } else if engine.tier2_settled_protos[pu] != 1u8 {
+        engine.tier2_settled_protos[pu] = 2u8
+        let _ = engine.tier2_settled_keys.insert((pu << 32u64) | pc.to_u64())
+    }
+    engine.tier2_has_settled = true
+}
+
+priv fn engine_has_opt_loop_header(engine: JitEngine, pid: u32, pc: u32) -> bool {
+    if engine.opt_loop_headers.get_view(pid) is .Some(hs) {
+        for i in 0u64..hs.len() {
+            if hs[i] == pc {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn tier2_scan_unsettled_sp_bits(
+    mut engine: JitEngine,
+    vm: jolt.vm.eval.Vm
+) -> Option<(u32, u32, u32, u64)> {
+    let nwords = engine.tier2_unsettled_sp_bits.len()
+    if engine.tier2_unsettled_sp_count == 0u64 || nwords == 0u64 {
+        return .None
+    }
+    let th = engine.tier2_threshold
+    let first_u = engine.tier2_first_user_proto_id.to_u64()
+    let words_to_scan = if nwords < 4u64 { nwords } else { 4u64 }
+    let start_w = engine.tier2_scan_word_cursor % nwords
+    engine.tier2_scan_word_cursor = (start_w + words_to_scan) % nwords
+    for step in 0u64..words_to_scan {
+        let wi = (start_w + step) % nwords
+        let bits = engine.tier2_unsettled_sp_bits[wi]
+        while bits != 0u64 {
+            let pu = wi * 64u64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            if pu < first_u || pu >= vm.protos.len() {
+                continue
+            }
+            let pid = pu.to_u32()
+            if vm.protos[pu].jit_disabled || opt_blocks_sparkplug(engine.opt_owned_protos.view_of(), pid) {
+                continue
+            }
+            let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
+            if calls >= th || backedges >= th {
+                let epc = if !vm.protos[pu].arities.is_empty() { vm.protos[pu].arities[0u64].entry_pc } else { 0u32 }
+                if !tier2_is_settled(mut engine, vm, pid, epc) {
+                    let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
+                        | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
+                    return .Some((pid, epc, jolt.vm.value.NO_ID, flags))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn proto_is_arity_entry_pc(proto: jolt.vm.bytecode.FnProto, pc: u32) -> bool {
+    for i in 0u64..proto.arities.len() {
+        if proto.arities[i].entry_pc == pc {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fiber_find_hot_tier2_candidate(
+    mut engine: JitEngine,
+    vm: jolt.vm.eval.Vm,
+    live: OptLiveIndex,
+    su: u64
+) -> Option<(u32, u32, u32, u64)> {
+    if !engine.tier2_promote_enabled {
+        return .None
+    }
+    tier2_sync_settled_epochs(mut engine, vm)
+    let th = engine.tier2_threshold
+    let first_u = engine.tier2_first_user_proto_id
+    let flen = vm.fibers[su].frames.len()
+    let max_check: u64 = if flen < 8u64 { flen } else { 8u64 }
+    for step in 0u64..max_check {
+        let fi = flen - 1u64 - step
+        let fr = vm.fibers[su].frames[fi]
+        let pid = fr.proto_id
+        let pc = fr.pc
+        let pu = pid.to_u64()
+        if pid >= first_u
+            && pu < vm.protos.len()
+            && !vm.protos[pu].jit_disabled
+            && !opt_blocks_sparkplug(live.owned.view_of(), pid)
+            && opt_live_lookup(live, pid, pc).is_none()
+            && !tier2_is_settled(mut engine, vm, pid, pc)
+        {
+            let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
+            if calls >= th || backedges >= th {
+                let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
+                    | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
+                return .Some((pid, pc, fr.argc.to_u32(), flags))
+            }
+        }
+    }
+    tier2_scan_unsettled_sp_bits(mut engine, vm)
+}
+
+priv fn sp_find_hot_tier2_candidate(
+    mut engine: JitEngine,
+    vm: jolt.vm.eval.Vm,
+    frame_count: u64,
+    top_pid: u32,
+    top_pc: u32
+) -> Option<(u32, u32, u32, u64)> {
+    if !engine.tier2_promote_enabled {
+        return .None
+    }
+    tier2_sync_settled_epochs(mut engine, vm)
+    let th = engine.tier2_threshold
+    let first_u = engine.tier2_first_user_proto_id
+
+    // 1. Check active burst frames from top downward (bounded <= 8 frames).
+    let max_check: u64 = if frame_count < 8u64 { frame_count } else { 8u64 }
+    for step in 0u64..max_check {
+        let fi = frame_count - 1u64 - step
+        let off = fi * NF_WORDS
+        let pid = if step == 0u64 { top_pid } else { (engine.burst_frames[off + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32() }
+        let pc_argc = engine.burst_frames[off + NF_PC_ARGC]
+        let pc = if step == 0u64 { top_pc } else { (pc_argc & 0xFFFF_FFFFu64).to_u32() }
+        let argc = ((pc_argc >> 32u64) & 0xFFFFu64).to_u32()
+        let pu = pid.to_u64()
+        if pid >= first_u
+            && pu < vm.protos.len()
+            && !vm.protos[pu].jit_disabled
+            && !opt_blocks_sparkplug(engine.opt_owned_protos.view_of(), pid)
+            && !engine_has_opt_loop_header(engine, pid, pc)
+            && !tier2_is_settled(mut engine, vm, pid, pc)
+        {
+            let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
+            if calls >= th || backedges >= th {
+                let flags = (if backedges >= th { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
+                    | (if calls >= th { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
+                return .Some((pid, pc, argc, flags))
+            }
+        }
+    }
+
+    // 2. Bounded scan of unsettled Sparkplug user prototypes (<= 4 words per poll).
+    tier2_scan_unsettled_sp_bits(mut engine, vm)
 }
 
 priv fn engine_opt_loop_headers(engine: JitEngine, pid: u32) -> Vec<u32> {
@@ -14696,6 +15348,9 @@ priv fn sync_engine_sparkplug_for_opt_live(
             }
         }
         if set_engine_opt_headers(mut engine, pid, move new_headers) {
+            if pu < engine.sparkplug_disabled.len() && engine.sparkplug_disabled[pu] != 0u8 {
+                engine.sparkplug_disabled[pu] = 0u8
+            }
             state_changed = true
         }
         if need_inval && invalidate_sparkplug_proto_for_opt(mut engine, mut vm, pid) {
@@ -14832,31 +15487,157 @@ priv fn opt_live_retire(
     opt_live_retire_entry(mut idx, mut engine, mut vm, pid, pc, jolt.vm.value.NO_ID)
 }
 
+priv fn opt_live_clear_all(
+    mut idx: OptLiveIndex,
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut cache_epoch: u64
+) {
+    for pu in 0u64..idx.owned.len() {
+        idx.owned[pu] = OPT_OWNED_NONE
+        idx.single_pc[pu] = OPT_SINGLE_NONE
+        idx.single_uidx[pu] = jolt.vm.value.NO_ID
+        idx.single_kind[pu] = OPT_OWNED_NONE
+    }
+    idx.multi_keys.clear()
+    idx.multi_uidxs.clear()
+    idx.multi_kinds.clear()
+    idx.entry_count = 0u64
+    sync_engine_sparkplug_for_opt_live(mut engine, mut vm, idx, mut cache_epoch)
+    tier2_rebuild_unsettled_sp_bits(mut engine)
+}
+
+priv fn apply_opt_sync_entries(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut live: OptLiveIndex,
+    mut opt_active: bool,
+    mut cache_epoch: u64
+) {
+    if vm.opt_sync_entries.is_empty() {
+        return
+    }
+    let synced = std.mem.take(mut vm.opt_sync_entries)
+    for ae in synced {
+        if ae.2 == OPT_SYNC_KIND_CLEAR_ALL {
+            opt_live_clear_all(mut live, mut engine, mut vm, mut cache_epoch)
+        } else if ae.2 == OPT_SYNC_KIND_RETIRE {
+            let r_pid = (ae.0 >> 32u64).to_u32()
+            let r_pc = (ae.0 & 0xFFFF_FFFFu64).to_u32()
+            if opt_live_retire_entry(mut live, mut engine, mut vm, r_pid, r_pc, ae.1) {
+                cache_epoch += 1u64
+            }
+        } else {
+            if opt_live_insert(mut live, mut engine, mut vm, ae.0, ae.1, ae.2) {
+                cache_epoch += 1u64
+            }
+            if ae.2 == OPT_OWNED_FN {
+                tier2_clear_sp_unsettled_bit(mut engine, (ae.0 >> 32u64).to_u32())
+            }
+        }
+    }
+    opt_active = live.entry_count > 0u64
+    engine.opt_has_live = opt_active
+}
+
+priv fn invoke_tier2_promote_driver(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut live: OptLiveIndex,
+    mut opt_active: bool,
+    mut cache_epoch: u64,
+    mut my_opt_gen: u64,
+    pid: u32,
+    pc: u32,
+    argc: u32,
+    flags: u64,
+    empty_ri: jolt.vm.eval.HostResumeInfo,
+    driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    flush_sparkplug_proto_delta_one(mut engine, mut vm, pid.to_u64())
+    let pr = driver(mut vm, DRIVER_EVENT_OPT_PROMOTE, pid, [], jolt.vm.eval.HostResumeInfo {
+        cont_kind: pc
+        step: argc
+        meta0: flags
+        meta1: 0u64
+        mode: empty_ri.mode
+        val: jolt.vm.value.JVal.nil()
+    })
+    let res_word: u64 = match move pr {
+        .Return(v) => v.word
+        _ => OPT_PROMOTE_RES_NONE
+    }
+    apply_opt_sync_entries(mut engine, mut vm, mut live, mut opt_active, mut cache_epoch)
+    if (res_word & OPT_PROMOTE_RES_SETTLED_PROTO_REJECTED) != 0u64 {
+        tier2_mark_settled(mut engine, vm, pid, pc, true)
+    } else if (res_word & OPT_PROMOTE_RES_SETTLED_REJECTED) != 0u64 {
+        tier2_mark_settled(mut engine, vm, pid, pc, false)
+    } else if (res_word & OPT_PROMOTE_RES_PROMOTED) != 0u64 && opt_live_lookup(live, pid, pc).is_none() {
+        tier2_mark_settled(mut engine, vm, pid, pc, false)
+    }
+    my_opt_gen = engine.opt_state_gen
+    (res_word & OPT_PROMOTE_RES_PROMOTED) != 0u64
+}
+
 priv fn sync_opt_entries_if_needed(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
     mut live: OptLiveIndex,
     mut last_protos_len: u64,
+    mut last_proto_cache_epoch: u64,
+    mut last_var_epoch: u64,
+    mut last_protocol_epoch: u64,
     mut opt_active: bool,
     mut cache_epoch: u64,
     opt_sync_enabled: bool,
     empty_ri: jolt.vm.eval.HostResumeInfo,
     driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
 ) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    if !opt_sync_enabled || vm.protos.len() <= last_protos_len {
+    let pce_changed = vm.proto_cache_epoch != last_proto_cache_epoch
+    let ep_changed = vm.env.var_epoch != last_var_epoch || vm.env.protocol_epoch != last_protocol_epoch
+    let protos_grew = vm.protos.len() > last_protos_len
+
+    if pce_changed {
+        last_proto_cache_epoch = vm.proto_cache_epoch
+        last_var_epoch = vm.env.var_epoch
+        last_protocol_epoch = vm.env.protocol_epoch
+        last_protos_len = vm.protos.len()
+        if opt_active {
+            opt_live_clear_all(mut live, mut engine, mut vm, mut cache_epoch)
+            opt_active = false
+            engine.opt_has_live = false
+        }
+        tier2_sync_settled_epochs(mut engine, vm)
+        if opt_sync_enabled || engine.tier2_promote_enabled {
+            let _ = driver(mut vm, DRIVER_EVENT_OPT_SYNC, 0u32, [], empty_ri)
+            apply_opt_sync_entries(mut engine, mut vm, mut live, mut opt_active, mut cache_epoch)
+        }
+        return
+    }
+
+    if ep_changed {
+        last_var_epoch = vm.env.var_epoch
+        last_protocol_epoch = vm.env.protocol_epoch
+        tier2_sync_settled_epochs(mut engine, vm)
+        if opt_active || opt_sync_enabled || engine.tier2_promote_enabled {
+            if opt_sync_enabled && protos_grew {
+                last_protos_len = vm.protos.len()
+            }
+            let _ = driver(mut vm, DRIVER_EVENT_OPT_SYNC, 0u32, [], empty_ri)
+            apply_opt_sync_entries(mut engine, mut vm, mut live, mut opt_active, mut cache_epoch)
+            return
+        }
+    }
+
+    if !opt_sync_enabled || !protos_grew {
+        if protos_grew {
+            last_protos_len = vm.protos.len()
+        }
         return
     }
     last_protos_len = vm.protos.len()
     let _ = driver(mut vm, DRIVER_EVENT_OPT_SYNC, 0u32, [], empty_ri)
-    if !vm.opt_sync_entries.is_empty() {
-        let synced = std.mem.take(mut vm.opt_sync_entries)
-        for ae in synced {
-            if opt_live_insert(mut live, mut engine, mut vm, ae.0, ae.1, ae.2) {
-                cache_epoch += 1u64
-            }
-        }
-        opt_active = live.entry_count > 0u64
-    }
+    apply_opt_sync_entries(mut engine, mut vm, mut live, mut opt_active, mut cache_epoch)
 }
 
 pub fn jit_run_scheduler_resumable(
@@ -14883,7 +15664,12 @@ pub fn jit_run_scheduler_with_opt_ex(
     }
     let live = build_opt_live_index(opt_owned_protos, opt_entry_keys, opt_entry_units, opt_entry_kinds)
     let opt_active = live.entry_count > 0u64
+    engine.opt_has_live = opt_active
     let last_protos_len = vm.protos.len()
+    let last_proto_cache_epoch = vm.proto_cache_epoch
+    let last_var_epoch = vm.env.var_epoch
+    let last_protocol_epoch = vm.env.protocol_epoch
+    tier2_sync_settled_epochs(mut engine, vm)
     let prev_ext = vm.external_gc_driver
     vm.external_gc_driver = true
     vm.scheduler_depth += 1u32
@@ -14897,6 +15683,8 @@ pub fn jit_run_scheduler_with_opt_ex(
     let seq_pids = detect_seq_prim_pids(vm)
     let next_gc_poll_step = next_gc_poll_target(vm.step_count)
     let next_io_poll_step = vm.step_count + 256u64
+    let tier2_poll_stride = tier2_poll_budget(engine)
+    let next_tier2_poll_step = vm.step_count + tier2_poll_stride
     let empty_ri = jolt.vm.eval.empty_host_resume_info()
 
     loop {
@@ -15013,7 +15801,11 @@ pub fn jit_run_scheduler_with_opt_ex(
                         if !engine.immutable_protos { fast_cache.cache_epoch += 1u64 }
                         skip_jit_once = !engine.sparkplug_enabled
                         pending_res = jolt.vm.eval.apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hstep, engine.hot_threshold)
-                        sync_opt_entries_if_needed(mut engine, mut vm, mut live, mut last_protos_len, mut opt_active, mut fast_cache.cache_epoch, opt_sync_enabled, empty_ri, driver)
+                        sync_opt_entries_if_needed(
+                            mut engine, mut vm, mut live,
+                            mut last_protos_len, mut last_proto_cache_epoch, mut last_var_epoch, mut last_protocol_epoch,
+                            mut opt_active, mut fast_cache.cache_epoch, opt_sync_enabled, empty_ri, driver
+                        )
                         if engine.opt_state_gen != my_opt_gen {
                             sync_engine_sparkplug_for_opt_live(mut engine, mut vm, live, mut fast_cache.cache_epoch)
                             my_opt_gen = engine.opt_state_gen
@@ -15050,7 +15842,11 @@ pub fn jit_run_scheduler_with_opt_ex(
                         if slice_budget > 0u64 { slice_budget -= 1u64 }
                         skip_jit_once = !engine.sparkplug_enabled
                         pending_res = jolt.vm.eval.apply_host_resume_result(mut vm, slot, ri.mode, move hstep, engine.hot_threshold)
-                        sync_opt_entries_if_needed(mut engine, mut vm, mut live, mut last_protos_len, mut opt_active, mut fast_cache.cache_epoch, opt_sync_enabled, empty_ri, driver)
+                        sync_opt_entries_if_needed(
+                            mut engine, mut vm, mut live,
+                            mut last_protos_len, mut last_proto_cache_epoch, mut last_var_epoch, mut last_protocol_epoch,
+                            mut opt_active, mut fast_cache.cache_epoch, opt_sync_enabled, empty_ri, driver
+                        )
                         if engine.opt_state_gen != my_opt_gen {
                             sync_engine_sparkplug_for_opt_live(mut engine, mut vm, live, mut fast_cache.cache_epoch)
                             my_opt_gen = engine.opt_state_gen
@@ -15104,6 +15900,18 @@ pub fn jit_run_scheduler_with_opt_ex(
                 break
             }
 
+            if vm.proto_cache_epoch != last_proto_cache_epoch
+                || vm.env.var_epoch != last_var_epoch
+                || vm.env.protocol_epoch != last_protocol_epoch
+            {
+                sync_opt_entries_if_needed(
+                    mut engine, mut vm, mut live,
+                    mut last_protos_len, mut last_proto_cache_epoch, mut last_var_epoch, mut last_protocol_epoch,
+                    mut opt_active, mut fast_cache.cache_epoch, opt_sync_enabled, empty_ri, driver
+                )
+                my_opt_gen = engine.opt_state_gen
+            }
+
             // -1. Attempt optimizing compiler native execution on registered entry PCs.
             // Full-function-owned protos (`owned == 1`) stay exclusive; loop-only protos
             // (`owned == 2`) coexist with Sparkplug on non-header PCs.
@@ -15139,6 +15947,11 @@ pub fn jit_run_scheduler_with_opt_ex(
                             my_opt_gen = engine.opt_state_gen
                         }
                         opt_active = live.entry_count > 0u64
+                        engine.opt_has_live = opt_active
+                    }
+                    if !vm.opt_sync_entries.is_empty() {
+                        apply_opt_sync_entries(mut engine, mut vm, mut live, mut opt_active, mut fast_cache.cache_epoch)
+                        my_opt_gen = engine.opt_state_gen
                     }
                     if single_fiber_fast && opt_code == OPT_RES_CONTINUE {
                         if slice_budget > 1u64 { slice_budget -= 1u64 }
@@ -15198,7 +16011,67 @@ pub fn jit_run_scheduler_with_opt_ex(
             if sp_active && !skip_jit_once && fiber_top_can_enter_jit(vm, slot) {
                 let top_idx = vm.fibers[su].frames.len() - 1
                 let pid = vm.fibers[su].frames[top_idx].proto_id
+                let cur_pc = vm.fibers[su].frames[top_idx].pc
                 let pu = pid.to_u64()
+                if engine.tier2_promote_enabled
+                    && pid >= engine.tier2_first_user_proto_id
+                    && pu < vm.protos.len()
+                    && !vm.protos[pu].jit_disabled
+                    && proto_is_arity_entry_pc(vm.protos[pu], cur_pc)
+                    && !opt_blocks_sparkplug(live.owned.view_of(), pid)
+                    && opt_live_lookup(live, pid, cur_pc).is_none()
+                    && !tier2_is_settled(mut engine, vm, pid, cur_pc)
+                {
+                    let (cc, bc) = aggregated_proto_hotness(engine, vm, pu)
+                    if cc >= engine.tier2_threshold || bc >= engine.tier2_threshold {
+                        let pflags = (if bc >= engine.tier2_threshold { OPT_PROMOTE_FLAG_BACKEDGE } else { 0u64 })
+                            | (if cc >= engine.tier2_threshold { OPT_PROMOTE_FLAG_CALL } else { 0u64 })
+                        let f_argc = vm.fibers[su].frames[top_idx].argc.to_u32()
+                        let _ = invoke_tier2_promote_driver(
+                            mut engine,
+                            mut vm,
+                            mut live,
+                            mut opt_active,
+                            mut fast_cache.cache_epoch,
+                            mut my_opt_gen,
+                            pid,
+                            cur_pc,
+                            f_argc,
+                            pflags,
+                            empty_ri,
+                            driver
+                        )
+                        next_tier2_poll_step = vm.step_count + tier2_poll_stride
+                        if opt_live_lookup(live, pid, cur_pc).is_some() {
+                            skip_jit_once = false
+                            pending_res = .Continue
+                            continue
+                        }
+                    }
+                } else if engine.tier2_promote_enabled && vm.step_count >= next_tier2_poll_step {
+                    next_tier2_poll_step = vm.step_count + tier2_poll_stride
+                    if fiber_find_hot_tier2_candidate(mut engine, vm, live, su) is .Some((h_pid, h_pc, h_argc, h_flags)) {
+                        let _ = invoke_tier2_promote_driver(
+                            mut engine,
+                            mut vm,
+                            mut live,
+                            mut opt_active,
+                            mut fast_cache.cache_epoch,
+                            mut my_opt_gen,
+                            h_pid,
+                            h_pc,
+                            h_argc,
+                            h_flags,
+                            empty_ri,
+                            driver
+                        )
+                        if opt_live_lookup(live, pid, cur_pc).is_some() {
+                            skip_jit_once = false
+                            pending_res = .Continue
+                            continue
+                        }
+                    }
+                }
                 if pu < vm.protos.len() && !vm.protos[pu].jit_disabled && !opt_blocks_sparkplug(live.owned.view_of(), pid) {
                     if !sp_has_proto(engine, pid)
                         && !sp_is_disabled(engine, pid)
@@ -15211,21 +16084,28 @@ pub fn jit_run_scheduler_with_opt_ex(
                     if sp_has_proto(engine, pid) {
                         let spout = sparkplug_execute_burst(mut engine, mut vm, slot, slice_budget, driver)
                         if !(spout is .NotEntered) {
-                            if handle_sparkplug_burst_outcome(
+                            let was_t2_promote = spout is .Tier2Promote { .. }
+                            let keep_loop = handle_sparkplug_burst_outcome(
                                 mut engine,
                                 mut vm,
                                 slot,
                                 su,
                                 move spout,
                                 true,
-                                live,
+                                mut live,
+                                mut opt_active,
+                                mut my_opt_gen,
                                 mut slice_budget,
                                 mut next_gc_poll_step,
                                 mut fast_cache.cache_epoch,
                                 mut skip_jit_once,
                                 mut pending_res,
                                 driver
-                            ) {
+                            )
+                            if was_t2_promote {
+                                next_tier2_poll_step = vm.step_count + tier2_poll_stride
+                            }
+                            if keep_loop {
                                 continue
                             } else {
                                 break
@@ -15341,7 +16221,9 @@ pub fn jit_run_scheduler_with_opt_ex(
                         su,
                         move spout,
                         false,
-                        live,
+                        mut live,
+                        mut opt_active,
+                        mut my_opt_gen,
                         mut slice_budget,
                         mut next_gc_poll_step,
                         mut fast_cache.cache_epoch,
@@ -15353,6 +16235,26 @@ pub fn jit_run_scheduler_with_opt_ex(
                     } else {
                         break
                     }
+                }
+                .Tier2Promote { proto_id, pc, argc, flags } => {
+                    let _ = invoke_tier2_promote_driver(
+                        mut engine,
+                        mut vm,
+                        mut live,
+                        mut opt_active,
+                        mut fast_cache.cache_epoch,
+                        mut my_opt_gen,
+                        proto_id,
+                        pc,
+                        argc,
+                        flags,
+                        empty_ri,
+                        driver
+                    )
+                    next_tier2_poll_step = vm.step_count + tier2_poll_stride
+                    skip_jit_once = false
+                    pending_res = .Continue
+                    continue
                 }
                 .JitReady { .. } => {
                     skip_jit_once = false
@@ -15447,7 +16349,11 @@ pub fn jit_run_scheduler_with_opt_ex(
                             pending_res = jolt.vm.eval.apply_host_call_result(mut vm, slot, ret_reg, is_tail, move other, engine.hot_threshold)
                         }
                     }
-                    sync_opt_entries_if_needed(mut engine, mut vm, mut live, mut last_protos_len, mut opt_active, mut fast_cache.cache_epoch, opt_sync_enabled, empty_ri, driver)
+                    sync_opt_entries_if_needed(
+                        mut engine, mut vm, mut live,
+                        mut last_protos_len, mut last_proto_cache_epoch, mut last_var_epoch, mut last_protocol_epoch,
+                        mut opt_active, mut fast_cache.cache_epoch, opt_sync_enabled, empty_ri, driver
+                    )
                     if engine.opt_state_gen != my_opt_gen {
                         sync_engine_sparkplug_for_opt_live(mut engine, mut vm, live, mut fast_cache.cache_epoch)
                         my_opt_gen = engine.opt_state_gen

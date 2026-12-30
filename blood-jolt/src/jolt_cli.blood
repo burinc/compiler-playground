@@ -14,6 +14,9 @@ pub struct CliEnvConfig {
     pub bundle_path: Option<str> = .None
     pub trace_init: bool = false
     pub opt_summaries_enabled: bool = true
+    pub tier2_enabled: bool = true
+    pub tier2_threshold: u64 = jolt.opt.promotion.DEFAULT_TIER2_THRESHOLD
+    pub tier2_threshold_err: Option<str> = .None
 }
 
 priv fn env_is_falsy(val: str) -> bool {
@@ -50,6 +53,27 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         .Some(v) => !env_is_falsy(v)
         .None => true
     }
+    let tier2_enabled = match std.sys.Env.var("JOLT_TIER2") {
+        .Some(v) => !env_is_falsy(v)
+        .None => true
+    }
+    let tier2_threshold = jolt.opt.promotion.DEFAULT_TIER2_THRESHOLD
+    let tier2_threshold_err: Option<str> = .None
+    if std.sys.Env.var("JOLT_TIER2_THRESHOLD") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            let parsed_n: Option<u64> = try {
+                .Some(std.num.parse_u64(trimmed)?)
+            } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            match parsed_n {
+                .Some(n) if n >= 1u64 => tier2_threshold = n
+                _ => tier2_threshold_err = .Some("invalid JOLT_TIER2_THRESHOLD '$raw': expected integer >= 1")
+            }
+        }
+    }
     CliEnvConfig {
         aot_cache_enabled: cache.enabled
         cache_dir: move cache.dir
@@ -59,6 +83,9 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         bundle_path: move bundle_path
         trace_init
         opt_summaries_enabled
+        tier2_enabled
+        tier2_threshold
+        tier2_threshold_err: move tier2_threshold_err
     }
 }
 
@@ -99,6 +126,8 @@ pub struct ParsedCli {
     pub has_source_paths_flag: bool
     pub bundle_paths: Vec<str>
     pub opt_summaries: Option<bool> = .None
+    pub tier2: Option<bool> = .None
+    pub stats: bool = false
 }
 
 priv fn path_list_sep() -> str {
@@ -152,7 +181,6 @@ priv fn is_harmless_bool_flag(tok: str) -> bool {
         || tok == "-Sforce"
         || tok == "--no-trace"
         || tok == "--elide-asserts"
-        || tok == "--stats"
 }
 
 pub fn parse_cli_args(args: [str]) -> ParsedCli {
@@ -587,6 +615,21 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                 i += 1
                 continue
             }
+            if tok == "--tier2" {
+                parsed.tier2 = .Some(true)
+                i += 1
+                continue
+            }
+            if tok == "--no-tier2" {
+                parsed.tier2 = .Some(false)
+                i += 1
+                continue
+            }
+            if tok == "--stats" {
+                parsed.stats = true
+                i += 1
+                continue
+            }
             if tok == "--bundle" {
                 if i + 1 >= args.len() {
                     parsed.mode = .Error { message: "missing bundle path after '--bundle'" }
@@ -770,7 +813,10 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  --no-deps               Skip reading deps.edn\n")
     text.push("  --bundle FILE           Load namespaces on demand from a JBL1 bundle\n")
     text.push("  --summary               Enable persisted per-arity optimizer summaries (default)\n")
-    text.push("  --no-summary            Disable persisted per-arity optimizer summaries\n\n")
+    text.push("  --no-summary            Disable persisted per-arity optimizer summaries\n")
+    text.push("  --tier2                 Enable lazy Tier 2 optimizing promotion for run (default)\n")
+    text.push("  --no-tier2              Disable lazy Tier 2 optimizing promotion for run\n")
+    text.push("  --stats                 Print runtime and Tier 2 promotion stats to stderr\n\n")
     text.push("Bundle options:\n")
     text.push("  --stdlib                Package eligible embedded stdlib namespaces\n")
     text.push("  -o, --out FILE          Output JBL1 bundle path\n")
@@ -789,6 +835,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  JOLT_BUNDLE=FILE        Select a JBL1 bundle file explicitly\n")
     text.push("  JOLT_TRACE_INIT=1       Emit deterministic namespace init trace events to stderr\n")
     text.push("  JOLT_NO_JIT=1           Disable JIT engine flag\n")
+    text.push("  JOLT_TIER2=0            Disable lazy Tier 2 optimizing promotion for run\n")
+    text.push("  JOLT_TIER2_THRESHOLD=N  Hotness threshold for lazy Tier 2 promotion (default 1024)\n")
     text.push("  JOLT_OPT_SUMMARIES=0    Disable persisted per-arity optimizer summaries\n")
     text.push("  JOLT_PROFILE_BOOT=1     Emit boot timing summary to stderr\n")
     let _ok: bool = try {
@@ -1872,12 +1920,14 @@ priv fn exec_proto_cli_with_opt(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut jit_engine: jolt.jit.runtime.JitEngine,
     mut opt: jolt.opt.runtime.OptEngine,
+    mut promo: jolt.opt.promotion.PromotionManager,
+    eager_opt: bool,
     mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
     task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     proto_id: u32,
     args: [jolt.vm.value.JVal],
     ns_id: u32
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let saved_cur = vm.cur_fiber_slot
     let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
         && saved_cur.to_u64() < vm.fibers.len()
@@ -1989,10 +2039,16 @@ priv fn exec_proto_cli_with_opt(
     let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
     let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
     let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
-    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), opt.enabled) { mut vm2, ev, hid, hargs, ri =>
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), eager_opt && opt.enabled) { mut vm2, ev, hid, hargs, ri =>
         if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
             let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, ri.val.word, ri.step)
             let disabled = opt.last_enter_disabled
+            if disabled {
+                jolt.opt.promotion.on_unit_retired(mut promo, opt, vm2, hid, ri.cont_kind)
+                if opt.last_enter_invalidated_all {
+                    vm2.opt_sync_entries.push((0u64, 0u32, jolt.opt.runtime.OPT_ENTRY_KIND_CLEAR_ALL))
+                }
+            }
             let packed = match out {
                 .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, disabled)
                 .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, disabled)
@@ -2001,8 +2057,12 @@ priv fn exec_proto_cli_with_opt(
                 .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, disabled)
             }
             .Return(packed)
+        } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_PROMOTE {
+            let pres = jolt.opt.promotion.handle_promote_request(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+            .Return(jolt.vm.value.JVal { word: pres })
         } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_SYNC {
-            if opt.enabled && vm2.protos.len() > opt.compiled_proto_watermark.to_u64() {
+            jolt.opt.promotion.sync_epoch_invalidations(mut promo, mut opt, mut vm2)
+            if eager_opt && opt.enabled && vm2.protos.len() > opt.compiled_proto_watermark.to_u64() {
                 let prev_units = opt.units.len()
                 if jolt.opt.runtime.compile_new_protos(mut opt, vm2) is .Ok(_) {
                     let added = jolt.opt.runtime.collect_external_entries_from_unit(opt, prev_units)
@@ -3021,12 +3081,14 @@ priv fn eval_top_form_cli_with_opt(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut jit_engine: jolt.jit.runtime.JitEngine,
     mut opt: jolt.opt.runtime.OptEngine,
+    mut promo: jolt.opt.promotion.PromotionManager,
+    eager_opt: bool,
     mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
     task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     mut cur_ns: str,
     form_in: jolt.vm.value.JVal,
     file: str
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
 
@@ -3059,7 +3121,7 @@ priv fn eval_top_form_cli_with_opt(
         if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
-                match eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut pool_h, task_ch, mut cur_ns, items[i], file) {
+                match eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, mut pool_h, task_ch, mut cur_ns, items[i], file) {
                     .Ok(v) => last_v = v
                     .Err(d) => {
                         jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3074,16 +3136,20 @@ priv fn eval_top_form_cli_with_opt(
     let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_cur)
     match move dir1 {
         .Ok(.Some(v)) => {
-            match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
-                .Ok(()) => {
-                    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
-                    return .Ok(v)
-                }
-                .Err(d) => {
-                    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
-                    return .Err(move d)
+            if eager_opt {
+                match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
+                    .Ok(()) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Ok(v)
+                    }
+                    .Err(d) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Err(move d)
+                    }
                 }
             }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(v)
         }
         .Ok(.None) => ()
         .Err(d) => {
@@ -3123,7 +3189,7 @@ priv fn eval_top_form_cli_with_opt(
             if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
                 let last_v = jolt.vm.value.JVal.nil()
                 for i in 1..items.len() {
-                    match eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut pool_h, task_ch, mut cur_ns, items[i], file) {
+                    match eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, mut pool_h, task_ch, mut cur_ns, items[i], file) {
                         .Ok(v) => last_v = v
                         .Err(d) => {
                             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3138,16 +3204,20 @@ priv fn eval_top_form_cli_with_opt(
         let dir2 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form)
         match move dir2 {
             .Ok(.Some(v)) => {
-                match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
-                    .Ok(()) => {
-                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
-                        return .Ok(v)
-                    }
-                    .Err(d) => {
-                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
-                        return .Err(move d)
+                if eager_opt {
+                    match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
+                        .Ok(()) => {
+                            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                            return .Ok(v)
+                        }
+                        .Err(d) => {
+                            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                            return .Err(move d)
+                        }
                     }
                 }
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(v)
             }
             .Ok(.None) => ()
             .Err(d) => {
@@ -3176,8 +3246,8 @@ priv fn eval_top_form_cli_with_opt(
         }
     }
 
-    let is_def_form = opt.enabled && pid.to_u64() < vm.protos.len() && proto_has_def_var(vm.protos[pid.to_u64()])
-    if opt.enabled && !is_def_form {
+    let is_def_form = eager_opt && opt.enabled && pid.to_u64() < vm.protos.len() && proto_has_def_var(vm.protos[pid.to_u64()])
+    if eager_opt && opt.enabled && !is_def_form {
         match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
             .Ok(()) => ()
             .Err(d) => {
@@ -3189,11 +3259,11 @@ priv fn eval_top_form_cli_with_opt(
 
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
     let init_scope = loader.stats.begin_init(std.perf.now_ns())
-    let run_res = exec_proto_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut pool_h, task_ch, pid, [], ns_id)
+    let run_res = exec_proto_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, mut pool_h, task_ch, pid, [], ns_id)
     loader.stats.end_init(init_scope, std.perf.now_ns())
     match move run_res {
         .Ok(v) => {
-            if opt.enabled {
+            if eager_opt && opt.enabled {
                 match compile_new_opt_protos_cli(mut opt, mut jit_engine, vm, file) {
                     .Ok(()) => ()
                     .Err(d) => {
@@ -3226,12 +3296,14 @@ priv fn eval_source_cli_with_opt(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut jit_engine: jolt.jit.runtime.JitEngine,
     mut opt: jolt.opt.runtime.OptEngine,
+    mut promo: jolt.opt.promotion.PromotionManager,
+    eager_opt: bool,
     mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
     task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     mut cur_ns: str,
     source: str,
     file: str
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let sbytes: [u8] = source
     let tree = jolt.parser.parse_bytes(sbytes) catch {
         perr => {
@@ -3284,7 +3356,7 @@ priv fn eval_source_cli_with_opt(
                 rctx_dirty = true
             }
         }
-        last_v = eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut pool_h, task_ch, mut cur_ns, rr.forms[0], file)?
+        last_v = eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, mut pool_h, task_ch, mut cur_ns, rr.forms[0], file)?
         loader.stats.form_count += 1
         if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
             let lv_rm = jolt.vm.heap.root_mark(vm.heap)
@@ -3302,11 +3374,13 @@ priv fn call_main_cli_with_opt(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut jit_engine: jolt.jit.runtime.JitEngine,
     mut opt: jolt.opt.runtime.OptEngine,
+    mut promo: jolt.opt.promotion.PromotionManager,
+    eager_opt: bool,
     mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
     task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     ns_name: str,
     script_args: [str]
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, "-main") else {
         return .Err(jolt.comp.compiler.CompileDiag {
             message: "namespace '$ns_name' does not define -main"
@@ -3327,7 +3401,7 @@ priv fn call_main_cli_with_opt(
     let args_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, arg_vals)
     jolt.vm.heap.push_root(mut vm.heap, args_vec)
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
-    let run_res = exec_proto_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut pool_h, task_ch, rt.tramp_proto_id, [main_fn, args_vec], ns_id)
+    let run_res = exec_proto_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, mut pool_h, task_ch, rt.tramp_proto_id, [main_fn, args_vec], ns_id)
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     match move run_res {
         .Ok(v) => .Ok(v)
@@ -3692,6 +3766,7 @@ priv fn print_profile_boot(
     stats: jolt.comp.loader.BootTimingStats,
     load_state: jolt.vm.load_state.VmLoadState,
     opt_stats: jolt.opt.runtime.OptStats,
+    promo_stats: jolt.opt.promotion.PromotionStats,
     use_summaries: bool,
     core_img_status: str,
     heap: jolt.vm.heap.Heap,
@@ -3708,8 +3783,10 @@ priv fn print_profile_boot(
     let bundle_bytes = bundle_counters.chunk_bytes_read + load_state.bundle_summary_bytes_read + bundle_counters.fallback_bytes_read
     let vm_decoded = load_state.vm_decoded_bodies
     let sum_bytes = if use_summaries { load_state.summary_bytes } else { 0u64 }
+    let opt_lazy_inited: u64 = if promo_stats.lazy_inited { 1u64 } else { 0u64 }
+    let promo_med_ns = jolt.opt.promotion.median_region_compile_ns(promo_stats)
     std.sys.Stdio.eprintln(
-        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} vm_decoded_bodies=$vm_decoded opt_examined_bodies=${opt_stats.opt_examined_bodies} opt_ssa_lifts=${opt_stats.opt_ssa_lifts} summary_hits=${opt_stats.summary_hits} summary_misses=${opt_stats.summary_misses} summary_bytes=$sum_bytes ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns} sp_opt_header_handoffs=${jit_stats.sp_opt_header_handoffs} sp_loop_only_entries=${jit_stats.sp_loop_only_entries} sp_loop_only_steps=${jit_stats.sp_loop_only_steps}"
+        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} vm_decoded_bodies=$vm_decoded opt_examined_bodies=${opt_stats.opt_examined_bodies} opt_ssa_lifts=${opt_stats.opt_ssa_lifts} summary_hits=${opt_stats.summary_hits} summary_misses=${opt_stats.summary_misses} summary_bytes=$sum_bytes ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns} sp_opt_header_handoffs=${jit_stats.sp_opt_header_handoffs} sp_loop_only_entries=${jit_stats.sp_loop_only_entries} sp_loop_only_steps=${jit_stats.sp_loop_only_steps} opt_lazy_inited=$opt_lazy_inited opt_engine_init_ns=${promo_stats.engine_init_ns} promote_attempts=${promo_stats.promote_attempts} promote_compiled=${promo_stats.promote_compiled} promote_rejected=${promo_stats.promote_rejected} promote_already_rejected_skips=${promo_stats.promote_already_rejected_skips} promote_screen_ns=${promo_stats.promote_screen_ns} promote_compile_ns=${promo_stats.promote_compile_ns} promote_median_region_ns=$promo_med_ns opt_entries=${opt_stats.entries} opt_loop_entries=${opt_stats.loop_entries}"
     )
     if heap.gc_collections > 0u64 || gc_prof.total_gc_ns > 0u64 {
         let pre_us = gc_prof.pre_telemetry_ns / 1_000u64
@@ -3879,6 +3956,10 @@ pub fn run_jolt_cli_in_dir(
         }
         _ => ()
     }
+    if env_cfg.tier2_threshold_err is .Some(msg) {
+        std.sys.Stdio.eprintln("error: $msg")
+        return 2
+    }
 
     let roots = resolve_roots_for_cli(project_dir, parsed)
     let cache_cfg = make_cache_cfg(env_cfg)
@@ -3955,6 +4036,29 @@ pub fn run_jolt_cli_in_dir(
         jit_engine.sparkplug_enabled = true
     }
     let opt = jolt.opt.runtime.OptEngine.disabled()
+    let promo = jolt.opt.promotion.PromotionManager.disabled()
+    let requested_tier2 = match parsed.tier2 {
+        .Some(v) => v
+        .None => env_cfg.tier2_enabled
+    }
+    let is_compile_mode = parsed.mode is .Compile { .. }
+    let lazy_tier2_active = false
+    if !is_compile_mode && !env_cfg.no_jit && requested_tier2 {
+        let host_t = jolt.jit.host.detect_target()
+        if (host_t.arch is .Arm64) && host_t.is_supported() {
+            let lazy_opts = parse_opt_compile_opts(first_user_proto_id, "", loader_opt_summaries)
+            let eff_threshold = if env_cfg.tier2_threshold >= 1u64 {
+                env_cfg.tier2_threshold
+            } else {
+                jolt.opt.promotion.DEFAULT_TIER2_THRESHOLD
+            }
+            promo = jolt.opt.promotion.PromotionManager.new(first_user_proto_id, eff_threshold, lazy_opts)
+            jit_engine.tier2_promote_enabled = promo.enabled
+            jit_engine.tier2_threshold = promo.threshold
+            jit_engine.tier2_first_user_proto_id = first_user_proto_id
+            lazy_tier2_active = promo.enabled
+        }
+    }
     defer {
         opt.destroy()
         jit_engine.destroy()
@@ -4058,7 +4162,12 @@ pub fn run_jolt_cli_in_dir(
         .EvalExpr { expr, script_args } => {
             jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
             set_file_var(mut vm, "NO_SOURCE_PATH")
-            match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, expr, "<expr>") {
+            let eval_res = if lazy_tier2_active {
+                eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, expr, "<expr>")
+            } else {
+                eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, expr, "<expr>")
+            }
+            match move eval_res {
                 .Ok(val) => {
                     if !val.is_nil() {
                         match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
@@ -4119,7 +4228,12 @@ pub fn run_jolt_cli_in_dir(
                             exit_code = 1
                         }
                         .Ok(src) => {
-                            if eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, path) is .Err(d) {
+                            let file_res = if lazy_tier2_active {
+                                eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, src, path)
+                            } else {
+                                eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, path)
+                            }
+                            if file_res is .Err(d) {
                                 if rt.exit_code is .Some(code) {
                                     exit_code = code
                                 } else {
@@ -4136,7 +4250,12 @@ pub fn run_jolt_cli_in_dir(
             jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
             match load_ns_cli(cfg, mut loader, mut vm, mut rt, ns_name, false, false) {
                 .Ok(()) => {
-                    if call_main_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, ns_name, script_args.view_of()) is .Err(d) {
+                    let main_res = if lazy_tier2_active {
+                        call_main_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, ns_name, script_args.view_of())
+                    } else {
+                        call_main_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, ns_name, script_args.view_of())
+                    }
+                    if main_res is .Err(d) {
                         if rt.exit_code is .Some(code) {
                             exit_code = code
                         } else {
@@ -4173,7 +4292,7 @@ pub fn run_jolt_cli_in_dir(
                                         exit_code = 1
                                     }
                                 } else {
-                                    if call_main_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut pool_h, mc_task_ch, target, script_args.view_of()) is .Err(d) {
+                                    if call_main_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut promo, true, mut pool_h, mc_task_ch, target, script_args.view_of()) is .Err(d) {
                                         if rt.exit_code is .Some(code) {
                                             exit_code = code
                                         } else {
@@ -4244,7 +4363,7 @@ pub fn run_jolt_cli_in_dir(
                                 exit_code = 1
                             }
                             .Ok(src) => {
-                                if eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut pool_h, mc_task_ch, mut cur_ns, src, target) is .Err(d) {
+                                if eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, true, mut pool_h, mc_task_ch, mut cur_ns, src, target) is .Err(d) {
                                     if rt.exit_code is .Some(code) {
                                         exit_code = code
                                     } else {
@@ -4281,7 +4400,12 @@ pub fn run_jolt_cli_in_dir(
                 }
                 .Ok(bytes) => {
                     let src = std.bytes.Bytes.into_str_lossy(move bytes)
-                    if eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>") is .Err(d) {
+                    let stdin_res = if lazy_tier2_active {
+                        eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>")
+                    } else {
+                        eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>")
+                    }
+                    if stdin_res is .Err(d) {
                         if rt.exit_code is .Some(code) {
                             exit_code = code
                         } else {
@@ -4301,7 +4425,12 @@ pub fn run_jolt_cli_in_dir(
                 }
                 let .Some(line) = jolt.rt.core_natives.read_stdin_line(mut rt) else {
                     if !pending.trim().is_empty() {
-                        match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, pending, "<repl>") {
+                        let repl_tail_res = if lazy_tier2_active {
+                            eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, pending, "<repl>")
+                        } else {
+                            eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, pending, "<repl>")
+                        }
+                        match move repl_tail_res {
                             .Ok(val) => {
                                 match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
                                     .Ok(s) => write_stdout_line(s)
@@ -4332,7 +4461,12 @@ pub fn run_jolt_cli_in_dir(
                     continue
                 }
                 let form_src = std.mem.take(mut pending)
-                match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, form_src, "<repl>") {
+                let repl_res = if lazy_tier2_active {
+                    eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, form_src, "<repl>")
+                } else {
+                    eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, form_src, "<repl>")
+                }
+                match move repl_res {
                     .Ok(val) => {
                         match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
                             .Ok(s) => write_stdout_line(s)
@@ -4383,8 +4517,13 @@ pub fn run_jolt_cli_in_dir(
     jolt.vm.shared_world.SharedWorld.release(move mc_world)
 
     flush_init_trace(mut vm, env_cfg.trace_init)
+    if parsed.stats && !is_compile_mode {
+        std.sys.Stdio.eprintln(jolt.opt.promotion.format_promotion_stats(promo.stats))
+        std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+        std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
+    }
     if env_cfg.profile_boot {
-        print_profile_boot(boot.boot_ms, loader.stats, vm.load_state, opt.stats, effective_opt_summaries, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
+        print_profile_boot(boot.boot_ms, loader.stats, vm.load_state, opt.stats, promo.stats, effective_opt_summaries, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
     }
     if rt.exit_code is .Some(code) { return code }
     exit_code

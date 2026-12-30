@@ -1,0 +1,208 @@
+namespace jolt.opt.promotion
+
+// Unit tests for the lazy Tier 2 per-region promotion state machine,
+// epoch-sensitive negative caching, first_user_proto_id exclusion,
+// zero-allocation disabled state, and promotion telemetry.
+
+test "opt_promotion_disabled_zero_alloc" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let opt = jolt.opt.runtime.OptEngine.disabled()
+            defer opt.destroy()
+            assert !opt.enabled
+            assert opt.pool is .None
+            assert opt.ctx.addr == 0u64
+            assert opt.call_table.addr == 0u64
+            assert opt.entry_buf.addr == 0u64
+            assert opt.array_descs.addr == 0u64
+            assert opt.exit_buf.addr == 0u64
+            assert !opt.lazy_inited
+            assert opt.engine_init_ns == 0u64
+            assert opt.units.is_empty()
+
+            let mgr = PromotionManager.disabled()
+            assert !mgr.enabled
+            assert !mgr.host_supported
+            assert !mgr.stats.lazy_inited
+            assert mgr.stats.engine_init_ns == 0u64
+            assert mgr.stats.promote_attempts == 0u64
+            assert mgr.stats.promote_compiled == 0u64
+            assert mgr.stats.promote_rejected == 0u64
+
+            let k = RegionKey { proto_id: 100u32, entry_pc: 0u32, kind: .Function }
+            let ep = EpochStamp { proto_cache_epoch: 1u64, var_epoch: 1u64, proto_epoch: 1u64 }
+            assert state_of(mgr, k) is .Cold
+            assert !can_consider(mgr, k, ep)
+            assert !mark_requested(mut mgr, k, ep)
+            assert !begin_compiling(mut mgr, k)
+            assert state_of(mgr, k) is .Cold
+        }
+    }
+}
+
+test "opt_promotion_state_machine_ready_and_epoch_rejected" {
+    let opts = jolt.opt.runtime.OptCompileOpts.default_opts(10u32)
+    let mgr = PromotionManager.new(10u32, 0u64, opts)
+    // Threshold must clamp to >= 1.
+    assert mgr.threshold == 1u64
+    // Force enabled/host_supported so state-machine transitions run on every host architecture.
+    mgr.enabled = true
+    mgr.host_supported = true
+
+    let ep0 = EpochStamp { proto_cache_epoch: 2u64, var_epoch: 5u64, proto_epoch: 7u64 }
+
+    // 1. Cold -> Requested -> Compiling -> Ready (including canonical header_pc alias).
+    let loop_req_key = RegionKey { proto_id: 12u32, entry_pc: 20u32, kind: .NaturalLoop }
+    let loop_hdr_key = RegionKey { proto_id: 12u32, entry_pc: 12u32, kind: .NaturalLoop }
+    assert state_of(mgr, loop_req_key) is .Cold
+    assert can_consider(mgr, loop_req_key, ep0)
+    assert !begin_compiling(mut mgr, loop_req_key)
+
+    assert mark_requested(mut mgr, loop_req_key, ep0)
+    assert state_of(mgr, loop_req_key) is .Requested
+    assert !can_consider(mgr, loop_req_key, ep0)
+    assert !mark_requested(mut mgr, loop_req_key, ep0)
+
+    assert begin_compiling(mut mgr, loop_req_key)
+    assert state_of(mgr, loop_req_key) is .Compiling
+    assert mgr.stats.promote_attempts == 1u64
+    assert !begin_compiling(mut mgr, loop_req_key)
+    assert !can_consider(mgr, loop_req_key, ep0)
+
+    finish_ready(mut mgr, loop_req_key, 3u32, 12u32, .NaturalLoop, 150_000u64)
+    assert mgr.stats.promote_compiled == 1u64
+    assert mgr.stats.promote_compile_ns == 150_000u64
+    assert !can_consider(mgr, loop_req_key, ep0)
+    assert !can_consider(mgr, loop_hdr_key, ep0)
+    match state_of(mgr, loop_req_key) {
+        .Ready { uidx, entry_pc, kind } => {
+            assert uidx == 3u32
+            assert entry_pc == 12u32
+            assert kind is .NaturalLoop
+        }
+        _ => assert false
+    }
+    match state_of(mgr, loop_hdr_key) {
+        .Ready { uidx, entry_pc, kind } => {
+            assert uidx == 3u32
+            assert entry_pc == 12u32
+            assert kind is .NaturalLoop
+        }
+        _ => assert false
+    }
+
+    // 2. Cold -> Requested -> Compiling -> Rejected, epoch-sensitive caching & re-eligibility.
+    let fn_key = RegionKey { proto_id: 15u32, entry_pc: 0u32, kind: .Function }
+    assert can_consider(mgr, fn_key, ep0)
+    assert mark_requested(mut mgr, fn_key, ep0)
+    assert begin_compiling(mut mgr, fn_key)
+    assert mgr.stats.promote_attempts == 2u64
+    finish_rejected(mut mgr, fn_key, ep0, 25_000u64)
+    assert mgr.stats.promote_rejected == 1u64
+    assert mgr.stats.promote_screen_ns == 25_000u64
+    match state_of(mgr, fn_key) {
+        .Rejected { proto_cache_epoch, var_epoch, proto_epoch } => {
+            assert proto_cache_epoch == 2u64
+            assert var_epoch == 5u64
+            assert proto_epoch == 7u64
+        }
+        _ => assert false
+    }
+
+    // Same epochs -> stays rejected, skips re-attempt, increments skip counter.
+    assert !can_consider(mgr, fn_key, ep0)
+    assert !mark_requested(mut mgr, fn_key, ep0)
+    assert mgr.stats.promote_already_rejected_skips == 1u64
+
+    // Bump proto_cache_epoch -> re-eligible.
+    let ep1 = EpochStamp { proto_cache_epoch: 3u64, var_epoch: 5u64, proto_epoch: 7u64 }
+    assert can_consider(mgr, fn_key, ep1)
+    assert mark_requested(mut mgr, fn_key, ep1)
+    assert begin_compiling(mut mgr, fn_key)
+    finish_rejected(mut mgr, fn_key, ep1, 10_000u64)
+    assert !can_consider(mgr, fn_key, ep1)
+
+    // Bump var_epoch -> re-eligible.
+    let ep2 = EpochStamp { proto_cache_epoch: 3u64, var_epoch: 6u64, proto_epoch: 7u64 }
+    assert can_consider(mgr, fn_key, ep2)
+    assert mark_requested(mut mgr, fn_key, ep2)
+    assert begin_compiling(mut mgr, fn_key)
+    finish_rejected(mut mgr, fn_key, ep2, 10_000u64)
+    assert !can_consider(mgr, fn_key, ep2)
+
+    // Bump proto_epoch -> re-eligible and now transitions to Ready.
+    let ep3 = EpochStamp { proto_cache_epoch: 3u64, var_epoch: 6u64, proto_epoch: 8u64 }
+    assert can_consider(mgr, fn_key, ep3)
+    assert mark_requested(mut mgr, fn_key, ep3)
+    assert begin_compiling(mut mgr, fn_key)
+    finish_ready(mut mgr, fn_key, 9u32, 0u32, .Function, 120_000u64)
+    assert state_of(mgr, fn_key) is .Ready { uidx: 9u32, entry_pc: 0u32, kind: .Function }
+}
+
+test "opt_promotion_first_user_proto_id_and_unsupported_host" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(50u32)
+            let mgr = PromotionManager.new(50u32, 1024u64, opts)
+            mgr.enabled = true
+            mgr.host_supported = true
+            let ep = EpochStamp { proto_cache_epoch: 0u64, var_epoch: 0u64, proto_epoch: 0u64 }
+
+            // Core / bootstrap prototypes strictly excluded.
+            for pid in [0u32, 1u32, 49u32] {
+                let k = RegionKey { proto_id: pid, entry_pc: 0u32, kind: .Function }
+                assert !can_consider(mgr, k, ep)
+                assert !mark_requested(mut mgr, k, ep)
+                assert state_of(mgr, k) is .Cold
+            }
+            let user_k = RegionKey { proto_id: 50u32, entry_pc: 0u32, kind: .Function }
+            assert can_consider(mgr, user_k, ep)
+
+            // Unsupported host skips cleanly without touching OptEngine.
+            mgr.host_supported = false
+            assert !can_consider(mgr, user_k, ep)
+            assert !mark_requested(mut mgr, user_k, ep)
+
+            let vm = jolt.vm.eval.Vm.new()
+            let opt = jolt.opt.runtime.OptEngine.disabled()
+            defer opt.destroy()
+            let res = handle_promote_request(mut mgr, mut opt, mut vm, 50u32, 0u32, 1u32, PROMOTE_FLAG_CALL)
+            assert res == PROMOTE_RESULT_NONE
+            assert opt.pool is .None
+            assert !opt.lazy_inited
+            assert mgr.stats.promote_attempts == 0u64
+        }
+    }
+    }
+}
+
+test "opt_promotion_telemetry_median_and_format" {
+    let stats = PromotionStats.empty()
+    assert median_region_compile_ns(stats) == 0u64
+
+    stats.lazy_inited = true
+    stats.engine_init_ns = 42_000u64
+    stats.promote_attempts = 4u64
+    stats.promote_compiled = 3u64
+    stats.promote_rejected = 1u64
+    stats.promote_already_rejected_skips = 2u64
+    stats.promote_screen_ns = 15_000u64
+    stats.promote_compile_ns = 900_000u64
+    stats.region_compile_ns = [500_000u64, 100_000u64, 300_000u64]
+    assert median_region_compile_ns(stats) == 300_000u64
+
+    stats.region_compile_ns.push(200_000u64)
+    assert median_region_compile_ns(stats) == 250_000u64
+
+    let line = format_promotion_stats(stats)
+    assert line.contains("opt_lazy_inited=1")
+    assert line.contains("opt_engine_init_ns=42000")
+    assert line.contains("promote_attempts=4")
+    assert line.contains("promote_compiled=3")
+    assert line.contains("promote_rejected=1")
+    assert line.contains("promote_already_rejected_skips=2")
+    assert line.contains("promote_screen_ns=15000")
+    assert line.contains("promote_compile_ns=900000")
+    assert line.contains("promote_median_region_ns=250000")
+}

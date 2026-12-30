@@ -2610,3 +2610,585 @@ test "opt_a3_sparkplug_oversized_rejection_keeps_opt_loop" {
         assert opt.stats.loop_entries > le0
     } } }
 }
+
+// ============================================================================
+// Epic #11 A1: Lazy Tier 2 promotion tests
+// ============================================================================
+
+priv fn run_var_with_lazy_promo(
+    mut promo: jolt.opt.promotion.PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal],
+    quantum: u64
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        assert false
+        return .Err(jolt.vm.value.JVal.nil())
+    }
+    let fn_val = vm.env.vars[vid.to_u64()].root
+    assert fn_val.is_obj()
+    let proto_id = match vm.heap.objs[fn_val.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => {
+            assert false
+            return .Err(jolt.vm.value.JVal.nil())
+        }
+    }
+    let proto = vm.protos[proto_id.to_u64()]
+    let entry_pc_opt: Option<u32> = .None
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if !ar.is_variadic && ar.param_count.to_u64() == args.len() {
+            entry_pc_opt = .Some(ar.entry_pc)
+            break
+        }
+    }
+    let .Some(entry_pc) = entry_pc_opt else {
+        assert false
+        return .Err(jolt.vm.value.JVal.nil())
+    }
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, fn_val)
+    for a in args {
+        jolt.vm.heap.push_root(mut vm.heap, a)
+    }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(proto.max_regs.to_u64() + args.len())
+    for a in args {
+        regs.push(a)
+    }
+    while regs.len() < proto.max_regs.to_u64() {
+        regs.push(jolt.vm.value.JVal.nil())
+    }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: fn_val
+        pc: entry_pc
+        base: 0u32
+        ret_reg: 0u16
+        argc: args.len().to_u16()
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    let prev_cur = vm.cur_fiber_slot
+    let prev_quantum = vm.preempt_quantum
+    vm.preempt_quantum = quantum
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    jit_engine.tier2_promote_enabled = promo.enabled && promo.host_supported
+    jit_engine.tier2_threshold = promo.threshold
+    jit_engine.tier2_first_user_proto_id = promo.first_user_proto_id
+
+    let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
+    let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
+    let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+        mut jit_engine,
+        mut vm,
+        owned_snap.view_of(),
+        entry_keys_snap.view_of(),
+        entry_units_snap.view_of(),
+        entry_kinds_snap.view_of(),
+        false
+    ) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+            let opt_b = if ri.val.word > 0u64 && ri.val.word < quantum { ri.val.word } else { quantum }
+            let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, opt_b, ri.step)
+            if opt.last_enter_disabled || opt.last_enter_invalidated_all {
+                jolt.opt.promotion.on_unit_retired(mut promo, opt, vm2, hid, ri.cont_kind)
+            }
+            let packed = match out {
+                .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+            }
+            .Return(packed)
+        } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_PROMOTE {
+            let pres = jolt.opt.promotion.handle_promote_request(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+            .Return(jolt.vm.value.JVal { word: pres })
+        } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_SYNC {
+            jolt.opt.promotion.sync_epoch_invalidations(mut promo, mut opt, mut vm2)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+
+    let result: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => {
+            assert false
+            .Err(jolt.vm.value.JVal.nil())
+        }
+    }
+    vm.preempt_quantum = prev_quantum
+    vm.cur_fiber_slot = prev_cur
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    result
+}
+
+test "opt_a1_compile_region_direct_and_lazy_materialize" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a1-trivial [x] (+ x 1))
+        (defn a1-sum [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc i))
+              acc)))
+        """)
+        let pid_triv = find_var_proto_id(vm, "user", "a1-trivial")
+        let pid_sum = find_var_proto_id(vm, "user", "a1-sum")
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let c_opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        c_opts.profitability_gate = true
+        opt.opts = c_opts
+        assert opt.pool is .None && !opt.enabled && !opt.lazy_inited
+
+        // 1. Core proto rejected without materializing OptEngine.
+        let core_req = jolt.opt.runtime.RegionRequest {
+            proto_id: 0u32, entry_pc: 0u32, arity_idx: 0u16, param_count: 1u16, kind: .Function
+        }
+        assert jolt.opt.runtime.compile_region(mut opt, vm, core_req, true) is .Rejected { code: .CoreProtoExcluded }
+        assert opt.pool is .None && !opt.lazy_inited
+
+        // 2. Unprofitable leaf rejected WITHOUT materializing CodePool/executable memory!
+        let triv_req = jolt.opt.runtime.RegionRequest {
+            proto_id: pid_triv, entry_pc: 0u32, arity_idx: 0u16, param_count: 1u16, kind: .Function
+        }
+        assert jolt.opt.runtime.compile_region(mut opt, vm, triv_req, true) is .Rejected { .. }
+        assert opt.pool is .None && !opt.enabled && !opt.lazy_inited
+
+        // 3. Qualifying function materializes OptEngine lazily and compiles ONLY that 1 region!
+        let sum_req = jolt.opt.runtime.RegionRequest {
+            proto_id: pid_sum, entry_pc: 0u32, arity_idx: 0u16, param_count: 1u16, kind: .Function
+        }
+        match jolt.opt.runtime.compile_region(mut opt, vm, sum_req, true) {
+            .Compiled { uidx, entry_pc, kind, .. } => {
+                assert uidx == 0u32 && entry_pc == 0u32 && (kind is .Function)
+            }
+            _ => assert false
+        }
+        assert opt.pool is .Some(_)
+        assert opt.enabled && opt.lazy_inited && opt.engine_init_ns > 0u64
+        assert opt.units.len() == 1u64
+
+        // 4. Duplicate request returns AlreadyCompiled.
+        assert jolt.opt.runtime.compile_region(mut opt, vm, sum_req, true) is .AlreadyCompiled { uidx: 0u32, .. }
+
+        // 5. Adding new user code refreshes cached ModuleIndex on epoch/proto-count change and compiles a .NaturalLoop.
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a1-later-loop [n]
+          (let [box (atom 0)]
+            (loop [i 0 acc @box]
+              (if (< i n)
+                (recur (+ i 1) (+ acc (* i 2)))
+                acc))))
+        """)
+        let pid_loop = find_var_proto_id(vm, "user", "a1-later-loop")
+        let .Ok(insns) = jolt.opt.decode.decode_proto(vm.protos[pid_loop.to_u64()]) else { assert false; return }
+        let loops = jolt.opt.decode.find_natural_loops(insns, vm.protos[pid_loop.to_u64()])
+        assert !loops.is_empty()
+        let loop_req = jolt.opt.runtime.RegionRequest {
+            proto_id: pid_loop, entry_pc: loops[0u64].header_pc, arity_idx: 0u16, param_count: 0u16, kind: .NaturalLoop
+        }
+        assert jolt.opt.runtime.compile_region(mut opt, vm, loop_req, true) is .Compiled { kind: .NaturalLoop, .. }
+        assert opt.units.len() == 2u64
+    } } }
+}
+
+test "opt_a1_cold_process_zero_opt_alloc" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a1-cold [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc i))
+              acc)))
+        """)
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = jolt.opt.promotion.PromotionManager.new(
+            first_user,
+            1024u64,
+            jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        )
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+
+        let arg = jolt.vm.value.JVal.fixnum(10i64)
+        let res = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-cold", [arg], 100_000u64)
+        assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 45i64
+        assert opt.pool is .None
+        assert !opt.enabled && !opt.lazy_inited && opt.engine_init_ns == 0u64
+        assert !promo.stats.lazy_inited && promo.stats.promote_attempts == 0u64 && promo.stats.promote_compiled == 0u64
+        assert opt.units.is_empty()
+    } } }
+}
+
+test "opt_a1_hot_fn_promotes_and_evicts_sparkplug" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a1-hot-work [x]
+          (let [a (+ x 3)
+                b (* a 5)
+                c (- b x)
+                d (+ c (* a 2))
+                e (- d 7)
+                f (+ e (* x 3))]
+            (+ f a b)))
+        (defn a1-hot-driver [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (a1-hot-work i)))
+              acc)))
+        """)
+        let pid_work = find_var_proto_id(vm, "user", "a1-hot-work")
+        let n_val = jolt.vm.value.JVal.fixnum(180i64)
+        let exp = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a1-hot-driver", [n_val]).ok() ?? jolt.vm.value.JVal.nil()
+        // Reset counters from the reference interpreter run so promotion starts fresh from 0.
+        for p in mut vm.protos {
+            p.call_count = 0u64
+            p.backedge_count = 0u64
+        }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = jolt.opt.promotion.PromotionManager.new(
+            first_user,
+            64u64,
+            jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        )
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+
+        let r1 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-hot-driver", [n_val], 100_000u64)
+        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp.as_fixnum()
+        assert opt.lazy_inited && promo.stats.lazy_inited
+        assert promo.stats.promote_compiled >= 1u64
+        assert opt.stats.entries >= 1u64
+        // Run once more to verify promoted function runs in Opt and Sparkplug entry is evicted.
+        let r2 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-hot-work", [jolt.vm.value.JVal.fixnum(11i64)], 100_000u64)
+        let exp_w = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a1-hot-work", [jolt.vm.value.JVal.fixnum(11i64)]).ok() ?? jolt.vm.value.JVal.nil()
+        assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_w.as_fixnum()
+        let pu_w = pid_work.to_u64()
+        assert pu_w < opt.owned_protos.len() && opt.owned_protos[pu_w] == jolt.opt.runtime.OPT_ENTRY_KIND_FN
+        assert pu_w >= jit_engine.sparkplug_proto_idx.len() || jit_engine.sparkplug_proto_idx[pu_w] == jolt.vm.value.NO_ID
+        // Regression check: when a Function region is already Ready, a backedge trigger at a non-loop
+        // mid-body PC MUST return PROMOTE_RESULT_SETTLED_REJECTED (not PROMOTE_RESULT_NONE).
+        let mid_res = jolt.opt.promotion.handle_promote_request(
+            mut promo, mut opt, mut vm, pid_work, 1u32, 1u32, jolt.opt.promotion.PROMOTE_FLAG_BACKEDGE
+        )
+        assert (mid_res & jolt.opt.promotion.PROMOTE_RESULT_SETTLED_REJECTED) != 0u64
+    } } }
+}
+
+test "opt_a1_single_call_never_returning_hot_loop_mid_execution_osr" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a1-single-call-osr [n]
+          (let [box (atom 3)
+                s (loop [i 0 acc @box]
+                    (if (< i n)
+                      (recur (+ i 1) (+ acc (* i 3) 1))
+                      acc))]
+            (+ s @box)))
+        """)
+        let pid = find_var_proto_id(vm, "user", "a1-single-call-osr")
+        let n_val = jolt.vm.value.JVal.fixnum(2500i64)
+        let exp = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a1-single-call-osr", [n_val]).ok() ?? jolt.vm.value.JVal.nil()
+        for p in mut vm.protos {
+            p.call_count = 0u64
+            p.backedge_count = 0u64
+        }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = jolt.opt.promotion.PromotionManager.new(
+            first_user,
+            64u64,
+            jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        )
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        // Pre-warm Sparkplug threshold at 16 so the loop enters Sparkplug FIRST,
+        // then crosses tier2_threshold=64 INSIDE Sparkplug without ever returning!
+        jit_engine.hot_threshold = 16u64
+
+        let res = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-single-call-osr", [n_val], 100_000u64)
+        assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp.as_fixnum()
+        assert opt.lazy_inited && promo.stats.lazy_inited
+        assert promo.stats.promote_compiled >= 1u64
+        assert opt.owned_protos[pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+        assert opt.stats.loop_entries >= 1u64
+        assert jit_engine.stats.sp_opt_header_handoffs >= 1u64
+    } } }
+}
+
+test "opt_a1_nested_helpers_and_mixed_arities" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a1-nested-helper [x]
+          (loop [i 0 acc x]
+            (if (< i 5)
+              (recur (+ i 1) (+ acc (* i 2) 1))
+              acc)))
+        (defn a1-outer-sp [n]
+          (let [box (atom 0)]
+            (dotimes [i n]
+              (swap! box + (a1-nested-helper i)))
+            @box))
+        (defn a1-mix
+          ([n]
+            (loop [i 0 acc 0]
+              (if (< i n)
+                (recur (+ i 1) (+ acc (* i i) i))
+                acc)))
+          ([a b] (+ a (* b 10)))
+          ([a b & more] (+ a b (count more))))
+        """)
+        let pid_helper = find_var_proto_id(vm, "user", "a1-nested-helper")
+        let pid_mix = find_var_proto_id(vm, "user", "a1-mix")
+
+        let n100 = jolt.vm.value.JVal.fixnum(100i64)
+        let v3 = jolt.vm.value.JVal.fixnum(3i64)
+        let v7 = jolt.vm.value.JVal.fixnum(7i64)
+        let exp_outer = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a1-outer-sp", [n100]).ok() ?? jolt.vm.value.JVal.nil()
+        let exp_mix1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a1-mix", [n100]).ok() ?? jolt.vm.value.JVal.nil()
+        let exp_mix2 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a1-mix", [v3, v7]).ok() ?? jolt.vm.value.JVal.nil()
+        for p in mut vm.protos {
+            p.call_count = 0u64
+            p.backedge_count = 0u64
+        }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let promo = jolt.opt.promotion.PromotionManager.new(
+            first_user,
+            40u64,
+            jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        )
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+
+        // 1. Nested helper called from an outer Sparkplug function promotes lazily.
+        let r_outer = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-outer-sp", [n100], 100_000u64)
+        assert (r_outer.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_outer.as_fixnum()
+        assert pid_helper.to_u64() < opt.owned_protos.len() && opt.owned_protos[pid_helper.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_FN
+
+        // 2. Mixed arities: call cold 2-arg first, then hot 1-arg -> only 1-arg compiles, and cold 2-arg still works after!
+        let r_m2_cold = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-mix", [v3, v7], 100_000u64)
+        assert (r_m2_cold.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_mix2.as_fixnum()
+        let r_m1_hot = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-mix", [n100], 100_000u64)
+        assert (r_m1_hot.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_mix1.as_fixnum()
+        let r_m1_hot2 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-mix", [n100], 100_000u64)
+        assert (r_m1_hot2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_mix1.as_fixnum()
+        let mix_fn_units: u64 = 0u64
+        for u in opt.units {
+            if u.proto_id == pid_mix && !u.disabled && (u.kind is .Function) {
+                mix_fn_units += 1u64
+                assert u.param_count == 1u16
+            }
+        }
+        assert mix_fn_units == 1u64
+
+        // Cold 2-arg still executes accurately after 1-arg promotion!
+        let r_m2_after = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-mix", [v3, v7], 100_000u64)
+        assert (r_m2_after.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_mix2.as_fixnum()
+    } } }
+}
+
+test "opt_a1_rejected_preserves_sparkplug_and_no_thrash" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a1-ineligible [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (apply + [i 1])))
+              acc)))
+        (def a1-bail-sink (atom 0))
+        (defn a1-bail-loop [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (do
+                (swap! a1-bail-sink + i)
+                (recur (+ i 1) (+ acc i 1)))
+              acc)))
+        """)
+        let pid_inel = find_var_proto_id(vm, "user", "a1-ineligible")
+        let n_val = jolt.vm.value.JVal.fixnum(120i64)
+        for p in mut vm.protos {
+            p.call_count = 0u64
+            p.backedge_count = 0u64
+        }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let r_opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        r_opts.profitability_gate = true
+        let promo = jolt.opt.promotion.PromotionManager.new(
+            first_user,
+            32u64,
+            r_opts
+        )
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        jit_engine.hot_threshold = 4u64
+
+        // Part A: compile-time prescreen rejection (OP_APPLY inside loop):
+        // zero OptEngine materialization, preserves Sparkplug, zero re-attempt thrash!
+        let r1 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-ineligible", [n_val], 100_000u64)
+        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 7260i64
+        assert promo.stats.promote_rejected >= 1u64
+        let rej_attempts_1 = promo.stats.promote_attempts
+        assert rej_attempts_1 <= 3u64
+        assert opt.pool is .None && !opt.lazy_inited
+        let pu = pid_inel.to_u64()
+        assert !vm.protos[pu].jit_disabled
+        assert pu < jit_engine.sparkplug_proto_idx.len() && jit_engine.sparkplug_proto_idx[pu] != jolt.vm.value.NO_ID
+
+        let sp_steps0 = jit_engine.stats.native_steps
+        let r2 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-ineligible", [n_val], 100_000u64)
+        assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 7260i64
+        assert promo.stats.promote_attempts == rej_attempts_1
+        assert jit_engine.stats.native_steps > sp_steps0
+        assert opt.pool is .None
+
+        // Part B: runtime bailout retirement (swap! inside loop) MUST canonicalize header_pc
+        // rejection so it does NOT recompile repeatedly across different body PCs!
+        let att_before_bail = promo.stats.promote_attempts
+        let rb1 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-bail-loop", [n_val], 100_000u64)
+        assert (rb1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 7260i64
+        let att_after_bail = promo.stats.promote_attempts
+        assert att_after_bail - att_before_bail <= 3u64
+        let rb2 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-bail-loop", [n_val], 100_000u64)
+        assert (rb2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 7260i64
+        assert promo.stats.promote_attempts == att_after_bail
+    } } }
+}
+
+test "opt_a1_reload_var_redef_invalidates_same_protos_len" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (def a1-k 10)
+        (defn a1-redef-fn [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc i a1-k))
+              acc)))
+        (defn a1-redef-rej [x] (+ x a1-k))
+        """)
+        let pid_fn = find_var_proto_id(vm, "user", "a1-redef-fn")
+        let pid_rej = find_var_proto_id(vm, "user", "a1-redef-rej")
+        let .Some(vid_k) = jolt.vm.var_ns.find_var(vm.env, "user", "a1-k") else { assert false; return }
+
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        defer opt.destroy()
+        let r_opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        r_opts.profitability_gate = true
+        let promo = jolt.opt.promotion.PromotionManager.new(
+            first_user,
+            32u64,
+            r_opts
+        )
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+
+        let n50 = jolt.vm.value.JVal.fixnum(50i64)
+        // 1. Warm and promote a1-redef-fn (uses a1-k = 10 -> sum(0..49) + 50*10 = 1225 + 500 = 1725).
+        let r1 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-redef-fn", [n50], 100_000u64)
+        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 1725i64
+        let r2 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-redef-fn", [n50], 100_000u64)
+        assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 1725i64
+        assert opt.stats.entries >= 1u64
+        let old_uidx_opt: Option<u64> = .None
+        for ui in 0u64..opt.units.len() {
+            if opt.units[ui].proto_id == pid_fn && !opt.units[ui].disabled {
+                old_uidx_opt = .Some(ui)
+                break
+            }
+        }
+        let .Some(old_uidx) = old_uidx_opt else { assert false; return }
+
+        // Also record a rejection for unprofitable leaf a1-redef-rej at current var_epoch.
+        let rej_key = jolt.opt.promotion.RegionKey { proto_id: pid_rej, entry_pc: 0u32, kind: .Function }
+        let _ = jolt.opt.promotion.handle_promote_request(mut promo, mut opt, mut vm, pid_rej, 0u32, 1u32, jolt.opt.promotion.PROMOTE_FLAG_CALL)
+        assert jolt.opt.promotion.state_of(promo, rej_key) is .Rejected { .. }
+        assert !jolt.opt.promotion.can_consider(promo, rej_key, jolt.opt.promotion.EpochStamp.from_vm(vm))
+
+        // 2. Redefine a1-k to 50 WITHOUT allocating any new FnProto (vm.protos.len() UNCHANGED!).
+        let protos_len_before = vm.protos.len()
+        jolt.vm.var_ns.set_var_root(mut vm.env, vid_k, jolt.vm.value.JVal.fixnum(50i64))
+        assert vm.protos.len() == protos_len_before
+
+        // Rejection epoch is now stale -> region is re-eligible!
+        assert jolt.opt.promotion.can_consider(promo, rej_key, jolt.opt.promotion.EpochStamp.from_vm(vm))
+
+        // Running a1-redef-fn MUST invalidate the stale Opt entry (even with unchanged vm.protos.len())
+        // and compute the updated result: 1225 + 50*50 = 3725!
+        let r3 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-redef-fn", [n50], 100_000u64)
+        assert (r3.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 3725i64
+        // Original stale unit MUST be retired/disabled!
+        assert opt.units[old_uidx].disabled
+    } } }
+}

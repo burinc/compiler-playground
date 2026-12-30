@@ -11592,3 +11592,156 @@ test "jolt_jit_a3_sparkplug_plan_and_compilers_opt_loop_headers" {
         }
     }
 }
+
+test "jolt_jit_a1_tier2_promote_delta_sync_and_nit_s6" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) && !(target.arch is .X86_64) {
+                return
+            }
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.sparkplug_enabled = true
+            engine.immutable_protos = true
+            engine.hot_threshold = 4u64
+            engine.tier2_promote_enabled = true
+            engine.tier2_threshold = 64u64
+            engine.tier2_first_user_proto_id = 0u32
+            assert jolt.jit.runtime.ensure_sparkplug_stubs(mut engine)
+
+            let vm = jolt.vm.eval.Vm.new()
+            // Tight counting loop: r0 = n, r1 = i (0), r2 = acc (0), header at pc = 2.
+            // pc 0: LOAD_FIXNUM r1, 0
+            // pc 1: LOAD_FIXNUM r2, 0
+            // pc 2: LT r3, r1, r0
+            // pc 3: JUMP_IF_FALSY r3, +3 -> pc 7
+            // pc 4: ADD r2, r2, r1
+            // pc 5: INC r1, r1
+            // pc 6: JUMP -5 -> pc 2
+            // pc 7: RETURN r2
+            let p_loop = make_proto("a1_jit_loop", 1u16, 4u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 0i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LT, 3u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8, 3i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 2u8, 1u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 1u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -5i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+            ], [])
+            let loop_pid = jolt.vm.eval.register_proto(mut vm, move p_loop).ok() ?? 0u32
+            // Pre-compile Sparkplug so the single call enters Sparkplug immediately
+            // (backedge_count starts at 0, so ONLY Sparkplug PT_DELTAS can cross tier2_threshold=64!).
+            vm.protos[loop_pid.to_u64()].call_count = 4u64
+            let s1 = setup_manual_frame(mut vm, loop_pid, [jolt.vm.value.JVal.fixnum(1500i64)])
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[s1.to_u64()].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, s1)
+
+            let promote_events: u64 = 0u64
+            let seen_backedge_flag = false
+            let opt_enters: u64 = 0u64
+            let loop_key = (loop_pid.to_u64() << 32u64) | 2u64
+            jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+                mut engine, mut vm, [], [], [], [], false
+            ) { mut vm2, ev, hid, _hargs, ri =>
+                if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_PROMOTE {
+                    promote_events += 1u64
+                    assert hid == loop_pid
+                    // PT_DELTAS MUST already be flushed into vm2.protos[pu].backedge_count before driver callback!
+                    assert vm2.protos[loop_pid.to_u64()].backedge_count >= 64u64
+                    if (ri.meta0 & jolt.jit.runtime.OPT_PROMOTE_FLAG_BACKEDGE) != 0u64 {
+                        seen_backedge_flag = true
+                    }
+                    // Publish a loop-only entry at header pc = 2 via vm.opt_sync_entries!
+                    vm2.opt_sync_entries.push((loop_key, 0u32, 2u8))
+                    .Return(jolt.vm.value.JVal { word: jolt.jit.runtime.OPT_PROMOTE_RES_PROMOTED })
+                } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+                    opt_enters += 1u64
+                    assert hid == loop_pid && ri.cont_kind == 2u32
+                    // Finish remaining loop in Opt stub: sum(i..n-1) + acc
+                    let fsu = vm2.cur_fiber_slot.to_u64()
+                    let n = vm2.fibers[fsu].regs[0].as_fixnum()
+                    let i = vm2.fibers[fsu].regs[1].as_fixnum()
+                    let acc = vm2.fibers[fsu].regs[2].as_fixnum()
+                    let rem = n - i
+                    let add = rem * (i + n - 1i64) / 2i64
+                    vm2.fibers[fsu].regs[1] = jolt.vm.value.JVal.fixnum(n)
+                    vm2.fibers[fsu].regs[2] = jolt.vm.value.JVal.fixnum(acc + add)
+                    vm2.fibers[fsu].frames[0].pc = 7u32
+                    .Return(jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, 1u64, false))
+                } else {
+                    .Return(jolt.vm.value.JVal.nil())
+                }
+            }
+            assert vm.fibers[s1.to_u64()].state is .Done
+            assert vm.fibers[s1.to_u64()].result.as_fixnum() == 1500i64 * 1499i64 / 2i64
+            assert promote_events == 1u64
+            assert seen_backedge_flag
+            assert opt_enters == 1u64
+
+            // Verify A3 R2 nit S6: if sparkplug_disabled[pu] != 0 and the synchronized header set
+            // changes at scheduler sync (headers [2] -> []), sparkplug_disabled[pu] is cleared!
+            let pu = loop_pid.to_u64()
+            while engine.sparkplug_disabled.len() <= pu {
+                engine.sparkplug_disabled.push(0u8)
+            }
+            engine.sparkplug_disabled[pu] = 1u8
+            let s2 = setup_manual_frame(mut vm, loop_pid, [jolt.vm.value.JVal.fixnum(5i64)])
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[s2.to_u64()].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, s2)
+            // Disable tier2 for this run and sync with EMPTY live opt entries (header set changes [2] -> []).
+            engine.tier2_promote_enabled = false
+            jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+                mut engine, mut vm, [], [], [], [], false
+            ) { _vm2, _ev, _hid, _hargs, _ri =>
+                .Return(jolt.vm.value.JVal.nil())
+            }
+            assert vm.fibers[s2.to_u64()].state is .Done
+            assert vm.fibers[s2.to_u64()].result.as_fixnum() == 10i64
+            assert engine.sparkplug_disabled[pu] == 0u8
+
+            // Verify DRIVER_EVENT_OPT_SYNC fires on var_epoch bump even when vm.protos.len() is UNCHANGED,
+            // and OPT_SYNC_KIND_RETIRE (0u8) removes the live Opt entry cleanly!
+            let host_bump_hid = jolt.vm.eval.register_host_fn(mut vm, "test/a1-bump-var-epoch")
+            let p_sync = make_proto("a1_sync_caller", 0u16, 4u16, [], [])
+            jolt.vm.bytecode.push_wide_reg(mut p_sync.code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 0u16, host_bump_hid.to_u16(), 0u32)
+            p_sync.code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 42i16))
+            p_sync.code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8))
+            let sync_pid = jolt.vm.eval.register_proto(mut vm, move p_sync).ok() ?? 0u32
+
+            let owned_len = (if sync_pid > loop_pid { sync_pid } else { loop_pid }).to_u64() + 1u64
+            let owned2: Vec<u8> = Vec.filled(owned_len, 0u8)
+            owned2[loop_pid.to_u64()] = 2u8
+            let s3 = setup_manual_frame(mut vm, sync_pid, [])
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[s3.to_u64()].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, s3)
+            let plen_fixed = vm.protos.len()
+            let sync_events: u64 = 0u64
+            engine.tier2_promote_enabled = true
+            jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+                mut engine, mut vm, owned2.view_of(), [loop_key], [0u32], [2u8], false
+            ) { mut vm2, ev, hid, _hargs, _ri =>
+                if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL && hid == host_bump_hid {
+                    vm2.env.var_epoch += 1u64
+                    .Return(jolt.vm.value.JVal.nil())
+                } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_SYNC {
+                    sync_events += 1u64
+                    assert vm2.protos.len() == plen_fixed
+                    // Retire loop_key via OPT_SYNC_KIND_RETIRE = 0u8.
+                    vm2.opt_sync_entries.push((loop_key, 0u32, 0u8))
+                    .Return(jolt.vm.value.JVal.nil())
+                } else {
+                    .Return(jolt.vm.value.JVal.nil())
+                }
+            }
+            assert vm.fibers[s3.to_u64()].state is .Done
+            assert vm.fibers[s3.to_u64()].result.as_fixnum() == 42i64
+            assert sync_events >= 1u64
+            assert engine.opt_owned_protos[loop_pid.to_u64()] == 0u8
+        }
+    }
+}

@@ -2068,3 +2068,199 @@ test "opt_a3_diff_gc_safepoint_preemption_and_coexistence" {
     }
     }
 }
+
+priv fn run_opt_lazy_promo(
+    mut promo: jolt.opt.promotion.PromotionManager,
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal],
+    quantum: u64
+) -> RunOut needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        return .Err { class_id: jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg: "Var not found" }
+    }
+    let fn_val = vm.env.vars[vid.to_u64()].root
+    let proto_id = match vm.heap.objs[fn_val.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => return .Err { class_id: jolt.vm.var_ns.CLASS_CLASS_CAST, msg: "Var not closure" }
+    }
+    let proto = vm.protos[proto_id.to_u64()]
+    let entry_pc_opt: Option<u32> = .None
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if !ar.is_variadic && ar.param_count.to_u64() == args.len() {
+            entry_pc_opt = .Some(ar.entry_pc)
+            break
+        }
+    }
+    let .Some(entry_pc) = entry_pc_opt else {
+        return .Err { class_id: jolt.vm.var_ns.CLASS_ARITY, msg: "Arity mismatch" }
+    }
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, fn_val)
+    for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(proto.max_regs.to_u64() + args.len())
+    for a in args { regs.push(a) }
+    while regs.len() < proto.max_regs.to_u64() { regs.push(jolt.vm.value.JVal.nil()) }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id, closure_val: fn_val, pc: entry_pc, base: 0u32, ret_reg: 0u16, argc: args.len().to_u16(), extent_base: 0u32, flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    let prev_cur = vm.cur_fiber_slot
+    let prev_q = vm.preempt_quantum
+    vm.preempt_quantum = quantum
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    jit_engine.tier2_promote_enabled = promo.enabled && promo.host_supported
+    jit_engine.tier2_threshold = promo.threshold
+    jit_engine.tier2_first_user_proto_id = promo.first_user_proto_id
+
+    let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
+    let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
+    let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+        mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), false
+    ) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+            let opt_b = if ri.val.word > 0u64 && ri.val.word < quantum { ri.val.word } else { quantum }
+            let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, opt_b, ri.step)
+            if opt.last_enter_disabled || opt.last_enter_invalidated_all {
+                jolt.opt.promotion.on_unit_retired(mut promo, opt, vm2, hid, ri.cont_kind)
+            }
+            let packed = match out {
+                .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+            }
+            .Return(packed)
+        } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_PROMOTE {
+            let pres = jolt.opt.promotion.handle_promote_request(mut promo, mut opt, mut vm2, hid, ri.cont_kind, ri.step, ri.meta0)
+            .Return(jolt.vm.value.JVal { word: pres })
+        } else if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_SYNC {
+            jolt.opt.promotion.sync_epoch_invalidations(mut promo, mut opt, mut vm2)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    let outcome: RunOut = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => {
+            let e = vm.fibers[su].error
+            .Err {
+                class_id: jolt.vm.eval.throwable_class_id(vm.heap, e)
+                msg: jolt.vm.eval.throwable_message(vm.heap, e)
+            }
+        }
+        _ => .Err { class_id: jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg: "fiber did not terminate" }
+    }
+    vm.preempt_quantum = prev_q
+    vm.cur_fiber_slot = prev_cur
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    outcome
+}
+
+test "opt_a1_diff_lazy_promotion_parity" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let src = """
+            (def diff-k 7)
+            (defn diff-helper [x]
+              (loop [i 0 acc x]
+                (if (< i 6)
+                  (recur (+ i 1) (+ acc (* i diff-k)))
+                  acc)))
+            (defn diff-hot-fn [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (diff-helper i)))
+                  acc)))
+            (defn diff-osr-loop [n]
+              (let [box (atom 2)
+                    s (loop [i 0 acc @box]
+                        (if (< i n)
+                          (recur (+ i 1) (+ acc (* i 3) diff-k))
+                          acc))]
+                (+ s @box)))
+            (defn diff-mixed
+              ([n] (loop [i 0 acc 0] (if (< i n) (recur (+ i 1) (+ acc (* i i) i)) acc)))
+              ([a b] (+ (* a 10) b diff-k)))
+            (defn diff-suite [n]
+              [(diff-hot-fn n)
+               (diff-osr-loop (* n 12))
+               (diff-mixed n)
+               (diff-mixed 4 9)])
+            """
+            let _ = eval_clj(mut vm, mut rt, src)
+
+            let opt = jolt.opt.runtime.OptEngine.disabled()
+            defer opt.destroy()
+            let p_opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            p_opts.profitability_gate = true
+            let promo = jolt.opt.promotion.PromotionManager.new(
+                first_user,
+                40u64,
+                p_opts
+            )
+            let jit_engine = jolt.jit.runtime.JitEngine.new()
+            defer jit_engine.destroy()
+            jit_engine.sparkplug_enabled = true
+            jit_engine.immutable_protos = true
+            jit_engine.hot_threshold = 8u64
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let n80 = mk_i(mut vm, 80i64)
+
+            let got1 = run_opt_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "diff-suite", [n80], 100_000u64)
+            if got1 is .Ok(gv) { jolt.vm.heap.push_root(mut vm.heap, gv) }
+            let exp1 = run_interp(mut vm, mut rt, "user", "diff-suite", [n80])
+            match (exp1, got1) {
+                (.Ok(ev), .Ok(gv)) => assert jval_bits_exact_eq(vm, rt, ev, gv)
+                _ => assert false
+            }
+            assert promo.stats.lazy_inited && promo.stats.promote_compiled >= 2u64
+            assert opt.stats.entries >= 1u64 && opt.stats.loop_entries >= 1u64
+
+            // Redefine diff-k with unchanged protos.len() and verify bit-for-bit parity after invalidation!
+            let .Some(vid_k) = jolt.vm.var_ns.find_var(vm.env, "user", "diff-k") else { assert false; return }
+            let plen0 = vm.protos.len()
+            jolt.vm.var_ns.set_var_root(mut vm.env, vid_k, jolt.vm.value.JVal.fixnum(19i64))
+            assert vm.protos.len() == plen0
+
+            let got2 = run_opt_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "diff-suite", [n80], 100_000u64)
+            if got2 is .Ok(gv) { jolt.vm.heap.push_root(mut vm.heap, gv) }
+            let exp2 = run_interp(mut vm, mut rt, "user", "diff-suite", [n80])
+            match (exp2, got2) {
+                (.Ok(ev), .Ok(gv)) => assert jval_bits_exact_eq(vm, rt, ev, gv)
+                _ => assert false
+            }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}

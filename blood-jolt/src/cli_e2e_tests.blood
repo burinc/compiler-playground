@@ -1931,3 +1931,151 @@ test "jolt_cli_e2e_opt_summaries_parity_flags_sidecar_and_bundle" {
     }
     } }
 }
+
+test "jolt_cli_e2e_a1_lazy_tier2_promotion_flags_env_and_dynamic_load" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_a1_t2_")?
+        let src_dir = std.path.join(tmp.path(), "src")
+        let pkg_dir = std.path.join(src_dir, "t2demo")
+        let _ = try std.sys.Fs.make_dir_all(pkg_dir)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+
+        let cold_script = std.path.join(tmp.path(), "cold.clj")
+        write_text_checked(cold_script, "(println (+ 19 23))\n")
+
+        let hot_script = std.path.join(tmp.path(), "hot.clj")
+        write_text_checked(
+            hot_script,
+            """
+            (defn hot-sum [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc i))
+                  acc)))
+            (println (hot-sum 2000))
+            """
+        )
+
+        let dyn_script = std.path.join(tmp.path(), "dyn_extra.clj")
+        write_text_checked(
+            dyn_script,
+            """
+            (defn dyn-sum [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (* i 2)))
+                  acc)))
+            dyn-sum
+            """
+        )
+
+        write_text_checked(
+            std.path.join(pkg_dir, "dyn.clj"),
+            """
+            (ns t2demo.dyn)
+            (defn hot-dyn [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc i 1))
+                  acc)))
+            """
+        )
+        let main_src = "(ns t2demo.main)\n"
+        main_src.push("(defn -main [& args]\n")
+        main_src.push("  (let [f (requiring-resolve 't2demo.dyn/hot-dyn)\n")
+        main_src.push("        g (load-file \"$dyn_script\")]\n")
+        main_src.push("    (println (+ (f 1500) (g 1500)))))\n")
+        write_text_checked(std.path.join(pkg_dir, "main.clj"), main_src)
+
+        let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, true)
+        let target = jolt.jit.host.detect_target()
+        let is_arm64_opt = (target.arch is .Arm64) && target.is_supported()
+
+        // 1. --help lists --tier2, --no-tier2, --stats, JOLT_TIER2, JOLT_TIER2_THRESHOLD.
+        let (ch, oh, _) = run_captured(["--help"], tmp.path(), base_cfg, "")
+        assert_msg(ch == 0, "help exit=$ch")
+        assert_msg(oh.contains("--tier2") && oh.contains("--no-tier2") && oh.contains("--stats"), "missing tier2 flags in help: '$oh'")
+        assert_msg(oh.contains("JOLT_TIER2") && oh.contains("JOLT_TIER2_THRESHOLD"), "missing tier2 env vars in help: '$oh'")
+
+        // 2. Cold run FILE allocates ZERO OptEngine (opt_lazy_inited=0, promote_compiled=0).
+        let (cc, oc, ec) = run_captured(["run", "--stats", cold_script], tmp.path(), base_cfg, "")
+        assert_msg(cc == 0, "cold run failed: '$ec'")
+        assert_msg(oc == "42\n", "cold stdout='$oc'")
+        assert_msg(extract_profile_u64(ec, "opt_lazy_inited") == .Some(0u64), "cold run must not init OptEngine: '$ec'")
+        assert_msg(extract_profile_u64(ec, "promote_compiled") == .Some(0u64), "cold run must not compile: '$ec'")
+        assert_msg(ec.contains("opt promote: opt_lazy_inited=0"), "missing --stats promotion line: '$ec'")
+
+        // 3. Hot run FILE promotes lazily by default (ARM64), respects --no-tier2 / JOLT_TIER2=0 / CLI override.
+        let (ch1, oh1, eh1) = run_captured(["run", "--stats", hot_script.clone()], tmp.path(), base_cfg, "")
+        assert_msg(ch1 == 0, "hot run failed: '$eh1'")
+        assert_msg(oh1 == "1999000\n", "hot stdout='$oh1'")
+        if is_arm64_opt {
+            assert_msg(extract_profile_u64(eh1, "opt_lazy_inited") == .Some(1u64), "expected lazy init on hot run: '$eh1'")
+            assert_msg((extract_profile_u64(eh1, "promote_compiled") ?? 0u64) >= 1u64, "expected promote_compiled>=1: '$eh1'")
+        }
+
+        // --no-tier2 disables promotion even when JOLT_TIER2=1.
+        let (cno, ono, eno) = run_captured(["--no-tier2", "run", "--stats", hot_script.clone()], tmp.path(), base_cfg, "")
+        assert_msg(cno == 0, "hot --no-tier2 failed: '$eno'")
+        assert_msg(ono == "1999000\n", "hot --no-tier2 stdout='$ono'")
+        assert_msg(extract_profile_u64(eno, "opt_lazy_inited") == .Some(0u64), "--no-tier2 must not init OptEngine: '$eno'")
+        assert_msg(extract_profile_u64(eno, "promote_compiled") == .Some(0u64), "--no-tier2 must not compile: '$eno'")
+
+        // JOLT_TIER2=0 disables promotion; --tier2 CLI flag overrides JOLT_TIER2=0.
+        let env_t2_off = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, true)
+        env_t2_off.tier2_enabled = false
+        let (ce0, oe0, ee0) = run_captured(["run", hot_script.clone()], tmp.path(), env_t2_off, "")
+        assert_msg(ce0 == 0 && oe0 == "1999000\n", "JOLT_TIER2=0 run failed: o='$oe0' e='$ee0'")
+        assert_msg(extract_profile_u64(ee0, "opt_lazy_inited") == .Some(0u64), "JOLT_TIER2=0 must not init OptEngine: '$ee0'")
+
+        let (cov, oov, eov) = run_captured(["--tier2", "run", hot_script.clone()], tmp.path(), env_t2_off, "")
+        assert_msg(cov == 0 && oov == "1999000\n", "--tier2 override failed: o='$oov' e='$eov'")
+        if is_arm64_opt {
+            assert_msg(extract_profile_u64(eov, "opt_lazy_inited") == .Some(1u64), "--tier2 must override JOLT_TIER2=0: '$eov'")
+        }
+
+        // JOLT_NO_JIT=1 disables both Sparkplug and Tier 2 cleanly.
+        let env_nojit = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, true)
+        env_nojit.no_jit = true
+        let (cnj, onj, enj) = run_captured(["--tier2", "run", hot_script], tmp.path(), env_nojit, "")
+        assert_msg(cnj == 0 && onj == "1999000\n", "JOLT_NO_JIT=1 failed: o='$onj' e='$enj'")
+        assert_msg(extract_profile_u64(enj, "opt_lazy_inited") == .Some(0u64), "JOLT_NO_JIT=1 must disable Tier 2: '$enj'")
+
+        // Invalid JOLT_TIER2_THRESHOLD exits 2 cleanly.
+        let env_bad_th = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        env_bad_th.tier2_threshold_err = .Some("invalid JOLT_TIER2_THRESHOLD='0' (expected integer >= 1)")
+        let (cbad, _, ebad) = run_captured(["-e", "(+ 1 2)"], tmp.path(), env_bad_th, "")
+        assert_msg(cbad == 2, "invalid JOLT_TIER2_THRESHOLD expected exit 2, got $cbad")
+        assert_msg(ebad.contains("JOLT_TIER2_THRESHOLD"), "expected JOLT_TIER2_THRESHOLD error in '$ebad'")
+
+        // Custom low JOLT_TIER2_THRESHOLD promotes via -e.
+        let env_low_th = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, true)
+        env_low_th.tier2_threshold = 32u64
+        let (ce_hot, oe_hot, ee_hot) = run_captured(
+            ["-e", "(defn f [n] (loop [i 0 a 0] (if (< i n) (recur (+ i 1) (+ a i)) a))) (f 200)"],
+            tmp.path(),
+            env_low_th,
+            ""
+        )
+        assert_msg(ce_hot == 0 && oe_hot == "19900\n", "-e hot failed: o='$oe_hot' e='$ee_hot'")
+        if is_arm64_opt {
+            assert_msg(extract_profile_u64(ee_hot, "opt_lazy_inited") == .Some(1u64), "expected -e lazy init at low threshold: '$ee_hot'")
+        }
+
+        // 4. `run -m NS` with dynamically loaded user code via requiring-resolve + load-file promotes lazily!
+        let env_dyn = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, true)
+        env_dyn.tier2_threshold = 64u64
+        let (cdyn, odyn, edyn) = run_captured(["run", "--stats", "-m", "t2demo.main"], tmp.path(), env_dyn, "")
+        assert_msg(cdyn == 0, "run -m dyn failed: '$edyn'")
+        // hot-dyn(1500) = sum(1..1500) = 1125750; dyn-sum(1500) = 2 * sum(0..1499) = 2248500; total = 3374250.
+        assert_msg(odyn == "3374250\n", "run -m dyn stdout='$odyn' stderr='$edyn'")
+        if is_arm64_opt {
+            assert_msg(extract_profile_u64(edyn, "opt_lazy_inited") == .Some(1u64), "expected lazy init for dynamic code: '$edyn'")
+            assert_msg((extract_profile_u64(edyn, "promote_compiled") ?? 0u64) >= 2u64, "expected both requiring-resolve and load-file protos compiled: '$edyn'")
+        }
+
+        tmp.close()?
+    }
+    } }
+}
