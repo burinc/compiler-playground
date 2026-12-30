@@ -62,8 +62,11 @@ git fetch --no-tags https://github.com/isaksky/light-cljs.git master
 git subtree merge --prefix=light-cljs --squash FETCH_HEAD
 ```
 
-Keep independent fixes in their own commits. To send one upstream, use
-`git subtree split --prefix=light-cljs` and cherry-pick the corresponding
+Keep independent fixes in their own commits. In a fresh clone, run the
+fetch above before the first split so Git has the recorded upstream commit.
+You can skip the subtree merge when exporting a fix.
+
+Run `git subtree split --prefix=light-cljs` and cherry-pick the corresponding
 split commit onto a branch based on upstream master. A full split includes
 workspace-relative dependencies on Katamari that currently require this
 repository. The root workflow runs both consumers. Workflows nested inside
