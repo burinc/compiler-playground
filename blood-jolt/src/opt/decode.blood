@@ -1383,17 +1383,7 @@ pub fn prescreen_inline_linear_candidate(
     protos: [jolt.vm.bytecode.FnProto],
     max_insns: u32
 ) -> bool {
-    prescreen_inline_linear_candidate_impl(proto, arity_idx, protos, max_insns, !proto.upvalues.is_empty(), 4u32)
-}
-
-priv fn prescreen_inline_linear_candidate_impl(
-    proto: jolt.vm.bytecode.FnProto,
-    arity_idx: u16,
-    protos: [jolt.vm.bytecode.FnProto],
-    max_insns: u32,
-    allow_upvals: bool,
-    depth: u32
-) -> bool {
+    let allow_upvals = !proto.upvalues.is_empty()
     let code_len = proto.code.len()
     if code_len == 0u64 || arity_idx.to_u64() >= proto.arities.len() || proto.jit_disabled {
         return false
@@ -1423,7 +1413,7 @@ priv fn prescreen_inline_linear_candidate_impl(
         }
         if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
             let child_idx = insn.bx.to_u64()
-            if child_idx >= protos.len() || child_idx == proto.id.to_u64() || depth == 0u32 {
+            if child_idx >= protos.len() || child_idx == proto.id.to_u64() {
                 return false
             }
             if !closure_specs_valid_in_parent(proto, protos[child_idx], protos, allow_upvals) {

@@ -1835,6 +1835,12 @@ priv fn try_lower_core_op(
             return .Some((move emitted, boxed))
         }
         .Aset => {
+            // Inlined instructions inherit the caller's pre-call snapshot; refuse to lower
+            // inlined array stores until recovery can resume after the store.
+            if orig != jolt.opt.ir.NO_ID && orig.to_u64() < w.origins.len()
+                && w.origins[orig.to_u64()].inline_parent != jolt.opt.ir.NO_ID {
+                return .None
+            }
             if args.len() != 3u64 { return .None }
             let arr = w_canon(w, args[0])
             let idx = w_canon(w, args[1])
@@ -2782,11 +2788,27 @@ pub fn is_inlineable_callee_template(callee: jolt.opt.ir.Graph, max_inline_nodes
         let n = callee.nodes[i]
         if is_dead(n) { continue }
         match n.op {
-            .BailUnsupported | .Deopt | .MakeMutCell | .LoadMutCell | .StoreMutCell => return false
+            .BailUnsupported | .Deopt | .MakeMutCell | .LoadMutCell | .StoreMutCell
+            | .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8
+            | .SetVar | .DefVar | .DefOnce | .SetFieldIc => return false
             _ => ()
         }
     }
     true
+}
+
+priv fn callee_has_mutating_host_call(callee: jolt.opt.ir.Graph, m: jolt.opt.module.ModuleIndex) -> bool {
+    for i in 0..callee.nodes.len() {
+        let n = callee.nodes[i]
+        if is_dead(n) { continue }
+        if n.op is .CallHost {
+            match jolt.opt.module.recognize_core_hid(m, n.aux) {
+                .Aset | .None => return true
+                _ => ()
+            }
+        }
+    }
+    false
 }
 
 priv fn can_inline_callee_budget(callee: jolt.opt.ir.Graph, cur_live: u32, cfg: OptConfig) -> bool {
@@ -2796,12 +2818,13 @@ priv fn can_inline_callee_budget(callee: jolt.opt.ir.Graph, cur_live: u32, cfg: 
 
 priv fn can_inline_callee_with_caps(
     callee: jolt.opt.ir.Graph,
+    m: jolt.opt.module.ModuleIndex,
     cur_live: u32,
     cfg: OptConfig,
     call_argc: u64,
     cap_argc: u64
 ) -> bool {
-    if !can_inline_callee_budget(callee, cur_live, cfg) {
+    if !can_inline_callee_budget(callee, cur_live, cfg) || callee_has_mutating_host_call(callee, m) {
         return false
     }
     for i in 0..callee.nodes.len() {
@@ -2900,6 +2923,14 @@ priv fn splice_single_block_callee(
             inline_parent: call_orig
         })
     }
+    let fallback_orig = w.origins.len().to_u32()
+    w.origins.push(jolt.opt.ir.Origin {
+        proto_id: callee.proto_id
+        pc: 0u32
+        completed_steps: 0u32
+        phase: .BeforeInstruction
+        inline_parent: call_orig
+    })
     for di in 0..callee.deps.len() {
         w_add_dep_once(mut w, callee.deps[di])
     }
@@ -2980,7 +3011,7 @@ priv fn splice_single_block_callee(
         let co = if oid.to_u64() < callee.node_origin.len() && callee.node_origin[oid.to_u64()] != jolt.opt.ir.NO_ID {
             orig_base + callee.node_origin[oid.to_u64()]
         } else {
-            call_orig
+            fallback_orig
         }
         let cf = if oid.to_u64() < callee.facts.len() { callee.facts[oid.to_u64()] } else { jolt.opt.ir.Fact.top() }
         let nid = w_new_node(mut w, new_n, cf, co, call_snap)
@@ -3082,7 +3113,7 @@ priv fn pass_inline_and_devirt(
                             // Try bounded inlining first if depth allows.
                             if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id && !proto_in_inline_chain(w, orig, impl_pid) {
                                 if lift_callee(impl_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                    if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), 0u64) {
+                                    if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), 0u64) {
                                         let before_out = out_list.len()
                                         if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                             cur_live += (out_list.len() - before_out).to_u32()
@@ -3121,7 +3152,7 @@ priv fn pass_inline_and_devirt(
                         cap_args.push(w_canon(w, w.operands[cn_obj.a.to_u64() + k]))
                     }
                     if lift_callee(target_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                        if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), cap_args.len()) {
+                        if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), cap_args.len()) {
                             let before_out = out_list.len()
                             if splice_single_block_callee(mut w, callee_g, cargs, cap_args, orig, snap, mut out_list) is .Some(rv) {
                                 cur_live += (out_list.len() - before_out).to_u32()
@@ -3184,7 +3215,7 @@ priv fn pass_inline_and_devirt(
                                             }
                                             if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id && !proto_in_inline_chain(w, orig, impl_pid) {
                                                 if lift_callee(impl_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                                    if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), 0u64) {
+                                                    if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), 0u64) {
                                                         let before_out = out_list.len()
                                                         if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                                             cur_live += (out_list.len() - before_out).to_u32()
@@ -3210,7 +3241,7 @@ priv fn pass_inline_and_devirt(
                                 w_add_dep_once(mut w, jolt.opt.ir.Dep { kind: .ProtoDep, id0: target_pid, id1: cargs.len().to_u32(), version: 0u64, expected: 0u64 })
                                 if cfg.max_inline_depth > 0u32 && target_pid != w.proto_id && !proto_in_inline_chain(w, orig, target_pid) {
                                     if lift_callee(target_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                        if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), 0u64) {
+                                        if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), 0u64) {
                                             let before_out = out_list.len()
                                             if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                                 cur_live += (out_list.len() - before_out).to_u32()
@@ -3240,7 +3271,7 @@ priv fn pass_inline_and_devirt(
                     cargs.push(w_canon(w, w.operands[n.a.to_u64() + k]))
                 }
                 if lift_callee(n.aux, cargs.len().to_u16()) is .Some(callee_g) {
-                    if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), 0u64) {
+                    if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), 0u64) {
                         let before_out = out_list.len()
                         if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                             cur_live += (out_list.len() - before_out).to_u32()
@@ -4554,6 +4585,28 @@ priv fn ensure_vclosure_span(
     .Some(span)
 }
 
+priv fn propagate_escaping_closure_caps(w: WorkIr, candidates: [u32], mut escaping: Vec<bool>) {
+    let n_nodes = w.nodes.len()
+    let changed = true
+    while changed {
+        changed = false
+        for ci in 0..candidates.len() {
+            let v = candidates[ci]
+            if !escaping[v.to_u64()] { continue }
+            let n = w.nodes[v.to_u64()]
+            if is_varargs(n) && n.a.to_u64() + n.b.to_u64() <= w.operands.len() {
+                for k in 0..n.b.to_u64() {
+                    let cap = w_canon(w, w.operands[n.a.to_u64() + k])
+                    if cap != jolt.opt.ir.NO_ID && cap.to_u64() < n_nodes && !escaping[cap.to_u64()] {
+                        escaping[cap.to_u64()] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Partial escape analysis & snapshot virtualization for non-escaping closures.
 // Eliminates MakeClosure nodes whose captures are immutable and that have no
 // escaping IR/edge/virtual-collection uses, rewriting snapshot references into
@@ -4654,24 +4707,7 @@ priv fn virtualize_nonescaping_closures(vm: jolt.vm.eval.Vm, mut w: WorkIr) -> b
     }
 
     // Propagate escaping status through captures of escaping MakeClosures.
-    let changed = true
-    while changed {
-        changed = false
-        for ci in 0..candidates.len() {
-            let v = candidates[ci]
-            if !escaping[v.to_u64()] { continue }
-            let n = w.nodes[v.to_u64()]
-            if is_varargs(n) && n.a.to_u64() + n.b.to_u64() <= w.operands.len() {
-                for k in 0..n.b.to_u64() {
-                    let cap = w_canon(w, w.operands[n.a.to_u64() + k])
-                    if cap != jolt.opt.ir.NO_ID && cap.to_u64() < n_nodes && !escaping[cap.to_u64()] {
-                        escaping[cap.to_u64()] = true
-                        changed = true
-                    }
-                }
-            }
-        }
-    }
+    propagate_escaping_closure_caps(w, candidates.view_of(), mut escaping)
 
     // Reject excessively deep nested closure chains (> 8 levels).
     let depth_changed = true
@@ -4686,24 +4722,7 @@ priv fn virtualize_nonescaping_closures(vm: jolt.vm.eval.Vm, mut w: WorkIr) -> b
             }
         }
         if depth_changed {
-            let p_changed = true
-            while p_changed {
-                p_changed = false
-                for ci in 0..candidates.len() {
-                    let v = candidates[ci]
-                    if !escaping[v.to_u64()] { continue }
-                    let n = w.nodes[v.to_u64()]
-                    if is_varargs(n) && n.a.to_u64() + n.b.to_u64() <= w.operands.len() {
-                        for k in 0..n.b.to_u64() {
-                            let cap = w_canon(w, w.operands[n.a.to_u64() + k])
-                            if cap != jolt.opt.ir.NO_ID && cap.to_u64() < n_nodes && !escaping[cap.to_u64()] {
-                                escaping[cap.to_u64()] = true
-                                p_changed = true
-                            }
-                        }
-                    }
-                }
-            }
+            propagate_escaping_closure_caps(w, candidates.view_of(), mut escaping)
         }
     }
 

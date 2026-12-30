@@ -216,7 +216,8 @@ priv fn build_lift_cfg(
             if i + 1u64 < n {
                 is_leader[i + 1u64] = true
             }
-        } else if jolt.opt.decode.is_fallthrough_terminator(insn.op) {
+        } else if jolt.opt.decode.is_fallthrough_terminator(insn.op)
+            || insn.op == jolt.vm.bytecode.OP_PUSH_HANDLER {
             if i + 1u64 < n {
                 is_leader[i + 1u64] = true
             }
@@ -559,6 +560,9 @@ priv fn apply_insn_liveness_bwd(
 priv fn compute_may_def_and_liveness(
     insns: [jolt.opt.decode.DecodedInsn],
     blocks: [LiftCfgBlock],
+    proto: jolt.vm.bytecode.FnProto,
+    pc_to_idx: Map<u32, u32>,
+    insn_to_blk: [u32],
     entry_blks: [u32],
     entry_param_counts: [u16],
     max_regs: u64,
@@ -595,6 +599,33 @@ priv fn compute_may_def_and_liveness(
                 let s = blocks[bi].succs[si].to_u64()
                 if bs_or_into(mut may_def_in[s], may_def_out[bi]) {
                     changed = true
+                }
+            }
+            let last_insn = insns[e_i - 1u64]
+            if last_insn.op == jolt.vm.bytecode.OP_PUSH_HANDLER {
+                let h_idx = last_insn.bx.to_u64()
+                if h_idx < proto.handlers.len() {
+                    let h = proto.handlers[h_idx]
+                    if h.has_catch {
+                        if pc_to_idx.lookup(h.catch_pc) is .Some(cidx) {
+                            let cblk = insn_to_blk[cidx.to_u64()].to_u64()
+                            let catch_md = clone_u64s(may_def_out[bi])
+                            if h.exc_reg.to_u64() < max_regs {
+                                bs_set(mut catch_md, h.exc_reg.to_u64())
+                            }
+                            if bs_or_into(mut may_def_in[cblk], catch_md) {
+                                changed = true
+                            }
+                        }
+                    }
+                    if h.has_finally {
+                        if pc_to_idx.lookup(h.finally_pc) is .Some(fidx) {
+                            let fblk = insn_to_blk[fidx.to_u64()].to_u64()
+                            if bs_or_into(mut may_def_in[fblk], may_def_out[bi]) {
+                                changed = true
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -644,6 +675,31 @@ priv fn compute_may_def_and_liveness(
             for si in 0u64..blocks[bi].succs.len() {
                 let s = blocks[bi].succs[si].to_u64()
                 let _ = bs_or_into(mut new_out, live_in[s])
+            }
+            let last_insn = insns[blocks[bi].end_i.to_u64() - 1u64]
+            if last_insn.op == jolt.vm.bytecode.OP_PUSH_HANDLER {
+                let h_idx = last_insn.bx.to_u64()
+                if h_idx < proto.handlers.len() {
+                    let h = proto.handlers[h_idx]
+                    if h.has_catch {
+                        if pc_to_idx.lookup(h.catch_pc) is .Some(cidx) {
+                            let cblk = insn_to_blk[cidx.to_u64()].to_u64()
+                            let clive = clone_u64s(live_in[cblk])
+                            if h.exc_reg.to_u64() < max_regs {
+                                bs_clear(mut clive, h.exc_reg.to_u64())
+                            }
+                            let _ = bs_or_into(mut new_out, clive)
+                        }
+                    }
+                    if h.has_finally {
+                        if pc_to_idx.lookup(h.finally_pc) is .Some(fidx) {
+                            let fblk = insn_to_blk[fidx.to_u64()].to_u64()
+                            let _ = bs_or_into(mut new_out, live_in[fblk])
+                        }
+                    }
+                } else {
+                    let _ = bs_or_into(mut new_out, may_def_out[bi])
+                }
             }
             let new_in = make_zero_u64s(words)
             for w in 0u64..words {
@@ -2629,6 +2685,9 @@ pub fn lift_function(
     let (may_def_in, _may_def_out, live_in, live_out) = compute_may_def_and_liveness(
         insns,
         cfg_blocks,
+        proto,
+        pc_to_idx,
+        insn_to_blk,
         [ar_entry_cfg],
         [ar.param_count],
         proto.max_regs.to_u64(),
@@ -2785,6 +2844,9 @@ pub fn lift_loop(
     let (may_def_in, _may_def_out, live_in, live_out) = compute_may_def_and_liveness(
         insns,
         cfg_blocks,
+        proto,
+        pc_to_idx,
+        insn_to_blk,
         entry_blks,
         entry_pcnts,
         proto.max_regs.to_u64(),

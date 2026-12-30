@@ -621,14 +621,15 @@ priv fn lower_virtual_closure_recs(
             let child_cnt = g.operands[child_sp + 2u64]
             lower_virtual_closure_recs(mut lir, g, node_to_vreg, 0xFFFFu16, child_sp, child_cnt, depth + 1u32)?
         } else {
-            let vr = node_vreg(node_to_vreg, entry)?
+            let entry_nid = entry
+            let vr = node_vreg(node_to_vreg, entry_nid)?
             let rep = lir.vreg_rep[vr.to_u64()]
             lir.exit_recs.push(LirExitRec {
                 vm_reg: 0xFFFFu16
                 kind: .NodeVal
                 vreg: vr
                 rep
-                const_bits: 0u64
+                const_bits: entry_nid.to_u64() + 1u64
                 aux: 0u32
             })
         }
@@ -710,7 +711,7 @@ priv fn lower_exit(
                     kind: rec.kind
                     vreg: vr
                     rep
-                    const_bits: 0u64
+                    const_bits: rec.value_id.to_u64() + 1u64
                     aux: rec.aux
                 })
             }
@@ -754,14 +755,15 @@ priv fn lower_exit(
                     aux: rec.aux
                 })
                 for j in 0..cnt {
-                    let vr = node_vreg(node_to_vreg, g.operands[span_start + j])?
+                    let elem_nid = g.operands[span_start + j]
+                    let vr = node_vreg(node_to_vreg, elem_nid)?
                     let rep = lir.vreg_rep[vr.to_u64()]
                     lir.exit_recs.push(LirExitRec {
                         vm_reg: 0xFFFFu16
                         kind: .NodeVal
                         vreg: vr
                         rep
-                        const_bits: 0u64
+                        const_bits: elem_nid.to_u64() + 1u64
                         aux: 0u32
                     })
                 }
@@ -782,14 +784,15 @@ priv fn lower_exit(
                     aux: rec.aux
                 })
                 for j in 0..cnt {
-                    let vr = node_vreg(node_to_vreg, g.operands[span_start + 1u64 + j])?
+                    let field_nid = g.operands[span_start + 1u64 + j]
+                    let vr = node_vreg(node_to_vreg, field_nid)?
                     let rep = lir.vreg_rep[vr.to_u64()]
                     lir.exit_recs.push(LirExitRec {
                         vm_reg: 0xFFFFu16
                         kind: .NodeVal
                         vreg: vr
                         rep
-                        const_bits: 0u64
+                        const_bits: field_nid.to_u64() + 1u64
                         aux: 0u32
                     })
                 }

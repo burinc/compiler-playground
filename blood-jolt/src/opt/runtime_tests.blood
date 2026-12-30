@@ -1574,3 +1574,174 @@ test "opt_runtime_lifted_closure_zero_alloc_identity_and_gc_recovery" {
     }
     }
 }
+
+test "opt_runtime_closure_review_regressions_s1_s2_s3" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn s1-bump-then-oob [^longs arr i j]
+  (let [f (fn [] (aset arr i (+ (aget arr i) 1)) (aget arr j))]
+    (f)))
+
+(defn s1-indirect-aset-oob [^longs arr i j]
+  (let [s aset
+        f (fn [] (s arr i (+ (aget arr i) 1)) (aget arr j))]
+    (f)))
+
+(defn s1-caller [f arr i j]
+  (try (f arr i j) (catch Exception _ :caught)))
+
+(defn s2-try-catch-closure [flag k n]
+  (let [f (fn [x] (+ x k))]
+    (if flag
+      (f n)
+      (try (/ 1 0) (catch Exception _ (f n))))))
+
+(defn s2-try-finally-closure [flag k n a]
+  (let [f (fn [x] (+ x k))]
+    (if flag
+      (f n)
+      (try 1 (finally (reset! a (f n)))))))
+
+(defn s2-loop-then-catch-closure [k n]
+  (let [f (fn [x] (+ x k))
+        s (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (f i)))
+              acc))]
+    (try (/ 1 0) (catch Exception _ (+ s (f n))))))
+
+(defn s3-boxed-identity [b flag]
+  (let [big (* b 100000000)
+        f (fn [] big)]
+    (if flag
+      (+ (f) 0)
+      (try (identical? big (f)) (catch Exception _ false)))))
+
+(defn s3-boxed-double-identity [x flag]
+  (let [d (+ (double x) 0.25)
+        f (fn [] d)]
+    (if flag
+      (+ (f) 1.0)
+      (try (identical? d (f)) (catch Exception _ false)))))
+""")
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            opts.profitability_gate = true
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else {
+                assert false
+                return
+            }
+            defer opt.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else {
+                assert false
+                return
+            }
+
+            // S1: Refusing inlined array stores keeps aset increment at-most-once on OOB.
+            let pid_s1_direct = find_var_proto_id(vm, "user", "s1-bump-then-oob")
+            let pid_s1_indirect = find_var_proto_id(vm, "user", "s1-indirect-aset-oob")
+            assert !jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s1_direct)
+            assert !jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s1_indirect)
+            let _ = eval_clj(mut vm, mut rt, "(def s1-arr (long-array [10 20]))")
+            let arr_v = match jolt.vm.var_ns.find_var(vm.env, "user", "s1-arr") {
+                .Some(vid) => vm.env.vars[vid.to_u64()].root
+                .None => { assert false; return }
+            }
+            let fn_s1_direct = match jolt.vm.var_ns.find_var(vm.env, "user", "s1-bump-then-oob") {
+                .Some(vid) => vm.env.vars[vid.to_u64()].root
+                .None => { assert false; return }
+            }
+            let fn_s1_indirect = match jolt.vm.var_ns.find_var(vm.env, "user", "s1-indirect-aset-oob") {
+                .Some(vid) => vm.env.vars[vid.to_u64()].root
+                .None => { assert false; return }
+            }
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, arr_v)
+            jolt.vm.heap.push_root(mut vm.heap, fn_s1_direct)
+            jolt.vm.heap.push_root(mut vm.heap, fn_s1_indirect)
+            let v0 = jolt.vm.value.JVal.fixnum(0i64)
+            let v9 = jolt.vm.value.JVal.fixnum(9i64)
+            let (s1_res1, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s1-caller", [fn_s1_direct, arr_v, v0, v9], 100_000u64)
+            let s1_after1 = eval_clj(mut vm, mut rt, "(aget s1-arr 0)")
+            assert s1_res1.is_keyword()
+            assert s1_after1.is_fixnum() && s1_after1.as_fixnum() == 11i64
+            let (s1_res2, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s1-caller", [fn_s1_indirect, arr_v, v0, v9], 100_000u64)
+            let s1_after2 = eval_clj(mut vm, mut rt, "(aget s1-arr 0)")
+            assert s1_res2.is_keyword()
+            assert s1_after2.is_fixnum() && s1_after2.as_fixnum() == 12i64
+
+            // S2: Lifted closures used exclusively in catch/finally or after a loop remain live across OP_PUSH_HANDLER bailout.
+            let pid_s2_catch = find_var_proto_id(vm, "user", "s2-try-catch-closure")
+            let pid_s2_fin = find_var_proto_id(vm, "user", "s2-try-finally-closure")
+            let pid_s2_loop = find_var_proto_id(vm, "user", "s2-loop-then-catch-closure")
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s2_catch)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s2_fin)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s2_loop)
+
+            let v7 = jolt.vm.value.JVal.fixnum(7i64)
+            let v10 = jolt.vm.value.JVal.fixnum(10i64)
+            let f_true = jolt.vm.value.JVal.true_val()
+            let f_false = jolt.vm.value.JVal.false_val()
+
+            let (s2_ok, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s2-try-catch-closure", [f_true, v7, v10], 100_000u64)
+            let e_s2c = opt.stats.entries
+            let (s2_catch, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s2-try-catch-closure", [f_false, v7, v10], 100_000u64)
+            assert opt.stats.entries > e_s2c
+            assert s2_ok.is_fixnum() && s2_ok.as_fixnum() == 17i64
+            assert s2_catch.is_fixnum() && s2_catch.as_fixnum() == 17i64
+
+            let _ = eval_clj(mut vm, mut rt, "(def s2-fin-atom (atom 0))")
+            let fin_atom = match jolt.vm.var_ns.find_var(vm.env, "user", "s2-fin-atom") {
+                .Some(vid) => vm.env.vars[vid.to_u64()].root
+                .None => { assert false; return }
+            }
+            jolt.vm.heap.push_root(mut vm.heap, fin_atom)
+            let (s2_fin_ok, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s2-try-finally-closure", [f_true, v7, v10, fin_atom], 100_000u64)
+            let e_s2f = opt.stats.entries
+            let (s2_fin_res, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s2-try-finally-closure", [f_false, v7, v10, fin_atom], 100_000u64)
+            let s2_fin_val = eval_clj(mut vm, mut rt, "@s2-fin-atom")
+            assert opt.stats.entries > e_s2f
+            assert s2_fin_ok.is_fixnum() && s2_fin_ok.as_fixnum() == 17i64
+            assert s2_fin_res.is_fixnum() && s2_fin_res.as_fixnum() == 1i64
+            assert s2_fin_val.is_fixnum() && s2_fin_val.as_fixnum() == 17i64
+
+            let e_s2l = opt.stats.entries
+            let (s2_loop_res, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s2-loop-then-catch-closure", [v7, v10], 100_000u64)
+            assert opt.stats.entries > e_s2l
+            // sum_{i=0..9} (i+7) + (10+7) = 115 + 17 = 132
+            assert s2_loop_res.is_fixnum() && s2_loop_res.as_fixnum() == 132i64
+
+            // S3: Boxed Long64 and Double shared between local register and captured closure keep identical? == true after bailout recovery.
+            let pid_s3_long = find_var_proto_id(vm, "user", "s3-boxed-identity")
+            let pid_s3_dbl = find_var_proto_id(vm, "user", "s3-boxed-double-identity")
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s3_long)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s3_dbl)
+
+            let vbig = jolt.vm.value.JVal.fixnum(100_000_000i64)
+            let (s3_t, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s3-boxed-identity", [vbig, f_true], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, s3_t)
+            let e_s3l = opt.stats.entries
+            let (s3_f, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s3-boxed-identity", [vbig, f_false], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, s3_f)
+            let exp_s3_t = eval_clj(mut vm, mut rt, "(* 100000000 100000000)")
+            assert opt.stats.entries > e_s3l
+            assert jolt.vm.ops.equiv(vm.heap, s3_t, exp_s3_t)
+            assert s3_f.is_bool() && s3_f.as_bool()
+
+            let (s3d_t, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s3-boxed-double-identity", [v10, f_true], 100_000u64)
+            let e_s3d = opt.stats.entries
+            let (s3d_f, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s3-boxed-double-identity", [v10, f_false], 100_000u64)
+            assert opt.stats.entries > e_s3d
+            assert jolt.vm.ops.is_double_val(vm.heap, s3d_t)
+            assert s3d_f.is_bool() && s3d_f.as_bool()
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}

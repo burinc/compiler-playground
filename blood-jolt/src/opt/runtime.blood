@@ -1902,13 +1902,30 @@ priv fn restore_exit_snapshot(
     }
 
     // Phase 2: box and root ALL NodeVal slots (including all virtual object captures/elements)
-    // BEFORE allocating Captures or materializing any virtual objects.
+    // BEFORE allocating Captures or materializing any virtual objects. Deduplicate boxing
+    // per source SSA value id (`rec.const_bits = node_id + 1`) so registers and captures share
+    // exact boxed-object identity.
+    let box_cache: Map<u64, jolt.vm.value.JVal> = Map.new()
     let slot_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(rec_count)
     for k in 0u64..rec_count {
         let rec = opt.units[uidx].exit_recs[rec_start + k]
         if rec.kind is .NodeVal {
-            let v = box_word_by_rep(mut vm, ep.read_at(k), rec.rep)
-            jolt.vm.heap.push_root(mut vm.heap, v)
+            let bkey = rec.const_bits
+            let v = if bkey != 0u64 {
+                match box_cache.get_cloned(bkey) {
+                    .Some(existing) => existing
+                    .None => {
+                        let boxed = box_word_by_rep(mut vm, ep.read_at(k), rec.rep)
+                        jolt.vm.heap.push_root(mut vm.heap, boxed)
+                        box_cache.insert(bkey, boxed)
+                        boxed
+                    }
+                }
+            } else {
+                let boxed = box_word_by_rep(mut vm, ep.read_at(k), rec.rep)
+                jolt.vm.heap.push_root(mut vm.heap, boxed)
+                boxed
+            }
             slot_vals.push(v)
         } else {
             slot_vals.push(jolt.vm.value.JVal.nil())
