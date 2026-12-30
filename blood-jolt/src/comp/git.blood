@@ -42,7 +42,13 @@ priv fn resolve_tag(c: Coordinate, cache: str) -> Result<str, str> needs { std.s
     let tag = c.tag
     let dir = "$cache/tags/${segment(c.url)}"
     let path = "$dir/${segment(tag)}"
-    let cached = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if tag == "." || tag == ".." { return .Err("invalid :git/tag for ${c.lib}") }
+    let cached = if exists(path) {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return .Err("cannot read git tag cache $path")
+            std.Malformed { .. } => return .Err("invalid git tag cache $path")
+        }
+    } else { "" }
     let parts = cached.trim().split(" ")
     let commit = ""
     let obj = "-"
@@ -61,8 +67,8 @@ priv fn resolve_tag(c: Coordinate, cache: str) -> Result<str, str> needs { std.s
         }
         if obj == "-" { return .Err("git dep ${c.lib}: no such :git/tag $tag") }
         if commit.is_empty() { commit = move obj; obj = "-" }
-        let _ = try std.sys.Fs.make_dir_all(dir)
-        let _ = try std.sys.Fs.write_atomic(path, "$commit $obj")
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .Err("cannot create git tag cache $dir") }
+        std.sys.Fs.write_atomic(path, "$commit $obj") catch { std.sys.IoError { .. } => return .Err("cannot cache git tag $path") }
     }
     if !commit.starts_with(c.sha) && !obj.starts_with(c.sha) {
         return .Err("git dep ${c.lib}: :git/sha ${c.sha} does not match :git/tag $tag")

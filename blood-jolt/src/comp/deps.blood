@@ -27,15 +27,19 @@ pub struct DepsConfig {
     pub paths: Vec<str>
     pub extra_paths: Vec<str>
     pub aliases: Map<str, AliasConfig>
-    pub local_roots: Vec<str>
+    has_paths: bool
+    pub deps: Map<str, Dependency>
+    alias_deps: Map<str, Map<str, Dependency>>
 }
 
-priv fn empty_deps_config() -> DepsConfig {
+priv fn DepsConfig.empty() -> DepsConfig {
     DepsConfig {
         paths: []
         extra_paths: []
         aliases: Map.new()
-        local_roots: []
+        has_paths: false
+        deps: Map.new()
+        alias_deps: Map.new()
     }
 }
 
@@ -56,25 +60,9 @@ priv fn empty_ns_header() -> NsHeader {
     }
 }
 
-priv enum Dependency {
+pub enum Dependency {
     Local(str)
     Git(jolt.comp.git.Coordinate)
-}
-
-priv struct ParsedDeps {
-    config: DepsConfig
-    has_paths: bool
-    deps: Map<str, Dependency>
-    alias_deps: Map<str, Map<str, Dependency>>
-}
-
-priv fn ParsedDeps.empty() -> ParsedDeps {
-    ParsedDeps {
-        config: empty_deps_config()
-        has_paths: false
-        deps: Map.new()
-        alias_deps: Map.new()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -457,7 +445,7 @@ priv fn parse_alias_entry(
     .Ok(move cfg)
 }
 
-priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
+pub fn parse_deps_edn(source: str) -> Result<DepsConfig, str> {
     let bytes: [u8] = source
     let tree = jolt.parser.parse_bytes(bytes) catch {
         err => return .Err(err.message())
@@ -465,7 +453,7 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
     let roots: Vec<katamari.syntax.NodeId> = []
     expand_elements(tree, bytes, tree.roots.view_of(), mut roots)
     if roots.is_empty() {
-        return .Ok(ParsedDeps.empty())
+        return .Ok(DepsConfig.empty())
     }
     if roots.len() > 1 {
         return .Err("deps.edn must contain a single top-level map")
@@ -476,18 +464,18 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
     if (entries.len() & 1) != 0 {
         return .Err("deps.edn root map has an odd number of forms")
     }
-    let parsed = ParsedDeps.empty()
+    let parsed = DepsConfig.empty()
     let i: u64 = 0
     while i + 1 < entries.len() {
         if keyword_text(tree, bytes, entries[i], default_ns) is .Some(k) {
             let val_id = entries[i + 1]
             if k == "paths" {
                 let ps = parse_string_vec(tree, bytes, val_id, ":paths")?
-                parsed.config.paths = move ps
+                parsed.paths = move ps
                 parsed.has_paths = true
             } else if k == "extra-paths" {
                 let ps = parse_string_vec(tree, bytes, val_id, ":extra-paths")?
-                extend_unique(mut parsed.config.extra_paths, ps.view_of())
+                extend_unique(mut parsed.extra_paths, ps.view_of())
             } else if k == "deps" {
                 extract_deps(tree, bytes, val_id, mut parsed.deps)?
             } else if k == "aliases" {
@@ -503,7 +491,7 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
                         let a_deps: Map<str, Dependency> = Map.new()
                         let acfg = parse_alias_entry(tree, bytes, aentries[j + 1], mut a_deps)?
                         parsed.alias_deps.insert(aname.clone(), move a_deps)
-                        parsed.config.aliases.insert(move aname, move acfg)
+                        parsed.aliases.insert(move aname, move acfg)
                     }
                     j += 2
                 }
@@ -512,15 +500,6 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
         i += 2
     }
     .Ok(move parsed)
-}
-
-/// Parse a `deps.edn` source string into a `DepsConfig`.
-pub fn parse_deps_edn(source: str) -> Result<DepsConfig, str> {
-    let parsed = parse_deps_edn_raw(source)?
-    for k in parsed.deps.keys_view() {
-        if parsed.deps.get_view(k) is .Some(.Local(root)) { push_unique(mut parsed.config.local_roots, root.clone()) }
-    }
-    .Ok(move parsed.config)
 }
 
 // ---------------------------------------------------------------------------
@@ -619,12 +598,12 @@ priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn read_project_file(file: str) -> Result<ParsedDeps, str> needs { std.sys.Fs } {
+priv fn read_project_file(file: str) -> Result<DepsConfig, str> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(file) catch {
         std.sys.IoError { .. } => return .Err("cannot read $file")
         std.Malformed { .. } => return .Err("invalid UTF-8 in $file")
     }
-    match parse_deps_edn_raw(text) {
+    match parse_deps_edn(text) {
         .Ok(p) => .Ok(move p)
         .Err(e) => .Err("$file: $e")
     }
@@ -664,17 +643,6 @@ pub struct ResolvedProject {
     pub main_opts: Vec<str>
 }
 
-pub fn resolve_source_roots(
-    project_dir: str,
-    aliases: [str],
-    sdeps_override: Option<str>
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    match resolve_project(project_dir, .None, aliases, sdeps_override) {
-        .Ok(project) => move project.roots
-        .Err(_) => []
-    }
-}
-
 /// Resolve ordered, normalized source roots for `project_dir`, applying
 /// `aliases` and an optional `-Sdeps` EDN override string.
 ///
@@ -696,20 +664,20 @@ pub fn resolve_project(
     let base = std.path.parent(file) catch { NotFound { .. } => "." }
     let merged = if deps_file.is_some() || fs_exists(file) {
         read_project_file(file)?
-    } else { ParsedDeps.empty() }
+    } else { DepsConfig.empty() }
 
     if sdeps_override is .Some(sdeps_src) {
-        let ov = parse_deps_edn_raw(sdeps_src)?
+        let ov = parse_deps_edn(sdeps_src)?
         if ov.has_paths {
-            merged.config.paths = move ov.config.paths
+            merged.paths = move ov.paths
             merged.has_paths = true
         }
-        extend_unique(mut merged.config.extra_paths, ov.config.extra_paths.view_of())
+        extend_unique(mut merged.extra_paths, ov.extra_paths.view_of())
         merge_deps(mut merged.deps, move ov.deps)
         let names: Vec<str> = []
-        for k in ov.config.aliases.keys_view() { names.push(k.clone()) }
+        for k in ov.aliases.keys_view() { names.push(k.clone()) }
         for k in names {
-            if ov.config.aliases.remove(k) is .Some(ac) { merged.config.aliases.insert(k.clone(), move ac) }
+            if ov.aliases.remove(k) is .Some(ac) { merged.aliases.insert(k.clone(), move ac) }
             if ov.alias_deps.remove(k) is .Some(deps) { merged.alias_deps.insert(k.clone(), move deps) }
         }
     }
@@ -720,7 +688,7 @@ pub fn resolve_project(
 
     for i in 0..aliases.len() {
         let key = strip_leading_colon(aliases[i])
-        if merged.config.aliases.get_view(key) is .Some(ac) {
+        if merged.aliases.get_view(key) is .Some(ac) {
             // Paths accumulate, but the last alias that specifies :main-opts wins.
             if ac.has_main_opts {
                 main_opts.clear()
@@ -752,8 +720,8 @@ pub fn resolve_project(
     for i in 0..alias_extra_paths.len() {
         push_unique(mut roots, resolve_against(base, alias_extra_paths[i]))
     }
-    for i in 0..merged.config.extra_paths.len() {
-        push_unique(mut roots, resolve_against(base, merged.config.extra_paths[i]))
+    for i in 0..merged.extra_paths.len() {
+        push_unique(mut roots, resolve_against(base, merged.extra_paths[i]))
     }
     match alias_replace_paths {
         .Some(rp) => {
@@ -763,8 +731,8 @@ pub fn resolve_project(
         }
         .None => {
             if merged.has_paths {
-                for i in 0..merged.config.paths.len() {
-                    push_unique(mut roots, resolve_against(base, merged.config.paths[i]))
+                for i in 0..merged.paths.len() {
+                    push_unique(mut roots, resolve_against(base, merged.paths[i]))
                 }
             } else {
                 push_unique(mut roots, resolve_against(base, "src"))
@@ -783,10 +751,10 @@ pub fn resolve_project(
         pos += 1
         if !visited.insert(dir.clone()) { continue }
         let manifest = resolve_against(dir, "deps.edn")
-        let sub = if fs_exists(manifest) { read_project_file(manifest)? } else { ParsedDeps.empty() }
+        let sub = if fs_exists(manifest) { read_project_file(manifest)? } else { DepsConfig.empty() }
         if !sub.has_paths { push_unique(mut roots, resolve_against(dir, "src")) }
-        for path in sub.config.paths { push_unique(mut roots, resolve_against(dir, path)) }
-        for path in sub.config.extra_paths { push_unique(mut roots, resolve_against(dir, path)) }
+        for path in sub.paths { push_unique(mut roots, resolve_against(dir, path)) }
+        for path in sub.extra_paths { push_unique(mut roots, resolve_against(dir, path)) }
         enqueue_deps(dir, move sub.deps, mut libs, mut queue)?
     }
     .Ok(ResolvedProject { roots: move roots, main_opts: move main_opts })
