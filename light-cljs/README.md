@@ -60,13 +60,15 @@ Read [Why light-cljs exists](docs/rationale.md) for the full design rationale.
 
 Our primary comparison suite ([`benchmarks/oss-apps/`](benchmarks/oss-apps/README.md)) builds three real-world ClojureScript applications head-to-head against `shadow-cljs 3.5.15` with matched single-bundle release configs, no release source maps, external JS, and real production-code leaf edits. Parallelism is matched with `--jobs N` on `light-cljs` and `-J-XX:ActiveProcessorCount=N` on `shadow-cljs`.
 
-*Preliminary single-round measurements on an Apple M3 Ultra VM (`--opt 3 --lto thin`, non-PGO, fresh process per run; multi-round PGO + warm-JVM tables to follow):*
+Each build starts a fresh process on an Apple M3 Ultra VM. Athens and Logseq show one run without profile-guided optimization (PGO). Calva shows the median of three alternating rounds with PGO enabled for light-cljs on December 30, 2026.
 
 | Application | Jobs | Clean release (`light` / `shadow`) | Peak RSS (`light` / `shadow`) | Real-code leaf edit (`light` / `shadow`) | `gzip -9` bundle | Verification |
 | --- | ---: | --- | --- | --- | --- | --- |
 | **Athens Research** (322 ns) | 1 / 12 | **3.16 s / 2.81 s** vs. 33.93 s / 20.25 s (**10.7× / 7.2×**) | **0.90 / 1.22 GB** vs. 1.40 / 2.27 GB | **0.48 s / 0.32 s** vs. 23.02 s / 17.12 s | **414 KB** vs. 470 KB (**-12.0%**) | Node ESM parse |
 | **Logseq** (669 ns) | 1 / 12 | **4.51 s / 3.64 s** vs. 68.13 s / 42.79 s (**15.1× / 11.8×**) | **1.25 / 2.10 GB** vs. 3.25 / 3.11 GB | **1.43 s / 0.84 s** vs. 48.48 s / 33.34 s | **1,687 KB** vs. 1,931 KB (**-12.6%**) | Node ESM parse |
-| **Calva** (238 ns) | 1 / 12 | **6.02 s / 6.03 s** vs. 24.81 s / 16.17 s (**4.1× / 2.7×**) | 1.56 / 1.88 GB vs. 1.05 / 1.79 GB | **5.95 s / 5.74 s** vs. 18.22 s / 14.77 s | **384 KB** vs. 420 KB (**-8.6%**) | **509 / 509** Node tests (2,161 assertions) |
+| **Calva** (238 ns) | 12 | **1.64 s** vs. 17.44 s (**10.6×**) | **0.83 GB** vs. 1.66 GB | **0.15 s** vs. 15.13 s | **384 KiB** vs. 420 KiB (**-8.5%**) | **509 / 509** Node tests (2,161 assertions) |
+
+Both Calva bundles build the Dart parser at module load. That work falls outside the build and steady-state timings. In nine fresh Node processes per compiler, median load time was 486 ms for light-cljs and 439 ms for shadow-cljs. See [Calva’s staging and timing notes](benchmarks/oss-apps/calva/README.md#parser-initialization-and-timing).
 
 All three apps produce byte-identical JavaScript across `--jobs 1`, `--jobs 8`, and `--jobs 12`.
 

@@ -3,7 +3,7 @@
 <section id="oss-apps">
   <h2>Real-world open-source apps (Athens, Logseq, Calva)</h2>
   <p>Each app is staged offline from pinned upstream commits with matched single-bundle release configs, no release source maps, external JS, and real production-code leaf edits. Concurrency is matched via <code>--jobs N</code> on light-cljs and <code>-J-XX:ActiveProcessorCount=N</code> on shadow-cljs (capping both <code>:build-executor</code> and Closure <code>:closure-threads</code>).</p>
-  <p><em>Preliminary single-round measurements on an Apple M3 Ultra VM (<code>--opt 3 --lto thin</code>, non-PGO, fresh process per run; multi-round PGO and warm-JVM runs will replace these figures).</em></p>
+  <p>Each build starts a fresh process on an Apple M3 Ultra VM. Athens and Logseq show one run without profile-guided optimization (PGO). Calva shows the median of three alternating rounds with PGO enabled for light-cljs on December 30, 2026.</p>
   <table>
     <thead><tr><th>Application</th><th>Jobs</th><th>Clean release (<code>light</code> / <code>shadow</code>)</th><th>Clean speedup</th><th>Peak RSS (<code>light</code> / <code>shadow</code>)</th><th>Real-code leaf edit (<code>light</code> / <code>shadow</code>)</th><th><code>gzip -9</code> bundle</th></tr></thead>
     <tbody>
@@ -13,11 +13,10 @@
       <tr><td><strong>Logseq</strong> (669 ns)</td><td>1</td><td><strong>4.51 s</strong> / 68.13 s</td><td><strong>15.1×</strong></td><td><strong>1.25 GB</strong> / 3.25 GB</td><td><strong>1.43 s</strong> / 48.48 s (33.9×)</td><td><strong>1,687 KB</strong> / 1,931 KB (-12.6%)</td></tr>
       <tr><td><strong>Logseq</strong> (669 ns)</td><td>2</td><td><strong>4.91 s</strong> / 52.84 s</td><td><strong>10.8×</strong></td><td><strong>1.55 GB</strong> / 4.17 GB</td><td><strong>3.38 s</strong> / 39.43 s (11.7×)</td><td>—</td></tr>
       <tr><td><strong>Logseq</strong> (669 ns)</td><td>12</td><td><strong>3.64 s</strong> / 42.79 s</td><td><strong>11.8×</strong></td><td><strong>2.10 GB</strong> / 3.11 GB</td><td><strong>0.84 s</strong> / 33.34 s (39.7×)</td><td>—</td></tr>
-      <tr><td><strong>Calva</strong> (238 ns)</td><td>1</td><td><strong>6.02 s</strong> / 24.81 s</td><td><strong>4.1×</strong></td><td>1.56 GB / <strong>1.05 GB</strong></td><td><strong>5.95 s</strong> / 18.22 s (3.1×)</td><td><strong>384 KB</strong> / 420 KB (-8.6%)</td></tr>
-      <tr><td><strong>Calva</strong> (238 ns)</td><td>2</td><td><strong>6.17 s</strong> / 21.02 s</td><td><strong>3.4×</strong></td><td><strong>1.71 GB</strong> / 1.79 GB</td><td><strong>5.94 s</strong> / 15.89 s (2.7×)</td><td>—</td></tr>
-      <tr><td><strong>Calva</strong> (238 ns)</td><td>12</td><td><strong>6.03 s</strong> / 16.17 s</td><td><strong>2.7×</strong></td><td>1.88 GB / <strong>1.79 GB</strong></td><td><strong>5.74 s</strong> / 14.77 s (2.6×)</td><td>—</td></tr>
+      <tr><td><strong>Calva</strong> (238 ns)</td><td>12</td><td><strong>1.64 s</strong> / 17.44 s</td><td><strong>10.6×</strong></td><td><strong>0.83 GB</strong> / 1.66 GB</td><td><strong>0.15 s</strong> / 15.13 s (101×)</td><td><strong>384 KiB</strong> / 420 KiB (-8.5%)</td></tr>
     </tbody>
   </table>
+  <p>Both Calva bundles build the Dart parser at module load. That work falls outside the build and steady-state timings. In nine fresh Node processes per compiler, median load time was 486 ms for light-cljs and 439 ms for shadow-cljs.</p>
   <p>Every output is parsed in Node (<code>vm.SourceTextModule</code> / <code>vm.Script</code>), Calva’s <code>:node-test</code> suite passes all <strong>509 tests / 2,161 assertions</strong> identically on both compilers, and light-cljs emits byte-identical JavaScript across <code>--jobs 1</code>, <code>--jobs 8</code>, and <code>--jobs 12</code>. See <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/oss-apps/README.md"><code>benchmarks/oss-apps/README.md</code></a> for pinned commits, fairness contract, and staging commands.</p>
 </section>
 
