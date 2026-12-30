@@ -33,17 +33,18 @@ test "jolt_multicore_parallel_futures_pmap_and_arena_discard" {
                 ;; 2. Bounded lazy parallel pmap (1-coll and multi-coll)
                 p1 (vec (pmap (fn [x] (* x x)) (range 12)))
                 p2 (vec (pmap + [1 2 3 4] [10 20 30 40]))
-                ;; 3. True wall-clock overlap check: 4 x 60ms sleeps in parallel finish well under 220ms
-                t0 (System/nanoTime)
-                sfs (mapv (fn [_] (future (Thread/sleep 60) :ok)) (range 4))
-                sres (mapv deref sfs)
-                el-ms (/ (- (System/nanoTime) t0) 1000000)]
+                ;; Timed promise waits don't run queued tasks. Each future must
+                ;; start on a separate worker before the other can finish.
+                left (promise)
+                right (promise)
+                a (future (deliver left :left) (deref right 5000 :timeout))
+                b (future (deliver right :right) (deref left 5000 :timeout))]
             [(= (count f-res) 8)
              (= (first f-res) (+ 0 200 (cpu-work 5000)))
              (= p1 [0 1 4 9 16 25 36 49 64 81 100 121])
              (= p2 [11 22 33 44])
-             (= sres [:ok :ok :ok :ok])
-             (< el-ms 210)]))
+             (= @a :right)
+             (= @b :left)]))
         """
         let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
         match move res {
@@ -612,18 +613,20 @@ test "jolt_multicore_h8_cancelled_accounting_and_shutdown_rejection" {
     provide { std.Unsafe } {
     provide { bbp.host.sys.BbpHostSys } {
         // 1. Cancelled queued tasks must still balance tasks_submitted == tasks_completed!
+        let workers = jolt.rt.domain_pool.clamp_worker_count(std.tasks.Tasks.width())
         let src = """
         (let [gate (promise)
-              blockers (mapv (fn [_] (future @gate)) (range 8))
-              victims (mapv (fn [_] (future (Thread/sleep 10) :ran)) (range 6))
+              ;; Queue one blocker per worker first. Unlike @gate, a timed
+              ;; deref cannot help run a victim while waiting for release.
+              blockers (mapv (fn [_] (future (deref gate 5000 :timeout))) (range $workers))
+              victims (mapv (fn [_] (future :ran)) (range 6))
               cancelled (mapv future-cancel victims)
-              _ (deliver gate :go)
-              _ (run! deref blockers)]
-          [(count blockers) (some true? cancelled)])
+              _ (deliver gate :go)]
+          [(every? #(= :go %) (mapv deref blockers)) (every? true? cancelled)])
         """
         match jolt.rt.domain_pool.eval_multicore_source(src, true) {
             .Ok(r) => {
-                assert r.value_str == "[8 true]"
+                assert r.value_str == "[true true]"
                 assert r.tasks_submitted == r.tasks_completed
             }
             .Err(msg) => {
