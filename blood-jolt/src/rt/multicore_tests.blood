@@ -1162,6 +1162,13 @@ test "jolt_multicore_shared_primitive_array_views_and_arraycopy" {
           (System/arraycopy (byte-array [7]) 0 bs 0 1)
           [n (bytes? bs) (vec copy) (vec (.array buf)) (str ch)
            (identical? cs (.array ch))
-           @(future (.get (java.nio.ByteBuffer/wrap bs) 0))])
-    """, "[257 true [0 0 1 2] [7 0 1 2] \"ab\" true 7]") } } }
+           @(future (.get (java.nio.ByteBuffer/wrap bs) 0))
+           (let [dest (java.nio.ByteBuffer/allocate 4)]
+             (.put dest bs 0 4)
+             (java.util.Arrays/sort bs)
+             (let [sorted (vec bs)]
+               (.rewind dest)
+               (.get dest bs)
+               [sorted (java.util.Arrays/equals bs (.array dest))]))])
+    """, "[257 true [0 0 1 2] [7 0 1 2] \"ab\" true 7 [[0 1 2 7] true]]") } } }
 }

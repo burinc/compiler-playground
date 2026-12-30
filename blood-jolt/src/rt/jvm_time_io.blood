@@ -2388,9 +2388,13 @@ priv fn dispatch_byte_buffer_method(mut heap: jolt.vm.heap.Heap, mut store: jolt
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_order_set(heap, mut store, recv, args[0]) }
     }
     if method == "put" || method == "putByte" {
+        if args.len() == 1 && jolt.rt.jvm_nio_util.is_byte_array(heap, args[0]) {
+            let n = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+            return jolt.rt.jvm_nio_util.bb_bulk_transfer(heap, mut store, recv, args[0], 0, n, true)
+        }
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_put_byte_rel(heap, mut store, recv, args[0]) }
         if args.len() == 2 { return jolt.rt.jvm_nio_util.bb_put_byte_abs(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
-        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_put(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
+        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_transfer(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?, true) }
     }
     if method == "putShort" {
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_put_short_rel(heap, mut store, recv, args[0]) }
@@ -2413,9 +2417,13 @@ priv fn dispatch_byte_buffer_method(mut heap: jolt.vm.heap.Heap, mut store: jolt
         if args.len() == 2 { return jolt.rt.jvm_nio_util.bb_put_double_abs(heap, mut store, recv, arg_i64(heap, args[0])?, args[1]) }
     }
     if method == "get" || method == "getByte" {
+        if args.len() == 1 && jolt.rt.jvm_nio_util.is_byte_array(heap, args[0]) {
+            let n = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
+            return jolt.rt.jvm_nio_util.bb_bulk_transfer(heap, mut store, recv, args[0], 0, n, false)
+        }
         if args.is_empty() { return jolt.rt.jvm_nio_util.bb_get_byte_rel(heap, mut store, recv) }
         if args.len() == 1 { return jolt.rt.jvm_nio_util.bb_get_byte_abs(heap, store, recv, arg_i64(heap, args[0])?) }
-        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_get(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
+        if args.len() == 3 { return jolt.rt.jvm_nio_util.bb_bulk_transfer(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?, false) }
     }
     if method == "getChar" {
         if args.is_empty() { return jolt.rt.jvm_nio_util.bb_get_char_rel(heap, mut store, recv) }

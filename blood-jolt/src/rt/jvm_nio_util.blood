@@ -7558,54 +7558,46 @@ pub fn bb_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.v
     .Ok(v)
 }
 
-pub fn bb_bulk_get(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, dst: jolt.vm.value.JVal, off: i64, len: i64) -> Result<jolt.vm.value.JVal, str> {
-    let u = bb_get_idx(heap, store, bb_val)?
-    let .Some((_, dk, dp)) = get_jvm_obj(heap, dst) else {
-        return .Err("ClassCastException: expected byte[]")
-    }
-    if dk != JVM_KIND_BYTE_ARRAY || dp.to_u64() >= store.byte_arrays.len() {
-        return .Err("ClassCastException: expected byte[]")
-    }
-    let du = dp.to_u64()
-    let dlen = store.byte_arrays[du].len().to_i64()
-    if off < 0 || len < 0 || off + len > dlen {
-        return .Err("IndexOutOfBoundsException")
-    }
-    let pos = store.byte_buffers[u].pos.to_i64()
-    let lim = store.byte_buffers[u].limit.to_i64()
-    if len > lim - pos {
-        return .Err("BufferUnderflowException")
-    }
-    for i in 0..len {
-        let b = bb_read_byte_raw(store, u, (pos + i).to_u64())
-        store.byte_arrays[du][(off + i).to_u64()] = b
-    }
-    store.byte_buffers[u].pos = (pos + len).to_u32()
-    .Ok(bb_val)
+pub fn is_byte_array(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    get_jvm_obj(heap, v) is .Some((jolt.rt.jvm_classes.CLS_BYTE_ARRAY, k, _))
+        && (k == JVM_KIND_BYTE_ARRAY || k == JVM_KIND_SHARED_ARRAY)
 }
 
-pub fn bb_bulk_put(heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal, src: jolt.vm.value.JVal, off: i64, len: i64) -> Result<jolt.vm.value.JVal, str> {
+pub fn bb_bulk_transfer(
+    heap: jolt.vm.heap.Heap, mut store: JvmStore, bb_val: jolt.vm.value.JVal,
+    arr: jolt.vm.value.JVal, off: i64, len: i64, put: bool
+) -> Result<jolt.vm.value.JVal, str> {
     let u = bb_get_idx(heap, store, bb_val)?
-    if store.byte_buffers[u].is_read_only { return .Err("ReadOnlyBufferException") }
-    let .Some((_, sk, sp)) = get_jvm_obj(heap, src) else {
+    if put && store.byte_buffers[u].is_read_only { return .Err("ReadOnlyBufferException") }
+    if !is_byte_array(heap, arr) { return .Err("ClassCastException: expected byte[]") }
+    let .JvmObj { shared_array, payload_idx, .. } = heap.objs[arr.as_obj_id().to_u64()].obj else {
         return .Err("ClassCastException: expected byte[]")
     }
-    if sk != JVM_KIND_BYTE_ARRAY || sp.to_u64() >= store.byte_arrays.len() {
-        return .Err("ClassCastException: expected byte[]")
-    }
-    let su = sp.to_u64()
-    let slen = store.byte_arrays[su].len().to_i64()
-    if off < 0 || len < 0 || off + len > slen {
-        return .Err("IndexOutOfBoundsException")
-    }
+    let size = array_length(heap, store, arr)?
+    if off < 0 || len < 0 || off > size - len { return .Err("IndexOutOfBoundsException") }
     let pos = store.byte_buffers[u].pos.to_i64()
     let lim = store.byte_buffers[u].limit.to_i64()
     if len > lim - pos {
-        return .Err("BufferOverflowException")
+        return .Err(if put { "BufferOverflowException" } else { "BufferUnderflowException" })
     }
-    for i in 0..len {
-        let b = store.byte_arrays[su][(off + i).to_u64()]
-        bb_write_byte_raw(mut store, u, (pos + i).to_u64(), b)
+    // A buffer may wrap the very array being transferred. Copy in the
+    // overlap-safe direction, releasing each claim before the next access.
+    let (backed, root, offset) = bb_resolve_root(store, u)
+    let same = backed && store.byte_buffer_arrays.lookup(root.to_u32()) is .Some(a) && a.value.word == arr.word
+    let reverse = same && (if put { offset + pos.to_u64() > off.to_u64() } else { offset + pos.to_u64() < off.to_u64() })
+    for k in 0..len {
+        let i = if reverse { len - 1 - k } else { k }
+        let ai = (off + i).to_u64()
+        let bi = (pos + i).to_u64()
+        if put {
+            let b = if shared_array == 0u64 { store.byte_arrays[payload_idx.to_u64()][ai] }
+                else { jolt.rt.shared_arrays.read<u8>(shared_array, ai) }
+            bb_write_byte_raw(mut store, u, bi, b)
+        } else {
+            let b = bb_read_byte_raw(store, u, bi)
+            if shared_array == 0u64 { store.byte_arrays[payload_idx.to_u64()][ai] = b }
+            else { jolt.rt.shared_arrays.write<u8>(shared_array, ai, b) }
+        }
     }
     store.byte_buffers[u].pos = (pos + len).to_u32()
     .Ok(bb_val)

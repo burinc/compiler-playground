@@ -11568,11 +11568,7 @@ priv fn dispatch_clojure_core(
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "inst-ms expects an instant"))
     }
     if name == "bytes?" {
-        let ok = if !args.is_empty() {
-            if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((cid, _, _)) {
-                cid == jolt.rt.jvm_classes.CLS_BYTE_ARRAY
-            } else { false }
-        } else { false }
+        let ok = !args.is_empty() && jolt.rt.jvm_nio_util.is_byte_array(vm.heap, args[0])
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
     }
     if name == "printf" {

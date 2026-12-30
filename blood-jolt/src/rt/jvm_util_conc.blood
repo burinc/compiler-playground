@@ -664,6 +664,56 @@ priv fn f32_java_cmp(ab: u32, bb: u32) -> i32 {
     if ab == 0x8000_0000u32 { -1i32 } else { 1i32 }
 }
 
+// The payload of a shared array is its length, never a local store slot.
+// Compare without holding two claims: peers may compare the same pair in
+// reverse order. Sorting claims just the array being sorted.
+@derive(Copy)
+priv struct Primitive {
+    cid: u32
+    slot: u64
+    handle: u64
+    len: u64
+}
+
+priv fn primitive(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, a: jolt.vm.value.JVal) -> Option<Primitive> {
+    let .Some((cid, kind, idx)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) else { return .None }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY { return .None }
+    let .Ok(len) = jolt.rt.jvm_nio_util.array_length(heap, store, a) else { return .None }
+    let .JvmObj { shared_array, .. } = heap.objs[a.as_obj_id().to_u64()].obj else { return .None }
+    .Some(Primitive { cid, slot: idx.to_u64(), handle: shared_array, len: len.to_u64() })
+}
+
+priv fn item<T: std.Portable + std.Storable + Copy + Clone>(a: Primitive, arrays: [Vec<T>], i: u64) -> T {
+    if a.handle == 0u64 { return arrays[a.slot][i].clone() }
+    jolt.rt.shared_arrays.read<T>(a.handle, i)
+}
+
+priv fn bits(store: jolt.rt.jvm_nio_util.JvmStore, a: Primitive, i: u64) -> u64 {
+    match a.cid {
+        jolt.rt.jvm_classes.CLS_INT_ARRAY => item(a, store.int_arrays, i).to_u64()
+        jolt.rt.jvm_classes.CLS_LONG_ARRAY => item(a, store.long_arrays, i).to_u64()
+        jolt.rt.jvm_classes.CLS_BYTE_ARRAY => item(a, store.byte_arrays, i).to_i8().to_u64()
+        jolt.rt.jvm_classes.CLS_SHORT_ARRAY => item(a, store.short_arrays, i).to_u64()
+        jolt.rt.jvm_classes.CLS_CHAR_ARRAY => item(a, store.char_arrays, i).to_u64()
+        jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY => item(a, store.double_arrays, i)
+        jolt.rt.jvm_classes.CLS_FLOAT_ARRAY => item(a, store.float_arrays, i).to_u64()
+        jolt.rt.jvm_classes.CLS_BOOL_ARRAY => if item(a, store.bool_arrays, i) { 1u64 } else { 0u64 }
+        _ => { assert false; 0u64 }
+    }
+}
+
+priv fn sort_range<T: std.Portable + std.Storable>(
+    a: Primitive, mut arrays: Vec<Vec<T>>, start: u64, end: u64, compare: (T, T) -> std.Ordering
+) {
+    if a.handle == 0u64 {
+        std.slice.sort_by(mut arrays[a.slot][start..end], compare)
+    } else {
+        let values = jolt.rt.shared_arrays.claim<T>(a.handle)
+        std.slice.sort_by(mut values[start..end], compare)
+        std.hot.box_put(a.handle, move values)
+    }
+}
+
 pub fn dispatch_arrays_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, member: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if (member == "sort" || member == "parallelSort") && !args.is_empty() {
         let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) else { return .Err("ClassCastException: expected array") }
@@ -675,101 +725,16 @@ pub fn dispatch_arrays_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
         if from_i < 0 || to_i > len { return .Err("ArrayIndexOutOfBoundsException") }
         let fu = from_i.to_u64()
         let tu = to_i.to_u64()
-        if ak == jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY {
-            let i = fu + 1
-            while i < tu {
-                let key = store.long_arrays[u][i]
-                let j = i
-                while j > fu && store.long_arrays[u][j - 1] > key {
-                    store.long_arrays[u][j] = store.long_arrays[u][j - 1]
-                    j -= 1
-                }
-                store.long_arrays[u][j] = key
-                i += 1
-            }
-            return .Ok(jolt.vm.value.JVal.nil())
-        }
-        if ak == jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY {
-            let i = fu + 1
-            while i < tu {
-                let key = store.int_arrays[u][i]
-                let j = i
-                while j > fu && store.int_arrays[u][j - 1] > key {
-                    store.int_arrays[u][j] = store.int_arrays[u][j - 1]
-                    j -= 1
-                }
-                store.int_arrays[u][j] = key
-                i += 1
-            }
-            return .Ok(jolt.vm.value.JVal.nil())
-        }
-        if ak == jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY {
-            let i = fu + 1
-            while i < tu {
-                let key = store.short_arrays[u][i]
-                let j = i
-                while j > fu && store.short_arrays[u][j - 1] > key {
-                    store.short_arrays[u][j] = store.short_arrays[u][j - 1]
-                    j -= 1
-                }
-                store.short_arrays[u][j] = key
-                i += 1
-            }
-            return .Ok(jolt.vm.value.JVal.nil())
-        }
-        if ak == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY {
-            let i = fu + 1
-            while i < tu {
-                let key = store.byte_arrays[u][i]
-                let j = i
-                while j > fu && store.byte_arrays[u][j - 1].to_i8() > key.to_i8() {
-                    store.byte_arrays[u][j] = store.byte_arrays[u][j - 1]
-                    j -= 1
-                }
-                store.byte_arrays[u][j] = key
-                i += 1
-            }
-            return .Ok(jolt.vm.value.JVal.nil())
-        }
-        if ak == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY {
-            let i = fu + 1
-            while i < tu {
-                let key = store.char_arrays[u][i]
-                let j = i
-                while j > fu && store.char_arrays[u][j - 1] > key {
-                    store.char_arrays[u][j] = store.char_arrays[u][j - 1]
-                    j -= 1
-                }
-                store.char_arrays[u][j] = key
-                i += 1
-            }
-            return .Ok(jolt.vm.value.JVal.nil())
-        }
-        if ak == jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY {
-            let i = fu + 1
-            while i < tu {
-                let key = store.double_arrays[u][i]
-                let j = i
-                while j > fu && f64_java_cmp(store.double_arrays[u][j - 1], key) > 0i32 {
-                    store.double_arrays[u][j] = store.double_arrays[u][j - 1]
-                    j -= 1
-                }
-                store.double_arrays[u][j] = key
-                i += 1
-            }
-            return .Ok(jolt.vm.value.JVal.nil())
-        }
-        if ak == jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY {
-            let i = fu + 1
-            while i < tu {
-                let key = store.float_arrays[u][i]
-                let j = i
-                while j > fu && f32_java_cmp(store.float_arrays[u][j - 1], key) > 0i32 {
-                    store.float_arrays[u][j] = store.float_arrays[u][j - 1]
-                    j -= 1
-                }
-                store.float_arrays[u][j] = key
-                i += 1
+        if primitive(heap, store, args[0]) is .Some(arr) {
+            match arr.cid {
+                jolt.rt.jvm_classes.CLS_LONG_ARRAY => sort_range(arr, mut store.long_arrays, fu, tu) { a, b => a.cmp(b) }
+                jolt.rt.jvm_classes.CLS_INT_ARRAY => sort_range(arr, mut store.int_arrays, fu, tu) { a, b => a.cmp(b) }
+                jolt.rt.jvm_classes.CLS_SHORT_ARRAY => sort_range(arr, mut store.short_arrays, fu, tu) { a, b => a.cmp(b) }
+                jolt.rt.jvm_classes.CLS_CHAR_ARRAY => sort_range(arr, mut store.char_arrays, fu, tu) { a, b => a.cmp(b) }
+                jolt.rt.jvm_classes.CLS_BYTE_ARRAY => sort_range(arr, mut store.byte_arrays, fu, tu) { a, b => a.to_i8().cmp(b.to_i8()) }
+                jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY => sort_range(arr, mut store.double_arrays, fu, tu) { a, b => f64_java_cmp(a, b).cmp(0i32) }
+                jolt.rt.jvm_classes.CLS_FLOAT_ARRAY => sort_range(arr, mut store.float_arrays, fu, tu) { a, b => f32_java_cmp(a, b).cmp(0i32) }
+                _ => return .Err("NoSuchMethodError: Arrays.$member")
             }
             return .Ok(jolt.vm.value.JVal.nil())
         }
@@ -922,22 +887,25 @@ pub fn dispatch_arrays_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jv
 }
 
 priv fn alloc_array_like(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, kind: u32, cid: u32, len: i64) -> Result<jolt.vm.value.JVal, str> {
-    match kind {
-        jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY => jolt.rt.jvm_nio_util.make_long_array(mut heap, mut store, len)
-        jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY => jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, len)
-        jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY => jolt.rt.jvm_nio_util.make_short_array(mut heap, mut store, len)
-        jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY => jolt.rt.jvm_nio_util.make_byte_array(mut heap, mut store, len)
-        jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY => jolt.rt.jvm_nio_util.make_double_array(mut heap, mut store, len)
-        jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY => jolt.rt.jvm_nio_util.make_float_array(mut heap, mut store, len)
-        jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY => jolt.rt.jvm_nio_util.make_char_array(mut heap, mut store, len)
-        jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY => jolt.rt.jvm_nio_util.make_bool_array(mut heap, mut store, len)
-        _ => jolt.rt.jvm_nio_util.make_object_array(mut heap, mut store, len, cid)
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+        return jolt.rt.jvm_nio_util.make_object_array(mut heap, mut store, len, cid)
+    }
+    match cid {
+        jolt.rt.jvm_classes.CLS_LONG_ARRAY => jolt.rt.jvm_nio_util.make_long_array(mut heap, mut store, len)
+        jolt.rt.jvm_classes.CLS_INT_ARRAY => jolt.rt.jvm_nio_util.make_int_array(mut heap, mut store, len)
+        jolt.rt.jvm_classes.CLS_SHORT_ARRAY => jolt.rt.jvm_nio_util.make_short_array(mut heap, mut store, len)
+        jolt.rt.jvm_classes.CLS_BYTE_ARRAY => jolt.rt.jvm_nio_util.make_byte_array(mut heap, mut store, len)
+        jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY => jolt.rt.jvm_nio_util.make_double_array(mut heap, mut store, len)
+        jolt.rt.jvm_classes.CLS_FLOAT_ARRAY => jolt.rt.jvm_nio_util.make_float_array(mut heap, mut store, len)
+        jolt.rt.jvm_classes.CLS_CHAR_ARRAY => jolt.rt.jvm_nio_util.make_char_array(mut heap, mut store, len)
+        jolt.rt.jvm_classes.CLS_BOOL_ARRAY => jolt.rt.jvm_nio_util.make_bool_array(mut heap, mut store, len)
+        _ => .Err("ClassCastException: expected array")
     }
 }
 
 priv fn is_array_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, k, _)) {
-        return k >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && k <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY
+        return jolt.rt.jvm_nio_util.is_array_kind(k)
     }
     false
 }
@@ -947,49 +915,22 @@ priv fn arrays_equal(mut heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.Jv
     if a.is_nil() || b.is_nil() { return false }
     let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) else { return false }
     let .Some((_, bk, bp)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, b) else { return false }
+    if primitive(heap, store, a) is .Some(x) {
+        let .Some(y) = primitive(heap, store, b) else { return false }
+        if x.cid != y.cid || x.len != y.len { return false }
+        for i in 0..x.len {
+            let lhs = bits(store, x, i)
+            let rhs = bits(store, y, i)
+            if lhs == rhs { continue }
+            if x.cid == jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY && f64_java_cmp(lhs, rhs) == 0i32 { continue }
+            if x.cid == jolt.rt.jvm_classes.CLS_FLOAT_ARRAY && f32_java_cmp(lhs.to_u32(), rhs.to_u32()) == 0i32 { continue }
+            return false
+        }
+        return true
+    }
     if ak != bk { return false }
     let ua = ap.to_u64()
     let ub = bp.to_u64()
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY {
-        if store.int_arrays[ua].len() != store.int_arrays[ub].len() { return false }
-        for i in 0..store.int_arrays[ua].len() { if store.int_arrays[ua][i] != store.int_arrays[ub][i] { return false } }
-        return true
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY {
-        if store.long_arrays[ua].len() != store.long_arrays[ub].len() { return false }
-        for i in 0..store.long_arrays[ua].len() { if store.long_arrays[ua][i] != store.long_arrays[ub][i] { return false } }
-        return true
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY {
-        if store.byte_arrays[ua].len() != store.byte_arrays[ub].len() { return false }
-        for i in 0..store.byte_arrays[ua].len() { if store.byte_arrays[ua][i] != store.byte_arrays[ub][i] { return false } }
-        return true
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY {
-        if store.short_arrays[ua].len() != store.short_arrays[ub].len() { return false }
-        for i in 0..store.short_arrays[ua].len() { if store.short_arrays[ua][i] != store.short_arrays[ub][i] { return false } }
-        return true
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY {
-        if store.char_arrays[ua].len() != store.char_arrays[ub].len() { return false }
-        for i in 0..store.char_arrays[ua].len() { if store.char_arrays[ua][i] != store.char_arrays[ub][i] { return false } }
-        return true
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY {
-        if store.bool_arrays[ua].len() != store.bool_arrays[ub].len() { return false }
-        for i in 0..store.bool_arrays[ua].len() { if store.bool_arrays[ua][i] != store.bool_arrays[ub][i] { return false } }
-        return true
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY {
-        if store.double_arrays[ua].len() != store.double_arrays[ub].len() { return false }
-        for i in 0..store.double_arrays[ua].len() { if f64_java_cmp(store.double_arrays[ua][i], store.double_arrays[ub][i]) != 0i32 { return false } }
-        return true
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY {
-        if store.float_arrays[ua].len() != store.float_arrays[ub].len() { return false }
-        for i in 0..store.float_arrays[ua].len() { if f32_java_cmp(store.float_arrays[ua][i], store.float_arrays[ub][i]) != 0i32 { return false } }
-        return true
-    }
     if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
         if store.obj_arrays[ua].len() != store.obj_arrays[ub].len() { return false }
         for i in 0..store.obj_arrays[ua].len() {
@@ -1012,51 +953,17 @@ priv fn array_to_string(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.Jvm
     let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) else { return jolt.rt.jvm_nio_util.jval_to_display_str(heap, store, a) }
     let u = ap.to_u64()
     let out = "["
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY {
-        for i in 0..store.int_arrays[u].len() {
+    if primitive(heap, store, a) is .Some(arr) {
+        for i in 0..arr.len {
             if i > 0 { out.push(", ") }
-            let x = store.int_arrays[u][i]
-            out.push("$x")
-        }
-    } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY {
-        for i in 0..store.long_arrays[u].len() {
-            if i > 0 { out.push(", ") }
-            let x = store.long_arrays[u][i]
-            out.push("$x")
-        }
-    } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY {
-        for i in 0..store.byte_arrays[u].len() {
-            if i > 0 { out.push(", ") }
-            let x = store.byte_arrays[u][i].to_i8()
-            out.push("$x")
-        }
-    } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY {
-        for i in 0..store.short_arrays[u].len() {
-            if i > 0 { out.push(", ") }
-            let x = store.short_arrays[u][i]
-            out.push("$x")
-        }
-    } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY {
-        for i in 0..store.char_arrays[u].len() {
-            if i > 0 { out.push(", ") }
-            std.text.push_scalar(mut out, store.char_arrays[u][i])
-        }
-    } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY {
-        for i in 0..store.bool_arrays[u].len() {
-            if i > 0 { out.push(", ") }
-            out.push(if store.bool_arrays[u][i] { "true" } else { "false" })
-        }
-    } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY {
-        for i in 0..store.double_arrays[u].len() {
-            if i > 0 { out.push(", ") }
-            let d = f64.from_bits(store.double_arrays[u][i])
-            out.push("$d")
-        }
-    } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY {
-        for i in 0..store.float_arrays[u].len() {
-            if i > 0 { out.push(", ") }
-            let f = f32.from_bits(store.float_arrays[u][i])
-            out.push("$f")
+            let x = bits(store, arr, i)
+            match arr.cid {
+                jolt.rt.jvm_classes.CLS_CHAR_ARRAY => std.text.push_scalar(mut out, x.to_u32())
+                jolt.rt.jvm_classes.CLS_BOOL_ARRAY => out.push(if x != 0 { "true" } else { "false" })
+                jolt.rt.jvm_classes.CLS_FLOAT_ARRAY => out.push("${f32.from_bits(x.to_u32())}")
+                jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY => out.push("${f64.from_bits(x)}")
+                _ => out.push("${x.to_i64()}")
+            }
         }
     } else if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
         for i in 0..store.obj_arrays[u].len() {
@@ -1079,39 +986,16 @@ priv fn array_hash_code(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.Jvm
     let .Some((_, ak, ap)) = jolt.rt.jvm_nio_util.get_jvm_obj(heap, a) else { return jolt.rt.jvm_nio_util.jvm_hash_code(heap, store, a) }
     let u = ap.to_u64()
     let h: i32 = 1i32
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY {
-        for x in store.int_arrays[u] { h = 31i32 * h + x }
-        return h
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY {
-        for x in store.long_arrays[u] {
-            let xu = x.to_u64()
-            h = 31i32 * h + (xu ^ (xu >> 32u64)).to_i32()
+    if primitive(heap, store, a) is .Some(arr) {
+        for i in 0..arr.len {
+            let x = bits(store, arr, i)
+            let elem = match arr.cid {
+                jolt.rt.jvm_classes.CLS_LONG_ARRAY | jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY => (x ^ (x >> 32u64)).to_i32()
+                jolt.rt.jvm_classes.CLS_BOOL_ARRAY => if x != 0 { 1231i32 } else { 1237i32 }
+                _ => x.to_i32()
+            }
+            h = 31i32 * h + elem
         }
-        return h
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY {
-        for x in store.byte_arrays[u] { h = 31i32 * h + x.to_i8().to_i32() }
-        return h
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY {
-        for x in store.short_arrays[u] { h = 31i32 * h + x.to_i32() }
-        return h
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY {
-        for x in store.char_arrays[u] { h = 31i32 * h + x.to_i32() }
-        return h
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY {
-        for x in store.bool_arrays[u] { h = 31i32 * h + (if x { 1231i32 } else { 1237i32 }) }
-        return h
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY {
-        for xb in store.double_arrays[u] { h = 31i32 * h + (xb ^ (xb >> 32u64)).to_i32() }
-        return h
-    }
-    if ak == jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY {
-        for xb in store.float_arrays[u] { h = 31i32 * h + xb.to_i32() }
         return h
     }
     if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
