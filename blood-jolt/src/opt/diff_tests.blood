@@ -134,7 +134,8 @@ priv fn run_opt(
     let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
     let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
     let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
-    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
         if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
             let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, quantum, ri.step)
             let packed = match out {
@@ -1859,6 +1860,208 @@ test "opt_diff_lifted_closure_captures_preempt_deopt_gc_and_escape" {
             vm.gc_requested = true
             let p_gc = assert_diff_call(mut opt, mut vm, mut rt, "boxed-cap-preempt(1.5,100M,30)", "user", "boxed-cap-preempt", [d15, vbig, v30], 5u64)
             assert p_gc >= 1u64
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}
+
+priv fn run_opt_with_sparkplug(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal],
+    quantum: u64
+) -> (RunOut, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        return (.Err { class_id: jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg: "Var not found: $ns_name/$var_name" }, 0u64)
+    }
+    let fn_val = vm.env.vars[vid.to_u64()].root
+    if !fn_val.is_obj() {
+        return (.Err { class_id: jolt.vm.var_ns.CLASS_CLASS_CAST, msg: "Var not callable" }, 0u64)
+    }
+    let proto_id = match vm.heap.objs[fn_val.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => return (.Err { class_id: jolt.vm.var_ns.CLASS_CLASS_CAST, msg: "Var not closure" }, 0u64)
+    }
+    let proto = vm.protos[proto_id.to_u64()]
+    let entry_pc_opt: Option<u32> = .None
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if !ar.is_variadic && ar.param_count.to_u64() == args.len() {
+            entry_pc_opt = .Some(ar.entry_pc)
+            break
+        }
+    }
+    let .Some(entry_pc) = entry_pc_opt else {
+        return (.Err { class_id: jolt.vm.var_ns.CLASS_ARITY, msg: "Arity mismatch" }, 0u64)
+    }
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, fn_val)
+    for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(proto.max_regs.to_u64() + args.len())
+    for a in args { regs.push(a) }
+    while regs.len() < proto.max_regs.to_u64() { regs.push(jolt.vm.value.JVal.nil()) }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: fn_val
+        pc: entry_pc
+        base: 0u32
+        ret_reg: 0u16
+        argc: args.len().to_u16()
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    let prev_cur = vm.cur_fiber_slot
+    let prev_q = vm.preempt_quantum
+    vm.preempt_quantum = quantum
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    let preempt_count: u64 = 0u64
+    let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
+    let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
+    let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+        mut jit_engine,
+        mut vm,
+        owned_snap.view_of(),
+        entry_keys_snap.view_of(),
+        entry_units_snap.view_of(),
+        entry_kinds_snap.view_of(),
+        false
+    ) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+            let opt_b = if ri.val.word > 0u64 && ri.val.word < quantum { ri.val.word } else { quantum }
+            let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, opt_b, ri.step)
+            let packed = match out {
+                .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                .Preempt { steps_used } => {
+                    preempt_count += 1u64
+                    jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                }
+                .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+            }
+            .Return(packed)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    let outcome: RunOut = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => {
+            let e = vm.fibers[su].error
+            .Err {
+                class_id: jolt.vm.eval.throwable_class_id(vm.heap, e)
+                msg: jolt.vm.eval.throwable_message(vm.heap, e)
+            }
+        }
+        _ => .Err { class_id: jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg: "fiber did not terminate" }
+    }
+    vm.preempt_quantum = prev_q
+    vm.cur_fiber_slot = prev_cur
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    (outcome, preempt_count)
+}
+
+test "opt_a3_diff_gc_safepoint_preemption_and_coexistence" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+            (defn a3-gc-preempt-loop [n]
+              (let [v1 [n (+ n 1) (+ n 2) (+ n 3)]
+                    m1 {:a (nth v1 0) :b (nth v1 3)}
+                    s1 (loop [i 0 acc (:a m1)]
+                         (if (< i n)
+                           (recur (+ i 1) (+ acc (* i 3)))
+                           acc))
+                    v2 [s1 (:b m1) (+ s1 5) (+ s1 9)]
+                    s2 (loop [j 0 acc (nth v2 0)]
+                         (if (< j n)
+                           (recur (+ j 1) (+ acc j 1))
+                           acc))]
+                (try
+                  [(+ s1 s2) (nth v1 2) (nth v2 3) (:b m1)]
+                  (catch Exception _ [-1]))))
+            """)
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(nc) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+            assert nc >= 2u64
+
+            let jit_engine = jolt.jit.runtime.JitEngine.new()
+            defer jit_engine.destroy()
+            jit_engine.sparkplug_enabled = true
+            jit_engine.immutable_protos = true
+            jit_engine.hot_threshold = 1u64
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let v35 = mk_i(mut vm, 35i64)
+            let exp = run_interp(mut vm, mut rt, "user", "a3-gc-preempt-loop", [v35])
+            if exp is .Ok(ev) { jolt.vm.heap.push_root(mut vm.heap, ev) }
+
+            // Warm Sparkplug first.
+            let (w1, _) = run_opt_with_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-gc-preempt-loop", [v35], 100_000u64)
+            match (exp, w1) {
+                (.Ok(ev), .Ok(gv)) => assert jval_bits_exact_eq(vm, rt, ev, gv)
+                _ => assert false
+            }
+
+            // Tiny quantum (5 and 17) + forced GC safepoints across Sparkplug <-> Opt handoff!
+            let gc0 = vm.heap.gc_collections
+            let h0 = jit_engine.stats.sp_opt_header_handoffs
+            let spe0 = jit_engine.stats.sp_loop_only_entries
+            let sps0 = jit_engine.stats.sp_loop_only_steps
+            let ole0 = opt.stats.loop_entries
+            let ols0 = opt.stats.loop_native_steps
+            let total_preempts: u64 = 0u64
+            let saved_thresh = vm.heap.next_gc_threshold
+            vm.heap.next_gc_threshold = 1u64
+            for q in [5u64, 17u64] {
+                vm.gc_requested = true
+                let (got, pc) = run_opt_with_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-gc-preempt-loop", [v35], q)
+                total_preempts += pc
+                match (exp, got) {
+                    (.Ok(ev), .Ok(gv)) => assert jval_bits_exact_eq(vm, rt, ev, gv)
+                    _ => assert false
+                }
+            }
+            vm.heap.next_gc_threshold = saved_thresh
+            assert vm.heap.gc_collections > gc0
+            assert total_preempts > 0u64
+            assert jit_engine.stats.sp_opt_header_handoffs > h0
+            assert jit_engine.stats.sp_loop_only_entries > spe0
+            assert jit_engine.stats.sp_loop_only_steps > sps0
+            assert opt.stats.loop_entries > ole0
+            assert opt.stats.loop_native_steps > ols0
 
             jolt.vm.heap.pop_roots(mut vm.heap, saved)
         }

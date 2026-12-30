@@ -111,7 +111,8 @@ priv fn run_var_with_opt_impl(
     let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
     let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
     let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
-    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
         if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
             let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, quantum, ri.step)
             let packed = match out {
@@ -1945,4 +1946,611 @@ test "opt_summary_differential_parity_sidecar_bundle_and_revalidation" {
         tmp.close()?
     }
     } }
+}
+
+// ============================================================================
+// Epic #11 A3: Sparkplug + loop-only Opt coexistence tests
+// ============================================================================
+
+priv fn run_var_with_opt_sparkplug(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal],
+    quantum: u64
+) -> (Result<jolt.vm.value.JVal, jolt.vm.value.JVal>, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
+        assert false
+        return (.Err(jolt.vm.value.JVal.nil()), 0u64)
+    }
+    let fn_val = vm.env.vars[vid.to_u64()].root
+    assert fn_val.is_obj()
+    let proto_id = match vm.heap.objs[fn_val.as_obj_id().to_u64()].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => {
+            assert false
+            return (.Err(jolt.vm.value.JVal.nil()), 0u64)
+        }
+    }
+    let proto = vm.protos[proto_id.to_u64()]
+    let entry_pc_opt: Option<u32> = .None
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if !ar.is_variadic && ar.param_count.to_u64() == args.len() {
+            entry_pc_opt = .Some(ar.entry_pc)
+            break
+        }
+    }
+    let .Some(entry_pc) = entry_pc_opt else {
+        assert false
+        return (.Err(jolt.vm.value.JVal.nil()), 0u64)
+    }
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, fn_val)
+    for a in args {
+        jolt.vm.heap.push_root(mut vm.heap, a)
+    }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(proto.max_regs.to_u64() + args.len())
+    for a in args {
+        regs.push(a)
+    }
+    while regs.len() < proto.max_regs.to_u64() {
+        regs.push(jolt.vm.value.JVal.nil())
+    }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: fn_val
+        pc: entry_pc
+        base: 0u32
+        ret_reg: 0u16
+        argc: args.len().to_u16()
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    let prev_cur = vm.cur_fiber_slot
+    let prev_quantum = vm.preempt_quantum
+    vm.preempt_quantum = quantum
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    let preempt_count: u64 = 0u64
+    let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
+    let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
+    let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+        mut jit_engine,
+        mut vm,
+        owned_snap.view_of(),
+        entry_keys_snap.view_of(),
+        entry_units_snap.view_of(),
+        entry_kinds_snap.view_of(),
+        false
+    ) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+            let opt_b = if ri.val.word > 0u64 && ri.val.word < quantum { ri.val.word } else { quantum }
+            let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, opt_b, ri.step)
+            let packed = match out {
+                .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                .Preempt { steps_used } => {
+                    preempt_count += 1u64
+                    jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                }
+                .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+            }
+            .Return(packed)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    let result: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => {
+            assert false
+            .Err(jolt.vm.value.JVal.nil())
+        }
+    }
+    vm.preempt_quantum = prev_quantum
+    vm.cur_fiber_slot = prev_cur
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    (result, preempt_count)
+}
+
+priv fn make_sparkplug_engine() -> jolt.jit.runtime.JitEngine needs { bbp.host.sys.BbpHostSys } {
+    let eng = jolt.jit.runtime.JitEngine.new()
+    eng.sparkplug_enabled = true
+    eng.immutable_protos = true
+    eng.hot_threshold = 1u64
+    move eng
+}
+
+test "opt_a3_sparkplug_loop_only_coexistence_and_counters" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        // Non-opt prologue (atom/str) before the loop prevents full-function lift while allowing `.NaturalLoop` lift.
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a3-loop-only [n]
+          (let [box (atom n)
+                p1 (+ (* @box 3) 7)
+                p2 (+ p1 5)
+                s (loop [i 0 acc p2]
+                    (if (< i n)
+                      (recur (+ i 1) (+ acc (* i 2)))
+                      acc))
+                ep (+ s 11)]
+            (+ ep @box)))
+        """)
+        let pid = find_var_proto_id(vm, "user", "a3-loop-only")
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(compiled) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert compiled >= 1u64
+        assert opt.owned_protos[pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+
+        let arg = jolt.vm.value.JVal.fixnum(50i64)
+        let expected = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-loop-only", [arg]).ok() ?? jolt.vm.value.JVal.nil()
+
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        // Call 1 warms Sparkplug; Calls 2 & 3 prove Sparkplug + Opt both run inside the SAME loop-only proto.
+        let (r1, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-loop-only", [arg], 100_000u64)
+        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expected.as_fixnum()
+
+        let h0 = jit_engine.stats.sp_opt_header_handoffs
+        let spe0 = jit_engine.stats.sp_loop_only_entries
+        let sps0 = jit_engine.stats.sp_loop_only_steps
+        let ole0 = opt.stats.loop_entries
+        let ols0 = opt.stats.loop_native_steps
+        let (r2, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-loop-only", [arg], 100_000u64)
+        assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expected.as_fixnum()
+        assert jit_engine.stats.sp_opt_header_handoffs > h0
+        assert jit_engine.stats.sp_loop_only_entries > spe0
+        assert jit_engine.stats.sp_loop_only_steps > sps0
+        assert opt.stats.loop_entries > ole0
+        assert opt.stats.loop_native_steps > ols0
+    } } }
+}
+
+test "opt_a3_multi_loop_and_partial_to_full_retirement" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (def a3-k1 2)
+        (def a3-k2 3)
+        (defn a3-two-loops [n]
+          (let [box (atom (+ n 1))
+                pre @box
+                s1 (loop [i 0 acc pre]
+                     (if (< i n)
+                       (recur (+ i 1) (+ acc i a3-k1))
+                       acc))
+                mid (+ s1 10)
+                s2 (loop [j 0 acc mid]
+                     (if (< j n)
+                       (recur (+ j 1) (+ acc (* j 2) a3-k2))
+                       acc))]
+            (+ s2 5 @box)))
+        """)
+        let pid = find_var_proto_id(vm, "user", "a3-two-loops")
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(compiled) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert compiled >= 2u64
+        assert opt.owned_protos[pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+        let loop_units: u64 = 0u64
+        for u in opt.units {
+            if u.proto_id == pid && (u.kind is .NaturalLoop) && !u.disabled {
+                loop_units += 1u64
+            }
+        }
+        assert loop_units == 2u64
+
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        let arg = jolt.vm.value.JVal.fixnum(20i64)
+        let exp0 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-two-loops", [arg]).ok() ?? jolt.vm.value.JVal.nil()
+
+        // Warm call 1, then measure steady call 2: BOTH loops hand off independently.
+        let (r1, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-two-loops", [arg], 100_000u64)
+        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp0.as_fixnum()
+        let h_a = jit_engine.stats.sp_opt_header_handoffs
+        let le_a = opt.stats.loop_entries
+        let (r2, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-two-loops", [arg], 100_000u64)
+        assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp0.as_fixnum()
+        assert jit_engine.stats.sp_opt_header_handoffs - h_a == 2u64
+        assert opt.stats.loop_entries - le_a == 2u64
+
+        // Partial retirement: mutate a3-k1 -> retires loop 1 only; loop 2 remains live.
+        let _ = eval_clj(mut vm, mut rt, "(alter-var-root #'a3-k1 (constantly 10))")
+        let exp1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-two-loops", [arg]).ok() ?? jolt.vm.value.JVal.nil()
+        assert exp1.as_fixnum() != exp0.as_fixnum()
+        let (r3, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-two-loops", [arg], 100_000u64)
+        assert (r3.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp1.as_fixnum()
+        assert opt.owned_protos[pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+        let live_after_1: u64 = 0u64
+        for u in opt.units {
+            if u.proto_id == pid && !u.disabled { live_after_1 += 1u64 }
+        }
+        assert live_after_1 == 1u64
+
+        // Steady call after partial retirement: Sparkplug runs loop 1 directly, hands off ONLY loop 2!
+        let (r3b, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-two-loops", [arg], 100_000u64)
+        assert (r3b.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp1.as_fixnum()
+        let h_b = jit_engine.stats.sp_opt_header_handoffs
+        let le_b = opt.stats.loop_entries
+        let (r4, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-two-loops", [arg], 100_000u64)
+        assert (r4.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp1.as_fixnum()
+        assert jit_engine.stats.sp_opt_header_handoffs - h_b == 1u64
+        assert opt.stats.loop_entries - le_b == 1u64
+
+        // Full retirement: mutate a3-k2 -> retires loop 2; owned transitions 2 -> 0!
+        let _ = eval_clj(mut vm, mut rt, "(alter-var-root #'a3-k2 (constantly 20))")
+        let exp2 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-two-loops", [arg]).ok() ?? jolt.vm.value.JVal.nil()
+        let (r5, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-two-loops", [arg], 100_000u64)
+        assert (r5.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp2.as_fixnum()
+        assert opt.owned_protos[pid.to_u64()] == 0u8
+        // Re-warm and verify zero Opt handoffs + pure Sparkplug execution!
+        let (r5b, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-two-loops", [arg], 100_000u64)
+        assert (r5b.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp2.as_fixnum()
+        let h_c = jit_engine.stats.sp_opt_header_handoffs
+        let le_c = opt.stats.loop_entries
+        let ns_c = jit_engine.stats.native_steps
+        let (r6, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-two-loops", [arg], 100_000u64)
+        assert (r6.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp2.as_fixnum()
+        assert jit_engine.stats.sp_opt_header_handoffs == h_c
+        assert opt.stats.loop_entries == le_c
+        assert jit_engine.stats.native_steps > ns_c
+    } } }
+}
+
+test "opt_a3_mixed_fn_and_loop_exclusive_until_fn_retired" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (def a3-mfn-k 5)
+        (def a3-mloop-k 3)
+        (defn a3-mixed
+          ([n]
+            (let [box (atom 1)
+                  s (loop [i 0 acc @box]
+                      (if (< i n)
+                        (recur (+ i 1) (+ acc i a3-mloop-k))
+                        acc))]
+              (+ s 7 @box)))
+          ([n m]
+            (loop [i 0 acc m]
+              (if (< i n)
+                (recur (+ i 1) (+ acc i a3-mfn-k))
+                acc))))
+        """)
+        let pid = find_var_proto_id(vm, "user", "a3-mixed")
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert opt.owned_protos[pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_FN
+        let has_fn = false
+        let has_loop = false
+        for u in opt.units {
+            if u.proto_id == pid && !u.disabled {
+                if u.kind is .Function { has_fn = true }
+                if u.kind is .NaturalLoop { has_loop = true }
+            }
+        }
+        assert has_fn && has_loop
+
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        let v10 = jolt.vm.value.JVal.fixnum(10i64)
+        let v4 = jolt.vm.value.JVal.fixnum(4i64)
+        let exp1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-mixed", [v10]).ok() ?? jolt.vm.value.JVal.nil()
+        let exp2 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-mixed", [v10, v4]).ok() ?? jolt.vm.value.JVal.nil()
+
+        // While function entry is live (`owned == 1`), Sparkplug MUST stay blocked for BOTH arities!
+        for _ in 0..3 {
+            let (r1, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-mixed", [v10], 100_000u64)
+            assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp1.as_fixnum()
+            let (r2, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-mixed", [v10, v4], 100_000u64)
+            assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp2.as_fixnum()
+        }
+        assert jit_engine.stats.sp_opt_header_handoffs == 0u64
+        assert jit_engine.stats.sp_loop_only_entries == 0u64
+
+        // Retire function entry via alter-var-root on a3-mfn-k -> owned transitions 1 -> 2!
+        let _ = eval_clj(mut vm, mut rt, "(alter-var-root #'a3-mfn-k (constantly 100))")
+        let exp2_new = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-mixed", [v10, v4]).ok() ?? jolt.vm.value.JVal.nil()
+        let (r2n, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-mixed", [v10, v4], 100_000u64)
+        assert (r2n.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp2_new.as_fixnum()
+        assert opt.owned_protos[pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+
+        // Now Sparkplug coexistence is enabled for the remaining loop in arity 1!
+        let (r1w, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-mixed", [v10], 100_000u64)
+        assert (r1w.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp1.as_fixnum()
+        let h0 = jit_engine.stats.sp_opt_header_handoffs
+        let le0 = opt.stats.loop_entries
+        let (r1s, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-mixed", [v10], 100_000u64)
+        assert (r1s.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp1.as_fixnum()
+        assert jit_engine.stats.sp_opt_header_handoffs > h0
+        assert jit_engine.stats.sp_loop_only_entries > 0u64
+        assert opt.stats.loop_entries > le0
+    } } }
+}
+
+test "opt_a3_repeated_guard_failure_forward_progress_and_retirement" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        ;; Part A: loop inside active `binding` extent -> Opt returns FallbackOne on EVERY iteration
+        ;; WITHOUT retiring the unit (`frame.extent_base != extents.len()`).
+        (def ^:dynamic *a3-dyn* 1)
+        (defn a3-guarded-no-retire [n]
+          (binding [*a3-dyn* 2]
+            (loop [i 0 acc 0]
+              (if (< i n)
+                (recur (+ i 1) (+ acc i))
+                (+ acc 1)))))
+
+        ;; Part B: fixnum loop called with doubles -> hits guard deopt and retires after MAX_UNIT_BAILOUTS.
+        (defn a3-guard-retire [n init]
+          (let [box (atom init)
+                s (loop [i 0 acc @box]
+                    (if (< i n)
+                      (recur (+ i 1) (+ acc i))
+                      acc))]
+            (+ s 1)))
+        """)
+        let pid_a = find_var_proto_id(vm, "user", "a3-guarded-no-retire")
+        let pid_b = find_var_proto_id(vm, "user", "a3-guard-retire")
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert opt.owned_protos[pid_a.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+        assert opt.owned_protos[pid_b.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+
+        // Part A: repeated FallbackOne without retirement makes forward progress (no livelock!).
+        let v10 = jolt.vm.value.JVal.fixnum(10i64)
+        let exp_a = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-guarded-no-retire", [v10]).ok() ?? jolt.vm.value.JVal.nil()
+        let (ra1, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-guarded-no-retire", [v10], 100_000u64)
+        assert (ra1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_a.as_fixnum()
+        let ha0 = jit_engine.stats.sp_opt_header_handoffs
+        let (ra2, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-guarded-no-retire", [v10], 100_000u64)
+        assert (ra2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_a.as_fixnum()
+        assert jit_engine.stats.sp_opt_header_handoffs > ha0
+        // Unit was NOT retired despite repeated FallbackOne!
+        assert opt.owned_protos[pid_a.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+
+        // Part B: repeated type-guard bailouts retire unit after MAX_UNIT_BAILOUTS, then Sparkplug runs with 0 handoffs!
+        let d_init = jolt.vm.ops.make_double(mut vm.heap, 1.5f64)
+        let rm = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, d_init)
+        let exp_b = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-guard-retire", [v10, d_init]).ok() ?? jolt.vm.value.JVal.nil()
+        for _ in 0..12 {
+            let (rb, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-guard-retire", [v10, d_init], 100_000u64)
+            let rv = rb.ok() ?? jolt.vm.value.JVal.nil()
+            assert jolt.vm.ops.equiv(vm.heap, rv, exp_b)
+        }
+        assert opt.owned_protos[pid_b.to_u64()] == 0u8
+        let hb0 = jit_engine.stats.sp_opt_header_handoffs
+        let (rb_post, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-guard-retire", [v10, d_init], 100_000u64)
+        assert jolt.vm.ops.equiv(vm.heap, rb_post.ok() ?? jolt.vm.value.JVal.nil(), exp_b)
+        assert jit_engine.stats.sp_opt_header_handoffs == hb0
+        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    } } }
+}
+
+test "opt_a3_nested_sparkplug_caller_loop_only_callee" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a3-nested-callee [n]
+          (let [box (atom (+ n 2))
+                pre @box
+                s (loop [i 0 acc pre]
+                    (if (< i n)
+                      (recur (+ i 1) (+ acc i))
+                      acc))]
+            (+ s 3 @box)))
+
+        (defn a3-nested-caller [m n]
+          (let [a (a3-nested-callee n)
+                b (a3-nested-callee (+ n 1))
+                c (a3-nested-callee (+ n 2))]
+            (+ m a b c)))
+        """)
+        let callee_pid = find_var_proto_id(vm, "user", "a3-nested-callee")
+        let caller_pid = find_var_proto_id(vm, "user", "a3-nested-caller")
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert opt.owned_protos[callee_pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+        assert opt.owned_protos[caller_pid.to_u64()] == 0u8
+
+        let v5 = jolt.vm.value.JVal.fixnum(5i64)
+        let v15 = jolt.vm.value.JVal.fixnum(15i64)
+        let s0 = vm.step_count
+        let expected = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-nested-caller", [v5, v15]).ok() ?? jolt.vm.value.JVal.nil()
+        let interp_steps = vm.step_count - s0
+
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        // Warm both caller and callee into Sparkplug.
+        let (r1, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-nested-caller", [v5, v15], 100_000u64)
+        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expected.as_fixnum()
+
+        // Steady call: Sparkplug caller -> Sparkplug loop-only callee -> Opt loop -> return to Sparkplug callee -> return to Sparkplug caller!
+        let h0 = jit_engine.stats.sp_opt_header_handoffs
+        let le0 = opt.stats.loop_entries
+        let step_before = vm.step_count
+        let (r2, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-nested-caller", [v5, v15], 100_000u64)
+        let hybrid_steps = vm.step_count - step_before
+        assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expected.as_fixnum()
+        assert jit_engine.stats.sp_opt_header_handoffs - h0 == 3u64
+        assert opt.stats.loop_entries - le0 == 3u64
+        assert hybrid_steps > 0u64 && hybrid_steps <= interp_steps * 2u64
+    } } }
+}
+
+test "opt_a3_flush_deferred_stores_cells_lazy_tvec_and_aget_across_handoff" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a3-flush-sidechannels [n]
+          (let [at (atom 1)
+                vol (volatile! 2)
+                tv (transient [])
+                _ (conj! tv 10)
+                _ (conj! tv 20)
+                _ (conj! tv 30)
+                lst (cons 7 (cons 8 nil))
+                lseq (lazy-seq (cons 9 (cons 11 nil)))
+                arr (long-array [3 4 5])
+                a0 (aget arr 0)
+                _ (reset! at (+ n 100))
+                _ (vreset! vol (+ n 200))
+                ;; Hand off to Opt loop immediately after deferred stores/cells/lazy/tvec/aget!
+                s (loop [i 0 acc a0]
+                    (if (< i n)
+                      (recur (+ i 1) (+ acc i))
+                      acc))
+                _ (aset arr 0 (+ s 1))
+                pv (persistent! tv)]
+            (try
+              (+ s @at @vol (count pv) (nth pv 0) (nth pv 2) (first lst) (first (rest lst)) (first lseq) (first (rest lseq)) (aget arr 0))
+              (catch Exception _ -1))))
+        """)
+        let pid = find_var_proto_id(vm, "user", "a3-flush-sidechannels")
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert opt.owned_protos[pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+
+        let v15 = jolt.vm.value.JVal.fixnum(15i64)
+        let expected = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-flush-sidechannels", [v15]).ok() ?? jolt.vm.value.JVal.nil()
+
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        let (r1, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-flush-sidechannels", [v15], 100_000u64)
+        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expected.as_fixnum()
+        let h0 = jit_engine.stats.sp_opt_header_handoffs
+        let le0 = opt.stats.loop_entries
+        let (r2, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-flush-sidechannels", [v15], 100_000u64)
+        assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expected.as_fixnum()
+        assert jit_engine.stats.sp_opt_header_handoffs > h0
+        assert opt.stats.loop_entries > le0
+    } } }
+}
+
+test "opt_a3_try_catch_finally_across_handoff" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (def a3-fin-log (atom 0))
+
+        (defn a3-loop-may-throw [n mode]
+          (let [box (atom 0)
+                s (loop [i 0 acc @box]
+                    (if (< i n)
+                      (let [step (if (and (= mode 3) (= i 4)) (quot 10 0) i)]
+                        (recur (+ i 1) (+ acc step)))
+                      acc))]
+            (try
+              (if (= mode 1)
+                (quot s 0)
+                (+ s 10))
+              (finally (swap! a3-fin-log inc)))))
+
+        (defn a3-tcf-driver [n mode]
+          (reset! a3-fin-log 0)
+          (let [res (try
+                      (cond
+                        (= mode 0) (a3-loop-may-throw n 0)
+                        (= mode 1) (a3-loop-may-throw n 1)
+                        (= mode 2) (let [x (a3-loop-may-throw n 0)]
+                                     (throw (ex-info "after-loop" {:x x})))
+                        :else (a3-loop-may-throw n 3))
+                      (catch Exception _ 777)
+                      (finally (swap! a3-fin-log (fn [v] (+ v 10)))))]
+            (+ (* res 100) @a3-fin-log)))
+        """)
+        let callee_pid = find_var_proto_id(vm, "user", "a3-loop-may-throw")
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert opt.owned_protos[callee_pid.to_u64()] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        let v12 = jolt.vm.value.JVal.fixnum(12i64)
+        for pass in 0..2 {
+            let h0 = jit_engine.stats.sp_opt_header_handoffs
+            let le0 = opt.stats.loop_entries
+            for mode in 0i64..4i64 {
+                let vm_arg = jolt.vm.value.JVal.fixnum(mode)
+                let exp = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-tcf-driver", [v12, vm_arg]).ok() ?? jolt.vm.value.JVal.nil()
+                let (got, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-tcf-driver", [v12, vm_arg], 100_000u64)
+                assert (got.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp.as_fixnum()
+            }
+            if pass == 1 {
+                assert jit_engine.stats.sp_opt_header_handoffs - h0 == 4u64
+                assert opt.stats.loop_entries - le0 == 4u64
+            }
+        }
+    } } }
 }

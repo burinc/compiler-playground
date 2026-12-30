@@ -180,6 +180,8 @@ pub struct JitPlan {
     // Sparkplug effect & arity metadata (C-01, H-01).
     pub arities: Vec<jolt.vm.bytecode.FnArity>
     pub handler_pcs: Vec<u32>
+    pub opt_loop_headers: Vec<u32>
+    pub opt_header_flags: Vec<bool>
     pub sparkplug_mode: bool
     pub may_call: bool
     pub may_allocate: bool
@@ -818,7 +820,7 @@ priv fn detect_proto_wrapper(
     }
 }
 
-priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -> Result<JitPlan, str> {
+priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool, opt_headers_in: [u32]) -> Result<JitPlan, str> {
     jolt.vm.bytecode.verify_proto(proto)?
 
     let code_len = proto.code.len()
@@ -1005,12 +1007,40 @@ priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -
 
     // Pass 3: compute basic-block leaders, per-instruction block offset, and block exit lengths (H-02).
     let n = insns.len()
+    let opt_loop_headers: Vec<u32> = []
+    let opt_header_flags: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        opt_header_flags.push(false)
+    }
+    if sparkplug_mode && !opt_headers_in.is_empty() {
+        let seen_opt: Set<u32> = Set.new()
+        for hi in 0..opt_headers_in.len() {
+            let hpc = opt_headers_in[hi]
+            let hpu = hpc.to_u64()
+            if hpu < pc_to_insn.len() {
+                let hidx = pc_to_insn[hpu]
+                if hidx >= 0 && seen_opt.insert(hpc) {
+                    opt_loop_headers.push(hpc)
+                    opt_header_flags[hidx.to_u64()] = true
+                }
+            }
+        }
+        opt_loop_headers.sort()
+    }
     let is_leader: Vec<bool> = Vec.with_capacity(n)
     for _ in 0..n {
         is_leader.push(false)
     }
     if n > 0 {
         is_leader[0] = true
+    }
+    for i in 0..n {
+        if opt_header_flags[i] {
+            is_leader[i] = true
+            if i + 1 < n {
+                is_leader[i + 1] = true
+            }
+        }
     }
     let entry_pc = proto.arities[0].entry_pc
     if entry_pc.to_u64() < pc_to_insn.len() {
@@ -1127,7 +1157,7 @@ priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -
         arities_copy.push(proto.arities[i])
     }
     let restartable = !may_call && !may_allocate && !may_mutate && !may_suspend && bail_boundary_count == 0u32
-    let proto_wrapper = if sparkplug_mode {
+    let proto_wrapper = if sparkplug_mode && opt_loop_headers.is_empty() {
         detect_proto_wrapper(proto, insns, pc_to_insn)
     } else {
         ProtoWrapperInfo.none()
@@ -1157,6 +1187,8 @@ priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -
         loop_header_count
         arities: move arities_copy
         handler_pcs: move handler_pcs
+        opt_loop_headers: move opt_loop_headers
+        opt_header_flags: move opt_header_flags
         sparkplug_mode
         may_call
         may_allocate
@@ -1599,6 +1631,7 @@ pub fn analyze_self_rec_fixnum(
     get_var_ics: [jolt.vm.bytecode.GetVarIC]
 ) -> SelfRecInfo {
     if !plan.sparkplug_mode
+        || !plan.opt_loop_headers.is_empty()
         || plan.arities.len() != 1u64
         || !plan.handler_pcs.is_empty()
         || plan.uses_upvals
@@ -2105,11 +2138,15 @@ pub fn self_rec_can_skip_const_mat(
 }
 
 pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
-    build_plan_impl(proto, false)
+    build_plan_impl(proto, false, [])
+}
+
+pub fn build_sparkplug_plan_with_opt_headers(proto: jolt.vm.bytecode.FnProto, opt_loop_headers: [u32]) -> Result<JitPlan, str> {
+    build_plan_impl(proto, true, opt_loop_headers)
 }
 
 pub fn build_sparkplug_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {
-    build_plan_impl(proto, true)
+    build_sparkplug_plan_with_opt_headers(proto, [])
 }
 
 /// Profitability check for Sparkplug Tier 1: admits any arity/OSR entry that doesn't

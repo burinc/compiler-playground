@@ -8,6 +8,8 @@ namespace jolt.opt.runtime
 // `call_table`.
 
 pub const MAX_UNIT_BAILOUTS: u32 = 8u32
+pub const OPT_ENTRY_KIND_FN: u8 = 1u8
+pub const OPT_ENTRY_KIND_LOOP: u8 = 2u8
 
 const INITIAL_CALL_TABLE_SLOTS: u64 = 64u64
 const INITIAL_ENTRY_SLOTS: u64 = 64u64
@@ -73,6 +75,8 @@ pub struct OptStats {
     pub summary_bytes: u64 = 0u64
     pub entries: u64
     pub native_steps: u64
+    pub loop_entries: u64 = 0u64
+    pub loop_native_steps: u64 = 0u64
     pub exits_ok: u64
     pub exits_deopt: u64
     pub exits_preempt: u64
@@ -121,6 +125,8 @@ pub fn OptStats.empty() -> OptStats {
         summary_bytes: 0u64
         entries: 0u64
         native_steps: 0u64
+        loop_entries: 0u64
+        loop_native_steps: 0u64
         exits_ok: 0u64
         exits_deopt: 0u64
         exits_preempt: 0u64
@@ -135,7 +141,7 @@ pub fn OptStats.empty() -> OptStats {
 }
 
 pub fn format_stats(s: OptStats) -> str {
-    "opt stats: regions=${s.compiled_regions} (fn=${s.func_regions}, loop=${s.loop_regions}, skip=${s.skipped_regions}) code=${s.code_bytes}B compile_ns=${s.compile_ns} (mod=${s.module_ns} screen=${s.screen_ns} decode=${s.decode_ns} ssa=${s.ssa_ns} inl_lift=${s.inline_lift_ns} verify=${s.verify_ns} opt=${s.opt_ns}[cfg=${s.opt_cfg_ns} canon=${s.opt_canon_ns} inl=${s.opt_inline_ns} sr=${s.opt_sr_ns} abs=${s.opt_abs_ns} gvn=${s.opt_gvn_dce_ns} loop=${s.opt_loop_ns} rep=${s.opt_rep_ns}] lir=${s.lir_ns} ra=${s.regalloc_ns} emit=${s.emit_ns} icache=${s.inline_cache_hits}/${s.inline_cache_misses}) bodies(vm_decoded=${s.vm_decoded_bodies} opt_examined=${s.opt_examined_bodies} ssa_lifts=${s.opt_ssa_lifts}) summary(hits=${s.summary_hits} misses=${s.summary_misses} bytes=${s.summary_bytes}) entries=${s.entries} steps=${s.native_steps} exits(ok=${s.exits_ok} deopt=${s.exits_deopt} preempt=${s.exits_preempt} ovf=${s.exits_overflow} bnd=${s.exits_bounds} guard=${s.exits_type_guard} div0=${s.exits_div_zero} nan=${s.exits_nan_box} depth=${s.exits_depth_limit} dep=${s.exits_dep_invalid})"
+    "opt stats: regions=${s.compiled_regions} (fn=${s.func_regions}, loop=${s.loop_regions}, skip=${s.skipped_regions}) code=${s.code_bytes}B compile_ns=${s.compile_ns} (mod=${s.module_ns} screen=${s.screen_ns} decode=${s.decode_ns} ssa=${s.ssa_ns} inl_lift=${s.inline_lift_ns} verify=${s.verify_ns} opt=${s.opt_ns}[cfg=${s.opt_cfg_ns} canon=${s.opt_canon_ns} inl=${s.opt_inline_ns} sr=${s.opt_sr_ns} abs=${s.opt_abs_ns} gvn=${s.opt_gvn_dce_ns} loop=${s.opt_loop_ns} rep=${s.opt_rep_ns}] lir=${s.lir_ns} ra=${s.regalloc_ns} emit=${s.emit_ns} icache=${s.inline_cache_hits}/${s.inline_cache_misses}) bodies(vm_decoded=${s.vm_decoded_bodies} opt_examined=${s.opt_examined_bodies} ssa_lifts=${s.opt_ssa_lifts}) summary(hits=${s.summary_hits} misses=${s.summary_misses} bytes=${s.summary_bytes}) entries=${s.entries} steps=${s.native_steps} loop(entries=${s.loop_entries} steps=${s.loop_native_steps}) exits(ok=${s.exits_ok} deopt=${s.exits_deopt} preempt=${s.exits_preempt} ovf=${s.exits_overflow} bnd=${s.exits_bounds} guard=${s.exits_type_guard} div0=${s.exits_div_zero} nan=${s.exits_nan_box} depth=${s.exits_depth_limit} dep=${s.exits_dep_invalid})"
 }
 
 @derive(Copy, Eq, Show)
@@ -199,9 +205,11 @@ pub struct OptEngine {
     pub entry_map: Map<u64, u32>
     pub entry_keys: Vec<u64>
     pub entry_units: Vec<u32>
+    pub entry_kinds: Vec<u8>
     pub owned_protos: Vec<u8>
     pub proto_call_slot: Map<u64, u32>
     pub proto_fn_unit: Map<u64, u32>
+    next_call_slot: u32
     pub call_table: jolt.jit.host.RawU64Buf
     unit_call_buf: jolt.jit.host.RawU64Buf
     pub ctx: jolt.jit.host.RawU64Buf
@@ -249,9 +257,11 @@ pub fn OptEngine.disabled() -> OptEngine {
         entry_map: Map.new()
         entry_keys: []
         entry_units: []
+        entry_kinds: []
         owned_protos: []
         proto_call_slot: Map.new()
         proto_fn_unit: Map.new()
+        next_call_slot: 0u32
         call_table: empty_raw_buf()
         unit_call_buf: empty_raw_buf()
         ctx: empty_raw_buf()
@@ -347,9 +357,11 @@ pub fn OptEngine.new(opts: OptCompileOpts) -> Result<OptEngine, str> needs { bbp
         entry_map: Map.new()
         entry_keys: []
         entry_units: []
+        entry_kinds: []
         owned_protos: []
         proto_call_slot: Map.new()
         proto_fn_unit: Map.new()
+        next_call_slot: 0u32
         call_table
         unit_call_buf
         ctx
@@ -386,9 +398,11 @@ pub fn OptEngine.destroy(mut opt: OptEngine) needs { bbp.host.sys.BbpHostSys } {
     opt.entry_map.clear()
     opt.entry_keys.clear()
     opt.entry_units.clear()
+    opt.entry_kinds.clear()
     opt.owned_protos.clear()
     opt.proto_call_slot.clear()
     opt.proto_fn_unit.clear()
+    opt.next_call_slot = 0u32
     opt.compiled_proto_cache_epoch = 0u64
     opt.unit_mutation_gen = 1u64
     opt.callee_cache.clear()
@@ -420,11 +434,12 @@ pub fn collect_external_entries_from_unit(opt: OptEngine, start_uidx: u64) -> Ve
     while i < n {
         let u = opt.units[i]
         if u.is_external_entry && !u.disabled {
-            let pu = u.proto_id.to_u64()
-            let owned_kind: u8 = if pu < opt.owned_protos.len() { opt.owned_protos[pu] } else { 0u8 }
-            if owned_kind != 0u8 {
-                out.push((entry_key(u.proto_id, u.entry_pc), i.to_u32(), owned_kind))
+            let unit_kind: u8 = if u.kind is .Function {
+                OPT_ENTRY_KIND_FN
+            } else {
+                OPT_ENTRY_KIND_LOOP
             }
+            out.push((entry_key(u.proto_id, u.entry_pc), i.to_u32(), unit_kind))
         }
         i += 1u64
     }
@@ -445,28 +460,141 @@ pub fn refresh_owned_proto(mut opt: OptEngine, proto_id: u32) -> u8 {
             }
         }
     }
-    let kind: u8 = if has_fn { 1u8 } else if has_loop { 2u8 } else { 0u8 }
+    let kind: u8 = if has_fn { OPT_ENTRY_KIND_FN } else if has_loop { OPT_ENTRY_KIND_LOOP } else { 0u8 }
     ensure_owned_protos_len(mut opt, proto_id.to_u64() + 1u64)
     opt.owned_protos[proto_id.to_u64()] = kind
     kind
 }
 
-priv fn retire_unit(mut opt: OptEngine, uidx: u64) {
-    opt.units[uidx].disabled = true
-    opt.last_enter_disabled = true
-    opt.unit_mutation_gen += 1u64
-    let _ = refresh_owned_proto(mut opt, opt.units[uidx].proto_id)
+priv fn remove_entry_vec_at(mut keys: Vec<u64>, mut units: Vec<u32>, mut kinds: Vec<u8>, pos: u64) {
+    let n = keys.len()
+    if pos >= n {
+        return
+    }
+    let last = n - 1u64
+    let i = pos
+    while i < last {
+        keys[i] = keys[i + 1u64]
+        if i + 1u64 < units.len() { units[i] = units[i + 1u64] }
+        if i + 1u64 < kinds.len() { kinds[i] = kinds[i + 1u64] }
+        i += 1u64
+    }
+    keys.truncate(last)
+    if units.len() > last { units.truncate(last) }
+    if kinds.len() > last { kinds.truncate(last) }
 }
 
-priv fn invalidate_all_units(mut opt: OptEngine) {
+priv fn retire_unit(mut opt: OptEngine, uidx: u64) needs { std.Unsafe } {
+    if uidx >= opt.units.len() {
+        return
+    }
+    let pid = opt.units[uidx].proto_id
+    let epc = opt.units[uidx].entry_pc
+    let pcount = opt.units[uidx].param_count
+    let is_fn = opt.units[uidx].kind is .Function
+    let ekey = entry_key(pid, epc)
+
+    opt.units[uidx].disabled = true
+    opt.last_enter_disabled = true
+
+    // Preserve any other live external unit sharing `(pid, epc)`; otherwise clean up entry tables.
+    let repl_ext: Option<u64> = .None
+    for i in 0u64..opt.units.len() {
+        if i != uidx {
+            let u = opt.units[i]
+            if u.is_external_entry && !u.disabled && u.proto_id == pid && u.entry_pc == epc {
+                repl_ext = .Some(i)
+                break
+            }
+        }
+    }
+    if repl_ext is .Some(ru) {
+        let rkind: u8 = if opt.units[ru].kind is .Function { OPT_ENTRY_KIND_FN } else { OPT_ENTRY_KIND_LOOP }
+        opt.entry_map.insert(ekey, ru.to_u32())
+        for k in 0u64..opt.entry_keys.len() {
+            if opt.entry_keys[k] == ekey {
+                opt.entry_units[k] = ru.to_u32()
+                if k < opt.entry_kinds.len() {
+                    opt.entry_kinds[k] = rkind
+                }
+                break
+            }
+        } else {
+            opt.entry_keys.push(ekey)
+            opt.entry_units.push(ru.to_u32())
+            opt.entry_kinds.push(rkind)
+            sort_and_dedup_entries(mut opt.entry_keys, mut opt.entry_units, mut opt.entry_kinds)
+        }
+    } else {
+        if opt.entry_map.get_view(ekey) is .Some(mapped_u) && mapped_u == uidx.to_u32() {
+            let _ = opt.entry_map.remove(ekey)
+        }
+        let k: u64 = 0u64
+        while k < opt.entry_keys.len() {
+            let match_u = k < opt.entry_units.len() && opt.entry_units[k] == uidx.to_u32()
+            if opt.entry_keys[k] == ekey && (match_u || !opt.entry_map.contains(ekey)) {
+                remove_entry_vec_at(mut opt.entry_keys, mut opt.entry_units, mut opt.entry_kinds, k)
+            } else {
+                k += 1u64
+            }
+        }
+    }
+
+    // Maintain direct-call dispatch metadata for Function units cleanly.
+    if is_fn {
+        let ckey = call_target_key(pid, pcount)
+        let repl_fn: Option<u64> = .None
+        for i in 0u64..opt.units.len() {
+            if i != uidx {
+                let u = opt.units[i]
+                if (u.kind is .Function) && !u.disabled && u.proto_id == pid && u.param_count == pcount {
+                    repl_fn = .Some(i)
+                    break
+                }
+            }
+        }
+        if repl_fn is .Some(rf) {
+            opt.proto_fn_unit.insert(ckey, rf.to_u32())
+            if opt.proto_call_slot.get_view(ckey) is .Some(slot) {
+                let su = slot.to_u64()
+                if opt.call_table.addr != 0u64 && su < opt.call_table.slot_count {
+                    std.ffi.MutPtr.from_raw<u64>(opt.call_table.addr).write_at(su, opt.units[rf].internal_entry_addr)
+                }
+            }
+        } else {
+            let _ = opt.proto_fn_unit.remove(ckey)
+            if opt.proto_call_slot.remove(ckey) is .Some(old_slot) {
+                let su = old_slot.to_u64()
+                if opt.call_table.addr != 0u64 && su < opt.call_table.slot_count {
+                    std.ffi.MutPtr.from_raw<u64>(opt.call_table.addr).write_at(su, 0u64)
+                }
+            }
+        }
+    }
+
+    opt.unit_mutation_gen += 1u64
+    opt.last_prepared_uidx = 0xFFFF_FFFF_FFFF_FFFFu64
+    opt.last_prepared_gen = 0u64
+    let _ = refresh_owned_proto(mut opt, pid)
+}
+
+priv fn invalidate_all_units(mut opt: OptEngine) needs { std.Unsafe } {
     for i in 0u64..opt.units.len() {
         opt.units[i].disabled = true
     }
     opt.entry_map.clear()
     opt.entry_keys.clear()
     opt.entry_units.clear()
+    opt.entry_kinds.clear()
     opt.proto_call_slot.clear()
     opt.proto_fn_unit.clear()
+    opt.next_call_slot = 0u32
+    if opt.call_table.addr != 0u64 {
+        let ctp = std.ffi.MutPtr.from_raw<u64>(opt.call_table.addr)
+        for i in 0u64..opt.call_table.slot_count {
+            ctp.write_at(i, 0u64)
+        }
+    }
     for i in 0u64..opt.owned_protos.len() {
         opt.owned_protos[i] = 0u8
     }
@@ -478,36 +606,42 @@ priv fn invalidate_all_units(mut opt: OptEngine) {
     opt.compiled_proto_watermark = opt.opts.first_user_proto_id
 }
 
-priv fn sort_and_dedup_entry_pairs(mut keys: Vec<u64>, mut units: Vec<u32>) {
+priv fn sort_and_dedup_entries(mut keys: Vec<u64>, mut units: Vec<u32>, mut kinds: Vec<u8>) {
     let n = keys.len()
-    if n <= 1u64 || units.len() != n {
+    if n <= 1u64 || units.len() != n || kinds.len() != n {
         return
     }
-    let pairs: Vec<(u64, u32)> = Vec.with_capacity(n)
+    let triples: Vec<(u64, u32, u8)> = Vec.with_capacity(n)
     for i in 0u64..n {
-        pairs.push((keys[i], units[i]))
+        triples.push((keys[i], units[i], kinds[i]))
     }
-    pairs.sort_by { a, b =>
-        let (ka, _) = a
-        let (kb, _) = b
+    triples.sort_by { a, b =>
+        let (ka, _, _) = a
+        let (kb, _, _) = b
         if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
     }
     let out_keys: Vec<u64> = Vec.with_capacity(n)
     let out_units: Vec<u32> = Vec.with_capacity(n)
-    let (k0, u0) = pairs[0u64]
+    let out_kinds: Vec<u8> = Vec.with_capacity(n)
+    let (k0, u0, kd0) = triples[0u64]
     out_keys.push(k0)
     out_units.push(u0)
+    out_kinds.push(kd0)
     for i in 1u64..n {
-        let (ki, ui) = pairs[i]
+        let (ki, ui, kdi) = triples[i]
         if ki != out_keys[out_keys.len() - 1u64] {
             out_keys.push(ki)
             out_units.push(ui)
+            out_kinds.push(kdi)
         } else {
-            out_units[out_units.len() - 1u64] = ui
+            let last = out_units.len() - 1u64
+            out_units[last] = ui
+            out_kinds[last] = kdi
         }
     }
     keys = move out_keys
     units = move out_units
+    kinds = move out_kinds
 }
 
 priv fn is_graph_profitable(g: jolt.opt.ir.Graph, has_lifted_closures: bool) -> bool {
@@ -893,14 +1027,16 @@ priv fn publish_unit(mut opt: OptEngine, move unit: CompiledUnit) -> u32 {
 
     opt.units.push(move unit)
     if is_ext {
+        let unit_kind: u8 = if is_fn { OPT_ENTRY_KIND_FN } else { OPT_ENTRY_KIND_LOOP }
         opt.entry_map.insert(key, uidx)
         opt.entry_keys.push(key)
         opt.entry_units.push(uidx)
+        opt.entry_kinds.push(unit_kind)
         ensure_owned_protos_len(mut opt, pid.to_u64() + 1u64)
         if is_fn {
-            opt.owned_protos[pid.to_u64()] = 1u8
+            opt.owned_protos[pid.to_u64()] = OPT_ENTRY_KIND_FN
         } else if opt.owned_protos[pid.to_u64()] == 0u8 {
-            opt.owned_protos[pid.to_u64()] = 2u8
+            opt.owned_protos[pid.to_u64()] = OPT_ENTRY_KIND_LOOP
         }
     }
 
@@ -910,7 +1046,8 @@ priv fn publish_unit(mut opt: OptEngine, move unit: CompiledUnit) -> u32 {
         opt.stats.func_regions += 1u64
         let ckey = call_target_key(pid, pcount)
         if !(opt.proto_call_slot.get_view(ckey) is .Some(_)) {
-            let slot = opt.proto_call_slot.len().to_u32()
+            let slot = opt.next_call_slot
+            opt.next_call_slot += 1u32
             opt.proto_call_slot.insert(ckey, slot)
         }
         match opt.proto_fn_unit.get_view(ckey) {
@@ -929,7 +1066,7 @@ priv fn publish_unit(mut opt: OptEngine, move unit: CompiledUnit) -> u32 {
 }
 
 priv fn link_call_table(mut opt: OptEngine) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let needed = opt.proto_call_slot.len()
+    let needed = opt.next_call_slot.to_u64()
     if needed > 0u64 {
         if opt.call_table.slot_count < needed {
             let _ = opt.call_table.grow_copy(needed)
@@ -1253,7 +1390,7 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
 
     // Pass 2: link call_table after all units in the batch are published.
     link_call_table(mut opt)
-    sort_and_dedup_entry_pairs(mut opt.entry_keys, mut opt.entry_units)
+    sort_and_dedup_entries(mut opt.entry_keys, mut opt.entry_units, mut opt.entry_kinds)
     opt.compiled_proto_watermark = total_protos.to_u32()
     opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
     opt.stats.compile_ns += (std.perf.now_ns() - t_total0)
@@ -2176,6 +2313,7 @@ priv fn enter_and_run_opt_native(
     } else {
         let key = entry_key(proto_id, pc)
         let .Some(uidx_u32) = opt.entry_map.get_view(key) else {
+            opt.last_enter_disabled = true
             return .Early(.NotEntered)
         }
         uidx_u32.to_u64()
@@ -2290,6 +2428,10 @@ priv fn enter_and_run_opt_native(
     vm.step_count += steps_used
     opt.stats.entries += 1u64
     opt.stats.native_steps += steps_used
+    if opt.units[uidx].kind is .NaturalLoop {
+        opt.stats.loop_entries += 1u64
+        opt.stats.loop_native_steps += steps_used
+    }
     .Ran { uidx, slot, su, top, base, rc, steps_used }
 }
 
@@ -2483,7 +2625,8 @@ test "opt_runtime_gc_mid_recovery_boxed_captures" {
         let owned_snap = opt.owned_protos.clone()
         let entry_keys_snap = opt.entry_keys.clone()
         let entry_units_snap = opt.entry_units.clone()
-        jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
+        let entry_kinds_snap = opt.entry_kinds.clone()
+        jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
             if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
                 let out = match enter_and_run_opt_native(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, 100_000u64, ri.step) {
                     .Early(o) => o

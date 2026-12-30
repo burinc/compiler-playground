@@ -1988,7 +1988,8 @@ priv fn exec_proto_cli_with_opt(
     let owned_snap: Vec<u8> = if opt.enabled { opt.owned_protos.clone() } else { [] }
     let entry_keys_snap: Vec<u64> = if opt.enabled { opt.entry_keys.clone() } else { [] }
     let entry_units_snap: Vec<u32> = if opt.enabled { opt.entry_units.clone() } else { [] }
-    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), opt.enabled) { mut vm2, ev, hid, hargs, ri =>
+    let entry_kinds_snap: Vec<u8> = if opt.enabled { opt.entry_kinds.clone() } else { [] }
+    jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), entry_kinds_snap.view_of(), opt.enabled) { mut vm2, ev, hid, hargs, ri =>
         if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
             let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, ri.val.word, ri.step)
             let disabled = opt.last_enter_disabled
@@ -3708,7 +3709,7 @@ priv fn print_profile_boot(
     let vm_decoded = load_state.vm_decoded_bodies
     let sum_bytes = if use_summaries { load_state.summary_bytes } else { 0u64 }
     std.sys.Stdio.eprintln(
-        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} vm_decoded_bodies=$vm_decoded opt_examined_bodies=${opt_stats.opt_examined_bodies} opt_ssa_lifts=${opt_stats.opt_ssa_lifts} summary_hits=${opt_stats.summary_hits} summary_misses=${opt_stats.summary_misses} summary_bytes=$sum_bytes ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
+        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} vm_decoded_bodies=$vm_decoded opt_examined_bodies=${opt_stats.opt_examined_bodies} opt_ssa_lifts=${opt_stats.opt_ssa_lifts} summary_hits=${opt_stats.summary_hits} summary_misses=${opt_stats.summary_misses} summary_bytes=$sum_bytes ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns} sp_opt_header_handoffs=${jit_stats.sp_opt_header_handoffs} sp_loop_only_entries=${jit_stats.sp_loop_only_entries} sp_loop_only_steps=${jit_stats.sp_loop_only_steps}"
     )
     if heap.gc_collections > 0u64 || gc_prof.total_gc_ns > 0u64 {
         let pre_us = gc_prof.pre_telemetry_ns / 1_000u64
@@ -4165,6 +4166,7 @@ pub fn run_jolt_cli_in_dir(
                                 if compile_only {
                                     if stats {
                                         std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+                                        std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
                                     }
                                     if require_native && opt.stats.compiled_regions == 0u64 {
                                         std.sys.Stdio.eprintln("error: --require-native: no regions compiled")
@@ -4181,6 +4183,7 @@ pub fn run_jolt_cli_in_dir(
                                     }
                                     if stats {
                                         std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+                                        std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
                                     }
                                     if exit_code == 0u8 && rt.exit_code.is_none() && require_native && opt.stats.entries == 0u64 {
                                         std.sys.Stdio.eprintln("error: --require-native: no compiled regions were entered")
@@ -4251,6 +4254,7 @@ pub fn run_jolt_cli_in_dir(
                                 }
                                 if stats {
                                     std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+                                    std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
                                 }
                                 if exit_code == 0u8 && rt.exit_code.is_none() && require_native && opt.stats.entries == 0u64 {
                                     std.sys.Stdio.eprintln("error: --require-native: no compiled regions were entered")

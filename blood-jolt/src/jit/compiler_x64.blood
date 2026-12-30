@@ -2830,6 +2830,14 @@ pub fn compile_sparkplug_x64_full(
             if idx >= 0 { is_jump_target[idx.to_u64()] = true }
         }
     }
+    for i in 0..plan.opt_loop_headers.len() {
+        let hpc = plan.opt_loop_headers[i]
+        let _ = resume_pc_set.insert(hpc)
+        if hpc.to_u64() < plan.pc_to_insn.len() {
+            let idx = plan.pc_to_insn[hpc.to_u64()]
+            if idx >= 0 { is_jump_target[idx.to_u64()] = true }
+        }
+    }
     for i in 0..insn_count {
         if plan.block_offset[i] == 0u32 {
             let _ = resume_pc_set.insert(plan.insns[i].pc)
@@ -2968,6 +2976,18 @@ pub fn compile_sparkplug_x64_full(
         a.bind_label(insn_labels[i])
         if resume_pc_set.contains(pc) {
             resume_entries.push((pc, a.len().to_u32()))
+        }
+        if plan.opt_header_flags[i] {
+            let bail_opt = get_bail_label(
+                mut a,
+                mut stubs,
+                pc,
+                jolt.jit.host.BAIL_OPT_HEADER,
+                jolt.jit.host.BAIL_PHASE_BEFORE_INSN,
+                0u64
+            )
+            let _ = a.jmp(bail_opt)
+            continue
         }
 
         let blen = block_len_at[i].to_u64()
@@ -4332,6 +4352,7 @@ pub fn compile_sparkplug_x64_full(
                 let resume_lbl = a.new_label()
                 let can_tail_fuse = (i + 1u64 < insn_count)
                     && !is_jump_target[i + 1u64]
+                    && !plan.opt_header_flags[i + 1u64]
                     && match plan.insns[i + 1u64].op {
                         .Return { src } => src == base_reg
                         _ => false
