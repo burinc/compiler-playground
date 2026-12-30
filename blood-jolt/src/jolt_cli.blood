@@ -893,6 +893,15 @@ pub fn dispatch_cli_host_leaf(
     if hu >= vm.host_fns.len() {
         return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
     }
+    // A namespace initializer runs under the loader's synchronous dispatcher.
+    // Let a lazy array source use the same CLI services it has inside -main.
+    if !args.is_empty() && args[args.len() - 1].is_obj()
+        && jolt.rt.core_natives.array_host(vm.host_fns[hu].name) {
+        let callee = jolt.vm.value.JVal.host_fn_id(host_fn_id)
+        return jolt.rt.core_natives.call_in_fiber(mut vm, mut rt, callee, args, false) { mut v, mut host =>
+            drive_leaf(cfg, mut v, mut host)
+        }
+    }
     if hu >= rt.cli_io_cache.len() {
         let old_len = rt.cli_io_cache.len()
         let new_len = vm.host_fns.len()
@@ -1885,6 +1894,30 @@ priv fn exec_proto_cli(
     move out
 }
 
+priv fn drive_leaf(
+    cfg: CliLoaderConfig,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
+    let prev_auto = vm.auto_advance_manual_clock
+    vm.auto_advance_manual_clock = true
+    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            dispatch_cli_host_leaf_resumable(cfg, mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    vm.auto_advance_manual_clock = prev_auto
+}
+
 priv fn exec_proto_leaf(
     cfg: CliLoaderConfig,
     mut vm: jolt.vm.eval.Vm,
@@ -1996,23 +2029,7 @@ priv fn exec_proto_leaf(
     vm.saved_ready_queues.push(move suspended_slots)
 
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
-    let prev_auto = vm.auto_advance_manual_clock
-    vm.auto_advance_manual_clock = true
-    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, hargs, ri =>
-        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
-            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
-            .Return(jolt.vm.value.JVal.nil())
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
-            dispatch_cli_host_leaf_resumable(cfg, mut vm2, mut rt, hid, hargs)
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
-            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
-        } else {
-            .Return(jolt.vm.value.JVal.nil())
-        }
-    }
-    vm.auto_advance_manual_clock = prev_auto
+    drive_leaf(cfg, mut vm, mut rt)
 
     let sq_len = vm.saved_ready_queues.len()
     if sq_len > 0 {

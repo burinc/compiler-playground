@@ -3265,7 +3265,7 @@ priv fn array_constructor(name: view str) -> bool {
     }
 }
 
-priv fn array_host(full: view str) -> bool {
+pub fn array_host(full: view str) -> bool {
     full.starts_with("clojure.core/") && array_constructor(full[13..full.len()])
 }
 

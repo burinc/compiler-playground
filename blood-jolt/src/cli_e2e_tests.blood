@@ -1330,12 +1330,13 @@ test "jolt_cli_e2e_ffi_libc_libm_buffers_and_callbacks" {
             (ffi/defcfn c-len "strlen" [:string] :size_t)
             (ffi/defcfn c-find "strchr" [:string :int] :string)
             (ffi/defcfn c-sort "qsort" [:pointer :size_t :size_t :pointer] :void)
+            (def lengths (int-array 2 (map c-len ["a" "é" "skip"])))
             (defn -main []
               (let [lib (ffi/load-library {:darwin ["missing-compat-lib" "libSystem.B.dylib"]
                                            :linux ["missing-compat-lib" "libm.so.6"]})
                     cosine (ffi/foreign-fn "cos" [:double] :double)]
                 (prn [(some? (ffi/find-symbol lib "cos")) (vec (double-array (map cosine [0.0])))
-                      (c-len "héllo") (c-find "abc" 98) (c-find "abc" 122)]))
+                      (vec lengths) (c-len "héllo") (c-find "abc" 98) (c-find "abc" 122)]))
               (let [a (ffi/shared-arena) p (ffi/alloc a :int) q (ffi/alloc a :int)]
                 (ffi/write p :int 23)
                 @(future (ffi/copy p q))
@@ -1375,7 +1376,7 @@ test "jolt_cli_e2e_ffi_libc_libm_buffers_and_callbacks" {
             """)
         for _ in 0..2 {
             let (code, out, err) = run_captured(["-m", "foreign"], tmp.path(), cfg, "")
-            let expected = "[true [1.0] 6 \"bc\" nil]\n[23 0]\n[-42 1.25 0]\n[0 1 -1 4]\n[0 0 2 7 1]\n[-4 -2 0 2 4 7 8 99]\n:callback\n"
+            let expected = "[true [1.0] [1 2] 6 \"bc\" nil]\n[23 0]\n[-42 1.25 0]\n[0 1 -1 4]\n[0 0 2 7 1]\n[-4 -2 0 2 4 7 8 99]\n:callback\n"
             assert_msg(code == 0 && out == expected, "native calls: $code $out $err")
         }
         tmp.close()?
