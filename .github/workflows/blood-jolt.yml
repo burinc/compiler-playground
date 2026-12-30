@@ -53,9 +53,10 @@ jobs:
         run: |
           make katamari-smoke
           test "$(./target/blood-jolt/jolt -e '(+ 1 (* 2 3))')" = "7"
-      - name: Test the JS runtime
+      - name: Test light-cljs namespace compilation and the JS runtime
         working-directory: light-cljs
         run: |
+          bb scripts/conformance.bb --suite namespaces
           node tests/support/js_runtime.test.js
           node tests/support/js_core_helpers.test.js
           node tests/support/execution.test.js
