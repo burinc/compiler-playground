@@ -73,3 +73,20 @@ jobs:
             sudo apt-get install -y lld
           fi
           make light-cljs-wasm
+
+  # macOS links against the SDK's libffi and maps JIT code with MAP_JIT,
+  # so build both compilers and run compiled code there as well.
+  blood-jolt-macos:
+    name: Blood Jolt (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.26
+        run: ci/install-blood.sh
+      - name: Build and exercise both compilers
+        run: |
+          make katamari-smoke
+          test "$(./target/blood-jolt/jolt -e '(reduce + (range 100000))')" = "4999950000"
