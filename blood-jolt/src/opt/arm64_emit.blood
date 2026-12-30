@@ -1725,6 +1725,137 @@ pub fn emit_arm64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<EmittedCode, 
                     let (base, idx, val) = resolve_store_gp_triple(mut a, inst_loc(alloc, inst, 0u16)?, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?)?
                     a.strb_reg_scaled(val, base, idx)
                 }
+                .VecLoadJVal => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_ptr = inst_loc(alloc, inst, 1u16)?
+                    let loc_idx = inst_loc(alloc, inst, 2u16)?
+                    if (loc_ptr is .Spill(_)) || (loc_idx is .Spill(_)) {
+                        return .Err("arm64_emit: vec.ld.jval requires register operands")
+                    }
+                    let base = ensure_gp_in(mut a, loc_ptr, x16)?
+                    let idx = ensure_gp_in(mut a, loc_idx, x17)?
+                    let rd = gp_dst_reg(dst, x16)?
+                    // 1. Validate idx fits in signed 32-bit integer (else bail for ArithmeticException).
+                    a.sbfx(x16, idx, 0u8, 32u8)
+                    a.cmp_reg(x16, idx)
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, exit_lbl)
+                    // 2. Load descriptor len (x17) and kind (x16).
+                    let desc_off = inst.imm.to_u64() * jolt.opt.abi.ARRAY_DESC_BYTES
+                    let len_off = desc_off + jolt.opt.abi.ARRAY_DESC_LEN * 8u64
+                    let kind_off = desc_off + jolt.opt.abi.ARRAY_DESC_KIND * 8u64
+                    a.ldr_x_imm(x16, x19, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR))
+                    if kind_off <= 32_760u64 {
+                        a.ldr_x_imm(x17, x16, len_off)
+                        a.ldr_x_imm(x16, x16, kind_off)
+                    } else {
+                        a.mov_imm64(x17, desc_off)
+                        a.add_reg(x16, x16, x17)
+                        a.ldr_x_imm(x17, x16, jolt.opt.abi.ARRAY_DESC_LEN * 8u64)
+                        a.ldr_x_imm(x16, x16, jolt.opt.abi.ARRAY_DESC_KIND * 8u64)
+                    }
+                    let not_nil_lbl = a.new_label()
+                    let chunked_lbl = a.new_label()
+                    let done_lbl = a.new_label()
+                    // 3. nil vector -> return nil natively.
+                    let _ = a.cbnz_label(x16, not_nil_lbl)
+                    a.mov_imm64(rd, jolt.opt.abi.JVAL_NIL)
+                    let _ = a.b_label(done_lbl)
+                    // 4. Unsigned bounds check (rejects idx < 0 and idx >= len).
+                    a.bind_label(not_nil_lbl)
+                    a.cmp_reg(idx, x17)
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, exit_lbl)
+                    // 5. Flat vs chunked dispatch.
+                    a.cmp_imm(x16, jolt.opt.abi.VEC_VIEW_FLAT.to_u16())
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, chunked_lbl)
+                    a.ldr_x_reg_scaled(rd, base, idx)
+                    let _ = a.b_label(done_lbl)
+                    // 6. Chunked 32-way trie lookup: adj = idx + (kind >> 8); chunk = base[adj >> 5]; rd = chunk[adj & 31].
+                    a.bind_label(chunked_lbl)
+                    a.lsr_imm(x16, x16, 8u8)
+                    a.add_reg(x16, idx, x16)
+                    a.lsr_imm(x17, x16, 5u8)
+                    a.ldr_x_reg_scaled(x17, base, x17)
+                    a.ubfx(x16, x16, 0u8, 5u8)
+                    a.ldr_x_reg_scaled(rd, x17, x16)
+                    a.bind_label(done_lbl)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .VecLoadDefaultJVal => {
+                    let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_ptr = inst_loc(alloc, inst, 1u16)?
+                    let loc_idx = inst_loc(alloc, inst, 2u16)?
+                    let loc_def = inst_loc(alloc, inst, 3u16)?
+                    if (loc_ptr is .Spill(_)) || (loc_idx is .Spill(_)) || (loc_def is .Spill(_)) {
+                        return .Err("arm64_emit: vec.ld_def.jval requires register operands")
+                    }
+                    let base = ensure_gp_in(mut a, loc_ptr, x16)?
+                    let idx = ensure_gp_in(mut a, loc_idx, x17)?
+                    let def_r = ensure_gp_in(mut a, loc_def, x16)?
+                    let rd = gp_dst_reg(dst, x16)?
+                    // 1. Validate idx fits in signed 32-bit integer (else bail for ArithmeticException).
+                    a.sbfx(x16, idx, 0u8, 32u8)
+                    a.cmp_reg(x16, idx)
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, exit_lbl)
+                    // 2. Load descriptor len (x17) and kind (x16).
+                    let desc_off = inst.imm.to_u64() * jolt.opt.abi.ARRAY_DESC_BYTES
+                    let len_off = desc_off + jolt.opt.abi.ARRAY_DESC_LEN * 8u64
+                    let kind_off = desc_off + jolt.opt.abi.ARRAY_DESC_KIND * 8u64
+                    a.ldr_x_imm(x16, x19, jolt.opt.abi.ctx_off(jolt.opt.abi.CTX_ARRAY_DESCS_PTR))
+                    if kind_off <= 32_760u64 {
+                        a.ldr_x_imm(x17, x16, len_off)
+                        a.ldr_x_imm(x16, x16, kind_off)
+                    } else {
+                        a.mov_imm64(x17, desc_off)
+                        a.add_reg(x16, x16, x17)
+                        a.ldr_x_imm(x17, x16, jolt.opt.abi.ARRAY_DESC_LEN * 8u64)
+                        a.ldr_x_imm(x16, x16, jolt.opt.abi.ARRAY_DESC_KIND * 8u64)
+                    }
+                    let use_def_lbl = a.new_label()
+                    let chunked_lbl = a.new_label()
+                    let done_lbl = a.new_label()
+                    // 3. nil vector -> return default value.
+                    let _ = a.cbz_label(x16, use_def_lbl)
+                    // 4. Out-of-bounds or negative index -> return default value.
+                    a.cmp_reg(idx, x17)
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, use_def_lbl)
+                    // 5. Flat vs chunked dispatch.
+                    a.cmp_imm(x16, jolt.opt.abi.VEC_VIEW_FLAT.to_u16())
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, chunked_lbl)
+                    a.ldr_x_reg_scaled(rd, base, idx)
+                    let _ = a.b_label(done_lbl)
+                    a.bind_label(chunked_lbl)
+                    a.lsr_imm(x16, x16, 8u8)
+                    a.add_reg(x16, idx, x16)
+                    a.lsr_imm(x17, x16, 5u8)
+                    a.ldr_x_reg_scaled(x17, base, x17)
+                    a.ubfx(x16, x16, 0u8, 5u8)
+                    a.ldr_x_reg_scaled(rd, x17, x16)
+                    let _ = a.b_label(done_lbl)
+                    a.bind_label(use_def_lbl)
+                    if rd != def_r {
+                        a.mov_reg(rd, def_r)
+                    }
+                    a.bind_label(done_lbl)
+                    commit_gp_dst(mut a, dst, rd)
+                }
+                .SelectJVal => {
+                    let dst = inst_loc(alloc, inst, 0u16)?
+                    let loc_c = inst_loc(alloc, inst, 1u16)?
+                    let loc_t = inst_loc(alloc, inst, 2u16)?
+                    let loc_f = inst_loc(alloc, inst, 3u16)?
+                    if (loc_c is .Spill(_)) || (loc_t is .Spill(_)) || (loc_f is .Spill(_)) {
+                        return .Err("arm64_emit: select.jval requires register operands")
+                    }
+                    let rc = ensure_gp_in(mut a, loc_c, x16)?
+                    let rt = ensure_gp_in(mut a, loc_t, x16)?
+                    let rf = ensure_gp_in(mut a, loc_f, x17)?
+                    let rd = gp_dst_reg(dst, x16)?
+                    a.cmp_imm(rc, 0u16)
+                    a.csel_reg(rd, rt, rf, jolt.jit.arm64_asm.COND_NE)
+                    commit_gp_dst(mut a, dst, rd)
+                }
                 .MathCall1 => {
                     let dst = inst_loc(alloc, inst, 0u16)?
                     let arg0 = inst_loc(alloc, inst, 1u16)?

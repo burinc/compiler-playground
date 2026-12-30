@@ -50,6 +50,9 @@ const INITIAL_CALL_TABLE_SLOTS: u64 = 64u64
 const INITIAL_ENTRY_SLOTS: u64 = 64u64
 const INITIAL_ARRAY_DESC_SLOTS: u64 = 16u64
 const INITIAL_EXIT_BUF_SLOTS: u64 = 64u64
+const INITIAL_VEC_VIEW_WORDS: u64 = 256u64
+const MAX_VEC_VIEW_CHUNKS: u64 = 4096u64
+const MAX_VEC_VIEW_FLATTEN: u64 = 1024u64
 
 @derive(Copy, Eq, Show)
 pub struct OptCompileOpts {
@@ -220,6 +223,7 @@ pub struct CompiledUnit {
     pub has_builtin_dep: bool
     pub has_shape_dep: bool
     pub has_proto_dep: bool
+    pub has_kw_ic_dep: bool
     pub max_exit_recs: u64
     pub effective_max_exit_recs: u64
     pub validated_var_epoch: u64
@@ -250,6 +254,7 @@ pub struct OptEngine {
     pub ctx: jolt.jit.host.RawU64Buf
     pub entry_buf: jolt.jit.host.RawU64Buf
     pub array_descs: jolt.jit.host.RawU64Buf
+    pub vec_view_buf: jolt.jit.host.RawU64Buf
     pub exit_buf: jolt.jit.host.RawU64Buf
     pub stats: OptStats
     pub compiled_proto_watermark: u32
@@ -316,6 +321,7 @@ pub fn OptEngine.disabled() -> OptEngine {
         ctx: empty_raw_buf()
         entry_buf: empty_raw_buf()
         array_descs: empty_raw_buf()
+        vec_view_buf: empty_raw_buf()
         exit_buf: empty_raw_buf()
         stats: OptStats.empty()
         compiled_proto_watermark: 0u32
@@ -353,6 +359,7 @@ priv struct OptRuntimeResources {
     unit_call_buf: jolt.jit.host.RawU64Buf
     entry_buf: jolt.jit.host.RawU64Buf
     array_descs: jolt.jit.host.RawU64Buf
+    vec_view_buf: jolt.jit.host.RawU64Buf
     exit_buf: jolt.jit.host.RawU64Buf
 }
 
@@ -406,7 +413,18 @@ priv fn alloc_opt_runtime_resources() -> Result<OptRuntimeResources, str> needs 
         pool.destroy()
         return .Err("opt runtime: failed to allocate array_descs buffer")
     }
+    let .Some(vec_view_buf) = jolt.jit.host.RawU64Buf.alloc(INITIAL_VEC_VIEW_WORDS) else {
+        array_descs.destroy()
+        entry_buf.destroy()
+        unit_call_buf.destroy()
+        call_table.destroy()
+        ctx.destroy()
+        math_tbl.destroy()
+        pool.destroy()
+        return .Err("opt runtime: failed to allocate vec_view_buf")
+    }
     let .Some(exit_buf) = jolt.jit.host.RawU64Buf.alloc(INITIAL_EXIT_BUF_SLOTS) else {
+        vec_view_buf.destroy()
         array_descs.destroy()
         entry_buf.destroy()
         unit_call_buf.destroy()
@@ -431,6 +449,7 @@ priv fn alloc_opt_runtime_resources() -> Result<OptRuntimeResources, str> needs 
         unit_call_buf
         entry_buf
         array_descs
+        vec_view_buf
         exit_buf
     })
 }
@@ -449,6 +468,7 @@ pub fn OptEngine.materialize_runtime(mut opt: OptEngine, opts: OptCompileOpts) -
     opt.unit_call_buf = res.unit_call_buf
     opt.entry_buf = res.entry_buf
     opt.array_descs = res.array_descs
+    opt.vec_view_buf = res.vec_view_buf
     opt.exit_buf = res.exit_buf
     opt.enabled = true
     opt.compiled_proto_watermark = opts.first_user_proto_id
@@ -480,6 +500,7 @@ pub fn OptEngine.new(opts: OptCompileOpts) -> Result<OptEngine, str> needs { bbp
         ctx: res.ctx
         entry_buf: res.entry_buf
         array_descs: res.array_descs
+        vec_view_buf: res.vec_view_buf
         exit_buf: res.exit_buf
         stats: OptStats.empty()
         compiled_proto_watermark: opts.first_user_proto_id
@@ -511,6 +532,7 @@ pub fn OptEngine.new(opts: OptCompileOpts) -> Result<OptEngine, str> needs { bbp
 
 pub fn OptEngine.destroy(mut opt: OptEngine) needs { bbp.host.sys.BbpHostSys } {
     opt.exit_buf.destroy()
+    opt.vec_view_buf.destroy()
     opt.array_descs.destroy()
     opt.entry_buf.destroy()
     opt.unit_call_buf.destroy()
@@ -811,6 +833,7 @@ priv fn is_graph_profitable(g: jolt.opt.ir.Graph, has_lifted_closures: bool) -> 
             }
             match n.op {
                 .CallDirectNative | .MathCall1 | .MathCall2
+                | .VecLoadJVal | .VecLoadDefaultJVal
                 | .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadU8
                 | .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8 => {
                     return true
@@ -1157,6 +1180,7 @@ priv fn finalize_emitted_unit(
     let has_builtin_dep = false
     let has_shape_dep = false
     let has_proto_dep = false
+    let has_kw_ic_dep = false
     for di in 0u64..parts.deps.len() {
         match parts.deps[di].kind {
             .VarDep => has_var_dep = true
@@ -1164,6 +1188,7 @@ priv fn finalize_emitted_unit(
             .BuiltinDep => has_builtin_dep = true
             .ShapeDep => has_shape_dep = true
             .ProtoDep => has_proto_dep = true
+            .KeywordIcDep => has_kw_ic_dep = true
         }
     }
 
@@ -1207,6 +1232,7 @@ priv fn finalize_emitted_unit(
         has_builtin_dep
         has_shape_dep
         has_proto_dep
+        has_kw_ic_dep
         max_exit_recs
         effective_max_exit_recs: max_exit_recs
         validated_var_epoch: 0u64
@@ -1524,6 +1550,35 @@ priv fn compile_missing_internal_callees(
                     }
                     break
                 }
+            }
+        }
+    }
+    // Retire any newly published unit whose required non-self internal callees still do not
+    // exist as live Function units, so unrunnable callers never evict Sparkplug/interpreter.
+    for ui in units_before_batch..opt.units.len() {
+        if opt.units[ui].disabled || !opt.units[ui].has_non_self_calls {
+            continue
+        }
+        let u_pid = opt.units[ui].proto_id
+        let u_pcount = opt.units[ui].param_count
+        let u_is_fn = opt.units[ui].kind is .Function
+        let tcount = opt.units[ui].call_target_protos.len()
+        for ti in 0u64..tcount {
+            let tp = opt.units[ui].call_target_protos[ti]
+            let targc = opt.units[ui].call_target_argcs[ti]
+            if u_is_fn && tp == u_pid && targc == u_pcount {
+                continue
+            }
+            let tkey = call_target_key(tp, targc)
+            let ok_callee = if opt.proto_fn_unit.get_view(tkey) is .Some(eu_u32) {
+                let eu = eu_u32.to_u64()
+                eu < opt.units.len() && !opt.units[eu].disabled
+            } else {
+                false
+            }
+            if !ok_callee {
+                retire_unit(mut opt, ui)
+                break
             }
         }
     }
@@ -2187,7 +2242,8 @@ priv fn validate_unit_deps(mut opt: OptEngine, uidx: u64, vm: jolt.vm.eval.Vm) -
     let need_shape = opt.units[uidx].has_shape_dep && opt.units[uidx].validated_types_len != cur_types_len
     let need_builtin = opt.units[uidx].has_builtin_dep
     let need_pdep = opt.units[uidx].has_proto_dep
-    if !(need_var || need_proto || need_shape || need_builtin || need_pdep) {
+    let need_kw_ic = opt.units[uidx].has_kw_ic_dep
+    if !(need_var || need_proto || need_shape || need_builtin || need_pdep || need_kw_ic) {
         return true
     }
 
@@ -2257,7 +2313,22 @@ priv fn validate_unit_deps(mut opt: OptEngine, uidx: u64, vm: jolt.vm.eval.Vm) -
                 if tid >= cur_types_len {
                     return false
                 }
-                if d.id1 > 0u32 && d.id1.to_u64() >= vm.env.types[tid].field_kw_ids.len() {
+                let td = vm.env.types[tid]
+                if d.expected != 0u64 {
+                    if !td.is_record {
+                        return false
+                    }
+                    let fidx = d.id1.to_u64()
+                    if fidx >= td.field_kw_ids.len() {
+                        return false
+                    }
+                    if d.version != jolt.opt.ir.NO_ID.to_u64() && td.field_kw_ids[fidx].to_u64() != d.version {
+                        return false
+                    }
+                    if fidx < td.mutable_fields.len() && td.mutable_fields[fidx] {
+                        return false
+                    }
+                } else if d.id1 > 0u32 && d.id1.to_u64() >= td.field_kw_ids.len() {
                     return false
                 }
             }
@@ -2266,6 +2337,34 @@ priv fn validate_unit_deps(mut opt: OptEngine, uidx: u64, vm: jolt.vm.eval.Vm) -
                 let pid = d.id0.to_u64()
                 if pid >= vm.protos.len() || vm.protos[pid].jit_disabled {
                     return false
+                }
+            }
+            .KeywordIcDep => {
+                if !need_kw_ic { continue }
+                let ic_u = d.id0.to_u64()
+                if ic_u >= vm.ics.get_keyword.len() {
+                    return false
+                }
+                let ic = vm.ics.get_keyword[ic_u]
+                if ic.kw_id != d.id1 {
+                    return false
+                }
+                if d.version != jolt.opt.ir.NO_ID.to_u64() {
+                    if ic.type_id.to_u64() != d.version || ic.field_idx.to_u64() != d.expected {
+                        return false
+                    }
+                    let tid = ic.type_id.to_u64()
+                    if tid >= cur_types_len {
+                        return false
+                    }
+                    let td = vm.env.types[tid]
+                    let fidx = ic.field_idx.to_u64()
+                    if !td.is_record || fidx >= td.field_kw_ids.len() || td.field_kw_ids[fidx] != ic.kw_id {
+                        return false
+                    }
+                    if fidx < td.mutable_fields.len() && td.mutable_fields[fidx] {
+                        return false
+                    }
                 }
             }
         }
@@ -2470,6 +2569,152 @@ priv fn extract_array_desc(
     }
 }
 
+priv fn is_safe_immutable_map_rt(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
+    match vm.heap.objs[u].obj {
+        .ArrayMap { .. } | .HashMap { .. } => true
+        .SortedMap { comparator, .. } => comparator.is_nil()
+        _ => false
+    }
+}
+
+priv fn resolve_keyword_get_safe(
+    vm: jolt.vm.eval.Vm,
+    owner: jolt.vm.value.JVal,
+    kw_id: u32,
+    ic_idx: u32
+) -> Option<jolt.vm.value.JVal> {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if owner.is_nil() {
+        return .Some(nil_v)
+    }
+    if !owner.is_obj() {
+        return .None
+    }
+    let u = owner.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive {
+        return .None
+    }
+    let kw = jolt.vm.value.JVal.keyword_id(kw_id)
+    match vm.heap.objs[u].obj {
+        .RecordInstance { type_id, fields, ext_map, .. } => {
+            let tu = type_id.to_u64()
+            if tu >= vm.env.types.len() || !vm.env.types[tu].is_record {
+                return .None
+            }
+            let td = vm.env.types[tu]
+            if ic_idx != jolt.opt.ir.NO_ID && ic_idx.to_u64() < vm.ics.get_keyword.len() {
+                let ic = vm.ics.get_keyword[ic_idx.to_u64()]
+                if ic.kw_id == kw_id && ic.type_id == type_id {
+                    let fu = ic.field_idx.to_u64()
+                    if fu < fields.len()
+                        && fu < td.field_kw_ids.len()
+                        && td.field_kw_ids[fu] == kw_id
+                        && (fu >= td.mutable_fields.len() || !td.mutable_fields[fu]) {
+                        return .Some(fields[fu])
+                    }
+                }
+            }
+            if jolt.vm.var_ns.find_field_idx(vm.env, type_id, kw_id) is .Some(fi) {
+                let fu = fi.to_u64()
+                if fu >= fields.len() || (fu < td.mutable_fields.len() && td.mutable_fields[fu]) {
+                    return .None
+                }
+                return .Some(fields[fu])
+            }
+            if ext_map.is_nil() {
+                return .Some(nil_v)
+            }
+            if !is_safe_immutable_map_rt(vm, ext_map) {
+                return .None
+            }
+            jolt.vm.ops.coll_get_checked(vm.heap, ext_map, kw, nil_v).ok()
+        }
+        .ArrayMap { .. } | .HashMap { .. } => {
+            jolt.vm.ops.coll_get_checked(vm.heap, owner, kw, nil_v).ok()
+        }
+        .SortedMap { comparator, .. } => {
+            if !comparator.is_nil() { return .None }
+            jolt.vm.ops.coll_get_checked(vm.heap, owner, kw, nil_v).ok()
+        }
+        _ => .None
+    }
+}
+
+// Unwraps nested immutable SubVec layers down to (base_vec_oid, slice_start, slice_len).
+// Returns .None for TransientVector, DeftypeInstance, MapEntry, List, String, or any other type.
+priv fn unwrap_immutable_vec(vm: jolt.vm.eval.Vm, val: jolt.vm.value.JVal) -> Option<(u64, u64, u64)> {
+    let cur = val
+    let start: u64 = 0u64
+    let has_bound = false
+    let slice_len: u64 = 0u64
+    let steps: u32 = 0u32
+    while steps < 32u32 {
+        if !cur.is_obj() { return .None }
+        let u = cur.as_obj_id().to_u64()
+        if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+        match vm.heap.objs[u].obj {
+            .Vector { count, .. } => {
+                let c = count.to_u64()
+                let len = if has_bound { slice_len } else { c }
+                if start + len > c { return .None }
+                return .Some((u, start, len))
+            }
+            .SubVec { vec_val, start: s, end: e, .. } => {
+                if e < s { return .None }
+                let sub_len = (e - s).to_u64()
+                if has_bound {
+                    if start + slice_len > sub_len { return .None }
+                } else {
+                    slice_len = sub_len
+                    has_bound = true
+                }
+                start += s.to_u64()
+                cur = vec_val
+                steps += 1u32
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+// Walks a standard non-RRB persistent vector trie down to the .Leaf containing `elem_idx`.
+// Returns .Some((slab_off, leaf_len)) only if every intermediate node is .Internal.
+priv fn find_standard_vec_leaf(vm: jolt.vm.eval.Vm, root: u32, shift: u8, elem_idx: u64) -> Option<(u64, u64)> {
+    let cur = root
+    let level = shift.to_u32()
+    while true {
+        if cur == jolt.vm.value.NO_ID { return .None }
+        let nu = cur.to_u64()
+        if nu >= vm.heap.vec_nodes.len() || !vm.heap.vec_nodes[nu].alive { return .None }
+        match vm.heap.vec_nodes[nu].kind {
+            .Leaf { off, len } => {
+                return .Some((off.to_u64(), len.to_u64()))
+            }
+            .Internal { children } => {
+                if level == 0u32 { return .None }
+                let child_i = (elem_idx >> level.to_u64()) & 31u64
+                if child_i >= children.len() { return .None }
+                cur = children[child_i]
+                if level < 5u32 { return .None }
+                level -= 5u32
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn ensure_vec_view_room(mut opt: OptEngine, needed: u64) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if opt.vec_view_buf.slot_count >= needed {
+        return true
+    }
+    opt.vec_view_buf.grow_copy(needed)
+}
+
 priv fn resolve_entry_binds(
     mut opt: OptEngine,
     uidx: u64,
@@ -2493,6 +2738,10 @@ priv fn resolve_entry_binds(
     let dp = std.ffi.MutPtr.from_raw<u64>(opt.array_descs.addr)
     let resolved_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(bind_count)
     let seen_arrays: Map<u64, u32> = Map.new()
+    let vec_view_used: u64 = 0u64
+    let vec_relocs: Vec<(u64, u64)> = []
+    let jval_slab_addr: u64 = 0u64
+    let jval_slab_loaded = false
 
     for bi in 0u64..bind_count {
         let b = opt.units[uidx].entry_binds[bi]
@@ -2540,6 +2789,18 @@ priv fn resolve_entry_binds(
                 dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, val.word)
                 resolved_vals.push(val)
             }
+            .ConstVal => {
+                let word = (b.id1.to_u64() << 32u64) | b.id0.to_u64()
+                let val = jolt.vm.value.JVal { word }
+                if val.is_obj() {
+                    let oid = val.as_obj_id().to_u64()
+                    if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive {
+                        return false
+                    }
+                }
+                dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, word)
+                resolved_vals.push(val)
+            }
             .RecordField => {
                 if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= resolved_vals.len() {
                     return false
@@ -2565,6 +2826,194 @@ priv fn resolve_entry_binds(
                         resolved_vals.push(fields[fidx])
                     }
                     _ => return false
+                }
+            }
+            .KeywordGet => {
+                if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= resolved_vals.len() {
+                    return false
+                }
+                let owner = resolved_vals[b.owner_bind.to_u64()]
+                let .Some(val) = resolve_keyword_get_safe(vm, owner, b.id0, b.id1) else {
+                    return false
+                }
+                dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, val.word)
+                resolved_vals.push(val)
+            }
+            .VecElem => {
+                if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= resolved_vals.len() {
+                    return false
+                }
+                let owner = resolved_vals[b.owner_bind.to_u64()]
+                let idx_i32 = b.id0.to_i32()
+                let has_default = b.id1 != 0u32
+                if owner.is_nil() {
+                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, jolt.opt.abi.JVAL_NIL)
+                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, if has_default { 0u64 } else { 1u64 })
+                    resolved_vals.push(jolt.vm.value.JVal.nil())
+                } else {
+                    if unwrap_immutable_vec(vm, owner).is_none() {
+                        return false
+                    }
+                    if idx_i32 < 0i32 {
+                        if has_default {
+                            dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, jolt.opt.abi.JVAL_NIL)
+                            dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, 0u64)
+                            resolved_vals.push(jolt.vm.value.JVal.nil())
+                        } else {
+                            return false
+                        }
+                    } else {
+                        match jolt.vm.ops.vec_nth(vm.heap, owner, idx_i32.to_u32()) {
+                            .Ok(ev) => {
+                                dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, ev.word)
+                                dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, 1u64)
+                                resolved_vals.push(ev)
+                            }
+                            .Err(_) => {
+                                if has_default {
+                                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, jolt.opt.abi.JVAL_NIL)
+                                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, 0u64)
+                                    resolved_vals.push(jolt.vm.value.JVal.nil())
+                                } else {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .VecView => {
+                if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= resolved_vals.len() {
+                    return false
+                }
+                let owner = resolved_vals[b.owner_bind.to_u64()]
+                if owner.is_nil() {
+                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, opt.array_descs.addr)
+                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, 0u64)
+                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_NIL)
+                    resolved_vals.push(owner)
+                } else {
+                    let .Some((base_oid, slice_start, slice_len)) = unwrap_immutable_vec(vm, owner) else {
+                        return false
+                    }
+                    if slice_len == 0u64 {
+                        dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, opt.array_descs.addr)
+                        dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, 0u64)
+                        dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_FLAT)
+                        resolved_vals.push(owner)
+                    } else {
+                        let (count_u32, shift, root, tail_off, tail_len) = match vm.heap.objs[base_oid].obj {
+                            .Vector { count, shift, root, tail_off, tail_len, .. } => (count, shift, root, tail_off, tail_len)
+                            _ => return false
+                        }
+                        if !jval_slab_loaded {
+                            if vm.heap.jval_slab.len() > 0u64 {
+                                jval_slab_addr = bbp.host.sys.BbpHostSys.ptr_of_u64(stub, vm.heap.jval_slab.view_of())
+                            }
+                            jval_slab_loaded = true
+                        }
+                        let slab_len = vm.heap.jval_slab.len()
+                        let count = count_u32.to_u64()
+                        let tlen = tail_len.to_u64()
+                        if tlen > count { return false }
+                        let tail_base = count - tlen
+                        let slice_end = slice_start + slice_len
+                        let resolved_view = false
+
+                        // Fast path 1: entire slice lies inside the contiguous vector tail.
+                        if slice_start >= tail_base && jval_slab_addr != 0u64 {
+                            let soff = tail_off.to_u64() + (slice_start - tail_base)
+                            if soff + slice_len <= slab_len {
+                                dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, jval_slab_addr + soff * 8u64)
+                                dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, slice_len)
+                                dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_FLAT)
+                                resolved_view = true
+                            }
+                        }
+
+                        // Fast path 2: entire slice lies inside a single 32-element standard trie leaf.
+                        if !resolved_view && slice_end <= tail_base && (slice_start >> 5u64) == ((slice_end - 1u64) >> 5u64) && jval_slab_addr != 0u64 {
+                            if find_standard_vec_leaf(vm, root, shift, slice_start) is .Some((loff, llen)) {
+                                let lo = slice_start & 31u64
+                                if lo + slice_len <= llen && loff + lo + slice_len <= slab_len {
+                                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, jval_slab_addr + (loff + lo) * 8u64)
+                                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, slice_len)
+                                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_FLAT)
+                                    resolved_view = true
+                                }
+                            }
+                        }
+
+                        // Fast path 3: multi-chunk standard 32-way trie -> pinned chunk pointer table in vec_view_buf.
+                        if !resolved_view && (tail_base & 31u64) == 0u64 && jval_slab_addr != 0u64 {
+                            let first_chunk = slice_start >> 5u64
+                            let last_chunk = (slice_end - 1u64) >> 5u64
+                            let num_chunks = last_chunk - first_chunk + 1u64
+                            if num_chunks <= MAX_VEC_VIEW_CHUNKS {
+                                let chunk_ptrs: Vec<u64> = Vec.with_capacity(num_chunks)
+                                for ci in first_chunk..=last_chunk {
+                                    let elem_base = ci << 5u64
+                                    if elem_base == tail_base {
+                                        if tail_off.to_u64() + tlen <= slab_len {
+                                            chunk_ptrs.push(jval_slab_addr + tail_off.to_u64() * 8u64)
+                                        } else {
+                                            break
+                                        }
+                                    } else {
+                                        if find_standard_vec_leaf(vm, root, shift, elem_base) is .Some((loff, llen)) {
+                                            if llen == 32u64 && loff + 32u64 <= slab_len {
+                                                chunk_ptrs.push(jval_slab_addr + loff * 8u64)
+                                            } else {
+                                                break
+                                            }
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                } else {
+                                    let word_off = vec_view_used
+                                    if !ensure_vec_view_room(mut opt, word_off + num_chunks) {
+                                        return false
+                                    }
+                                    let vp = std.ffi.MutPtr.from_raw<u64>(opt.vec_view_buf.addr)
+                                    for k in 0u64..num_chunks {
+                                        vp.write_at(word_off + k, chunk_ptrs[k])
+                                    }
+                                    vec_view_used += num_chunks
+                                    vec_relocs.push((desc_base, word_off))
+                                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, slice_len)
+                                    let start_mod = slice_start & 31u64
+                                    dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_CHUNKED | (start_mod << 8u64))
+                                    resolved_view = true
+                                }
+                            }
+                        }
+
+                        // Fallback path: bounded flattening via vec_nth for RRB / non-standard tries.
+                        if !resolved_view && slice_len <= MAX_VEC_VIEW_FLATTEN {
+                            let word_off = vec_view_used
+                            if !ensure_vec_view_room(mut opt, word_off + slice_len) {
+                                return false
+                            }
+                            let vp = std.ffi.MutPtr.from_raw<u64>(opt.vec_view_buf.addr)
+                            for k in 0u64..slice_len {
+                                let .Ok(ev) = jolt.vm.ops.vec_nth(vm.heap, owner, k.to_u32()) else {
+                                    return false
+                                }
+                                vp.write_at(word_off + k, ev.word)
+                            }
+                            vec_view_used += slice_len
+                            vec_relocs.push((desc_base, word_off))
+                            dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, slice_len)
+                            dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_FLAT)
+                            resolved_view = true
+                        }
+
+                        if !resolved_view {
+                            return false
+                        }
+                        resolved_vals.push(owner)
+                    }
                 }
             }
             .ArrayView => {
@@ -2617,6 +3066,11 @@ priv fn resolve_entry_binds(
                 resolved_vals.push(owner)
             }
         }
+    }
+    // Patch absolute pointers into vec_view_buf after all potential grows have completed.
+    for ri in 0u64..vec_relocs.len() {
+        let (desc_base, word_off) = vec_relocs[ri]
+        dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, opt.vec_view_buf.addr + word_off * 8u64)
     }
     true
 }
@@ -3193,8 +3647,8 @@ priv fn enter_and_run_opt_native(
     let outer_addr = opt.units[uidx].outer_entry_addr
     let rc = jolt.jit.host.call_native(outer_addr, opt.ctx.addr)
 
-    // Keep `jvm` backing array Vecs live past `call_native`.
-    let _keep_jvm = jvm.double_arrays.len() + jvm.float_arrays.len() + jvm.long_arrays.len() + jvm.int_arrays.len()
+    // Keep `jvm` backing array Vecs and `vm.heap.jval_slab` live past `call_native`.
+    let _keep_jvm = jvm.double_arrays.len() + jvm.float_arrays.len() + jvm.long_arrays.len() + jvm.int_arrays.len() + vm.heap.jval_slab.len()
 
     let rem = cp.read_at(jolt.opt.abi.CTX_STEPS_REMAINING)
     let rem_i = rem.to_i64()

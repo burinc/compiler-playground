@@ -30,7 +30,7 @@ priv fn has_non_node_operands(op: jolt.opt.ir.Opcode) -> bool {
     match op {
         .BlockParam
         | .ConstJVal | .ConstI64 | .ConstF64 | .ConstF32 | .ConstBool
-        | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen
+        | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen | .EntryCollectionVal
         | .GetVar | .GetVarIc | .GetUpval
         | .StepPoll | .Jump | .Deopt | .BailUnsupported => true
         _ => false

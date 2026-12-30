@@ -47,6 +47,12 @@ pub const ARR_KIND_INT: u64 = 18
 pub const ARR_KIND_SHORT: u64 = 19
 pub const ARR_KIND_BYTE: u64 = 20
 
+// Vector view descriptor kinds stored in ARRAY_DESC_KIND (low byte) for EntryBindKind.VecView.
+// For VEC_VIEW_CHUNKED, bits 8..15 carry `start_mod_32` (0..31) for subvector alignment.
+pub const VEC_VIEW_NIL: u64 = 0
+pub const VEC_VIEW_FLAT: u64 = 1
+pub const VEC_VIEW_CHUNKED: u64 = 2
+
 // ---------------------------------------------------------------------------
 // Internal & outer exit status codes (returned in x0 / internal x8)
 // ---------------------------------------------------------------------------

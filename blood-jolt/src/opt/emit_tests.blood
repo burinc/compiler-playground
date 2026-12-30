@@ -974,3 +974,190 @@ test "opt_emit_nested_exit_restart_and_exact_arity_call" {
         }
     }
 }
+
+test "opt_emit_vec_load_flat_chunked_nil_default_and_select" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let pool = jolt.jit.host.CodePool.with_budget(1024u64 * 1024u64)
+            defer pool.destroy()
+            let _ = pool.ensure_ptr_stub()
+
+            let .Some(ctx) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.CTX_SLOT_COUNT) else { assert false; return }
+            defer ctx.destroy()
+            let .Some(entry_regs) = jolt.jit.host.RawU64Buf.alloc(4u64) else { assert false; return }
+            defer entry_regs.destroy()
+            let .Some(descs) = jolt.jit.host.RawU64Buf.alloc(jolt.opt.abi.ARRAY_DESC_WORDS) else { assert false; return }
+            defer descs.destroy()
+            let .Some(exit_buf) = jolt.jit.host.RawU64Buf.alloc(8u64) else { assert false; return }
+            defer exit_buf.destroy()
+            let .Some(chunk0) = jolt.jit.host.RawU64Buf.alloc(32u64) else { assert false; return }
+            defer chunk0.destroy()
+            let .Some(chunk1) = jolt.jit.host.RawU64Buf.alloc(32u64) else { assert false; return }
+            defer chunk1.destroy()
+            let .Some(chunk_tbl) = jolt.jit.host.RawU64Buf.alloc(2u64) else { assert false; return }
+            defer chunk_tbl.destroy()
+
+            let c0p = std.ffi.MutPtr.from_raw<u64>(chunk0.addr)
+            let c1p = std.ffi.MutPtr.from_raw<u64>(chunk1.addr)
+            for i in 0u64..32u64 {
+                c0p.write_at(i, jolt.opt.abi.JVAL_FIXNUM_TAG | (100u64 + i))
+                c1p.write_at(i, jolt.opt.abi.JVAL_FIXNUM_TAG | (200u64 + i))
+            }
+            let ctp = std.ffi.MutPtr.from_raw<u64>(chunk_tbl.addr)
+            ctp.write_at(0u64, chunk0.addr)
+            ctp.write_at(1u64, chunk1.addr)
+
+            // 1. VecLoadJVal(idx) -> JVal
+            let a_ld = mk_empty_alloc(.Function, 71u32, .JVal, [.I64])
+            a_ld.lir.exits.push(jolt.opt.lir.LirExit {
+                origin: dummy_origin(71u32, 0u32), exit_status: jolt.opt.abi.EXIT_BOUNDS
+                rec_start: 0u32, rec_count: 0u16, dst_reg: 0u16, exit_pc: 0u32, is_normal_loop_exit: false
+            })
+            let v_idx = add_vreg(mut a_ld, .I64)
+            let v_ptr = add_vreg(mut a_ld, .ArrayPtr)
+            let v_out = add_vreg(mut a_ld, .JVal)
+            let x0 = jolt.jit.arm64_asm.X0
+            let x9 = jolt.jit.arm64_asm.X9
+            let s0 = a_ld.lir.operands.len().to_u32()
+            add_op(mut a_ld, v_ptr, .Gp, .Def, .Reg(x9))
+            emit_inst(mut a_ld, .LoadArrayPtr, s0, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s1 = a_ld.lir.operands.len().to_u32()
+            add_op(mut a_ld, v_out, .Gp, .Def, .Reg(x0))
+            add_op(mut a_ld, v_ptr, .Gp, .Use, .Reg(x9))
+            add_op(mut a_ld, v_idx, .Gp, .Use, .Reg(x0))
+            emit_inst(mut a_ld, .VecLoadJVal, s1, 3u16, 0u32, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let s2 = a_ld.lir.operands.len().to_u32()
+            add_op(mut a_ld, v_out, .Gp, .Use, .Reg(x0))
+            emit_inst(mut a_ld, .Return, s2, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut a_ld, 0u32, 3u32)
+            let (entry_ld, _) = publish_outer(mut pool, a_ld)
+
+            // 2. VecLoadDefaultJVal(idx, def) -> JVal
+            let a_def = mk_empty_alloc(.Function, 72u32, .JVal, [.I64, .JVal])
+            a_def.lir.exits.push(jolt.opt.lir.LirExit {
+                origin: dummy_origin(72u32, 0u32), exit_status: jolt.opt.abi.EXIT_OVERFLOW
+                rec_start: 0u32, rec_count: 0u16, dst_reg: 0u16, exit_pc: 0u32, is_normal_loop_exit: false
+            })
+            let vd_idx = add_vreg(mut a_def, .I64)
+            let vd_def = add_vreg(mut a_def, .JVal)
+            let vd_ptr = add_vreg(mut a_def, .ArrayPtr)
+            let vd_out = add_vreg(mut a_def, .JVal)
+            let x1 = jolt.jit.arm64_asm.X1
+            let ds0 = a_def.lir.operands.len().to_u32()
+            add_op(mut a_def, vd_ptr, .Gp, .Def, .Reg(x9))
+            emit_inst(mut a_def, .LoadArrayPtr, ds0, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let ds1 = a_def.lir.operands.len().to_u32()
+            add_op(mut a_def, vd_out, .Gp, .Def, .Reg(x0))
+            add_op(mut a_def, vd_ptr, .Gp, .Use, .Reg(x9))
+            add_op(mut a_def, vd_idx, .Gp, .Use, .Reg(x0))
+            add_op(mut a_def, vd_def, .Gp, .Use, .Reg(x1))
+            emit_inst(mut a_def, .VecLoadDefaultJVal, ds1, 4u16, 0u32, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let ds2 = a_def.lir.operands.len().to_u32()
+            add_op(mut a_def, vd_out, .Gp, .Use, .Reg(x0))
+            emit_inst(mut a_def, .Return, ds2, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut a_def, 0u32, 3u32)
+            let (entry_def, _) = publish_outer(mut pool, a_def)
+
+            // 3. SelectJVal(cond, tval, fval) -> JVal
+            let a_sel = mk_empty_alloc(.Function, 73u32, .JVal, [.I64, .JVal, .JVal])
+            let vs_c = add_vreg(mut a_sel, .I64)
+            let vs_t = add_vreg(mut a_sel, .JVal)
+            let vs_f = add_vreg(mut a_sel, .JVal)
+            let vs_o = add_vreg(mut a_sel, .JVal)
+            let x2 = jolt.jit.arm64_asm.X2
+            let ss0 = a_sel.lir.operands.len().to_u32()
+            add_op(mut a_sel, vs_o, .Gp, .Def, .Reg(x0))
+            add_op(mut a_sel, vs_c, .Gp, .Use, .Reg(x0))
+            add_op(mut a_sel, vs_t, .Gp, .Use, .Reg(x1))
+            add_op(mut a_sel, vs_f, .Gp, .Use, .Reg(x2))
+            emit_inst(mut a_sel, .SelectJVal, ss0, 4u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let ss1 = a_sel.lir.operands.len().to_u32()
+            add_op(mut a_sel, vs_o, .Gp, .Use, .Reg(x0))
+            emit_inst(mut a_sel, .Return, ss1, 1u16, jolt.opt.lir.NO_ID, 0u64, 0u32, jolt.opt.lir.NO_ID, jolt.opt.lir.NO_ID)
+            let _ = push_block(mut a_sel, 0u32, 2u32)
+            let (entry_sel, _) = publish_outer(mut pool, a_sel)
+
+            let er = std.ffi.MutPtr.from_raw<u64>(entry_regs.addr)
+            let dp = std.ffi.MutPtr.from_raw<u64>(descs.addr)
+            let cp = std.ffi.MutPtr.from_raw<u64>(ctx.addr)
+            let cr = std.ffi.Ptr.from_raw<u64>(ctx.addr)
+            cp.write_at(jolt.opt.abi.CTX_ENTRY_REGS_PTR, entry_regs.addr)
+            cp.write_at(jolt.opt.abi.CTX_ARRAY_DESCS_PTR, descs.addr)
+            cp.write_at(jolt.opt.abi.CTX_ARRAY_DESCS_LEN, 1u64)
+            cp.write_at(jolt.opt.abi.CTX_EXIT_BUF_PTR, exit_buf.addr)
+            cp.write_at(jolt.opt.abi.CTX_EXIT_BUF_LEN, 8u64)
+            cp.write_at(jolt.opt.abi.CTX_STEPS_REMAINING, 100u64)
+            cp.write_at(jolt.opt.abi.CTX_DEPTH_LIMIT, 16u64)
+            let def_word = jolt.opt.abi.JVAL_FIXNUM_TAG | 777u64
+
+            // Case A: VEC_VIEW_FLAT (chunk0, len=32)
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_DATA_PTR, chunk0.addr)
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_LEN, 32u64)
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_FLAT)
+            er.write_at(0u64, 5u64)
+            er.write_at(1u64, def_word)
+            assert jolt.jit.host.call_native(entry_ld, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (jolt.opt.abi.JVAL_FIXNUM_TAG | 105u64)
+            assert jolt.jit.host.call_native(entry_def, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (jolt.opt.abi.JVAL_FIXNUM_TAG | 105u64)
+
+            // Out of bounds & negative index
+            er.write_at(0u64, 32u64)
+            assert jolt.jit.host.call_native(entry_ld, ctx.addr) == jolt.opt.abi.EXIT_BOUNDS
+            assert jolt.jit.host.call_native(entry_def, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == def_word
+
+            er.write_at(0u64, (-1i64).to_u64())
+            assert jolt.jit.host.call_native(entry_ld, ctx.addr) == jolt.opt.abi.EXIT_BOUNDS
+            assert jolt.jit.host.call_native(entry_def, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == def_word
+
+            // i32 overflow (> i32::MAX) must bail on BOTH VecLoadJVal and VecLoadDefaultJVal
+            er.write_at(0u64, 3_000_000_000u64)
+            assert jolt.jit.host.call_native(entry_ld, ctx.addr) == jolt.opt.abi.EXIT_BOUNDS
+            assert jolt.jit.host.call_native(entry_def, ctx.addr) == jolt.opt.abi.EXIT_OVERFLOW
+
+            // Case B: VEC_VIEW_CHUNKED with start_mod_32 = 10, len = 50 (spans chunk0[10..31] and chunk1[0..27])
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_DATA_PTR, chunk_tbl.addr)
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_LEN, 50u64)
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_CHUNKED | (10u64 << 8u64))
+            er.write_at(0u64, 0u64)
+            assert jolt.jit.host.call_native(entry_ld, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (jolt.opt.abi.JVAL_FIXNUM_TAG | 110u64)
+            er.write_at(0u64, 21u64)
+            assert jolt.jit.host.call_native(entry_ld, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (jolt.opt.abi.JVAL_FIXNUM_TAG | 131u64)
+            er.write_at(0u64, 22u64)
+            assert jolt.jit.host.call_native(entry_ld, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (jolt.opt.abi.JVAL_FIXNUM_TAG | 200u64)
+            er.write_at(0u64, 49u64)
+            assert jolt.jit.host.call_native(entry_def, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (jolt.opt.abi.JVAL_FIXNUM_TAG | 227u64)
+            er.write_at(0u64, 50u64)
+            assert jolt.jit.host.call_native(entry_def, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == def_word
+
+            // Case C: VEC_VIEW_NIL -> VecLoadJVal returns nil, VecLoadDefaultJVal returns def_word
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_DATA_PTR, descs.addr)
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_LEN, 0u64)
+            dp.write_at(jolt.opt.abi.ARRAY_DESC_KIND, jolt.opt.abi.VEC_VIEW_NIL)
+            er.write_at(0u64, (-5i64).to_u64())
+            assert jolt.jit.host.call_native(entry_ld, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == jolt.opt.abi.JVAL_NIL
+            assert jolt.jit.host.call_native(entry_def, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == def_word
+
+            // Case D: SelectJVal
+            er.write_at(1u64, jolt.opt.abi.JVAL_FIXNUM_TAG | 11u64)
+            er.write_at(2u64, jolt.opt.abi.JVAL_FIXNUM_TAG | 22u64)
+            er.write_at(0u64, 1u64)
+            assert jolt.jit.host.call_native(entry_sel, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (jolt.opt.abi.JVAL_FIXNUM_TAG | 11u64)
+            er.write_at(0u64, 0u64)
+            assert jolt.jit.host.call_native(entry_sel, ctx.addr) == jolt.opt.abi.EXIT_OK
+            assert cr.read_at(jolt.opt.abi.CTX_RESULT_WORD) == (jolt.opt.abi.JVAL_FIXNUM_TAG | 22u64)
+        }
+    }
+}

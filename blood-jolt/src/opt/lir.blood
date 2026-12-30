@@ -187,6 +187,11 @@ pub enum LirOp {
     LoadU8Scaled
     StoreU8Scaled
 
+    // Collection loads & selection
+    VecLoadJVal
+    VecLoadDefaultJVal
+    SelectJVal
+
     // Calls
     MathCall1
     MathCall2
@@ -483,6 +488,9 @@ pub fn lir_op_name(op: LirOp) -> str {
         .StoreI16Scaled => "st.i16.sc"
         .LoadU8Scaled => "ld.u8.sc"
         .StoreU8Scaled => "st.u8.sc"
+        .VecLoadJVal => "vec.ld.jval"
+        .VecLoadDefaultJVal => "vec.ld_def.jval"
+        .SelectJVal => "select.jval"
         .MathCall1 => "math.call1"
         .MathCall2 => "math.call2"
         .CallDirectNative => "call.native"
@@ -560,7 +568,8 @@ priv fn default_origin(g: jolt.opt.ir.Graph, orig_idx: u32) -> jolt.opt.ir.Origi
 priv fn default_exit_status(op: jolt.opt.ir.Opcode) -> i64 {
     match op {
         .StepPoll => jolt.opt.abi.EXIT_PREEMPT
-        .ArrayBoundsCheck => jolt.opt.abi.EXIT_BOUNDS
+        .ArrayBoundsCheck | .VecLoadJVal => jolt.opt.abi.EXIT_BOUNDS
+        .VecLoadDefaultJVal => jolt.opt.abi.EXIT_OVERFLOW
         .I64AddChecked | .I64SubChecked | .I64MulChecked
         | .I64IncChecked | .I64DecChecked | .I64NegChecked | .BoxI64Checked => jolt.opt.abi.EXIT_OVERFLOW
         .I64Quot | .I64Rem | .I64Mod | .F64Div => jolt.opt.abi.EXIT_DIV_ZERO
@@ -862,7 +871,7 @@ priv fn count_node_uses(g: jolt.opt.ir.Graph) -> Vec<u32> {
             } else {
                 match n.op {
                     .Nop | .BlockParam | .ConstJVal | .ConstI64 | .ConstF64 | .ConstF32 | .ConstBool
-                    | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen
+                    | .EntryReg | .EntryVarRoot | .EntryRecordField | .EntryArrayPtr | .EntryArrayLen | .EntryCollectionVal
                     | .StepPoll | .Jump | .Deopt | .BailUnsupported => ()
                     _ => {
                         if n.a != NO_ID && n.a.to_u64() < uses.len() {
@@ -1285,7 +1294,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                         let _ = emit_inst(mut lir, .LoadEntryReg, start, 1u16, 0u32, 0u32, NO_ID, 0u64, n.aux, NO_ID, NO_ID)
                     }
                 }
-                .EntryArrayPtr | .EntryRecordField | .EntryVarRoot => {
+                .EntryArrayPtr | .EntryRecordField | .EntryVarRoot | .EntryCollectionVal => {
                     let dst = node_vreg(node_to_vreg, nid)?
                     let start = lir.operands.len().to_u32()
                     push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
@@ -1628,6 +1637,56 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                 .ArrayStoreI16 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreI16Scaled, n)?
                 .ArrayLoadU8 => emit_load_scaled(mut lir, node_to_vreg, .LoadU8Scaled, nid, n.a, n.b, n.aux)?
                 .ArrayStoreU8 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreU8Scaled, n)?
+                .VecLoadJVal => {
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let base = node_vreg(node_to_vreg, n.a)?
+                    let idx = node_vreg(node_to_vreg, n.b)?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    push_op(mut lir, base, .Gp, .Use, .Early, .AnyReg)
+                    push_op(mut lir, idx, .Gp, .Use, .Early, .AnyReg)
+                    let _ = emit_inst(mut lir, .VecLoadJVal, start, 3u16, 0u32, 0u32, ex, 0u64, n.aux, NO_ID, NO_ID)
+                }
+                .VecLoadDefaultJVal => {
+                    if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) == 0u8 || n.b < 3u32 {
+                        return .Err("lir: VecLoadDefaultJVal expects 3 varargs operands [base, idx, def]")
+                    }
+                    let oa = n.a.to_u64()
+                    if oa + 3u64 > g.operands.len() {
+                        return .Err("lir: VecLoadDefaultJVal operand span out of bounds")
+                    }
+                    let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let base = node_vreg(node_to_vreg, g.operands[oa])?
+                    let idx = node_vreg(node_to_vreg, g.operands[oa + 1u64])?
+                    let def_v = node_vreg(node_to_vreg, g.operands[oa + 2u64])?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    push_op(mut lir, base, .Gp, .Use, .Early, .AnyReg)
+                    push_op(mut lir, idx, .Gp, .Use, .Early, .AnyReg)
+                    push_op(mut lir, def_v, .Gp, .Use, .Early, .AnyReg)
+                    let _ = emit_inst(mut lir, .VecLoadDefaultJVal, start, 4u16, 0u32, 0u32, ex, 0u64, n.aux, NO_ID, NO_ID)
+                }
+                .SelectJVal => {
+                    if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) == 0u8 || n.b < 3u32 {
+                        return .Err("lir: SelectJVal expects 3 varargs operands [cond, tval, fval]")
+                    }
+                    let oa = n.a.to_u64()
+                    if oa + 3u64 > g.operands.len() {
+                        return .Err("lir: SelectJVal operand span out of bounds")
+                    }
+                    let dst = node_vreg(node_to_vreg, nid)?
+                    let cond_v = node_vreg(node_to_vreg, g.operands[oa])?
+                    let t_v = node_vreg(node_to_vreg, g.operands[oa + 1u64])?
+                    let f_v = node_vreg(node_to_vreg, g.operands[oa + 2u64])?
+                    let start = lir.operands.len().to_u32()
+                    push_op(mut lir, dst, .Gp, .Def, .Late, .AnyReg)
+                    push_op(mut lir, cond_v, .Gp, .Use, .Early, .AnyReg)
+                    push_op(mut lir, t_v, .Gp, .Use, .Early, .AnyReg)
+                    push_op(mut lir, f_v, .Gp, .Use, .Early, .AnyReg)
+                    let _ = emit_inst(mut lir, .SelectJVal, start, 4u16, 0u32, 0u32, NO_ID, 0u64, 0u32, NO_ID, NO_ID)
+                }
 
                 // Step budget & control
                 .StepPoll => {

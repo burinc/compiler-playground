@@ -3365,3 +3365,111 @@ test "opt_a1_fn_level_recur_mid_body_poll_keeps_fn_entry" {
         }
     } } }
 }
+
+test "opt_runtime_stale_keyword_ic_invalidation_and_custom_bailout" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defrecord KwRecA [x y])
+(defrecord KwRecB [y x])
+(defn read-x-ic [r] (+ (:x r) 10))
+(defn read-poly-x [r] (+ (:x r) 1))
+(deftype CustomLookup [v]
+  clojure.lang.ILookup
+  (valAt [_ k] (if (= k :x) (+ v 1000) nil))
+  (valAt [_ k nf] (if (= k :x) (+ v 1000) nf)))
+(deftype CustomIdx [v]
+  clojure.lang.Indexed
+  (nth [_ i] (+ v (* i 100)))
+  (nth [_ i nf] (if (< i 0) nf (+ v (* i 100)))))
+(defn read-nth-any [c i] (nth c i))
+(defn read-nth-def-any [c i d] (nth c i d))
+""")
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let rec_a = eval_clj(mut vm, mut rt, "(->KwRecA 7 20)")
+            jolt.vm.heap.push_root(mut vm.heap, rec_a)
+            let rec_b = eval_clj(mut vm, mut rt, "(->KwRecB 30 9)")
+            jolt.vm.heap.push_root(mut vm.heap, rec_b)
+            let custom_l = eval_clj(mut vm, mut rt, "(->CustomLookup 5)")
+            jolt.vm.heap.push_root(mut vm.heap, custom_l)
+            let custom_i = eval_clj(mut vm, mut rt, "(->CustomIdx 3)")
+            jolt.vm.heap.push_root(mut vm.heap, custom_i)
+            let m_val = eval_clj(mut vm, mut rt, "{:x 42}")
+            jolt.vm.heap.push_root(mut vm.heap, m_val)
+            let v_val = eval_clj(mut vm, mut rt, "[11 22 33]")
+            jolt.vm.heap.push_root(mut vm.heap, v_val)
+
+            // Warm read-x-ic's GetKeywordIC on KwRecA BEFORE compiling so it specializes with KeywordIcDep!
+            let warm = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "read-x-ic", [rec_a]).ok() ?? jolt.vm.value.JVal.nil()
+            assert warm.is_fixnum() && warm.as_fixnum() == 17i64
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved)
+                assert false
+                return
+            }
+            defer opt.destroy()
+            let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved)
+                assert false
+                return
+            }
+            assert n_comp >= 1u64
+
+            let pid_ic = find_var_proto_id(vm, "user", "read-x-ic")
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_ic)
+
+            // 1. Monomorphic KwRecA hit runs natively.
+            let ok0 = opt.stats.exits_ok
+            let (r_a, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-x-ic", [rec_a], 100_000u64)
+            assert r_a.is_fixnum() && r_a.as_fixnum() == 17i64
+            assert opt.stats.exits_ok > ok0
+
+            // 2. Passing KwRecB updates the keyword IC slot in interpreter; subsequent entry detects stale KeywordIcDep!
+            let (r_b, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-x-ic", [rec_b], 100_000u64)
+            assert r_b.is_fixnum() && r_b.as_fixnum() == 19i64
+            let dep0 = opt.stats.exits_dep_invalid
+            let (r_a2, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-x-ic", [rec_a], 100_000u64)
+            assert r_a2.is_fixnum() && r_a2.as_fixnum() == 17i64
+            assert opt.stats.exits_dep_invalid > dep0
+
+            // 3. Unwarmed read-poly-x handles KwRecA, KwRecB, ArrayMap natively AND bails cleanly on CustomLookup!
+            let ok1 = opt.stats.exits_ok
+            let (rp_a, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-poly-x", [rec_a], 100_000u64)
+            assert rp_a.is_fixnum() && rp_a.as_fixnum() == 8i64
+            let (rp_b, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-poly-x", [rec_b], 100_000u64)
+            assert rp_b.is_fixnum() && rp_b.as_fixnum() == 10i64
+            let (rp_m, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-poly-x", [m_val], 100_000u64)
+            assert rp_m.is_fixnum() && rp_m.as_fixnum() == 43i64
+            assert opt.stats.exits_ok >= ok1 + 3u64
+
+            // Custom ILookup deftype must bail cleanly to interpreter and invoke custom valAt!
+            let (rp_cl, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-poly-x", [custom_l], 100_000u64)
+            assert rp_cl.is_fixnum() && rp_cl.as_fixnum() == 1006i64
+
+            // 4. Custom Indexed deftype must bail cleanly on both nth and nth-default!
+            let i2 = jolt.vm.value.JVal.fixnum(2i64)
+            let im1 = jolt.vm.value.JVal.fixnum(-1i64)
+            let d99 = jolt.vm.value.JVal.fixnum(99i64)
+            let ok2 = opt.stats.exits_ok
+            let (rv1, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-nth-any", [v_val, i2], 100_000u64)
+            assert rv1.is_fixnum() && rv1.as_fixnum() == 33i64
+            assert opt.stats.exits_ok > ok2
+            let (rci1, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-nth-any", [custom_i, i2], 100_000u64)
+            assert rci1.is_fixnum() && rci1.as_fixnum() == 203i64
+            let (rci2, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-nth-def-any", [custom_i, i2, d99], 100_000u64)
+            assert rci2.is_fixnum() && rci2.as_fixnum() == 203i64
+            let (rci3, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "read-nth-def-any", [custom_i, im1, d99], 100_000u64)
+            assert rci3.is_fixnum() && rci3.as_fixnum() == 99i64
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}

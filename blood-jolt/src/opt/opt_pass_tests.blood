@@ -1350,3 +1350,86 @@ test "opt_pass_lift_immutable_captures_inline_pea_and_identity" {
     assert has_op(g_mut_opt, .Call)
     assert t_mut.lifted_closures == 0u64
 }
+
+// ---------------------------------------------------------------------------
+// 9. Collection loads: .Nth, .NthDefault, .GetKeywordIc lowering & verification
+// ---------------------------------------------------------------------------
+
+test "opt_pass_collection_loads_nth_nth_default_and_keyword_ic" {
+    let vm = jolt.vm.eval.Vm.new()
+    let kw_a = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "a")
+    let kw_b = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "b")
+    let ic_a = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_a.as_keyword_id())
+    let ic_b = jolt.vm.bytecode.add_get_keyword_ic_u16(mut vm.ics, kw_b.as_keyword_id())
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let no_id = jolt.opt.ir.NO_ID
+
+    // 1. Dynamic Nth, NthDefault, and unwarmed GetKeywordIc on EntryReg with snapshot
+    let g = jolt.opt.ir.Graph.empty(.Function, 700u32, 0u32, 8u16)
+    g.param_count = 3u16
+    g.param_reps = [.JVal, .JVal, .JVal]
+    let f0 = g.nodes.len().to_u32()
+    let er_coll = add_blk_node(mut g, jolt.opt.ir.Node.mk(.EntryReg, .JVal, no_id, no_id, 0u32), jolt.opt.ir.Fact.top())
+    let er_idx = add_blk_node(mut g, jolt.opt.ir.Node.mk(.EntryReg, .JVal, no_id, no_id, 1u32), jolt.opt.ir.Fact.top())
+    let er_map = add_blk_node(mut g, jolt.opt.ir.Node.mk(.EntryReg, .JVal, no_id, no_id, 2u32), jolt.opt.ir.Fact.top())
+    let c0 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(0i64), jolt.opt.ir.Fact.exact_int(0i64))
+    let c99 = add_const_jval_node(mut g, jolt.vm.value.JVal.fixnum(99i64), jolt.opt.ir.Fact.exact_int(99i64))
+
+    let oidx = g.origins.len().to_u32()
+    g.origins.push(jolt.opt.ir.Origin { proto_id: 700u32, pc: 0u32, completed_steps: 0u32, phase: .BeforeInstruction, inline_parent: no_id })
+    let rstart = g.recovery.len().to_u32()
+    g.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 0u16, kind: .NodeVal, value_id: er_coll, aux: no_id })
+    g.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 1u16, kind: .NodeVal, value_id: er_idx, aux: no_id })
+    g.recovery.push(jolt.opt.ir.RecoveryEntry { vm_reg: 2u16, kind: .NodeVal, value_id: er_map, aux: no_id })
+    let sidx = g.snapshots.len().to_u32()
+    g.snapshots.push(jolt.opt.ir.Snapshot { origin_idx: oidx, entry_start: rstart, entry_count: 3u16, exit_reason: 1u8, flags: 0u8, dst_reg: 3u16, pad: 0u16 })
+
+    // Dynamic nth(er_coll, er_idx)
+    let n_dyn = g.add_node(jolt.opt.ir.Node { op: .Nth, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: er_coll, b: er_idx, aux: no_id }, jolt.opt.ir.Fact.top(), oidx, sidx)
+    // Dynamic nth_default(er_coll, er_idx, 99)
+    let (sp_nd, cn_nd) = add_operand_span(mut g, [er_coll, er_idx, c99])
+    let n_def_dyn = g.add_node(jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS | jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: sp_nd, b: cn_nd, aux: no_id }, jolt.opt.ir.Fact.top(), oidx, sidx)
+    // Constant-index nth_default(er_coll, 0, 99) -> EntryCollectionVal + SelectJVal
+    let (sp_nc, cn_nc) = add_operand_span(mut g, [er_coll, c0, c99])
+    let n_def_const = g.add_node(jolt.opt.ir.Node { op: .NthDefault, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS | jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: sp_nc, b: cn_nc, aux: no_id }, jolt.opt.ir.Fact.top(), oidx, sidx)
+    // Unwarmed keyword lookup (:a er_map) & (:b er_map)
+    let ka = g.add_node(jolt.opt.ir.Node { op: .GetKeywordIc, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: er_map, b: no_id, aux: ic_a.to_u32() }, jolt.opt.ir.Fact.top(), oidx, sidx)
+    let kb = g.add_node(jolt.opt.ir.Node { op: .GetKeywordIc, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: er_map, b: no_id, aux: ic_b.to_u32() }, jolt.opt.ir.Fact.top(), oidx, sidx)
+    let s1 = g.add_node(jolt.opt.ir.Node.mk(.DynAdd, .JVal, n_dyn, n_def_dyn, no_id), jolt.opt.ir.Fact.top(), oidx, sidx)
+    let s2 = g.add_node(jolt.opt.ir.Node.mk(.DynAdd, .JVal, s1, n_def_const, no_id), jolt.opt.ir.Fact.top(), oidx, sidx)
+    let s3 = g.add_node(jolt.opt.ir.Node.mk(.DynAdd, .JVal, s2, ka, no_id), jolt.opt.ir.Fact.top(), oidx, sidx)
+    let s4 = g.add_node(jolt.opt.ir.Node.mk(.DynAdd, .JVal, s3, kb, no_id), jolt.opt.ir.Fact.top(), oidx, sidx)
+    let _ret = g.add_node(jolt.opt.ir.Node.mk(.Return, .Void, s4, no_id, no_id), jolt.opt.ir.Fact.top(), oidx, no_id)
+    g.blocks.push(jolt.opt.ir.Block {
+        first_node: f0, node_count: g.nodes.len().to_u32() - f0
+        first_param: 0u32, param_count: 0u16, loop_depth: 0u16
+        first_edge: 0u32, edge_count: 0u16, flags: jolt.opt.ir.BLOCK_FLAG_ENTRY | jolt.opt.ir.BLOCK_FLAG_EXIT
+        idom: 0u32, bc_pc: 0u32
+    })
+    let .Ok(opt_g) = opt_no_inline(m, vm, g) else {
+        assert false
+        return
+    }
+    assert jolt.opt.verify.verify_graph(opt_g).is_ok()
+    assert !has_op(opt_g, .Nth)
+    assert !has_op(opt_g, .NthDefault)
+    assert !has_op(opt_g, .GetKeywordIc)
+    assert has_op(opt_g, .VecLoadJVal)
+    assert has_op(opt_g, .VecLoadDefaultJVal)
+    assert has_op(opt_g, .SelectJVal)
+    assert has_op(opt_g, .EntryCollectionVal)
+    let kw_deps: u64 = 0u64
+    for d in opt_g.deps {
+        if d.kind is .KeywordIcDep { kw_deps += 1u64 }
+    }
+    assert kw_deps == 2u64
+    let .Ok(lir) = jolt.opt.lir.lower_to_lir_arm64(opt_g) else {
+        assert false
+        return
+    }
+    let .Ok(alloc) = jolt.opt.regalloc.allocate_registers(lir) else {
+        assert false
+        return
+    }
+    assert jolt.opt.alloc_check.verify_allocation(alloc).is_ok()
+}

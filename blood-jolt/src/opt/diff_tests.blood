@@ -2264,3 +2264,231 @@ test "opt_a1_diff_lazy_promotion_parity" {
     }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. Collection loads (.Nth, .NthDefault, .GetKeywordIc) parity matrix
+// ---------------------------------------------------------------------------
+
+test "opt_a4_diff_collection_loads_vectors_subvecs_maps_records_and_bailouts" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+
+            let _ = eval_clj(mut vm, mut rt, """
+(defrecord Point3 [x y z])
+(defrecord AltPt [z y x])
+(def global-vec (vec (range 110)))
+(def global-map {:x 10 :y 20 :nested {:k 33}})
+
+(defn sum-vec-dyn [v n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (recur (+ i 1) (+ acc (nth v i)))
+      acc)))
+
+(defn sum-vec-def-dyn [v start end defv]
+  (loop [i start acc 0]
+    (if (< i end)
+      (recur (+ i 1) (+ acc (nth v i defv)))
+      acc)))
+
+(defn sum-vec-f64 [v n]
+  (loop [i 0 acc 0.0]
+    (if (< i n)
+      (recur (+ i 1) (+ acc (nth v i)))
+      acc)))
+
+(defn nth-single [v i] (nth v i))
+(defn nth-def-single [v i d] (nth v i d))
+(defn nth-const-0 [v] (nth v 0))
+(defn nth-const-def [v d] (nth v 2 d))
+(defn nth-const-nil-def [v] (nth v 2 nil))
+(defn nth-global [i] (+ (nth global-vec i) (nth global-vec 100)))
+
+(defn kw-get-x [m] (:x m))
+(defn kw-get-extra [m] (:extra m))
+(defn kw-get-nested [m] (:k (:nested m)))
+(defn kw-get-global [] (+ (:x global-map) (:k (:nested global-map))))
+(defn kw-nil-branch [m]
+  (let [v (:x m)]
+    (if (nil? v) -1 (+ v 10))))
+(defn kw-vec-chain [cfg n]
+  (let [xs (:items cfg)
+        bias (:bias cfg)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (recur (+ i 1) (+ acc (nth xs i) bias))
+        acc))))
+
+(deftype CustomCol [base]
+  clojure.lang.Indexed
+  (nth [_ i] (+ base i))
+  (nth [_ i nf] (if (< i 0) nf (+ base i)))
+  clojure.lang.ILookup
+  (valAt [_ k] (if (= k :x) (+ base 500) nil))
+  (valAt [_ k nf] (if (= k :x) (+ base 500) nf)))
+""")
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else {
+                assert false
+                return
+            }
+            defer opt.destroy()
+            let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else {
+                assert false
+                return
+            }
+            assert n_comp >= 1u64
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let v_nil = jolt.vm.value.JVal.nil()
+            let v_empty = eval_clj(mut vm, mut rt, "[]")
+            jolt.vm.heap.push_root(mut vm.heap, v_empty)
+            let v_small = eval_clj(mut vm, mut rt, "[10 20 30 40]")
+            jolt.vm.heap.push_root(mut vm.heap, v_small)
+            let v_big = eval_clj(mut vm, mut rt, "(vec (range 110))")
+            jolt.vm.heap.push_root(mut vm.heap, v_big)
+            let v_sub_tail = eval_clj(mut vm, mut rt, "(subvec (vec (range 110)) 96 108)")
+            jolt.vm.heap.push_root(mut vm.heap, v_sub_tail)
+            let v_sub_leaf = eval_clj(mut vm, mut rt, "(subvec (vec (range 110)) 34 60)")
+            jolt.vm.heap.push_root(mut vm.heap, v_sub_leaf)
+            let v_sub_multi = eval_clj(mut vm, mut rt, "(subvec (vec (range 110)) 10 105)")
+            jolt.vm.heap.push_root(mut vm.heap, v_sub_multi)
+            let v_sub_nested = eval_clj(mut vm, mut rt, "(subvec (subvec (vec (range 110)) 5 108) 7 95)")
+            jolt.vm.heap.push_root(mut vm.heap, v_sub_nested)
+            let v_sub_empty = eval_clj(mut vm, mut rt, "(subvec [1 2 3] 2 2)")
+            jolt.vm.heap.push_root(mut vm.heap, v_sub_empty)
+            let v_f64 = eval_clj(mut vm, mut rt, "[1.5 2.5 3.5 4.5]")
+            jolt.vm.heap.push_root(mut vm.heap, v_f64)
+            let v_nil_elem = eval_clj(mut vm, mut rt, "[nil false 7]")
+            jolt.vm.heap.push_root(mut vm.heap, v_nil_elem)
+            let m_array = eval_clj(mut vm, mut rt, "{:x 5 :y 6 :nested {:k 77}}")
+            jolt.vm.heap.push_root(mut vm.heap, m_array)
+            let m_hash = eval_clj(mut vm, mut rt, "(into {} (for [i (range 20)] [(keyword (str \"k\" i)) i]))")
+            jolt.vm.heap.push_root(mut vm.heap, m_hash)
+            let m_hash_x = eval_clj(mut vm, mut rt, "(assoc (into {} (for [i (range 20)] [(keyword (str \"k\" i)) i])) :x 88 :nested {:k 99})")
+            jolt.vm.heap.push_root(mut vm.heap, m_hash_x)
+            let m_sorted = eval_clj(mut vm, mut rt, "(sorted-map :a 1 :x 55 :z 9)")
+            jolt.vm.heap.push_root(mut vm.heap, m_sorted)
+            let m_custom_sorted = eval_clj(mut vm, mut rt, "(sorted-map-by (fn [a b] (- (compare b a))) :a 1 :x 66 :z 9)")
+            jolt.vm.heap.push_root(mut vm.heap, m_custom_sorted)
+            let rec_pt = eval_clj(mut vm, mut rt, "(->Point3 11 22 33)")
+            jolt.vm.heap.push_root(mut vm.heap, rec_pt)
+            let rec_ext = eval_clj(mut vm, mut rt, "(assoc (->Point3 11 22 33) :extra 444 :nested {:k 555})")
+            jolt.vm.heap.push_root(mut vm.heap, rec_ext)
+            let rec_alt = eval_clj(mut vm, mut rt, "(->AltPt 3 2 1)")
+            jolt.vm.heap.push_root(mut vm.heap, rec_alt)
+            let cfg_map = eval_clj(mut vm, mut rt, "{:items (subvec (vec (range 80)) 15 70) :bias 3}")
+            jolt.vm.heap.push_root(mut vm.heap, cfg_map)
+            let custom_col = eval_clj(mut vm, mut rt, "(->CustomCol 12)")
+            jolt.vm.heap.push_root(mut vm.heap, custom_col)
+            let list_val = eval_clj(mut vm, mut rt, "'(100 200 300)")
+            jolt.vm.heap.push_root(mut vm.heap, list_val)
+            let str_val = jolt.vm.heap.alloc_string(mut vm.heap, "abcd")
+            jolt.vm.heap.push_root(mut vm.heap, str_val)
+            let tvec = eval_clj(mut vm, mut rt, "(transient [5 6 7])")
+            jolt.vm.heap.push_root(mut vm.heap, tvec)
+            let tmap = eval_clj(mut vm, mut rt, "(transient {:x 9})")
+            jolt.vm.heap.push_root(mut vm.heap, tmap)
+
+            let i0 = mk_i(mut vm, 0i64)
+            let i2 = mk_i(mut vm, 2i64)
+            let i4 = mk_i(mut vm, 4i64)
+            let i12 = mk_i(mut vm, 12i64)
+            let i26 = mk_i(mut vm, 26i64)
+            let i55 = mk_i(mut vm, 55i64)
+            let i88 = mk_i(mut vm, 88i64)
+            let i95 = mk_i(mut vm, 95i64)
+            let i110 = mk_i(mut vm, 110i64)
+            let im2 = mk_i(mut vm, -2i64)
+            let i_ovf = mk_i(mut vm, 3_000_000_000i64)
+            let i_def = mk_i(mut vm, 999i64)
+            let i_end = mk_i(mut vm, 115i64)
+
+            // 1. Vector & SubVec dynamic loops (must execute natively!)
+            let ok_before = opt.stats.exits_ok
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-small", "user", "sum-vec-dyn", [v_small, i4], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-big", "user", "sum-vec-dyn", [v_big, i110], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-sub-tail", "user", "sum-vec-dyn", [v_sub_tail, i12], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-sub-leaf", "user", "sum-vec-dyn", [v_sub_leaf, i26], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-sub-multi", "user", "sum-vec-dyn", [v_sub_multi, i95], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-sub-nested", "user", "sum-vec-dyn", [v_sub_nested, i88], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-f64", "user", "sum-vec-f64", [v_f64, i4], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-def-oob", "user", "sum-vec-def-dyn", [v_big, im2, i_end, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "sum-def-nil", "user", "sum-vec-def-dyn", [v_nil, im2, i4, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-vec-chain", "user", "kw-vec-chain", [cfg_map, i55], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-global", "user", "nth-global", [i55], 100_000u64)
+            assert opt.stats.exits_ok >= ok_before + 10u64
+
+            // 2. Single-access edge cases: nil, empty, negative, OOB, i32 overflow, non-int index, [nil false 7]
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-nil-0", "user", "nth-single", [v_nil, i0], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-nil-neg", "user", "nth-single", [v_nil, im2], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-empty-oob", "user", "nth-single", [v_empty, i0], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-sub-empty-oob", "user", "nth-single", [v_sub_empty, i0], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-neg-throws", "user", "nth-single", [v_small, im2], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-oob-throws", "user", "nth-single", [v_small, i4], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-ovf-throws", "user", "nth-single", [v_small, i_ovf], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-str-idx", "user", "nth-single", [v_small, str_val], 100_000u64)
+
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-def-nil-elem", "user", "nth-def-single", [v_nil_elem, i0, i_def], 100_000u64)
+            let i1 = mk_i(mut vm, 1i64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-def-false-elem", "user", "nth-def-single", [v_nil_elem, i1, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-def-nil-coll", "user", "nth-def-single", [v_nil, i0, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-def-empty", "user", "nth-def-single", [v_empty, i0, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-def-neg", "user", "nth-def-single", [v_small, im2, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-def-ovf-throws", "user", "nth-def-single", [v_small, i_ovf, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-def-str-idx", "user", "nth-def-single", [v_small, str_val, i_def], 100_000u64)
+
+            // Constant-index VecElem + SelectJVal
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-c0-small", "user", "nth-const-0", [v_small], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-c0-nil", "user", "nth-const-0", [v_nil], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-c0-empty-throws", "user", "nth-const-0", [v_empty], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-cd-in", "user", "nth-const-def", [v_small, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-cd-empty", "user", "nth-const-def", [v_empty, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-cd-nil", "user", "nth-const-def", [v_nil, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-cnil-in", "user", "nth-const-nil-def", [v_small], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "nth-cnil-oob", "user", "nth-const-nil-def", [v_empty], 100_000u64)
+
+            // 3. GetKeywordIc on ArrayMap, HashMap, natural SortedMap, Record (declared & ext_map & missing), nil
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-arraymap", "user", "kw-get-x", [m_array], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-hashmap-miss", "user", "kw-get-x", [m_hash], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-hashmap-hit", "user", "kw-get-x", [m_hash_x], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-sorted-nat", "user", "kw-get-x", [m_sorted], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-rec-decl", "user", "kw-get-x", [rec_pt], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-rec-alt", "user", "kw-get-x", [rec_alt], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-rec-ext-hit", "user", "kw-get-extra", [rec_ext], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-rec-ext-miss", "user", "kw-get-extra", [rec_pt], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-nil", "user", "kw-get-x", [v_nil], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-nested-map", "user", "kw-get-nested", [m_array], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-nested-hash", "user", "kw-get-nested", [m_hash_x], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-nested-rec-ext", "user", "kw-get-nested", [rec_ext], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-nested-nil", "user", "kw-get-nested", [v_nil], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-global", "user", "kw-get-global", [], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-nil-branch-hit", "user", "kw-nil-branch", [m_array], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-nil-branch-miss", "user", "kw-nil-branch", [m_hash], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "kw-nil-branch-nil", "user", "kw-nil-branch", [v_nil], 100_000u64)
+
+            // 4. Clean bailouts for custom deftype Indexed/ILookup, custom-comparator SortedMap, Transient, List, String, non-coll
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-custom-nth", "user", "nth-single", [custom_col, i2], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-custom-nth-def", "user", "nth-def-single", [custom_col, i2, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-custom-nth-def-neg", "user", "nth-def-single", [custom_col, im2, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-custom-kw", "user", "kw-get-x", [custom_col], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-custom-sorted", "user", "kw-get-x", [m_custom_sorted], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-tvec-nth", "user", "nth-single", [tvec, i2], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-tmap-kw", "user", "kw-get-x", [tmap], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-list-nth", "user", "nth-single", [list_val, i2], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-str-nth", "user", "nth-single", [str_val, i2], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-noncoll-kw", "user", "kw-get-x", [i4], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-noncoll-nth-neg-def", "user", "nth-def-single", [i4, im2, i_def], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "bail-noncoll-nth-pos-def", "user", "nth-def-single", [i4, i0, i_def], 100_000u64)
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}

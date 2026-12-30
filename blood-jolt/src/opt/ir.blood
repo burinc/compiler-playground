@@ -215,6 +215,7 @@ pub enum Opcode {
     EntryRecordField
     EntryArrayPtr
     EntryArrayLen
+    EntryCollectionVal
 
     // Vars, globals, closures, upvalues
     GetVar
@@ -363,6 +364,9 @@ pub enum Opcode {
     SetFieldIc
     GetKeywordIc
     LoadRecordField
+    VecLoadJVal
+    VecLoadDefaultJVal
+    SelectJVal
     ProtocolCallIc
     MakeVec
     MakeMap
@@ -550,6 +554,7 @@ pub enum DepKind {
     BuiltinDep
     ShapeDep
     ProtoDep
+    KeywordIcDep
 }
 
 @derive(Copy, Eq, Show)
@@ -567,6 +572,10 @@ pub enum EntryBindKind {
     VmReg
     RecordField
     ArrayView
+    ConstVal
+    KeywordGet
+    VecElem
+    VecView
 }
 
 pub const BIND_ACCESS_READ: u8 = 0
@@ -708,6 +717,7 @@ pub fn opcode_name(op: Opcode) -> str {
         .EntryRecordField => "entry.rec_field"
         .EntryArrayPtr => "entry.arr_ptr"
         .EntryArrayLen => "entry.arr_len"
+        .EntryCollectionVal => "entry.coll_val"
         .GetVar => "get_var"
         .GetVarIc => "get_var_ic"
         .GetUpval => "get_upval"
@@ -840,6 +850,9 @@ pub fn opcode_name(op: Opcode) -> str {
         .SetFieldIc => "set_field_ic"
         .GetKeywordIc => "get_kw_ic"
         .LoadRecordField => "rec.ld"
+        .VecLoadJVal => "vec.ld"
+        .VecLoadDefaultJVal => "vec.ld_def"
+        .SelectJVal => "select.jval"
         .ProtocolCallIc => "proto_call_ic"
         .MakeVec => "make_vec"
         .MakeMap => "make_map"
