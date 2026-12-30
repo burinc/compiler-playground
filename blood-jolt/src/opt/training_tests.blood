@@ -927,29 +927,37 @@ test "jtr1_switch_and_handler_hash_keys_classes_and_table_indices" {
         jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 1u16),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     ]
+    // Switch: vary payload at fixed bx=0, AND vary bx (0 vs 1) with identical payload.
     vm1.protos.push(jolt.vm.bytecode.FnProto {
-        id: b1, name: "sw-a", ns_name: "app.s",
+        id: b1, name: "sw-a-0", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
         max_regs: 1u16, code: sw_code0.clone(), consts: [], upvalues: [],
-        switches: [sw_tbl_a1.clone(), sw_tbl_b1.clone()], handlers: [], line_table: [],
+        switches: [sw_tbl_a1.clone()], handlers: [], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
     vm1.protos.push(jolt.vm.bytecode.FnProto {
-        id: b1 + 1u32, name: "sw-b", ns_name: "app.s",
+        id: b1 + 1u32, name: "sw-b-0", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: sw_code0.clone(), consts: [], upvalues: [],
+        switches: [sw_tbl_b1], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 2u32, name: "sw-a-1", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
         max_regs: 1u16, code: sw_code1, consts: [], upvalues: [],
-        switches: [sw_tbl_a1, sw_tbl_b1], handlers: [], line_table: [],
+        switches: [sw_tbl_a1.clone(), sw_tbl_a1], handlers: [], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
     vm2.protos.push(jolt.vm.bytecode.FnProto {
-        id: b2, name: "sw-a", ns_name: "app.s",
+        id: b2, name: "sw-a-0", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
         max_regs: 1u16, code: sw_code0, consts: [], upvalues: [],
         switches: [sw_tbl_a2], handlers: [], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
 
-    // Identical catch/finally destinations, different catch_class and handler table index.
+    // Handler: vary catch_class at fixed bx=0, AND vary bx (0 vs 1) with identical payload.
     let h_exc = jolt.vm.bytecode.HandlerSpec {
         catch_class: jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT)
         catch_pc: 1u32, finally_pc: 1u32, exc_reg: 0u16, has_catch: true, has_finally: false
@@ -967,36 +975,49 @@ test "jtr1_switch_and_handler_hash_keys_classes_and_table_indices" {
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     ]
     vm1.protos.push(jolt.vm.bytecode.FnProto {
-        id: b1 + 2u32, name: "h-arg", ns_name: "app.s",
+        id: b1 + 3u32, name: "h-arg-0", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
-        max_regs: 1u16, code: h_code0, consts: [], upvalues: [],
-        switches: [], handlers: [h_exc, h_arith], line_table: [],
+        max_regs: 1u16, code: h_code0.clone(), consts: [], upvalues: [],
+        switches: [], handlers: [h_exc], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
     vm1.protos.push(jolt.vm.bytecode.FnProto {
-        id: b1 + 3u32, name: "h-arith", ns_name: "app.s",
+        id: b1 + 4u32, name: "h-arith-0", ns_name: "app.s",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: h_code0, consts: [], upvalues: [],
+        switches: [], handlers: [h_arith], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 5u32, name: "h-arg-1", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
         max_regs: 1u16, code: h_code1, consts: [], upvalues: [],
-        switches: [], handlers: [h_exc, h_arith], line_table: [],
+        switches: [], handlers: [h_exc, h_exc], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
 
     let p1 = collect_training_profile_from_vm(vm1, b1, 1u64, 100u64)
     let p2 = collect_training_profile_from_vm(vm2, b2, 1u64, 100u64)
-    assert p1.records.len() == 4u64 && p2.records.len() == 1u64
+    assert p1.records.len() == 6u64 && p2.records.len() == 1u64
+    let h_sw_a0 = 0u64
+    let h_sw_b0 = 0u64
     let h_sw_a1 = 0u64
-    let h_sw_b1 = 0u64
-    let h_h0 = 0u64
-    let h_h1 = 0u64
+    let h_h_arg0 = 0u64
+    let h_h_arith0 = 0u64
+    let h_h_arg1 = 0u64
     for r in p1.records {
-        if r.proto_name == "sw-a" { h_sw_a1 = r.proto_bytecode_hash }
-        if r.proto_name == "sw-b" { h_sw_b1 = r.proto_bytecode_hash }
-        if r.proto_name == "h-arg" { h_h0 = r.proto_bytecode_hash }
-        if r.proto_name == "h-arith" { h_h1 = r.proto_bytecode_hash }
+        if r.proto_name == "sw-a-0" { h_sw_a0 = r.proto_bytecode_hash }
+        if r.proto_name == "sw-b-0" { h_sw_b0 = r.proto_bytecode_hash }
+        if r.proto_name == "sw-a-1" { h_sw_a1 = r.proto_bytecode_hash }
+        if r.proto_name == "h-arg-0" { h_h_arg0 = r.proto_bytecode_hash }
+        if r.proto_name == "h-arith-0" { h_h_arith0 = r.proto_bytecode_hash }
+        if r.proto_name == "h-arg-1" { h_h_arg1 = r.proto_bytecode_hash }
     }
-    assert h_sw_a1 != h_sw_b1
-    assert h_sw_a1 == p2.records[0u64].proto_bytecode_hash
-    assert h_h0 != h_h1
+    assert h_sw_a0 != h_sw_b0
+    assert h_sw_a0 != h_sw_a1
+    assert h_sw_a0 == p2.records[0u64].proto_bytecode_hash
+    assert h_h_arg0 != h_h_arith0
+    assert h_h_arg0 != h_h_arg1
 }
 
 // ============================================================================
