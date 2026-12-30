@@ -291,6 +291,7 @@ pub struct JitEngine {
     tier2_unsettled_sp_bits: Vec<u64>
     tier2_unsettled_sp_count: u64
     tier2_scan_word_cursor: u64
+    tier2_deferred_until_step: u64
 }
 
 pub const PT_WORDS: u64 = 8u64
@@ -642,6 +643,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         tier2_unsettled_sp_bits: []
         tier2_unsettled_sp_count: 0u64
         tier2_scan_word_cursor: 0u64
+        tier2_deferred_until_step: 0u64
     }
 }
 
@@ -809,6 +811,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         tier2_unsettled_sp_bits: []
         tier2_unsettled_sp_count: 0u64
         tier2_scan_word_cursor: 0u64
+        tier2_deferred_until_step: 0u64
     }
 }
 
@@ -834,6 +837,7 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.tier2_unsettled_sp_bits.clear()
     engine.tier2_unsettled_sp_count = 0u64
     engine.tier2_scan_word_cursor = 0u64
+    engine.tier2_deferred_until_step = 0u64
     engine.pc_backoff.clear()
     engine.disabled_pcs.clear()
     engine.ctx_buf.destroy()
@@ -3439,7 +3443,7 @@ priv fn run_jit_fast_slice(
         return (.FinishDone(jolt.vm.value.JVal.nil()), 0u64)
     }
     let hot_threshold = engine.hot_threshold
-    let t2_on = engine.tier2_promote_enabled
+    let t2_on = engine.tier2_promote_enabled && vm.step_count >= engine.tier2_deferred_until_step
     let t2_thresh = engine.tier2_threshold
     let t2_first = engine.tier2_first_user_proto_id
     let sp_eligible = engine.enabled
@@ -14635,6 +14639,8 @@ pub const OPT_PROMOTE_RES_NONE: u64 = 0u64
 pub const OPT_PROMOTE_RES_PROMOTED: u64 = 1u64
 pub const OPT_PROMOTE_RES_SETTLED_REJECTED: u64 = 2u64
 pub const OPT_PROMOTE_RES_SETTLED_PROTO_REJECTED: u64 = 4u64
+pub const OPT_PROMOTE_RES_DEFERRED_RESOLVING: u64 = 8u64
+pub const OPT_PROMOTE_RES_STALE_ABORT: u64 = 16u64
 const OPT_SYNC_KIND_RETIRE: u8 = 0u8
 const OPT_SYNC_KIND_CLEAR_ALL: u8 = 255u8
 pub const OPT_RES_CONTINUE: u64 = 0u64
@@ -14801,6 +14807,7 @@ priv fn tier2_sync_settled_epochs(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     engine.tier2_settled_var_epoch = vm.env.var_epoch
     engine.tier2_settled_protocol_epoch = vm.env.protocol_epoch
     engine.tier2_settled_proto_cache_epoch = vm.proto_cache_epoch
+    engine.tier2_deferred_until_step = 0u64
     tier2_rebuild_unsettled_sp_bits(mut engine)
 }
 
@@ -14909,7 +14916,7 @@ priv fn fiber_find_hot_tier2_candidate(
     live: OptLiveIndex,
     su: u64
 ) -> Option<(u32, u32, u32, u64)> {
-    if !engine.tier2_promote_enabled {
+    if !engine.tier2_promote_enabled || vm.step_count < engine.tier2_deferred_until_step {
         return .None
     }
     tier2_sync_settled_epochs(mut engine, vm)
@@ -14948,7 +14955,7 @@ priv fn sp_find_hot_tier2_candidate(
     top_pid: u32,
     top_pc: u32
 ) -> Option<(u32, u32, u32, u64)> {
-    if !engine.tier2_promote_enabled {
+    if !engine.tier2_promote_enabled || vm.step_count < engine.tier2_deferred_until_step {
         return .None
     }
     tier2_sync_settled_epochs(mut engine, vm)
@@ -15615,6 +15622,7 @@ priv fn apply_opt_sync_entries(
     }
     opt_active = live.entry_count > 0u64
     engine.opt_has_live = opt_active
+    engine.tier2_deferred_until_step = 0u64
 }
 
 priv fn invoke_tier2_promote_driver(
@@ -15645,7 +15653,12 @@ priv fn invoke_tier2_promote_driver(
         _ => OPT_PROMOTE_RES_NONE
     }
     apply_opt_sync_entries(mut engine, mut vm, mut live, mut opt_active, mut cache_epoch)
-    if (res_word & OPT_PROMOTE_RES_SETTLED_PROTO_REJECTED) != 0u64 {
+    if (res_word & OPT_PROMOTE_RES_DEFERRED_RESOLVING) != 0u64 {
+        engine.tier2_deferred_until_step = vm.step_count + tier2_poll_budget(engine)
+    } else if (res_word & OPT_PROMOTE_RES_STALE_ABORT) != 0u64 {
+        tier2_sync_settled_epochs(mut engine, vm)
+        engine.tier2_deferred_until_step = 0u64
+    } else if (res_word & OPT_PROMOTE_RES_SETTLED_PROTO_REJECTED) != 0u64 {
         tier2_mark_settled(mut engine, vm, pid, pc, true)
     } else if (res_word & OPT_PROMOTE_RES_SETTLED_REJECTED) != 0u64 {
         tier2_mark_settled(mut engine, vm, pid, pc, false)
@@ -15756,7 +15769,11 @@ pub fn jit_run_scheduler_with_opt_ex(
         pool_version: engine.pool.version
         cache_epoch: 1u64
     }
+    engine.tier2_deferred_until_step = 0u64
     invalidate_all_sparkplug_for_proto_epoch(mut engine, mut vm, mut fast_cache.cache_epoch)
+    if !vm.opt_sync_entries.is_empty() {
+        apply_opt_sync_entries(mut engine, mut vm, mut live, mut opt_active, mut fast_cache.cache_epoch)
+    }
     sync_engine_sparkplug_for_opt_live(mut engine, mut vm, live, mut fast_cache.cache_epoch)
     let my_opt_gen = engine.opt_state_gen
     let seq_pids = detect_seq_prim_pids(vm)
@@ -15990,6 +16007,10 @@ pub fn jit_run_scheduler_with_opt_ex(
                 )
                 my_opt_gen = engine.opt_state_gen
             }
+            if !vm.opt_sync_entries.is_empty() {
+                apply_opt_sync_entries(mut engine, mut vm, mut live, mut opt_active, mut fast_cache.cache_epoch)
+                my_opt_gen = engine.opt_state_gen
+            }
 
             // -1. Attempt optimizing compiler native execution on registered entry PCs.
             // Full-function-owned protos (`owned == 1`) stay exclusive; loop-only protos
@@ -16093,6 +16114,7 @@ pub fn jit_run_scheduler_with_opt_ex(
                 let cur_pc = vm.fibers[su].frames[top_idx].pc
                 let pu = pid.to_u64()
                 if engine.tier2_promote_enabled
+                    && vm.step_count >= engine.tier2_deferred_until_step
                     && pid >= engine.tier2_first_user_proto_id
                     && pu < vm.protos.len()
                     && !vm.protos[pu].jit_disabled

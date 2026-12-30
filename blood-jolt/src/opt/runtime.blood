@@ -37,6 +37,7 @@ pub enum RegionRejectCode {
     LiftFailed
     OptimizeOrCodegenFailed
     PublishFailed
+    EpochDrift
 }
 
 @derive(Copy, Eq, Show)
@@ -294,6 +295,7 @@ priv struct PendingCacheRecord {
 }
 
 pub struct RestoreTxn {
+    pub saved_units_len: u64
     pub saved_next_unit_id: u32
     pub saved_next_call_slot: u32
     pub saved_const_pool_len: u64
@@ -306,6 +308,27 @@ pub struct RestoreTxn {
     pub saved_ncache_bytes: u64
     newly_reserved_slots: Vec<SigTargetKey>
     published_uidxs: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct OptPublishSnapshot {
+    pub units_len: u64
+    pub next_unit_id: u32
+    pub next_call_slot: u32
+    pub next_group_id: u32
+    pub const_pool_len: u64
+    pub gc_roots_len: u64
+    pub pending_cache_len: u64
+    pub compiled_regions: u64
+    pub func_regions: u64
+    pub loop_regions: u64
+    pub code_bytes: u64
+    pub ncache_hits: u64
+    pub ncache_bytes: u64
+    pub groups_compiled: u64
+    pub group_specializations: u64
+    pub group_shared_specs: u64
+    pub unboxed_internal_calls: u64
 }
 
 // Note: `CodePool` has private fields and no syscall-free constructor, so `OptEngine.disabled()`
@@ -367,6 +390,10 @@ pub struct OptEngine {
     pub last_enter_disabled: bool
     pub last_enter_invalidated_all: bool
     pub last_retire_reason: u8
+    pub epoch_guard_active: bool = false
+    pub epoch_guard_pce: u64 = 0u64
+    pub epoch_guard_ve: u64 = 0u64
+    pub epoch_guard_pe: u64 = 0u64
     pub opts: OptCompileOpts
 }
 
@@ -818,6 +845,7 @@ priv fn record_unit_gc_roots(mut opt: OptEngine, u: CompiledUnit) {
 
 pub fn begin_restore_txn(opt: OptEngine) -> RestoreTxn {
     RestoreTxn {
+        saved_units_len: opt.units.len()
         saved_next_unit_id: opt.next_unit_id
         saved_next_call_slot: opt.next_call_slot
         saved_const_pool_len: opt.const_pool_len
@@ -831,6 +859,100 @@ pub fn begin_restore_txn(opt: OptEngine) -> RestoreTxn {
         newly_reserved_slots: []
         published_uidxs: []
     }
+}
+
+pub fn snapshot_opt_publish(opt: OptEngine) -> OptPublishSnapshot {
+    OptPublishSnapshot {
+        units_len: opt.units.len()
+        next_unit_id: opt.next_unit_id
+        next_call_slot: opt.next_call_slot
+        next_group_id: opt.next_group_id
+        const_pool_len: opt.const_pool_len
+        gc_roots_len: opt.gc_roots.len()
+        pending_cache_len: opt.pending_cache_records.len()
+        compiled_regions: opt.stats.compiled_regions
+        func_regions: opt.stats.func_regions
+        loop_regions: opt.stats.loop_regions
+        code_bytes: opt.stats.code_bytes
+        ncache_hits: opt.stats.ncache_hits
+        ncache_bytes: opt.stats.ncache_bytes
+        groups_compiled: opt.stats.groups_compiled
+        group_specializations: opt.stats.group_specializations
+        group_shared_specs: opt.stats.group_shared_specs
+        unboxed_internal_calls: opt.stats.unboxed_internal_calls
+    }
+}
+
+pub fn rollback_opt_publish(
+    mut opt: OptEngine,
+    snap: OptPublishSnapshot
+) needs { std.Unsafe } {
+    if opt.units.len() > snap.units_len {
+        let ui = opt.units.len()
+        while ui > snap.units_len {
+            ui -= 1u64
+            retire_single_unit(mut opt, ui)
+        }
+        opt.units.truncate(snap.units_len)
+    }
+    rollback_const_pool_to(mut opt, snap.const_pool_len)
+    if opt.gc_roots.len() > snap.gc_roots_len {
+        opt.gc_roots.truncate(snap.gc_roots_len)
+    }
+    if opt.pending_cache_records.len() > snap.pending_cache_len {
+        opt.pending_cache_records.truncate(snap.pending_cache_len)
+    }
+    if opt.next_call_slot > snap.next_call_slot {
+        let remove_sig: Vec<SigTargetKey> = []
+        let sig_keys = opt.sig_call_slot.keys_view()
+        for i in 0u64..sig_keys.len() {
+            let sk = sig_keys[i]
+            if (opt.sig_call_slot.get_cloned(sk) ?? 0u32) >= snap.next_call_slot {
+                remove_sig.push(sk)
+            }
+        }
+        for i in 0u64..remove_sig.len() {
+            let sk = remove_sig[i]
+            let _ = opt.sig_call_slot.remove(sk)
+            if jolt.opt.ir.sig_is_generic(sk.sig_bits) {
+                let _ = opt.proto_call_slot.remove(call_target_key(sk.proto_id, sk.param_count))
+            }
+        }
+        if opt.call_table.addr != 0u64 {
+            let ctp = std.ffi.MutPtr.from_raw<u64>(opt.call_table.addr)
+            let s = snap.next_call_slot.to_u64()
+            let end = if opt.next_call_slot.to_u64() < opt.call_table.slot_count {
+                opt.next_call_slot.to_u64()
+            } else {
+                opt.call_table.slot_count
+            }
+            while s < end {
+                ctp.write_at(s, 0u64)
+                s += 1u64
+            }
+        }
+    }
+    opt.next_unit_id = snap.next_unit_id
+    opt.next_call_slot = snap.next_call_slot
+    opt.next_group_id = snap.next_group_id
+    let su_uid = snap.next_unit_id.to_u64()
+    if opt.unit_id_to_uidx.len() > su_uid {
+        opt.unit_id_to_uidx.truncate(su_uid)
+    }
+    let su_slot = snap.next_call_slot.to_u64()
+    if opt.call_slot_to_unit.len() > su_slot {
+        opt.call_slot_to_unit.truncate(su_slot)
+    }
+    opt.stats.compiled_regions = snap.compiled_regions
+    opt.stats.func_regions = snap.func_regions
+    opt.stats.loop_regions = snap.loop_regions
+    opt.stats.code_bytes = snap.code_bytes
+    opt.stats.ncache_hits = snap.ncache_hits
+    opt.stats.ncache_bytes = snap.ncache_bytes
+    opt.stats.groups_compiled = snap.groups_compiled
+    opt.stats.group_specializations = snap.group_specializations
+    opt.stats.group_shared_specs = snap.group_shared_specs
+    opt.stats.unboxed_internal_calls = snap.unboxed_internal_calls
 }
 
 pub fn txn_alloc_unit_id(mut opt: OptEngine) -> u32 {
@@ -930,6 +1052,14 @@ pub fn rollback_restore_txn(
 ) needs { std.Unsafe } {
     for i in 0u64..txn.published_uidxs.len() {
         retire_single_unit(mut opt, txn.published_uidxs[i].to_u64())
+    }
+    if opt.units.len() > txn.saved_units_len {
+        let ui = opt.units.len()
+        while ui > txn.saved_units_len {
+            ui -= 1u64
+            retire_single_unit(mut opt, ui)
+        }
+        opt.units.truncate(txn.saved_units_len)
     }
     rollback_const_pool_to(mut opt, txn.saved_const_pool_len)
     if opt.gc_roots.len() > txn.saved_gc_roots_len {
@@ -1760,6 +1890,216 @@ priv fn compile_graph_to_emitted(
     )
 }
 
+priv fn build_compiled_unit_from_parts(
+    move parts: EmittedUnitParts,
+    base_addr: u64,
+    chunk_id: u64
+) -> CompiledUnit {
+    let call_target_slots: Vec<u32> = Vec.with_capacity(parts.call_target_protos.len())
+    for _ in 0u64..parts.call_target_protos.len() {
+        call_target_slots.push(jolt.opt.ir.NO_ID)
+    }
+
+    let has_var_dep = false
+    let has_protocol_dep = false
+    let has_builtin_dep = false
+    let has_shape_dep = false
+    let has_proto_dep = false
+    let has_kw_ic_dep = false
+    for di in 0u64..parts.deps.len() {
+        match parts.deps[di].kind {
+            .VarDep => has_var_dep = true
+            .ProtocolDep => has_protocol_dep = true
+            .BuiltinDep => has_builtin_dep = true
+            .ShapeDep => has_shape_dep = true
+            .ProtoDep => has_proto_dep = true
+            .KeywordIcDep => has_kw_ic_dep = true
+        }
+    }
+
+    let max_exit_recs: u64 = 0u64
+    for ei in 0u64..parts.exits.len() {
+        let rc_cnt = parts.exits[ei].rec_count.to_u64()
+        if rc_cnt > max_exit_recs {
+            max_exit_recs = rc_cnt
+        }
+    }
+
+    CompiledUnit {
+        unit_id: parts.unit_id
+        proto_id: parts.proto_id
+        entry_pc: parts.entry_pc
+        exit_pc: parts.exit_pc
+        kind: parts.kind
+        arity_idx: parts.arity_idx
+        param_count: parts.param_count
+        max_regs: parts.max_regs
+        outer_entry_addr: base_addr + parts.outer_entry_off.to_u64()
+        internal_entry_addr: base_addr + parts.internal_entry_off.to_u64()
+        chunk_id
+        code_bytes: parts.code.len()
+        param_reps: move parts.param_reps
+        return_rep: parts.return_rep
+        sig_bits: parts.sig_bits
+        group_id: parts.group_id
+        spec_uidxs: []
+        loop_header_regs: move parts.loop_header_regs
+        deps: move parts.deps
+        entry_binds: move parts.entry_binds
+        exits: move parts.exits
+        exit_recs: move parts.exit_recs
+        operands: move parts.operands
+        call_target_protos: move parts.call_target_protos
+        call_target_argcs: move parts.call_target_argcs
+        call_target_sigs: move parts.call_target_sigs
+        call_target_slots: move call_target_slots
+        call_edges: move parts.call_edges
+        call_arg_origins: move parts.call_arg_origins
+        is_external_entry: parts.is_external_entry
+        has_side_effects: parts.has_side_effects
+        has_bail_unsupported: parts.has_bail_unsupported
+        has_non_self_calls: parts.has_non_self_calls
+        has_var_dep
+        has_protocol_dep
+        has_builtin_dep
+        has_shape_dep
+        has_proto_dep
+        has_kw_ic_dep
+        max_exit_recs
+        validated_var_epoch: 0u64
+        validated_protocol_epoch: 0u64
+        validated_types_len: 0xFFFF_FFFF_FFFF_FFFFu64
+        validated_proto_cache_epoch: 0u64
+        bailout_count: 0u32
+        disabled: false
+    }
+}
+
+priv fn finalize_emitted_batch(
+    mut opt: OptEngine,
+    move batch: Vec<EmittedUnitParts>,
+    vm: jolt.vm.eval.Vm,
+    check_epochs: bool,
+    exp_pce: u64,
+    exp_ve: u64,
+    exp_pe: u64
+) -> Result<Vec<CompiledUnit>, RegionRejectCode> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if batch.is_empty() {
+        return .Ok([])
+    }
+    if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+        return .Err(.EpochDrift)
+    }
+    let t_pub0 = std.perf.now_ns()
+    let saved_cp_len = opt.const_pool_len
+    let saved_gc_roots_len = opt.gc_roots.len()
+    let saved_pending_cache_len = opt.pending_cache_records.len()
+    let has_cache_dir = opt.opts.native_cache_dir is .Some(cdir) && !cdir.is_empty()
+    let target_arch = jolt.jit.host.detect_target().arch
+
+    let staged_cache_recs: Vec<PendingCacheRecord> = []
+    let code_slices: Vec<Vec<u8>> = Vec.with_capacity(batch.len())
+
+    for i in 0u64..batch.len() {
+        let cp_global_slots = match txn_alloc_const_pool(mut opt, batch[i].const_pool_words.view_of()) {
+            .Ok(slots) => move slots
+            .Err(_) => {
+                rollback_const_pool_to(mut opt, saved_cp_len)
+                if opt.gc_roots.len() > saved_gc_roots_len { opt.gc_roots.truncate(saved_gc_roots_len) }
+                opt.pending_cache_records.truncate(saved_pending_cache_len)
+                return .Err(.PublishFailed)
+            }
+        }
+        if has_cache_dir {
+            staged_cache_recs.push(PendingCacheRecord {
+                unit_id: batch[i].unit_id
+                outer_entry_off: batch[i].outer_entry_off
+                internal_entry_off: batch[i].internal_entry_off
+                code: batch[i].code.clone()
+                const_pool_words: batch[i].const_pool_words.clone()
+                relocs: batch[i].relocs.clone()
+            })
+        }
+        if !batch[i].const_pool_words.is_empty() {
+            let ct_slots: Vec<u32> = Vec.with_capacity(batch[i].call_target_protos.len())
+            for ci in 0u64..batch[i].call_target_protos.len() {
+                let tsig = if ci < batch[i].call_target_sigs.len() {
+                    batch[i].call_target_sigs[ci]
+                } else {
+                    jolt.opt.ir.generic_sig_bits(batch[i].call_target_argcs[ci])
+                }
+                let sk = SigTargetKey {
+                    proto_id: batch[i].call_target_protos[ci]
+                    param_count: batch[i].call_target_argcs[ci]
+                    sig_bits: tsig
+                }
+                ct_slots.push(opt.sig_call_slot.get_cloned(sk) ?? ci.to_u32())
+            }
+            let patch_res: Result<(), str> = if target_arch is .X86_64 {
+                jolt.opt.x64_emit.patch_x64_relocs(
+                    mut batch[i].code,
+                    batch[i].relocs.view_of(),
+                    cp_global_slots.view_of(),
+                    ct_slots.view_of(),
+                    batch[i].unit_id
+                )
+            } else {
+                jolt.opt.arm64_emit.patch_arm64_relocs(
+                    mut batch[i].code,
+                    batch[i].relocs.view_of(),
+                    cp_global_slots.view_of(),
+                    ct_slots.view_of(),
+                    batch[i].unit_id
+                )
+            }
+            if patch_res is .Err(_) {
+                rollback_const_pool_to(mut opt, saved_cp_len)
+                if opt.gc_roots.len() > saved_gc_roots_len { opt.gc_roots.truncate(saved_gc_roots_len) }
+                opt.pending_cache_records.truncate(saved_pending_cache_len)
+                return .Err(.PublishFailed)
+            }
+        }
+        code_slices.push(batch[i].code.clone())
+    }
+
+    if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+        rollback_const_pool_to(mut opt, saved_cp_len)
+        if opt.gc_roots.len() > saved_gc_roots_len { opt.gc_roots.truncate(saved_gc_roots_len) }
+        opt.pending_cache_records.truncate(saved_pending_cache_len)
+        return .Err(.EpochDrift)
+    }
+
+    let .Some(pool) = std.mem.replace(mut opt.pool, .None) else {
+        rollback_const_pool_to(mut opt, saved_cp_len)
+        if opt.gc_roots.len() > saved_gc_roots_len { opt.gc_roots.truncate(saved_gc_roots_len) }
+        opt.pending_cache_records.truncate(saved_pending_cache_len)
+        return .Err(.PublishFailed)
+    }
+    let pub_addrs_opt = pool.publish_code_batch(code_slices.view_of())
+    opt.pool = .Some(move pool)
+    opt.stats.emit_ns += (std.perf.now_ns() - t_pub0)
+
+    let .Some(pub_addrs) = pub_addrs_opt else {
+        rollback_const_pool_to(mut opt, saved_cp_len)
+        if opt.gc_roots.len() > saved_gc_roots_len { opt.gc_roots.truncate(saved_gc_roots_len) }
+        opt.pending_cache_records.truncate(saved_pending_cache_len)
+        return .Err(.PublishFailed)
+    }
+
+    for crec in move staged_cache_recs {
+        opt.pending_cache_records.push(move crec)
+    }
+
+    let out: Vec<CompiledUnit> = Vec.with_capacity(batch.len())
+    let idx: u64 = 0u64
+    for parts in move batch {
+        let (base_addr, chunk_id) = pub_addrs[idx]
+        out.push(build_compiled_unit_from_parts(move parts, base_addr, chunk_id))
+        idx += 1u64
+    }
+    .Ok(move out)
+}
+
 priv fn finalize_emitted_unit(
     mut opt: OptEngine,
     move parts: EmittedUnitParts
@@ -1838,84 +2178,7 @@ priv fn finalize_emitted_unit(
         opt.pending_cache_records.push(move crec)
     }
 
-    let call_target_slots: Vec<u32> = Vec.with_capacity(parts.call_target_protos.len())
-    for _ in 0u64..parts.call_target_protos.len() {
-        call_target_slots.push(jolt.opt.ir.NO_ID)
-    }
-
-    let has_var_dep = false
-    let has_protocol_dep = false
-    let has_builtin_dep = false
-    let has_shape_dep = false
-    let has_proto_dep = false
-    let has_kw_ic_dep = false
-    for di in 0u64..parts.deps.len() {
-        match parts.deps[di].kind {
-            .VarDep => has_var_dep = true
-            .ProtocolDep => has_protocol_dep = true
-            .BuiltinDep => has_builtin_dep = true
-            .ShapeDep => has_shape_dep = true
-            .ProtoDep => has_proto_dep = true
-            .KeywordIcDep => has_kw_ic_dep = true
-        }
-    }
-
-    let max_exit_recs: u64 = 0u64
-    for ei in 0u64..parts.exits.len() {
-        let rc_cnt = parts.exits[ei].rec_count.to_u64()
-        if rc_cnt > max_exit_recs {
-            max_exit_recs = rc_cnt
-        }
-    }
-
-    .Ok(CompiledUnit {
-        unit_id: parts.unit_id
-        proto_id: parts.proto_id
-        entry_pc: parts.entry_pc
-        exit_pc: parts.exit_pc
-        kind: parts.kind
-        arity_idx: parts.arity_idx
-        param_count: parts.param_count
-        max_regs: parts.max_regs
-        outer_entry_addr: base_addr + parts.outer_entry_off.to_u64()
-        internal_entry_addr: base_addr + parts.internal_entry_off.to_u64()
-        chunk_id
-        code_bytes: parts.code.len()
-        param_reps: move parts.param_reps
-        return_rep: parts.return_rep
-        sig_bits: parts.sig_bits
-        group_id: parts.group_id
-        spec_uidxs: []
-        loop_header_regs: move parts.loop_header_regs
-        deps: move parts.deps
-        entry_binds: move parts.entry_binds
-        exits: move parts.exits
-        exit_recs: move parts.exit_recs
-        operands: move parts.operands
-        call_target_protos: move parts.call_target_protos
-        call_target_argcs: move parts.call_target_argcs
-        call_target_sigs: move parts.call_target_sigs
-        call_target_slots: move call_target_slots
-        call_edges: move parts.call_edges
-        call_arg_origins: move parts.call_arg_origins
-        is_external_entry: parts.is_external_entry
-        has_side_effects: parts.has_side_effects
-        has_bail_unsupported: parts.has_bail_unsupported
-        has_non_self_calls: parts.has_non_self_calls
-        has_var_dep
-        has_protocol_dep
-        has_builtin_dep
-        has_shape_dep
-        has_proto_dep
-        has_kw_ic_dep
-        max_exit_recs
-        validated_var_epoch: 0u64
-        validated_protocol_epoch: 0u64
-        validated_types_len: 0xFFFF_FFFF_FFFF_FFFFu64
-        validated_proto_cache_epoch: 0u64
-        bailout_count: 0u32
-        disabled: false
-    })
+    .Ok(build_compiled_unit_from_parts(move parts, base_addr, chunk_id))
 }
 
 priv fn publish_unit_tracking(
@@ -3316,6 +3579,81 @@ priv fn commit_staged_group(
     .Ok(move published)
 }
 
+priv fn commit_staged_group_with_callees(
+    mut opt: OptEngine,
+    vm: jolt.vm.eval.Vm,
+    move ext_callees: Vec<EmittedUnitParts>,
+    move staged: StagedGroup,
+    check_epochs: bool,
+    exp_pce: u64,
+    exp_ve: u64,
+    exp_pe: u64
+) -> Result<(u64, u64), RegionRejectCode> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let ext_n = ext_callees.len()
+    let spec_n = staged.spec_parts.len()
+    let total_n = ext_n + spec_n + staged.generic_parts.len()
+    let batch: Vec<EmittedUnitParts> = Vec.with_capacity(total_n)
+    for cp in move ext_callees {
+        batch.push(move cp)
+    }
+    for sp in move staged.spec_parts {
+        batch.push(move sp)
+    }
+    for gp in move staged.generic_parts {
+        batch.push(move gp)
+    }
+
+    let units = match finalize_emitted_batch(mut opt, move batch, vm, check_epochs, exp_pce, exp_ve, exp_pe) {
+        .Ok(us) => move us
+        .Err(code) => {
+            rollback_reserved_slots(mut opt, staged.saved_next_unit_id, staged.saved_next_call_slot, staged.newly_reserved.view_of())
+            return .Err(code)
+        }
+    }
+
+    let new_spec_uidxs: Vec<u32> = Vec.with_capacity(spec_n)
+    let group_pub_count: u64 = 0u64
+    let idx: u64 = 0u64
+    for unit in move units {
+        let uidx = publish_unit_tracking(mut opt, move unit, mut staged.newly_reserved)
+        if idx >= ext_n && idx < ext_n + spec_n {
+            new_spec_uidxs.push(uidx)
+            group_pub_count += 1u64
+        } else if idx >= ext_n + spec_n {
+            group_pub_count += 1u64
+        }
+        idx += 1u64
+    }
+
+    opt.next_group_id = staged.group_id + 1u32
+
+    for si in 0u64..new_spec_uidxs.len() {
+        let meta = staged.spec_metas[si]
+        let spec_u = new_spec_uidxs[si]
+        let gen_sig = jolt.opt.ir.generic_sig_bits(meta.param_count)
+        if lookup_live_fn_unit_by_sig(opt, meta.proto_id, meta.param_count, gen_sig) is .Some(gen_u) {
+            if !opt.units[gen_u].spec_uidxs.contains(spec_u) {
+                opt.units[gen_u].spec_uidxs.push(spec_u)
+            }
+        }
+    }
+    for ri in 0u64..staged.reused_spec_targets.len() {
+        let (rpid, rargc, reused_u) = staged.reused_spec_targets[ri]
+        let gen_sig = jolt.opt.ir.generic_sig_bits(rargc)
+        if lookup_live_fn_unit_by_sig(opt, rpid, rargc, gen_sig) is .Some(gen_u) {
+            if !opt.units[gen_u].spec_uidxs.contains(reused_u) {
+                opt.units[gen_u].spec_uidxs.push(reused_u)
+            }
+        }
+    }
+
+    opt.stats.groups_compiled += 1u64
+    opt.stats.group_specializations += new_spec_uidxs.len()
+    opt.stats.group_shared_specs += staged.planned_shared_count + staged.reused_shared_count
+    opt.stats.unboxed_internal_calls += staged.unboxed_internal_calls
+    .Ok((ext_n, group_pub_count))
+}
+
 priv fn publish_region_with_callees(
     mut opt: OptEngine,
     vm: jolt.vm.eval.Vm,
@@ -3323,8 +3661,15 @@ priv fn publish_region_with_callees(
     move pending_callees: Vec<EmittedUnitParts>,
     entry_pc: u32,
     kind: jolt.opt.ir.OptRegionKind,
-    lazy_materialize: bool
+    lazy_materialize: bool,
+    check_epochs: bool,
+    exp_pce: u64,
+    exp_ve: u64,
+    exp_pe: u64
 ) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
+    if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+        return .Rejected { code: .EpochDrift }
+    }
     if opt.pool is .None {
         if !lazy_materialize {
             return .Rejected { code: .EngineDisabled }
@@ -3334,37 +3679,32 @@ priv fn publish_region_with_callees(
             return .Rejected { code: .PublishFailed }
         }
     }
-    let internal_n: u64 = 0u64
+    let internal_n = pending_callees.len()
+    let batch: Vec<EmittedUnitParts> = Vec.with_capacity(internal_n + 1u64)
     for cparts in move pending_callees {
-        let cunit = match finalize_emitted_unit(mut opt, move cparts) {
-            .Ok(u) => move u
-            .Err(_) => {
-                opt.stats.skipped_regions += 1u64
-                if internal_n > 0u64 {
-                    finalize_published_batch(mut opt)
-                    opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
-                }
-                return .Rejected { code: .PublishFailed }
-            }
-        }
-        let _ = publish_unit(mut opt, move cunit)
-        internal_n += 1u64
+        batch.push(move cparts)
     }
-    let unit = match finalize_emitted_unit(mut opt, move parts) {
-        .Ok(u) => move u
-        .Err(_) => {
+    batch.push(move parts)
+
+    let units = match finalize_emitted_batch(mut opt, move batch, vm, check_epochs, exp_pce, exp_ve, exp_pe) {
+        .Ok(us) => move us
+        .Err(code) => {
             opt.stats.skipped_regions += 1u64
-            if internal_n > 0u64 {
-                finalize_published_batch(mut opt)
-                opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
-            }
-            return .Rejected { code: .PublishFailed }
+            return .Rejected { code }
         }
     }
-    let uidx = publish_unit(mut opt, move unit)
+    let root_uidx: u32 = jolt.opt.ir.NO_ID
+    let idx: u64 = 0u64
+    for unit in move units {
+        let u = publish_unit(mut opt, move unit)
+        if idx == internal_n {
+            root_uidx = u
+        }
+        idx += 1u64
+    }
     finalize_published_batch(mut opt)
     opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
-    .Compiled { uidx, entry_pc, kind, internal_callees_compiled: internal_n }
+    .Compiled { uidx: root_uidx, entry_pc, kind, internal_callees_compiled: internal_n }
 }
 
 priv fn compile_fn_region_with_module(
@@ -3374,6 +3714,10 @@ priv fn compile_fn_region_with_module(
     proto: jolt.vm.bytecode.FnProto,
     ai: u64,
     lazy_materialize: bool,
+    check_epochs: bool,
+    exp_pce: u64,
+    exp_ve: u64,
+    exp_pe: u64,
     mut screen_callee_cache: Map<u64, bool>,
     mut screen_counters: jolt.opt.decode.SummaryScreenCounters
 ) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
@@ -3435,6 +3779,10 @@ priv fn compile_fn_region_with_module(
                     mut screen_counters
                 )
                 if ext_opt is .Some(ext_callees) {
+                    if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+                        rollback_staged_group(mut opt, staged)
+                        return .Rejected { code: .EpochDrift }
+                    }
                     if opt.pool is .None {
                         if !lazy_materialize {
                             rollback_staged_group(mut opt, staged)
@@ -3446,27 +3794,21 @@ priv fn compile_fn_region_with_module(
                             return .Rejected { code: .PublishFailed }
                         }
                     }
-                    let outer_saved_compiled = opt.stats.compiled_regions
-                    let outer_saved_func = opt.stats.func_regions
-                    let outer_saved_code_bytes = opt.stats.code_bytes
-                    let ext_published: Vec<u32> = []
-                    for cparts in move ext_callees {
-                        match finalize_emitted_unit(mut opt, move cparts) {
-                            .Ok(cu) => {
-                                let cu_idx = publish_unit_tracking(mut opt, move cu, mut staged.newly_reserved)
-                                ext_published.push(cu_idx)
-                            }
-                            .Err(_) => {
-                                rollback_group_transaction(mut opt, ext_published.view_of(), staged.saved_next_unit_id, staged.saved_next_call_slot, outer_saved_compiled, outer_saved_func, outer_saved_code_bytes, staged.newly_reserved.view_of())
-                                break
-                            }
-                        }
-                    } else {
-                        if commit_staged_group(mut opt, move staged) is .Ok(pub_uidxs) {
+                    match commit_staged_group_with_callees(
+                        mut opt,
+                        vm,
+                        move ext_callees,
+                        move staged,
+                        check_epochs,
+                        exp_pce,
+                        exp_ve,
+                        exp_pe
+                    ) {
+                        .Ok((ext_n, group_pub_count)) => {
                             finalize_published_batch(mut opt)
                             opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
                             if opt.entry_map.get_view(ekey) is .Some(root_uidx) {
-                                let total_internal = ext_published.len() + if pub_uidxs.len() > 0u64 { pub_uidxs.len() - 1u64 } else { 0u64 }
+                                let total_internal = ext_n + if group_pub_count > 0u64 { group_pub_count - 1u64 } else { 0u64 }
                                 return .Compiled {
                                     uidx: root_uidx
                                     entry_pc: ar.entry_pc
@@ -3474,13 +3816,11 @@ priv fn compile_fn_region_with_module(
                                     internal_callees_compiled: total_internal
                                 }
                             }
-                        } else {
-                            for ei in 0u64..ext_published.len() {
-                                retire_single_unit(mut opt, ext_published[ei].to_u64())
+                        }
+                        .Err(code) => {
+                            if code is .EpochDrift {
+                                return .Rejected { code: .EpochDrift }
                             }
-                            opt.stats.compiled_regions = outer_saved_compiled
-                            opt.stats.func_regions = outer_saved_func
-                            opt.stats.code_bytes = outer_saved_code_bytes
                         }
                     }
                 } else {
@@ -3513,7 +3853,10 @@ priv fn compile_fn_region_with_module(
             opt.stats.skipped_regions += 1u64
             return .Rejected { code: .OptimizeOrCodegenFailed }
         }
-        return publish_region_with_callees(mut opt, vm, move parts, move pending_callees, ar.entry_pc, .Function, lazy_materialize)
+        return publish_region_with_callees(
+            mut opt, vm, move parts, move pending_callees, ar.entry_pc, .Function, lazy_materialize,
+            check_epochs, exp_pce, exp_ve, exp_pe
+        )
     }
 
     let parts = match compile_fn_arity_to_emitted(
@@ -3536,7 +3879,10 @@ priv fn compile_fn_region_with_module(
         opt.stats.skipped_regions += 1u64
         return .Rejected { code: .OptimizeOrCodegenFailed }
     }
-    publish_region_with_callees(mut opt, vm, move parts, move pending_callees, ar.entry_pc, .Function, lazy_materialize)
+    publish_region_with_callees(
+        mut opt, vm, move parts, move pending_callees, ar.entry_pc, .Function, lazy_materialize,
+        check_epochs, exp_pce, exp_ve, exp_pe
+    )
 }
 
 priv fn compile_loop_region_with_module(
@@ -3547,6 +3893,10 @@ priv fn compile_loop_region_with_module(
     insns: [jolt.opt.decode.DecodedInsn],
     lp: jolt.opt.decode.NaturalLoop,
     lazy_materialize: bool,
+    check_epochs: bool,
+    exp_pce: u64,
+    exp_ve: u64,
+    exp_pe: u64,
     mut screen_callee_cache: Map<u64, bool>,
     mut screen_counters: jolt.opt.decode.SummaryScreenCounters
 ) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
@@ -3568,22 +3918,27 @@ priv fn compile_loop_region_with_module(
         opt.stats.skipped_regions += 1u64
         return .Rejected { code: .OptimizeOrCodegenFailed }
     }
-    publish_region_with_callees(mut opt, vm, move parts, move pending_callees, header_pc, .NaturalLoop, lazy_materialize)
+    publish_region_with_callees(
+        mut opt, vm, move parts, move pending_callees, header_pc, .NaturalLoop, lazy_materialize,
+        check_epochs, exp_pce, exp_ve, exp_pe
+    )
 }
 
-/// On-demand compilation of a single region (`.Function` arity or `.NaturalLoop`),
-/// decoupled from eager watermark scans (`compile_new_protos`).
-/// When `lazy_materialize` is true and `opt` was created with `OptEngine.disabled()`,
-/// `CodePool` / `OptCtx` / `OptMathTable` executable memory are ONLY allocated once
-/// the region passes screening, optimization, profitability, regalloc, and emission.
-pub fn compile_region(
+priv fn compile_region_impl(
     mut opt: OptEngine,
     vm: jolt.vm.eval.Vm,
     req: RegionRequest,
-    lazy_materialize: bool
+    lazy_materialize: bool,
+    check_epochs: bool,
+    exp_pce: u64,
+    exp_ve: u64,
+    exp_pe: u64
 ) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
     if !opt.enabled && !lazy_materialize {
         return .Rejected { code: .EngineDisabled }
+    }
+    if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+        return .Rejected { code: .EpochDrift }
     }
     if !opt.enabled {
         let target = jolt.jit.host.detect_target()
@@ -3637,7 +3992,10 @@ pub fn compile_region(
             }
             let m = take_or_refresh_module_index(mut opt, vm)
             let sc = std.mem.replace(mut opt.screen_callee_cache, Map.new())
-            let res = compile_fn_region_with_module(mut opt, m, vm, proto, ai, lazy_materialize, mut sc, mut screen_counters)
+            let res = compile_fn_region_with_module(
+                mut opt, m, vm, proto, ai, lazy_materialize, check_epochs, exp_pce, exp_ve, exp_pe,
+                mut sc, mut screen_counters
+            )
             opt.screen_callee_cache = move sc
             opt.cached_module = .Some(move m)
             res
@@ -3702,7 +4060,10 @@ pub fn compile_region(
             }
             let m = take_or_refresh_module_index(mut opt, vm)
             let sc = std.mem.replace(mut opt.screen_callee_cache, Map.new())
-            let res = compile_loop_region_with_module(mut opt, m, vm, proto, insns.view_of(), lp, lazy_materialize, mut sc, mut screen_counters)
+            let res = compile_loop_region_with_module(
+                mut opt, m, vm, proto, insns.view_of(), lp, lazy_materialize, check_epochs, exp_pce, exp_ve, exp_pe,
+                mut sc, mut screen_counters
+            )
             opt.screen_callee_cache = move sc
             opt.cached_module = .Some(move m)
             res
@@ -3716,17 +4077,46 @@ pub fn compile_region(
     outcome
 }
 
-/// Native-cache-aware variant of `compile_region`: probes the persistent JNC1 cache
-/// before SSA lifting / optimization and atomically persists newly compiled regions.
-pub fn compile_region_cached(
+/// On-demand compilation of a single region (`.Function` arity or `.NaturalLoop`),
+/// decoupled from eager watermark scans (`compile_new_protos`).
+/// When `lazy_materialize` is true and `opt` was created with `OptEngine.disabled()`,
+/// `CodePool` / `OptCtx` / `OptMathTable` executable memory are ONLY allocated once
+/// the region passes screening, optimization, profitability, regalloc, and emission.
+pub fn compile_region(
+    mut opt: OptEngine,
+    vm: jolt.vm.eval.Vm,
+    req: RegionRequest,
+    lazy_materialize: bool
+) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
+    compile_region_impl(
+        mut opt,
+        vm,
+        req,
+        lazy_materialize,
+        opt.epoch_guard_active,
+        opt.epoch_guard_pce,
+        opt.epoch_guard_ve,
+        opt.epoch_guard_pe
+    )
+}
+
+priv fn compile_region_cached_impl(
     mut opt: OptEngine,
     mut vm: jolt.vm.eval.Vm,
     req: RegionRequest,
-    lazy_materialize: bool
+    lazy_materialize: bool,
+    check_epochs: bool,
+    exp_pce: u64,
+    exp_ve: u64,
+    exp_pe: u64
 ) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     if !opt.enabled && !lazy_materialize {
         return .Rejected { code: .EngineDisabled }
     }
+    if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+        return .Rejected { code: .EpochDrift }
+    }
+    let snap = snapshot_opt_publish(opt)
     if req.proto_id >= opt.opts.first_user_proto_id && req.proto_id.to_u64() < vm.protos.len() {
         let proto = vm.protos[req.proto_id.to_u64()]
         if proto.id == req.proto_id && !proto.jit_disabled && !proto.code.is_empty() {
@@ -3756,6 +4146,10 @@ pub fn compile_region_cached(
                                     gen_sig,
                                     lazy_materialize
                                 ) is .Some(uidx) {
+                                    if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+                                        rollback_opt_publish(mut opt, snap)
+                                        return .Rejected { code: .EpochDrift }
+                                    }
                                     opt.stats.compile_ns += (std.perf.now_ns() - t0)
                                     return .Compiled { uidx, entry_pc: ar.entry_pc, kind: .Function, internal_callees_compiled: 0u64 }
                                 }
@@ -3781,6 +4175,10 @@ pub fn compile_region_cached(
                                             0u64,
                                             lazy_materialize
                                         ) is .Some(uidx) {
+                                            if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+                                                rollback_opt_publish(mut opt, snap)
+                                                return .Rejected { code: .EpochDrift }
+                                            }
                                             opt.stats.compile_ns += (std.perf.now_ns() - t0)
                                             return .Compiled { uidx, entry_pc: hdr_pc, kind: .NaturalLoop, internal_callees_compiled: 0u64 }
                                         }
@@ -3793,9 +4191,37 @@ pub fn compile_region_cached(
             }
         }
     }
-    let out = compile_region(mut opt, vm, req, lazy_materialize)
-    flush_pending_cache_writes(mut opt, vm)
+    let out = compile_region_impl(mut opt, vm, req, lazy_materialize, check_epochs, exp_pce, exp_ve, exp_pe)
+    if out is .Compiled { .. } {
+        if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
+            rollback_opt_publish(mut opt, snap)
+            return .Rejected { code: .EpochDrift }
+        }
+        flush_pending_cache_writes(mut opt, vm)
+    } else if opt.pending_cache_records.len() > snap.pending_cache_len {
+        opt.pending_cache_records.truncate(snap.pending_cache_len)
+    }
     out
+}
+
+/// Native-cache-aware variant of `compile_region`: probes the persistent JNC1 cache
+/// before SSA lifting / optimization and atomically persists newly compiled regions.
+pub fn compile_region_cached(
+    mut opt: OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    req: RegionRequest,
+    lazy_materialize: bool
+) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    compile_region_cached_impl(
+        mut opt,
+        mut vm,
+        req,
+        lazy_materialize,
+        opt.epoch_guard_active,
+        opt.epoch_guard_pce,
+        opt.epoch_guard_ve,
+        opt.epoch_guard_pe
+    )
 }
 
 /// Synchronize live compiled units against current VM epochs (`proto_cache_epoch`,
