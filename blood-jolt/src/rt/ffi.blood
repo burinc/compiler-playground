@@ -8,13 +8,13 @@ pub struct Callback {
 
 pub struct State {
     pub callbacks: Map<u64, Callback>
-    pub sizes: Map<u64, u64>
+    pub sizes: u64
     depth: u32
     pending_release: Vec<u64>
 }
 
 pub fn State.new() -> State {
-    State { callbacks: Map.new(), sizes: Map.new(), depth: 0u32, pending_release: [] }
+    State { callbacks: Map.new(), sizes: 0u64, depth: 0u32, pending_release: [] }
 }
 
 pub fn release(mut state: State) needs { bbp.host.sys.BbpHostSys } {

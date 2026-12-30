@@ -3458,6 +3458,7 @@ pub fn run_jolt_cli_in_dir(
     vm.heap.domain_id = 0u32
     vm.multicore_active = false
     let mc_world = jolt.vm.shared_world.SharedWorld.new()
+    rt.ffi.sizes = mc_world.imm.with_mutex { st => st.ffi_sizes }
     let mc_task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask> = std.sync.Channel.unbounded()
     let mc_task_sink = mc_task_ch.sink()
     let mc_start_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)

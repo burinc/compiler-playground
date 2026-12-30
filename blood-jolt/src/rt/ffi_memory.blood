@@ -229,6 +229,25 @@ pub fn transfer(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.Jvm
     .Ok(word_val(mut heap, n))
 }
 
+// Size belongs to the address, even when an arena is closed on another
+// worker. Keep claims short and never call a guest function under the claim.
+priv fn pointer_size(handle: u64, p: u64, update: Option<u64>) -> u64 {
+    loop {
+        match std.hot.try_box_claim<Map<u64, u64>>(handle) {
+            .Claimed { value } => {
+                let size = if update is .Some(n) {
+                    if n == 0u64 { let _ = value.remove(p) } else { value.insert(p, n) }
+                    n
+                } else { value.lookup(p) ?? 0u64 }
+                std.hot.box_put(handle, move value)
+                return size
+            }
+            .Busy => continue
+            .Invalid => { assert false; return 0u64 }
+        }
+    }
+}
+
 pub fn operation(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, name: str, args: [jolt.vm.value.JVal])
     -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
     let nil_v = jolt.vm.value.JVal.nil()
@@ -259,22 +278,22 @@ pub fn operation(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
         return .Ok(nil_v)
     }
     if name == "__remember-size!" && n == 2 {
-        rt.ffi.sizes.insert(unsigned(vm.heap, args[0])?, unsigned(vm.heap, args[1])?)
+        let _ = pointer_size(rt.ffi.sizes, unsigned(vm.heap, args[0])?, .Some(unsigned(vm.heap, args[1])?))
         return .Ok(args[0])
     }
     if name == "__forget-size!" && n == 1 {
-        let _ = rt.ffi.sizes.remove(unsigned(vm.heap, args[0])?)
+        let _ = pointer_size(rt.ffi.sizes, unsigned(vm.heap, args[0])?, .Some(0u64))
         return .Ok(nil_v)
     }
     if name == "__forget-sizes!" && n == 1 {
         let .Ok(pointers) = jolt.rt.core_natives.realize_seq_items(mut vm, mut rt, args[0]) else { return .Err("expected pointer list") }
         for v in pointers {
-            let _ = rt.ffi.sizes.remove(unsigned(vm.heap, v)?)
+            let _ = pointer_size(rt.ffi.sizes, unsigned(vm.heap, v)?, .Some(0u64))
         }
         return .Ok(nil_v)
     }
     if name == "__size" && n == 1 {
-        let size = rt.ffi.sizes.lookup(unsigned(vm.heap, args[0])?) ?? 0u64
+        let size = pointer_size(rt.ffi.sizes, unsigned(vm.heap, args[0])?, .None)
         return .Ok(word_val(mut vm.heap, size))
     }
     if name == "__string->ptr" && n == 1 {
