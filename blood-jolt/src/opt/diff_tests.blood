@@ -3022,11 +3022,11 @@ test "opt_a4_s5_diff_record_field_cache_includes_type_id" {
             let _ = eval_clj(mut vm, mut rt, """
 (defrecord A4S5RecA [a])
 (defrecord A4S5RecB [b])
-(defn a4-s5-kw [x] [(:a x) (:b x)])
+(defn a4-s5-kw [x flag] (if flag (:a x) (:b x)))
 (def a4-s5-ra (A4S5RecA. 42))
 (def a4-s5-rb (A4S5RecB. 99))
-(a4-s5-kw a4-s5-ra)
-(a4-s5-kw a4-s5-rb)
+(a4-s5-kw a4-s5-ra true)
+(a4-s5-kw a4-s5-rb false)
 """)
             let saved = jolt.vm.heap.root_mark(vm.heap)
             let ra = eval_clj(mut vm, mut rt, "a4-s5-ra")
@@ -3034,18 +3034,66 @@ test "opt_a4_s5_diff_record_field_cache_includes_type_id" {
             let rb = eval_clj(mut vm, mut rt, "a4-s5-rb")
             jolt.vm.heap.push_root(mut vm.heap, rb)
 
+            let tid_a = match vm.heap.objs[ra.as_obj_id().to_u64()].obj {
+                .RecordInstance { type_id, .. } => type_id
+                _ => { assert false; jolt.opt.ir.NO_ID }
+            }
+            let tid_b = match vm.heap.objs[rb.as_obj_id().to_u64()].obj {
+                .RecordInstance { type_id, .. } => type_id
+                _ => { assert false; jolt.opt.ir.NO_ID }
+            }
+            assert tid_a != tid_b
+
+            // Direct optimizer assertion: warmed lookups for distinct record types at offset 0
+            // MUST produce two distinct RecordField binds with their respective type IDs.
+            let .Some(vid_kw) = jolt.vm.var_ns.find_var(vm.env, "user", "a4-s5-kw") else { assert false; return }
+            let fn_kw = vm.env.vars[vid_kw.to_u64()].root
+            let pid_kw = match vm.heap.objs[fn_kw.as_obj_id().to_u64()].obj {
+                .Closure { proto_id, .. } => proto_id
+                _ => { assert false; return }
+            }
+            let .Ok(g_kw) = jolt.opt.ssa.lift_function(vm.protos[pid_kw.to_u64()], 0u16, vm.protos.view_of()) else { assert false; return }
+            let m_idx = jolt.opt.module.ModuleIndex.build(vm)
+            let pass_t = jolt.opt.optimize.OptPassTimings.empty()
+            let .Ok(opt_g) = jolt.opt.optimize.optimize_graph_with_inliner(m_idx, vm, move g_kw, jolt.opt.optimize.OptConfig.default_cfg(), mut pass_t) { _pid, _ar => .None } else {
+                assert false
+                return
+            }
+            let saw_a = false
+            let saw_b = false
+            let rf_count: u64 = 0u64
+            for bi in 0u64..opt_g.entry_binds.len() {
+                let eb = opt_g.entry_binds[bi]
+                if (eb.kind is .RecordField) && eb.id0 == 0u32 {
+                    rf_count += 1u64
+                    if eb.expected_type_id == tid_a { saw_a = true }
+                    if eb.expected_type_id == tid_b { saw_b = true }
+                }
+            }
+            assert saw_a && saw_b && rf_count >= 2u64
+
             let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
             let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
             defer opt.destroy()
             let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
 
-            let exp_a = run_interp(mut vm, mut rt, "user", "a4-s5-kw", [ra])
-            let (got_a, _) = run_opt(mut opt, mut vm, mut rt, "user", "a4-s5-kw", [ra], 100_000u64)
-            assert_same_out(vm, rt, "s5-rec-a", exp_a, got_a)
+            let t_v = jolt.vm.value.JVal.bool_val(true)
+            let f_v = jolt.vm.value.JVal.bool_val(false)
+            let exp_at = run_interp(mut vm, mut rt, "user", "a4-s5-kw", [ra, t_v])
+            let (got_at, _) = run_opt(mut opt, mut vm, mut rt, "user", "a4-s5-kw", [ra, t_v], 100_000u64)
+            assert_same_out(vm, rt, "s5-rec-a-true", exp_at, got_at)
 
-            let exp_b = run_interp(mut vm, mut rt, "user", "a4-s5-kw", [rb])
-            let (got_b, _) = run_opt(mut opt, mut vm, mut rt, "user", "a4-s5-kw", [rb], 100_000u64)
-            assert_same_out(vm, rt, "s5-rec-b", exp_b, got_b)
+            let exp_af = run_interp(mut vm, mut rt, "user", "a4-s5-kw", [ra, f_v])
+            let (got_af, _) = run_opt(mut opt, mut vm, mut rt, "user", "a4-s5-kw", [ra, f_v], 100_000u64)
+            assert_same_out(vm, rt, "s5-rec-a-false", exp_af, got_af)
+
+            let exp_bt = run_interp(mut vm, mut rt, "user", "a4-s5-kw", [rb, t_v])
+            let (got_bt, _) = run_opt(mut opt, mut vm, mut rt, "user", "a4-s5-kw", [rb, t_v], 100_000u64)
+            assert_same_out(vm, rt, "s5-rec-b-true", exp_bt, got_bt)
+
+            let exp_bf = run_interp(mut vm, mut rt, "user", "a4-s5-kw", [rb, f_v])
+            let (got_bf, _) = run_opt(mut opt, mut vm, mut rt, "user", "a4-s5-kw", [rb, f_v], 100_000u64)
+            assert_same_out(vm, rt, "s5-rec-b-false", exp_bf, got_bf)
 
             jolt.vm.heap.pop_roots(mut vm.heap, saved)
         }
