@@ -222,7 +222,6 @@ priv fn le_u64(data: [u8], at: u64) -> u64 {
 }
 
 @overflow(wrap)
-@overflow(wrap)
 priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
     (h ^ b.to_u64()) * 1099511628211u64
 }
@@ -304,6 +303,13 @@ priv fn hash_sym_protocol(h: u64, vm: jolt.vm.eval.Vm, proto_id: u32, method_idx
     fnv1a_u32(fnv1a_u32(fnv1a_byte(h, 0u8), proto_id), method_idx.to_u32())
 }
 
+priv fn hash_target_pc(h: u64, pc_to_ord: Map<u32, u32>, target_pc: u32) -> u64 {
+    if pc_to_ord.get_view(target_pc) is .Some(ord) {
+        return fnv1a_u32(fnv1a_byte(h, 1u8), ord)
+    }
+    fnv1a_u32(fnv1a_byte(h, 0u8), target_pc)
+}
+
 priv fn hash_canonical_proto_bytecode(vm: jolt.vm.eval.Vm, pid: u32, depth: u32) -> u64 {
     let h: u64 = 14695981039346656037u64
     let pu = pid.to_u64()
@@ -318,10 +324,77 @@ priv fn hash_canonical_proto_bytecode(vm: jolt.vm.eval.Vm, pid: u32, depth: u32)
         }
         return h
     }
+    let pc_to_ord: Map<u32, u32> = Map.with_capacity(insns.len())
+    for ii in 0u64..insns.len() {
+        pc_to_ord.insert(insns[ii].pc, ii.to_u32())
+    }
     h = fnv1a_u32(h, insns.len().to_u32())
     for ii in 0u64..insns.len() {
         let ins = insns[ii]
         match ins.op {
+            jolt.vm.bytecode.OP_JUMP | jolt.vm.bytecode.OP_JUMP_IF_FALSY
+            | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY | jolt.vm.bytecode.OP_JUMP_IF_NIL
+            | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                if jolt.opt.decode.branch_target_pc(ins) is .Some(dest) {
+                    h = hash_target_pc(h, pc_to_ord, dest)
+                } else {
+                    h = fnv1a_u64(fnv1a_byte(h, 0xFEu8), ins.sbx.to_u64())
+                }
+            }
+            jolt.vm.bytecode.OP_JUMP_IF_LT | jolt.vm.bytecode.OP_JUMP_IF_EQ => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.b.to_u32())
+                if jolt.opt.decode.branch_target_pc(ins) is .Some(dest) {
+                    h = hash_target_pc(h, pc_to_ord, dest)
+                } else {
+                    h = fnv1a_u64(fnv1a_byte(h, 0xFEu8), ins.sbx.to_u64())
+                }
+            }
+            jolt.vm.bytecode.OP_SWITCH_TABLE => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                let si = ins.bx.to_u64()
+                if si < proto.switches.len() {
+                    let sw = proto.switches[si]
+                    h = fnv1a_byte(h, 1u8)
+                    h = fnv1a_byte(h, if sw.is_int_dense { 1u8 } else { 0u8 })
+                    h = fnv1a_u64(h, sw.min_int.to_u64())
+                    h = fnv1a_u32(h, sw.keys.len().to_u32())
+                    h = hash_target_pc(h, pc_to_ord, sw.default_pc)
+                    h = fnv1a_u32(h, sw.targets.len().to_u32())
+                    for ti in 0u64..sw.targets.len() {
+                        h = hash_target_pc(h, pc_to_ord, sw.targets[ti])
+                    }
+                    h = fnv1a_u32(h, sw.dense_targets.len().to_u32())
+                    for di in 0u64..sw.dense_targets.len() {
+                        h = hash_target_pc(h, pc_to_ord, sw.dense_targets[di])
+                    }
+                } else {
+                    h = fnv1a_u32(fnv1a_byte(h, 0u8), ins.bx)
+                }
+            }
+            jolt.vm.bytecode.OP_PUSH_HANDLER => {
+                h = fnv1a_byte(h, ins.op)
+                let hi = ins.bx.to_u64()
+                if hi < proto.handlers.len() {
+                    let hs = proto.handlers[hi]
+                    h = fnv1a_byte(h, 1u8)
+                    h = fnv1a_u32(h, hs.exc_reg.to_u32())
+                    h = fnv1a_byte(h, if hs.has_catch { 1u8 } else { 0u8 })
+                    if hs.has_catch {
+                        h = hash_target_pc(h, pc_to_ord, hs.catch_pc)
+                    }
+                    h = fnv1a_byte(h, if hs.has_finally { 1u8 } else { 0u8 })
+                    if hs.has_finally {
+                        h = hash_target_pc(h, pc_to_ord, hs.finally_pc)
+                    }
+                } else {
+                    h = fnv1a_u32(fnv1a_byte(h, 0u8), ins.bx)
+                }
+            }
             jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_SET_VAR
             | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE => {
                 h = fnv1a_byte(h, ins.op)
@@ -386,17 +459,30 @@ priv fn hash_canonical_proto_bytecode(vm: jolt.vm.eval.Vm, pid: u32, depth: u32)
                 h = fnv1a_u32(h, ins.c.to_u32())
                 h = hash_sym_host(h, vm, ins.b.to_u32())
             }
-            jolt.vm.bytecode.OP_GET_FIELD_IC | jolt.vm.bytecode.OP_SET_FIELD_IC => {
+            jolt.vm.bytecode.OP_SET_FIELD_IC => {
+                // C is a literal field index, not an IC table slot.
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                h = fnv1a_u32(h, ins.b.to_u32())
+                h = fnv1a_u32(h, ins.c.to_u32())
+            }
+            jolt.vm.bytecode.OP_GET_FIELD_IC => {
+                // Hash immutable symbolic field spelling when present (never mutable type_id/field_idx),
+                // otherwise preserve stable positional field index.
                 h = fnv1a_byte(h, ins.op)
                 h = fnv1a_u32(h, ins.a.to_u32())
                 h = fnv1a_u32(h, ins.b.to_u32())
                 let slot = ins.c.to_u64()
+                let hashed_spelling = false
                 if slot < vm.ics.get_field.len() {
-                    let ic = vm.ics.get_field[slot]
-                    h = hash_sym_type(h, vm, ic.type_id)
-                    h = fnv1a_u32(h, ic.field_idx.to_u32())
-                } else {
-                    h = fnv1a_byte(h, 0u8)
+                    let fni = vm.ics.get_field[slot].field_name_id
+                    if fni != jolt.vm.value.NO_ID && fni.to_u64() < vm.heap.intern.sym_spellings.entries.len() {
+                        h = fnv1a_str(fnv1a_byte(h, 1u8), vm.heap.intern.sym_spellings.entries[fni.to_u64()].name)
+                        hashed_spelling = true
+                    }
+                }
+                if !hashed_spelling {
+                    h = fnv1a_u32(fnv1a_byte(h, 2u8), ins.c.to_u32())
                 }
             }
             jolt.vm.bytecode.OP_PROTOCOL_CALL_IC => {

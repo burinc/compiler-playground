@@ -733,18 +733,39 @@ test "jtr1_proto_index_is_namespace_local_not_raw_proto_id" {
         jit_disabled: false
     })
 
+    // Add 260 dummy keyword ICs in vm2 so the target keyword IC crosses 255 -> 256 (narrow 1-word -> wide 3-word).
+    let kw1 = jolt.vm.intern.intern_keyword(mut vm1.heap.intern.keywords, .None, "k")
+    let _ = jolt.vm.intern.intern_keyword(mut vm2.heap.intern.keywords, .None, "pad-kw")
+    let kw2 = jolt.vm.intern.intern_keyword(mut vm2.heap.intern.keywords, .None, "k")
+    assert kw1 != kw2
+    let kic1 = vm1.ics.get_keyword.len().to_u16()
+    vm1.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: kw1, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    for _ in 0u32..260u32 {
+        vm2.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: 0u32, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    }
+    let kic2 = vm2.ics.get_keyword.len().to_u32()
+    vm2.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: kw2, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    assert kic1 < 256u16 && kic2 >= 256u32
+
     let code1: Vec<u32> = [
         jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 0u8, gic1),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 1i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_KEYWORD_IC, 0u8, 0u8, kic1.to_u8()),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 0u8, cic1, 0u8),
         jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, child1_id.to_u16()),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     ]
     let code2: Vec<u32> = [
         jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 0u8, gic2),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0u8, 3i16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_WIDE_REG, jolt.vm.bytecode.OP_GET_KEYWORD_IC, 0u8, 0u8),
+        jolt.vm.bytecode.enc_u16_pair(0u16, 0u16),
+        kic2,
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_DIRECT_IC, 0u8, cic2, 0u8),
         jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, child2_id.to_u16()),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
     ]
+    assert code1.len() == 6u64 && code2.len() == 8u64
     assert code1 != code2
 
     let p1_id = vm1.protos.len().to_u32()
@@ -800,6 +821,77 @@ test "jtr1_proto_index_is_namespace_local_not_raw_proto_id" {
     assert merged.records.len() == 1u64
     assert merged.records[0u64].call_count == 300u64
     assert merged.records[0u64].total_weight == 300u64
+}
+
+test "jtr1_field_ic_canonical_hash_cold_vs_warm_and_set_literal_idx" {
+    let vm1 = jolt.vm.eval.Vm.new()
+    let vm2 = jolt.vm.eval.Vm.new()
+    let b1 = vm1.protos.len().to_u32()
+    let b2 = vm2.protos.len().to_u32()
+
+    // OP_SET_FIELD_IC uses literal field index C even when vm.ics.get_field is empty.
+    let set0: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 0u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let set1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 0u8, 1u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    assert vm1.ics.get_field.is_empty()
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1, name: "s0", ns_name: "app.f",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }],
+        max_regs: 2u16, code: set0, consts: [], upvalues: [], switches: [], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: b1 + 1u32, name: "s1", ns_name: "app.f",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }],
+        max_regs: 2u16, code: set1, consts: [], upvalues: [], switches: [], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    let ps = collect_training_profile_from_vm(vm1, b1, 1u64, 100u64)
+    assert ps.records.len() == 2u64
+    assert ps.records[0u64].proto_bytecode_hash != ps.records[1u64].proto_bytecode_hash
+
+    // OP_GET_FIELD_IC hash ignores mutable cached type_id/field_idx and shifted IC/sym IDs.
+    let fni1 = jolt.vm.intern.intern_sym_spelling(mut vm1.heap.intern.sym_spellings, .None, "x")
+    let _ = jolt.vm.intern.intern_sym_spelling(mut vm2.heap.intern.sym_spellings, .None, "pad-field")
+    let fni2 = jolt.vm.intern.intern_sym_spelling(mut vm2.heap.intern.sym_spellings, .None, "x")
+    assert fni1 != fni2
+    let gf1 = vm1.ics.get_field.len().to_u8()
+    vm1.ics.get_field.push(jolt.vm.bytecode.GetFieldIC { field_name_id: fni1, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    vm2.ics.get_field.push(jolt.vm.bytecode.GetFieldIC { field_name_id: jolt.vm.value.NO_ID, type_id: 99u32, field_idx: 7u16 })
+    let gf2 = vm2.ics.get_field.len().to_u8()
+    vm2.ics.get_field.push(jolt.vm.bytecode.GetFieldIC { field_name_id: fni2, type_id: 3u32, field_idx: 2u16 })
+    assert gf1 != gf2
+
+    let gcode1: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, 0u8, 1u8, gf1),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let gcode2: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, 0u8, 1u8, gf2),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let gp1 = vm1.protos.len().to_u32()
+    vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: gp1, name: "get-x", ns_name: "app.g",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }],
+        max_regs: 2u16, code: gcode1, consts: [], upvalues: [], switches: [], handlers: [], line_table: [],
+        call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: b2, name: "get-x", ns_name: "app.g",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 2u16 }],
+        max_regs: 2u16, code: gcode2, consts: [], upvalues: [], switches: [], handlers: [], line_table: [],
+        call_count: 20u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    let pg1 = collect_training_profile_from_vm(vm1, gp1, 1u64, 100u64)
+    let pg2 = collect_training_profile_from_vm(vm2, b2, 1u64, 100u64)
+    assert pg1.records.len() == 1u64 && pg2.records.len() == 1u64
+    assert pg1.records[0u64].proto_bytecode_hash == pg2.records[0u64].proto_bytecode_hash
 }
 
 // ============================================================================
