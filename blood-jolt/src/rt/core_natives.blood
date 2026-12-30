@@ -3960,6 +3960,63 @@ pub fn format_value_with_rt(
     .Ok(buf.to_str() ?? "")
 }
 
+priv fn write_str_arg_with_rt(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    v: jolt.vm.value.JVal,
+    opts: jolt.rt.print_read.PrintOpts,
+    mm_oid: u32,
+    pm_mask: u64,
+    mut buf: std.bytes.Bytes
+) -> Result<(), jolt.vm.value.JVal> {
+    if v.is_nil() { return .Ok(()) }
+    if v.is_char() {
+        let ch = v.as_char()
+        if ch < 128u32 {
+            buf.push_byte(ch.to_u8())
+        } else {
+            let s = ""
+            std.text.push_scalar(mut s, ch)
+            buf.push_str(s)
+        }
+        return .Ok(())
+    }
+    if v.is_string() {
+        buf.push_str(jolt.vm.intern.get_str_view(vm.heap.intern.strings, v.as_string_id()))
+        return .Ok(())
+    }
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+            match vm.heap.objs[u].obj {
+                .BigInt(_) | .BigDecimal { .. } => {
+                    buf.push_str(jolt.rt.print_read.str_val(vm.heap, v))
+                    return .Ok(())
+                }
+                .RegexObj { pattern, .. } => {
+                    buf.push_str(pattern)
+                    return .Ok(())
+                }
+                _ => ()
+            }
+        }
+    }
+    write_val_with_rt(mut vm, mut rt, v, opts, 0, mm_oid, pm_mask, mut buf)
+}
+
+pub fn format_str_with_rt(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    v: jolt.vm.value.JVal
+) -> Result<str, jolt.vm.value.JVal> {
+    let opts = jolt.rt.print_read.PrintOpts.print_defaults()
+    realize_for_print(mut vm, mut rt, v, opts, 0)?
+    let (mm_oid, pm_mask) = active_pm_state(vm, mut rt)
+    let buf = std.bytes.Bytes.new()
+    write_str_arg_with_rt(mut vm, mut rt, v, opts, mm_oid, pm_mask, mut buf)?
+    .Ok(buf.to_str() ?? "")
+}
+
 pub fn pr_str_for_cli(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, v: jolt.vm.value.JVal) -> Result<str, jolt.vm.value.JVal> {
     let opts = get_print_opts_from_vm(vm, rt)
     format_value_with_rt(mut vm, mut rt, v, opts)
@@ -5102,23 +5159,18 @@ priv fn dispatch_clojure_string(
             let (mm_oid, pm_mask) = active_pm_state(vm, mut rt)
             let buf = std.bytes.Bytes.new()
             for it in items {
-                if it.is_nil() { continue }
-                if get_regex_pattern(vm.heap, it) is .Some(pat) { buf.push_str(pat); continue }
-                write_val_with_rt(mut vm, mut rt, it, opts, 0, mm_oid, pm_mask, mut buf)?
+                write_str_arg_with_rt(mut vm, mut rt, it, opts, mm_oid, pm_mask, mut buf)?
             }
             return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, buf.to_str() ?? ""))
         }
         if args.len() == 2 {
-            let sep = if args[0].is_nil() { "" } else { format_value_with_rt(mut vm, mut rt, args[0], opts)? }
+            let sep = if args[0].is_nil() { "" } else { format_str_with_rt(mut vm, mut rt, args[0])? }
             let items = realize_seq_items(mut vm, mut rt, args[1])?
             let (mm_oid, pm_mask) = active_pm_state(vm, mut rt)
             let buf = std.bytes.Bytes.new()
             for i in 0..items.len() {
                 if i > 0 { buf.push_str(sep) }
-                let it = items[i]
-                if it.is_nil() { continue }
-                if get_regex_pattern(vm.heap, it) is .Some(pat) { buf.push_str(pat); continue }
-                write_val_with_rt(mut vm, mut rt, it, opts, 0, mm_oid, pm_mask, mut buf)?
+                write_str_arg_with_rt(mut vm, mut rt, items[i], opts, mm_oid, pm_mask, mut buf)?
             }
             return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, buf.to_str() ?? ""))
         }
@@ -6587,7 +6639,7 @@ pub fn dispatch_host_io(
             }
             oi += 2
         }
-        let content = format_value_with_rt(mut vm, mut rt, args[1], jolt.rt.print_read.PrintOpts.print_defaults())?
+        let content = format_str_with_rt(mut vm, mut rt, args[1])?
         if is_deftype_of(vm.heap, args[0], rt.io_writer_type_id) {
             let u = args[0].as_obj_id().to_u64()
             if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
@@ -9350,27 +9402,7 @@ priv fn dispatch_clojure_core(
         let buf = std.bytes.Bytes.new()
         let opts = jolt.rt.print_read.PrintOpts.print_defaults()
         for a in args {
-            if a.is_nil() { continue }
-            if a.is_char() {
-                let ch = a.as_char()
-                if ch < 128u32 {
-                    buf.push_byte(ch.to_u8())
-                } else {
-                    let s = ""
-                    std.text.push_scalar(mut s, ch)
-                    buf.push_str(s)
-                }
-                continue
-            }
-            if a.is_string() {
-                buf.push_str(jolt.vm.intern.get_str_view(vm.heap.intern.strings, a.as_string_id()))
-                continue
-            }
-            if get_regex_pattern(vm.heap, a) is .Some(pat) {
-                buf.push_str(pat)
-                continue
-            }
-            write_val_with_rt(mut vm, mut rt, a, opts, 0, mm_oid, pm_mask, mut buf)?
+            write_str_arg_with_rt(mut vm, mut rt, a, opts, mm_oid, pm_mask, mut buf)?
         }
         return .Ok(jolt.vm.heap.alloc_string(mut vm.heap, buf.to_str() ?? ""))
     }
@@ -10603,7 +10635,7 @@ priv fn dispatch_clojure_core(
                 if jolt.comp.form.is_bare_kw_eq(vm.heap, args[oi], "append") { append = jolt.vm.value.is_truthy(args[oi + 1]) }
                 oi += 2
             }
-            let content = format_value_with_rt(mut vm, mut rt, args[1], jolt.rt.print_read.PrintOpts.print_defaults())?
+            let content = format_str_with_rt(mut vm, mut rt, args[1])?
             let u = args[0].as_obj_id().to_u64()
             if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
                 let cur = if append && fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
@@ -14438,25 +14470,20 @@ pub fn resume_host_cont(
             let buf = std.bytes.Bytes.new()
             if ri.meta0 == 1u64 {
                 for it in items {
-                    if it.is_nil() { continue }
-                    if get_regex_pattern(vm.heap, it) is .Some(pat) { buf.push_str(pat); continue }
-                    if write_val_with_rt(mut vm, mut rt, it, opts, 0, mm_oid, pm_mask, mut buf) is .Err(e) {
+                    if write_str_arg_with_rt(mut vm, mut rt, it, opts, mm_oid, pm_mask, mut buf) is .Err(e) {
                         return .Throw(e)
                     }
                 }
             } else {
                 let sep = if state[0].is_nil() { "" } else {
-                    match format_value_with_rt(mut vm, mut rt, state[0], opts) {
+                    match format_str_with_rt(mut vm, mut rt, state[0]) {
                         .Ok(s) => s
                         .Err(e) => return .Throw(e)
                     }
                 }
                 for i in 0..items.len() {
                     if i > 0 { buf.push_str(sep) }
-                    let it = items[i]
-                    if it.is_nil() { continue }
-                    if get_regex_pattern(vm.heap, it) is .Some(pat) { buf.push_str(pat); continue }
-                    if write_val_with_rt(mut vm, mut rt, it, opts, 0, mm_oid, pm_mask, mut buf) is .Err(e) {
+                    if write_str_arg_with_rt(mut vm, mut rt, items[i], opts, mm_oid, pm_mask, mut buf) is .Err(e) {
                         return .Throw(e)
                     }
                 }

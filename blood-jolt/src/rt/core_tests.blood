@@ -4997,3 +4997,34 @@ test "jolt_rt_compat_areduce_and_key_extrema" {
     expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
         "[18 1 4.0 3.0 :empty :one :one -3 -2 [:c -2] [:c -1]]")
 }
+
+test "jolt_rt_compat_bigint_bigdecimal_print_suffixes" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    [(print-str 1N 1.5M)
+     (print-str (bigdec 2))
+     (print-str 15511210043330985984000000N)
+     (print-str (reduce *' (range 1 26)))
+     (print-str [1N {:a 2N}])
+     (print-str [15511210043330985984000000N {:a 2N}])
+     (with-out-str (println 1N 1.5M))
+     (with-out-str (println (bigdec 2)))
+     (with-out-str (println [1N {:a 2N}]))
+     (pr-str 1N 1.5M)
+     (str 1N)
+     (str 15511210043330985984000000N)
+     (str 1.5M)
+     (str (bigdec 2))
+     (clojure.string/join "," [1N 1.5M])]
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [result]),
+        "[\"1N 1.5M\" \"2M\" \"15511210043330985984000000N\" \"15511210043330985984000000N\" \"[1N {:a 2N}]\" \"[15511210043330985984000000N {:a 2N}]\" \"1N 1.5M\\n\" \"2M\\n\" \"[1N {:a 2N}]\\n\" \"1N 1.5M\" \"1\" \"15511210043330985984000000\" \"1.5\" \"2\" \"1,1.5\"]"
+    )
+    let _ = core(mut vm, mut rt, "load-string", [sv(mut vm, "(println 1N 1.5M) (println [15511210043330985984000000N {:a 2N}])")])
+    assert rt.stdout_lines.len() == 2
+    assert rt.stdout_lines[0] == "1N 1.5M"
+    assert rt.stdout_lines[1] == "[15511210043330985984000000N {:a 2N}]"
+}
