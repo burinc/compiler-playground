@@ -2143,9 +2143,9 @@ priv fn new_jvm_coll_host(
     .None
 }
 
-priv fn obj_array_idx(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore, v: jolt.vm.value.JVal) -> Option<u64> {
+priv fn obj_array_idx(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<u64> {
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v) is .Some((_, kind, pidx)) {
-        if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < store.obj_arrays.len() {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < heap.obj_arrays.slots.len() {
             return .Some(pidx.to_u64())
         }
     }
@@ -2175,10 +2175,10 @@ priv fn arrays_equal_host(
     deep: bool
 ) -> Result<bool, jolt.vm.value.JVal> {
     if a.word == b.word { return .Ok(true) }
-    let .Some(ua) = obj_array_idx(vm.heap, rt.jvm, a) else { return .Ok(false) }
-    let .Some(ub) = obj_array_idx(vm.heap, rt.jvm, b) else { return .Ok(false) }
-    let na = rt.jvm.obj_arrays[ua].len()
-    let nb = rt.jvm.obj_arrays[ub].len()
+    let .Some(ua) = obj_array_idx(vm.heap, a) else { return .Ok(false) }
+    let .Some(ub) = obj_array_idx(vm.heap, b) else { return .Ok(false) }
+    let na = vm.heap.obj_arrays.slots[ua].len()
+    let nb = vm.heap.obj_arrays.slots[ub].len()
     if na != nb { return .Ok(false) }
     let rm = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, a)
@@ -2186,12 +2186,12 @@ priv fn arrays_equal_host(
     let res: Result<bool, jolt.vm.value.JVal> = .Ok(true)
     let i: u64 = 0
     while i < na {
-        let ea = rt.jvm.obj_arrays[ua][i]
-        let eb = rt.jvm.obj_arrays[ub][i]
+        let ea = vm.heap.obj_arrays.slots[ua][i]
+        let eb = vm.heap.obj_arrays.slots[ub][i]
         let step_rm = jolt.vm.heap.root_mark(vm.heap)
         jolt.vm.heap.push_root(mut vm.heap, ea)
         jolt.vm.heap.push_root(mut vm.heap, eb)
-        let eq_r: Result<bool, jolt.vm.value.JVal> = if deep && obj_array_idx(vm.heap, rt.jvm, ea).is_some() && obj_array_idx(vm.heap, rt.jvm, eb).is_some() {
+        let eq_r: Result<bool, jolt.vm.value.JVal> = if deep && obj_array_idx(vm.heap, ea).is_some() && obj_array_idx(vm.heap, eb).is_some() {
             arrays_equal_host(mut vm, mut rt, ea, eb, true)
         } else if deep && is_prim_array_val(vm.heap, ea) && is_prim_array_val(vm.heap, eb) {
             let sr = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, rt.classes, "Arrays", "equals", [ea, eb])
@@ -2220,20 +2220,20 @@ priv fn arrays_hash_code_host(
     a: jolt.vm.value.JVal,
     deep: bool
 ) -> Result<i32, jolt.vm.value.JVal> {
-    let .Some(ua) = obj_array_idx(vm.heap, rt.jvm, a) else { return .Ok(0i32) }
-    let n = rt.jvm.obj_arrays[ua].len()
+    let .Some(ua) = obj_array_idx(vm.heap, a) else { return .Ok(0i32) }
+    let n = vm.heap.obj_arrays.slots[ua].len()
     let rm = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, a)
     let acc: u32 = 1u32
     let err_opt: Option<jolt.vm.value.JVal> = .None
     let i: u64 = 0
     while i < n {
-        let el = rt.jvm.obj_arrays[ua][i]
+        let el = vm.heap.obj_arrays.slots[ua][i]
         let step_rm = jolt.vm.heap.root_mark(vm.heap)
         jolt.vm.heap.push_root(mut vm.heap, el)
         let eh_r: Result<i32, jolt.vm.value.JVal> = if el.is_nil() {
             .Ok(0i32)
-        } else if deep && obj_array_idx(vm.heap, rt.jvm, el).is_some() {
+        } else if deep && obj_array_idx(vm.heap, el).is_some() {
             arrays_hash_code_host(mut vm, mut rt, el, true)
         } else if deep && is_prim_array_val(vm.heap, el) {
             let sr = jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, rt.classes, "Arrays", "hashCode", [el])
@@ -2267,7 +2267,7 @@ priv fn dispatch_arrays_collections_static_host(
 ) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
     if cname == "Arrays" || cname == "java.util.Arrays" {
         if (member == "equals" || member == "deepEquals") && rest.len() == 2 {
-            if obj_array_idx(vm.heap, rt.jvm, rest[0]).is_some() && obj_array_idx(vm.heap, rt.jvm, rest[1]).is_some() {
+            if obj_array_idx(vm.heap, rest[0]).is_some() && obj_array_idx(vm.heap, rest[1]).is_some() {
                 let deep = member == "deepEquals"
                 return .Some(match arrays_equal_host(mut vm, mut rt, rest[0], rest[1], deep) {
                     .Ok(eq) => .Ok(jolt.vm.value.JVal.bool_val(eq))
@@ -2276,7 +2276,7 @@ priv fn dispatch_arrays_collections_static_host(
             }
         }
         if (member == "hashCode" || member == "deepHashCode") && rest.len() == 1 {
-            if obj_array_idx(vm.heap, rt.jvm, rest[0]).is_some() {
+            if obj_array_idx(vm.heap, rest[0]).is_some() {
                 let deep = member == "deepHashCode"
                 return .Some(match arrays_hash_code_host(mut vm, mut rt, rest[0], deep) {
                     .Ok(h) => .Ok(jolt.vm.value.JVal.fixnum(h.to_i64()))
@@ -2285,10 +2285,10 @@ priv fn dispatch_arrays_collections_static_host(
             }
         }
         if member == "mismatch" && rest.len() == 2 {
-            if obj_array_idx(vm.heap, rt.jvm, rest[0]) is .Some(ua) {
-                if obj_array_idx(vm.heap, rt.jvm, rest[1]) is .Some(ub) {
-                    let la = rt.jvm.obj_arrays[ua].len()
-                    let lb = rt.jvm.obj_arrays[ub].len()
+            if obj_array_idx(vm.heap, rest[0]) is .Some(ua) {
+                if obj_array_idx(vm.heap, rest[1]) is .Some(ub) {
+                    let la = vm.heap.obj_arrays.slots[ua].len()
+                    let lb = vm.heap.obj_arrays.slots[ub].len()
                     let mn = if la < lb { la } else { lb }
                     let rm = jolt.vm.heap.root_mark(vm.heap)
                     jolt.vm.heap.push_root(mut vm.heap, rest[0])
@@ -2296,8 +2296,8 @@ priv fn dispatch_arrays_collections_static_host(
                     let res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = .Ok(jolt.vm.value.JVal.fixnum(if la == lb { -1 } else { mn.to_i64() }))
                     let i: u64 = 0
                     while i < mn {
-                        let va = rt.jvm.obj_arrays[ua][i]
-                        let vb = rt.jvm.obj_arrays[ub][i]
+                        let va = vm.heap.obj_arrays.slots[ua][i]
+                        let vb = vm.heap.obj_arrays.slots[ub][i]
                         let step_rm = jolt.vm.heap.root_mark(vm.heap)
                         jolt.vm.heap.push_root(mut vm.heap, va)
                         jolt.vm.heap.push_root(mut vm.heap, vb)
@@ -3295,6 +3295,30 @@ priv fn array_source(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, name: str, ar
     .Ok(.Some(eval_var_call(mut vm, mut rt, "clojure.core", "take", [args[0], init])?))
 }
 
+// Each domain installs its own core closures. Compare against those roots,
+// never against a closure ID embedded by a different domain. The normal
+// array constructor realizes a list via the current vec binding.
+priv fn try_repeat_array(mut vm: jolt.vm.eval.Vm, args: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if args.len() != 4 || !args[0].is_host_fn() || !args[2].is_fixnum() { return miss }
+    let n = args[2].as_fixnum()
+    // Keep large producers interruptible in the usual repeat loop.
+    if n > 1024 { return miss }
+    let hid = args[0].as_host_fn_id().to_u64()
+    if hid >= vm.host_fns.len() { return miss }
+    match vm.host_fns[hid].name {
+        "clojure.core/object-array" | "clojure.core/to-array" | "clojure.core/into-array" => ()
+        _ => return miss
+    }
+    let .Some(rid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "repeat") else { return miss }
+    if jolt.vm.var_ns.guarded_root(vm.env, rid) != .Some(args[1]) { return miss }
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "vec") else { return miss }
+    let .Some(vec) = jolt.vm.var_ns.guarded_root(vm.env, vid) else { return miss }
+    if jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid) != vec { return miss }
+    let len = if n > 0 { n.to_u64() } else { 0u64 }
+    jolt.rt.jvm_nio_util.make_filled_object_array(mut vm.heap, len, args[3], jolt.rt.jvm_classes.CLS_OBJECT)
+}
+
 priv fn construct_array(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
@@ -3322,7 +3346,7 @@ priv fn construct_array(
     let count = if fill || n.to_u64() < items.len() { n.to_u64() } else { items.len() }
     for i in 0..count {
         let v = if fill { args[1] } else { items[i] }
-        let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), v))?
+        let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(mut vm.heap, mut rt.jvm, arr, i.to_i64(), v))?
     }
     .Ok(arr)
 }
@@ -6932,6 +6956,7 @@ priv fn dispatch_rt_internal(
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let nil_v = jolt.vm.value.JVal.nil()
+    if name == "try-repeat-array" { return .Ok(try_repeat_array(mut vm, args)) }
     if name == "apply-eq-lazy" {
         if args.len() != 5 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "apply-eq-lazy expects 5 args")) }
         let eq_mode = jolt.vm.value.is_truthy(args[0])
@@ -7620,7 +7645,7 @@ priv fn invoke_method_rt(
     if recv.is_class() && recv.as_class_id() >= jolt.vm.var_ns.CLASS_USER_BASE && recv.as_class_id() < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
         return dispatch_user_class_method(mut vm, rt, recv.as_class_id(), mname, rest)
     }
-    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, recv) is .Some((_, kind, pidx)) {
+    if jolt.rt.jvm_nio_util.jvm_method_receiver(mut vm.heap, recv) is .Some((_, kind, pidx)) {
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD && mname == "start" && rest.is_empty() {
             let tu = pidx.to_u64()
             if tu >= rt.jvm.threads.len() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_THREAD_STATE, "invalid thread")) }
@@ -10545,11 +10570,8 @@ priv fn dispatch_clojure_core(
     }
     if name == "aset" || name == "aset-byte" || name == "aset-int" || name == "aset-long" || name == "aset-short" || name == "aset-double" || name == "aset-float" || name == "aset-char" || name == "aset-boolean" {
         if args.len() < 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects array, idx, val")) }
-        if vm.heap.arena_depth > 0u32 {
-            jolt.vm.arena.arena_commit_all(mut vm.heap)
-        }
         let idx = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1
-        return map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, args[0], idx, args[2]))
+        return map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(mut vm.heap, mut rt.jvm, args[0], idx, args[2]))
     }
     if name == "alength" {
         let len = match jolt.rt.jvm_nio_util.array_length(vm.heap, rt.jvm, args[0]) {
@@ -12625,7 +12647,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "try-alter-meta",
         "set-var-root", "mm-parts", "mm-resolve",
         "ex-info", "push-thread-bindings", "get-thread-bindings",
-        "proto-mark-meta!", "alts-extract-default", "apply-eq-lazy"
+        "proto-mark-meta!", "alts-extract-default", "apply-eq-lazy", "try-repeat-array"
     ]
     for nm in rt_internal {
         let _ = jolt.vm.eval.register_host_fn(mut vm, "__rt/$nm")
@@ -13158,7 +13180,7 @@ priv fn dispatch_interop_resumable(
         }
         return .None
     }
-    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, recv) is .Some((_, kind, pidx)) {
+    if jolt.rt.jvm_nio_util.jvm_method_receiver(mut vm.heap, recv) is .Some((_, kind, pidx)) {
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD {
             let tu = pidx.to_u64()
             if tu >= rt.jvm.threads.len() {

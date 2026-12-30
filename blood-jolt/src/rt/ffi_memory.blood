@@ -167,7 +167,7 @@ pub fn transfer(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.Jvm
         for i in 0..n {
             let bits = bbp.host.sys.BbpHostSys.ffi_read(p + i * step, step)
             let val = decode(mut heap, code, bits)?
-            let _ = jolt.rt.jvm_nio_util.array_set(heap, mut store, arr, (start + i).to_i64(), val)?
+            let _ = jolt.rt.jvm_nio_util.array_set(mut heap, mut store, arr, (start + i).to_i64(), val)?
         }
         return .Ok(word_val(mut heap, n))
     }

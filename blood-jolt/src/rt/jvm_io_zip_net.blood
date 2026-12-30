@@ -1196,8 +1196,8 @@ priv fn join_path_args_for_fs(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_ut
             if target_fs.is_none() && is_jar_uri(heap, store, args[i]) {
                 return .Err("UnsupportedOperationException: jar URI is not supported for default Path construction")
             }
-            if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && ap.to_u64() < store.obj_arrays.len() {
-                for sub in store.obj_arrays[ap.to_u64()] {
+            if ak == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && ap.to_u64() < heap.obj_arrays.slots.len() {
+                for sub in heap.obj_arrays.slots[ap.to_u64()] {
                     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, sub) is .Some((_, sk, sp)) {
                         if sk == jolt.rt.jvm_nio_util.JVM_KIND_PATH && store.path_fs_ids.lookup(sp) != target_fs {
                             return .Err("ProviderMismatchException: Path belongs to a different FileSystem")
@@ -4721,8 +4721,8 @@ priv fn has_replace_existing(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_uti
             if k == jolt.rt.jvm_nio_util.JVM_KIND_COPY_OPTION && p == 0u32 {
                 return true
             }
-            if k == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && p.to_u64() < store.obj_arrays.len() {
-                for opt in store.obj_arrays[p.to_u64()] {
+            if k == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && p.to_u64() < heap.obj_arrays.slots.len() {
+                for opt in heap.obj_arrays.slots[p.to_u64()] {
                     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, opt) is .Some((_, ok, op)) {
                         if ok == jolt.rt.jvm_nio_util.JVM_KIND_COPY_OPTION && op == 0u32 {
                             return true

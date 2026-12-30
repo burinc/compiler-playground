@@ -5122,6 +5122,7 @@ priv fn thaw_mapped_image_impl(
     let copied_object_count = hp.live_objs
 
     let heap = jolt.vm.heap.Heap {
+        obj_arrays: jolt.vm.heap.ObjectArrays { slots: [], free: [] }
         objs: move hp.objs
         free_objs: move hp.free_objs
         live_objs: hp.live_objs

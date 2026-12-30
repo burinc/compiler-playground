@@ -31,9 +31,70 @@ Run `bb benchmarks/chez-gaps.bb "threaded request throughput"` for natural-GC th
 
 ## Threaded request throughput and p99
 
-Run `bb benchmarks/chez-gaps.bb threaded` from the repository root. Four persistent futures each retain 4,096 reference arrays, warm up, meet at a start barrier, and serve 1,024 requests back to back. Each request constructs 64 small arrays and returns a checked scalar. The Blood arena variant wraps the request in `jolt.arena/call-with-arena`. The ordinary Blood mode uses the runtime’s default worker policy.
+Run `bb benchmarks/chez-gaps.bb threaded` from the repository root. Four persistent futures each retain 4,096 reference arrays, warm up, meet at a start barrier, and serve 8,192 requests each for sustained throughput or 1,024 each for latency. Each request constructs 64 small arrays and returns a checked scalar. Both Blood modes use independent worker heaps. The arena variant also wraps each request in `jolt.arena/call-with-arena`.
 
 The runner compares normal collection with an explicit worker-side `System/gc` every 32 requests, staggered by worker. Throughput includes worker completion, result transfer, and a final coordinator GC call. Request p99 uses the nearest rank over all 4,096 service times, including any collection inside the request interval. It excludes queueing, result transfer, and the final coordinator call. Runs use fresh processes in shuffled order and report medians across five rounds. Explicit GC has runtime-specific scope; these measurements describe application-visible behavior under each policy.
+
+### Profiling the workers
+
+Each future handles its entire batch locally. The coordinator waits on the futures, so inspect the four worker stacks separately. The CLI's `--stats` describes the coordinator's JIT. Workers have their own Sparkplug engines.
+
+On macOS, build a separate binary with symbols and sample both modes from the repository root. Use the normal release binary for timing.
+
+```sh
+mkdir -p target/blood-jolt
+blood build jolt.cli.main --opt 3 --lto thin --symbols -o target/blood-jolt/profile
+for mode in plain arena; do
+  target/blood-jolt/profile --stats benchmarks/blood-jolt-expr/threaded-gc.clj rps "$mode" &
+  pid=$!
+  sample "$pid" 3 1 -file "target/blood-jolt/$mode.sample"
+  wait "$pid"
+done
+```
+
+At `980ea44e4`, automatic GC accounted for 48% of sampled worker scheduler stacks in plain mode and 35% in arena mode on macOS arm64. The corresponding samples after optimization were 23% and 20%. These are approximate shares from individual profiles.
+
+Previously, finite `repeat` grew a vector and converted it to a list, then the array constructor called `vec` to realize the list. The compiler can now fill a fresh local reference array directly when the original functions are in use. Workers use adaptive GC with an 8 MiB allocation threshold per domain. The array's backing storage counts toward this threshold.
+
+To distinguish automatic collections from explicit ones, measure the change in `(jolt.host/gc-count)` inside each worker between warm-up and completion in a separate diagnostic run. In the 1,024-request latency case, the count fell from 261 to 8 per worker in plain mode and from 256 to 8 with arenas. The periodic case still collected 32 times per worker.
+
+### Initial threaded results with direct array fills
+
+Five-process medians from two consecutive `bb benchmarks/chez-gaps.bb threaded` runs on a shared macOS arm64 VM with Blood 0.0.26 and Chez Jolt 0.8.34. The first run used `980ea44e4`. Both runs measured Chez to show host variability. The request bodies and checksums were unchanged.
+
+| Runtime | Sustained req/s | Latency req/s | p99 ms | Periodic GC req/s | GC p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Blood before | 22,881 | 22,964 | 0.416 | 21,888 | 0.627 |
+| Blood after | 157,204 | 145,668 | 0.053 | 127,299 | 0.329 |
+| Blood arena before | 13,426 | 14,184 | 0.482 | 14,051 | 0.648 |
+| Blood arena after | 155,710 | 140,057 | 0.063 | 125,964 | 0.331 |
+| Chez, first run | 36,629 | 37,038 | 0.330 | 16,159 | 1.644 |
+| Chez, second run | 33,526 | 37,583 | 0.339 | 14,567 | 1.699 |
+
+### Request arenas with local reference arrays
+
+The first optimization still committed the arena as soon as the request allocated a reference array. The worker heap now owns the array storage. Arena exit rewrites references in escaping arrays and discards the remaining storage. Storing a younger reference into an older array commits the arena. Primitive arrays retain their separate storage and sharing rules.
+
+In a separate diagnostic run, `jolt.arena/call-with-arena-stats` reported 196 discarded objects, 20,752 discarded bytes and no promotions for one request. Automatic collections per worker during the latency run fell from eight to zero with request arenas and stayed at eight in ordinary mode. Both modes still collected 32 times per worker with periodic GC.
+
+We ran two pairs of `bb benchmarks/chez-gaps.bb threaded` on the same shared macOS arm64 VM, reversing build order for the second pair. Each row gives five-process medians. The direct-fill baseline at `6a8ccdbbe` has the same Blood and benchmark sources as the rebased commit `090daffde`.
+
+| Run | Runtime | Sustained req/s | Latency req/s | p99 ms | Periodic GC req/s | GC p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Blood before | 153,388 | 141,721 | 0.078 | 122,122 | 0.349 |
+| 1 | Blood arena before | 150,295 | 141,793 | 0.069 | 118,895 | 0.345 |
+| 1 | Chez | 31,972 | 30,503 | 0.377 | 13,302 | 1.824 |
+| 2 | Blood after | 148,268 | 116,811 | 0.097 | 128,551 | 0.304 |
+| 2 | Blood arena after | 200,672 | 150,257 | 0.045 | 153,492 | 0.192 |
+| 2 | Chez | 21,521 | 13,722 | 4.843 | 13,505 | 1.988 |
+| 3 | Blood after | 158,907 | 146,513 | 0.060 | 132,333 | 0.297 |
+| 3 | Blood arena after | 202,968 | 195,814 | 0.023 | 154,578 | 0.189 |
+| 3 | Chez | 35,877 | 32,079 | 0.368 | 16,147 | 1.808 |
+| 4 | Blood before | 156,490 | 146,270 | 0.052 | 128,252 | 0.331 |
+| 4 | Blood arena before | 154,854 | 145,438 | 0.055 | 125,457 | 0.331 |
+| 4 | Chez | 36,931 | 35,642 | 0.354 | 15,621 | 1.716 |
+
+Arena throughput rose 31–34% in both comparisons. Run 2 had unusually high latency across all three modes. Plain Blood's sustained throughput moved in opposite directions across pairs and its latency p99 rose in both. With periodic GC, throughput and p99 improved in both Blood modes in both pairs.
 
 ## Build & Run
 

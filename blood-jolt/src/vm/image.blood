@@ -3970,6 +3970,7 @@ priv fn thaw_vm_inner(
     let hamt_slab_cap = hamt_entry_slab.len()
 
     let heap = jolt.vm.heap.Heap {
+        obj_arrays: jolt.vm.heap.ObjectArrays { slots: [], free: [] }
         objs: move hm.objs
         free_objs: move hm.free_objs
         live_objs: hm.live_objs

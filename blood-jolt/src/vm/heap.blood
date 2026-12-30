@@ -434,6 +434,7 @@ pub struct ArenaFrame {
     pub dirty_outer_mark: u64
     pub arena_id: u64
     pub obj_mark: u64
+    pub array_mark: u64
     pub str_mark: u64
     pub vec_mark: u64
     pub hamt_mark: u64
@@ -446,8 +447,8 @@ pub struct ArenaFrame {
     pub payload_bytes_mark: u64
     pub str_alloc_bytes_mark: u64
     pub owner_fiber_id: u64
+    pub task_scratch: bool
     pub committed: bool
-    pub has_external_alloc: bool
     pub start_ns: u64
 }
 
@@ -535,12 +536,33 @@ priv fn FreeSlots.take(mut slots: FreeSlots) -> u32 {
     id
 }
 
+// Object arrays contain domain-local references. Keep their backing vectors
+// beside the heap slots so arena promotion and GC can both follow the edges.
+pub const JVM_KIND_OBJ_ARRAY: u32 = 25
+
+pub struct ObjectArrays {
+    pub slots: Vec<Vec<jolt.vm.value.JVal>>
+    pub free: Vec<u32>
+}
+
+pub fn alloc_obj_array_slot(mut heap: Heap, move data: Vec<jolt.vm.value.JVal>) -> u32 {
+    // Inside an arena the whole suffix can be dropped at once.
+    if heap.arena_depth == 0 && (try heap.obj_arrays.free.pop()) is .Ok(id) {
+        heap.obj_arrays.slots[id.to_u64()] = move data
+        return id
+    }
+    let id = heap.obj_arrays.slots.len().to_u32()
+    heap.obj_arrays.slots.push(move data)
+    id
+}
+
 pub struct Heap {
     pub objs: Vec<HeapSlot>
     pub free_objs: FreeSlots
     pub live_objs: u64
     pub obj_alive_bits: Vec<u64>
     pub obj_marked_bits: Vec<u64>
+    pub obj_arrays: ObjectArrays
 
     pub vec_nodes: Vec<VecNodeSlot>
     pub free_vec_nodes: FreeSlots
@@ -647,6 +669,7 @@ pub fn Heap.new() -> Heap {
         live_objs: 0
         obj_alive_bits: []
         obj_marked_bits: []
+        obj_arrays: ObjectArrays { slots: [], free: [] }
         vec_nodes: []
         free_vec_nodes: FreeSlots.new()
         live_vec_nodes: 0
@@ -951,20 +974,17 @@ pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
         heap.payload_bytes_since_gc += payload
         heap.alloc_bytes_since_gc += payload
     }
-    let init_flags = if heap.arena_depth > 0u32 {
+    // External payloads cannot be rewound or relocated by arena promotion.
+    // Commit at the first such allocation so the rest of the request can
+    // reuse swept slots instead of appending until arena exit.
+    if heap.arena_depth > 0 {
         match obj {
-            .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_) => {
-                if !heap.arena_frames.is_empty() {
-                    let top = heap.arena_frames.len() - 1
-                    heap.arena_frames[top].has_external_alloc = true
-                }
-            }
+            .JvmObj { kind, .. } if kind == JVM_KIND_OBJ_ARRAY => ()
+            .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_) => jolt.vm.arena.arena_commit_all(mut heap)
             _ => ()
         }
-        SLOT_FLAG_ARENA
-    } else {
-        SLOT_FLAG_NONE
     }
+    let init_flags = if heap.arena_depth > 0 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
     let id = if heap.arena_depth == 0u32 && heap.free_objs.first < heap.free_objs.limit {
         let reused = heap.free_objs.take()
         if heap.tx_recording {
@@ -1893,6 +1913,11 @@ pub const ARENA_GC_SOFT_CAP_BYTES: u64 = 32u64 * 1024u64 * 1024u64
 priv fn should_gc_in_arena(heap: Heap) -> bool {
     for base in heap.arena_frames {
         if base.committed { continue }
+        // A worker task may serve many requests. Once it retains array
+        // buffers, respect the normal collection budget between explicit
+        // request arenas instead of accumulating an entire arena cap.
+        if base.task_scratch && heap.arena_depth == 1 && heap.obj_arrays.slots.len() > base.array_mark
+            && gc_threshold_reached(heap) { return true }
         let arena_objs = if heap.objs.len() >= base.obj_mark { heap.objs.len() - base.obj_mark } else { 0u64 }
         let arena_obj_bytes = if heap.alloc_bytes_since_gc >= base.alloc_bytes_mark {
             heap.alloc_bytes_since_gc - base.alloc_bytes_mark

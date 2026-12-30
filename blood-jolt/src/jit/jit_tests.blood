@@ -9520,12 +9520,12 @@ test "jolt_jit_primitive_array_read_window" {
             assert ag != jolt.vm.value.NO_ID && set != jolt.vm.value.NO_ID
             for i in 0..260 {
                 let x = jolt.vm.value.JVal.fixnum(i.to_i64() - 50)
-                assert jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), x).is_ok()
+                assert jolt.rt.jvm_nio_util.array_set(mut vm.heap, mut rt.jvm, arr, i.to_i64(), x).is_ok()
             }
             // A wide integer must stop read-ahead. Reading it still boxes
             // the full value on demand, even after a run of fixnums.
             let wide = jolt.vm.ops.make_long(mut vm.heap, std.i64.MAX)
-            assert jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, 133, wide).is_ok()
+            assert jolt.rt.jvm_nio_util.array_set(mut vm.heap, mut rt.jvm, arr, 133, wide).is_ok()
             let pb = jolt.rt.seq_transduce.ProtoBuilder.new("array-scan", "test", 8)
             pb.add_arity(0, false)
             pb.emit_load_fixnum(0, 0)

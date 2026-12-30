@@ -161,9 +161,9 @@ pub fn jvm_coll_to_vec(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmS
         for x in store.unmod_lists[u] { out.push(x) }
         return .Ok(move out)
     }
-    if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && u < store.obj_arrays.len() {
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && u < heap.obj_arrays.slots.len() {
         let out: Vec<jolt.vm.value.JVal> = []
-        for x in store.obj_arrays[u] { out.push(x) }
+        for x in heap.obj_arrays.slots[u] { out.push(x) }
         return .Ok(move out)
     }
     if kind == jolt.rt.jvm_nio_util.JVM_KIND_TREE_SET && u < store.tree_sets.len() {
@@ -674,11 +674,8 @@ pub fn dispatch_rt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
         return jolt.rt.jvm_nio_util.array_get(mut heap, store, args[0], idx)
     }
     if member == "aset" && args.len() == 3 {
-        if heap.arena_depth > 0u32 {
-            jolt.vm.arena.arena_commit_all(mut heap)
-        }
         let idx = arg_i64(heap, args[1])?
-        return jolt.rt.jvm_nio_util.array_set(heap, mut store, args[0], idx, args[2])
+        return jolt.rt.jvm_nio_util.array_set(mut heap, mut store, args[0], idx, args[2])
     }
     if member == "aclone" && args.len() == 1 {
         return jolt.rt.jvm_nio_util.array_clone(mut heap, mut store, args[0])
@@ -985,9 +982,9 @@ pub fn dispatch_persistent_map_static(mut heap: jolt.vm.heap.Heap, store: jolt.r
     }
     if (member == "createWithCheck" || member == "create") && args.len() == 1 {
         let items: Vec<jolt.vm.value.JVal> = if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, kind, pidx)) {
-            if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < store.obj_arrays.len() {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < heap.obj_arrays.slots.len() {
                 let v: Vec<jolt.vm.value.JVal> = []
-                for it in store.obj_arrays[pidx.to_u64()] { v.push(it) }
+                for it in heap.obj_arrays.slots[pidx.to_u64()] { v.push(it) }
                 move v
             } else {
                 jvm_coll_to_vec(heap, store, kind, pidx)?
@@ -1021,9 +1018,9 @@ pub fn dispatch_persistent_set_static(mut heap: jolt.vm.heap.Heap, store: jolt.r
     }
     if (member == "createWithCheck" || member == "create") && args.len() == 1 {
         let items: Vec<jolt.vm.value.JVal> = if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, kind, pidx)) {
-            if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < store.obj_arrays.len() {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < heap.obj_arrays.slots.len() {
                 let v: Vec<jolt.vm.value.JVal> = []
-                for it in store.obj_arrays[pidx.to_u64()] { v.push(it) }
+                for it in heap.obj_arrays.slots[pidx.to_u64()] { v.push(it) }
                 move v
             } else {
                 jvm_coll_to_vec(heap, store, kind, pidx)?

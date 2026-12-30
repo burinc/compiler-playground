@@ -1923,9 +1923,6 @@ pub fn dispatch_jvm_static_pure(
             return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_lang_math.identity_hash_code_in_heap(mut heap, args[0]).to_i64()))
         }
         if member == "arraycopy" && args.len() == 5 {
-            if heap.arena_depth > 0u32 {
-                jolt.vm.arena.arena_commit_all(mut heap)
-            }
             return jolt.rt.jvm_lang_math.system_arraycopy(mut heap, mut store, args)
         }
         if member == "gc" && args.is_empty() {
@@ -2518,10 +2515,7 @@ pub fn dispatch_jvm_method(
         return jolt.rt.jvm_clojure.dispatch_keyword_method(mut heap, recv, method, args)
     }
 
-    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, recv) is .Some((_, kind, pidx)) {
-        if heap.arena_depth > 0u32 {
-            jolt.vm.arena.arena_commit_all(mut heap)
-        }
+    if jolt.rt.jvm_nio_util.jvm_method_receiver(mut heap, recv) is .Some((_, kind, pidx)) {
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUILDER || kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUFFER {
             if method == "append" && args.len() == 1 { return jolt.rt.jvm_nio_util.sb_append(heap, mut store, recv, args[0]) }
             if method == "append" && args.len() == 3 { return jolt.rt.jvm_nio_util.sb_append_range(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }
@@ -3089,7 +3083,7 @@ pub fn dispatch_jvm_method_io(
     method: str,
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, str> needs { std.sys.Fs, std.sys.Clock } {
-    if jolt.rt.jvm_nio_util.get_jvm_obj(heap, recv) is .Some((_, kind, pidx)) {
+    if jolt.rt.jvm_nio_util.jvm_method_receiver(mut heap, recv) is .Some((_, kind, pidx)) {
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_FILE {
             return jolt.rt.jvm_io_zip_net.dispatch_file_method_io(mut heap, mut store, pidx, method, args)
         }

@@ -625,6 +625,9 @@ pub fn trace_heap_edges(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) -
         .Free | .Long64(_) | .RawDouble { .. } | .BigInt(_) | .EscapeToken { .. }
         | .RegexObj { .. } | .SchemeProc { .. } => ()
 
+        .JvmObj { kind, payload_idx, .. } if kind == jolt.vm.heap.JVM_KIND_OBJ_ARRAY => {
+            for v in heap.obj_arrays.slots[payload_idx.to_u64()] { mark_value(mut gc, heap, v) }
+        }
         .MultiShotCont { .. } | .FiberHandle { .. } | .ChannelHandle { .. }
         | .JvmObj { .. } => return true
 
@@ -956,7 +959,7 @@ priv fn recycle_environment(mut obj: jolt.vm.heap.HeapObj, mut pool: Vec<Vec<jol
 @inline(never)
 priv fn release_special(
     mut obj: jolt.vm.heap.HeapObj, mut pool: Vec<Vec<jolt.vm.value.JVal>>,
-    mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
+    mut arrays: jolt.vm.heap.ObjectArrays, mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
     mut dead_out: SweepDeadList, i: u64,
     old_gen: u32, has_jvm_ids: bool, collect_dead: bool
 ) {
@@ -965,7 +968,10 @@ priv fn release_special(
             if has_jvm_ids {
                 let _ = jvm_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
             }
-            if collect_dead {
+            if kind == jolt.vm.heap.JVM_KIND_OBJ_ARRAY {
+                let _ = std.mem.take(mut arrays.slots[payload_idx.to_u64()])
+                arrays.free.push(payload_idx)
+            } else if collect_dead {
                 dead_out.dead_jvm_objs.push((kind, payload_idx))
             }
         }
@@ -996,7 +1002,7 @@ priv fn release_special(
 priv fn clear_slot(
     mut slot: jolt.vm.heap.HeapSlot,
     mut pool: Vec<Vec<jolt.vm.value.JVal>>,
-    mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
+    mut arrays: jolt.vm.heap.ObjectArrays, mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
     mut dead_out: SweepDeadList, i: u64,
     old_gen: u32, has_jvm_ids: bool, collect_dead: bool
 ) {
@@ -1010,7 +1016,7 @@ priv fn clear_slot(
     match slot.obj {
         .JvmObj { .. } | .Throwable { .. } | .DeftypeInstance { .. }
         | .Closure { upvalues: .Many(_), .. } => {
-            release_special(mut slot.obj, mut pool, mut jvm_ids, mut dead_out,
+            release_special(mut slot.obj, mut pool, mut arrays, mut jvm_ids, mut dead_out,
                 i, old_gen, has_jvm_ids, collect_dead)
         }
         _ => slot.obj = .Free
@@ -1024,14 +1030,14 @@ priv fn clear_slot(
 @overflow(wrap)
 priv fn clear_untracked_run(
     mut slots: [jolt.vm.heap.HeapSlot], mut pool: Vec<Vec<jolt.vm.value.JVal>>,
-    mut ids: Map<u64, jolt.vm.heap.JvmValIdentity>, mut dead_out: SweepDeadList,
+    mut arrays: jolt.vm.heap.ObjectArrays, mut ids: Map<u64, jolt.vm.heap.JvmValIdentity>, mut dead_out: SweepDeadList,
     begin: u64, end: u64, collect_dead: bool
 ) {
     let i = end
     while i > begin {
         i -= 1
         let gen = slots[i].gen
-        clear_slot(mut slots[i], mut pool, mut ids, mut dead_out, i, gen, false, collect_dead)
+        clear_slot(mut slots[i], mut pool, mut arrays, mut ids, mut dead_out, i, gen, false, collect_dead)
     }
 }
 
@@ -1093,7 +1099,7 @@ priv fn sweep(
                 while rest != 0 {
                     let (first, count) = dead_run(rest)
                     let end = base + first + count
-                    clear_untracked_run(mut heap.objs, mut heap.free_jval_vecs, mut heap.jvm_val_ids,
+                    clear_untracked_run(mut heap.objs, mut heap.free_jval_vecs, mut heap.obj_arrays, mut heap.jvm_val_ids,
                         mut dead_out, base + first, end, collect_dead)
                     heap.free_objs.push_run((base + first).to_u32(), end.to_u32())
                     heap.live_objs -= count
@@ -1112,7 +1118,7 @@ priv fn sweep(
                 alive_w ^= mask
                 if i < heap.objs.len() && heap.objs[i].alive {
                     let old_gen = heap.objs[i].gen
-                    clear_slot(mut heap.objs[i], mut heap.free_jval_vecs, mut heap.jvm_val_ids,
+                    clear_slot(mut heap.objs[i], mut heap.free_jval_vecs, mut heap.obj_arrays, mut heap.jvm_val_ids,
                         mut dead_out, i, old_gen, has_jvm_ids, collect_dead)
                     if has_ref_versions { let _ = heap.local_ref_versions.remove(i.to_u32()) }
                     if has_edit_toks {

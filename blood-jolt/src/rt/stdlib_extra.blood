@@ -1323,9 +1323,9 @@ priv fn ste_array_to_trace_vec(
     let out: Vec<jolt.vm.value.JVal> = []
     if st_val.is_nil() { return move out }
     if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, st_val) is .Some((_, kind, pidx)) {
-        if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < rt.jvm.obj_arrays.len() {
+        if kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY && pidx.to_u64() < vm.heap.obj_arrays.slots.len() {
             let elems: Vec<jolt.vm.value.JVal> = []
-            for e in rt.jvm.obj_arrays[pidx.to_u64()] { elems.push(e) }
+            for e in vm.heap.obj_arrays.slots[pidx.to_u64()] { elems.push(e) }
             for e in elems {
                 if jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "StackTraceElement->vec", [e]) is .Ok(ev) {
                     out.push(ev)

@@ -2641,7 +2641,7 @@ priv fn execute_one_domain_task(
 
     // Layer-1 Task-Local Scratch Arena (M1: use active_fiber_count <= 1u64 instead of vm.fibers.len() <= 2u64!).
     let scratch_id = if help_depth == 0u32 && vm.heap.arena_depth == 0u32 && vm.active_fiber_count <= 1u64 {
-        jolt.vm.arena.arena_enter_id(mut vm.heap, vm.fibers[su].id)
+        jolt.vm.arena.arena_enter_task(mut vm.heap, vm.fibers[su].id)
     } else {
         0u64
     }
@@ -2683,6 +2683,11 @@ pub fn worker_domain_loop(
     jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
     jolt.comp.compiler.ensure_compiler_runtime(mut vm)
     jolt.vm.shared_world.bind_worker_runtime(mut vm)
+    // Amortize tracing over three live sets, without the CLI's startup
+    // burst or minimum reservation. Split its 64 MiB allocation budget
+    // across the maximum of eight independent worker heaps.
+    vm.heap.gc_adaptive = true
+    vm.heap.gc_byte_threshold = 8u64 * 1024 * 1024
     rt.ffi.sizes = h.world.imm.with_mutex { st => st.ffi_sizes }
     vm.heap.domain_id = h.domain_id
     vm.multicore_active = true

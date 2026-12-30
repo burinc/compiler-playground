@@ -3,19 +3,19 @@ namespace jolt.rt.sort
 // All user functions run from VM frames. Native code only orders built-in
 // keys and publishes a finished result, so a throw cannot half-sort an array.
 priv fn finish(
-    mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut vm: jolt.vm.eval.Vm,
     source: jolt.vm.value.JVal, items: [jolt.vm.value.JVal]
 ) -> jolt.vm.value.JVal {
     if items.is_empty() { return vm.heap.empty_list_val }
     if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, source) is .Some((_, kind, payload))
         && kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
         let u = payload.to_u64()
-        if u < rt.jvm.obj_arrays.len() && rt.jvm.obj_arrays[u].len() == items.len() {
+        if u < vm.heap.obj_arrays.slots.len() && vm.heap.obj_arrays.slots[u].len() == items.len() {
             for i in 0..items.len() {
                 if vm.heap.arena_depth > 0 {
                     jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(source.as_obj_id()), items[i])
                 }
-                rt.jvm.obj_arrays[u][i] = items[i]
+                vm.heap.obj_arrays.slots[u][i] = items[i]
             }
         }
     }
@@ -42,14 +42,14 @@ priv fn order(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.J
 // A nil result requests the resumable merge loop. Never invoke a user
 // comparator from a host sort, or replace numeric predicates on mixed keys.
 pub fn try_sort(
-    mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut vm: jolt.vm.eval.Vm,
     source: jolt.vm.value.JVal, values: jolt.vm.value.JVal,
     keys: jolt.vm.value.JVal, cmp: jolt.vm.value.JVal
 ) -> jolt.vm.value.JVal {
     let n = jolt.vm.ops.vec_count(vm.heap, values)
     if n < 2 {
         let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, values)
-        return finish(mut vm, mut rt, source, items)
+        return finish(mut vm, source, items)
     }
     let miss = jolt.vm.value.JVal.nil()
     if !cmp.is_host_fn() { return miss }
@@ -75,11 +75,11 @@ pub fn try_sort(
         rows.sort_by { a, b => order(vm.heap, a.0, b.0, desc) }
         for i in 0..items.len() { items[i] = rows[i].1 }
     }
-    finish(mut vm, mut rt, source, items)
+    finish(mut vm, source, items)
 }
 
 pub fn from_indices(
-    mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut vm: jolt.vm.eval.Vm,
     source: jolt.vm.value.JVal, values: jolt.vm.value.JVal, indices: jolt.vm.value.JVal
 ) -> jolt.vm.value.JVal {
     let order = jolt.rt.seq_transduce.seq_items_pure(vm.heap, indices)
@@ -87,7 +87,7 @@ pub fn from_indices(
     for i in order {
         items.push(jolt.vm.ops.vec_nth(vm.heap, values, i.as_fixnum().to_u32()).ok() ?? jolt.vm.value.JVal.nil())
     }
-    finish(mut vm, mut rt, source, items)
+    finish(mut vm, source, items)
 }
 
 // Bottom-up stable merge of indices for user comparators. Each pass builds

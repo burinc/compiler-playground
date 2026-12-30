@@ -3191,7 +3191,8 @@ priv fn is_core_intrinsic_name(name: str) -> bool {
         | "unchecked-add" | "unchecked-subtract" | "unchecked-multiply"
         | "bit-and" | "bit-or" | "bit-xor" | "bit-shift-left" | "bit-shift-right"
         | "unsigned-bit-shift-right" | "=" | "==" | "identical?"
-        | "<" | "<=" | ">" | ">=" | "conj" | "assoc" | "dissoc" | "nth" | "assoc-in" => true
+        | "<" | "<=" | ">" | ">=" | "conj" | "assoc" | "dissoc" | "nth" | "assoc-in"
+        | "object-array" | "to-array" | "into-array" => true
         _ => false
     }
 }
@@ -3526,6 +3527,49 @@ priv fn try_compile_core_intrinsic(
     dst: u16,
     in_tail: bool
 ) -> Result<bool, CompileDiag> {
+    if (name == "object-array" || name == "to-array" || name == "into-array")
+        && args.len() == 1 && vm.host_fn_by_name.contains("__rt/try-repeat-array")
+        && jolt.comp.form.list_first_head(vm.heap, args[0]) is .Some(head)
+        && jolt.comp.form.symbol_parts(vm.heap, head) is .Some((ns, "repeat")) {
+        if ns.is_none() && jolt.comp.expander.is_local(cs.exp, "repeat") { return .Ok(false) }
+        let .Some(rid) = resolve_var_id_cached(vm.env, cs.cur_ns_id, ns, "repeat") else { return .Ok(false) }
+        let cell = vm.env.vars[rid.to_u64()]
+        if cell.ns_name != "clojure.core" || cell.name != "repeat" || cell.is_macro { return .Ok(false) }
+        // Leave Cons and lazy tails to normal expansion. Reading just the
+        // realized prefix could silently drop additional arguments.
+        let inner: Vec<jolt.vm.value.JVal> = []
+        let tail = args[0]
+        for _ in 0..3 {
+            if !jolt.comp.form.is_seq_form(vm.heap, tail) { return .Ok(false) }
+            let .List { first, rest, .. } = vm.heap.objs[tail.as_obj_id().to_u64()].obj else { return .Ok(false) }
+            inner.push(first)
+            tail = rest
+        }
+        if tail != vm.heap.empty_list_val { return .Ok(false) }
+        let .Some(outer) = jolt.comp.form.list_first_head(vm.heap, form) else { return .Ok(false) }
+        let saved = saved_regs(cs)
+        let result = alloc_reg_block(mut cs, 5)
+        let ctor = result + 1
+        let producer = result + 2
+        // Capture both callees in evaluation order, before either operand.
+        // The four argument registers also form the two ordinary call frames
+        // on a miss. Even an effectful count or value runs only once.
+        compile_symbol(mut vm, mut cs, outer, ctor)?
+        for i in 0..3u64 {
+            compile_expr(mut vm, mut cs, host_dispatch, inner[i], producer + i.to_u16(), false, false)?
+        }
+        emit_host_call(mut vm, mut cs, "__rt/try-repeat-array", result, [ctor, producer, producer + 1, producer + 2])
+        let miss = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_NIL, result)
+        emit_move(mut cs, dst, result)
+        let done = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0)
+        patch_jump(mut cs, miss, cur_pc(cs))
+        emit_call(mut cs, producer, producer, 2, false)
+        let tail = in_tail && cs.frames[cur_top(cs)].extent_depth == 0
+        emit_call(mut cs, dst, ctor, 1, tail)
+        patch_jump(mut cs, done, cur_pc(cs))
+        reset_regs_to(mut cs, saved)
+        return .Ok(true)
+    }
     if name == "assoc-in" && args.len() == 3 && jolt.comp.form.is_vector(vm.heap, args[1])
         && !has_user_meta(vm.heap, args[1]) {
         let keys = jolt.comp.form.seq_items(vm.heap, args[1])
