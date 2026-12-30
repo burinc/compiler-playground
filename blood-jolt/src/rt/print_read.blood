@@ -111,7 +111,7 @@ priv fn fmt_java_float_core(
     }
     let f = if bexp != 0 { frac | (1u64 << (bits - 1u32).to_u64()) } else { frac }
     let e = (if bexp != 0 { bexp - 1 } else { 0 }) + emin
-    let fd = bbp.rt.fmt.float_digits(f, e, bits, emin)
+    let fd = katamari.fmt.float_digits(f, e, bits, emin)
     let n = fd.len
     while n > 1 && fd.buf[n - 1] == '0' {
         n -= 1
@@ -1778,7 +1778,7 @@ pub fn str_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
         let u = v.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
             match heap.objs[u].obj {
-                .BigInt(b) => return bbp.vm.bigint_core.format_bigint(b, 10)
+                .BigInt(b) => return bbp.vm.integer.format(b, 10)
                 .BigDecimal { unscaled, scale } => {
                     let out = std.bytes.Bytes.new()
                     fmt_java_bigdec(mut out, heap, unscaled, scale, false)
@@ -1827,7 +1827,7 @@ pub fn str_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
 // Returns `(digits, point)` where value = 0.digits * 10^point.
 priv fn shortest_pos_f64_digits(x: f64) -> (Vec<u8>, i64) {
     let digits: Vec<u8> = Vec.with_capacity(20)
-    let (_, point) = bbp.rt.fmt.f64_digits(x, mut digits)
+    let (_, point) = katamari.fmt.f64_digits(x, mut digits)
     if digits.is_empty() {
         digits.push('0')
         return (move digits, 1)
@@ -1842,7 +1842,7 @@ priv fn shortest_pos_f32_digits(x: f32) -> (Vec<u8>, i64) {
     let frac = b & 0x7fffff
     let f = if bexp != 0 { frac | (1u64 << 23) } else { frac }
     let e = (if bexp != 0 { bexp - 1 } else { 0 }) - 149
-    let fd = bbp.rt.fmt.float_digits(f, e, 24, -149)
+    let fd = katamari.fmt.float_digits(f, e, 24, -149)
     let digits: Vec<u8> = Vec.with_capacity(fd.len + 1)
     for i in 0..fd.len {
         digits.push(fd.buf[i])

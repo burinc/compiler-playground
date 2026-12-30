@@ -2,13 +2,15 @@
 
 Experimental Blood-hosted Jolt compiler, explicit-stack Scheme-style register bytecode VM (Tier 0), Sparkplug-style ARM64/x86-64 baseline JIT (Tier 1), and experimental optimizing SSA IR -> ARM64 compiler spike (`compile`, `src/opt/`).
 
-Build, check, test, and run from this directory with **Blood `0.0.26`**:
+Build, check, test, and run from this directory with **Blood `0.0.26`**.
+The [workspace](../workspace.blood) resolves the shared reader, numbers
+and regex code from [Katamari](../katamari/README.md).
 
 ```sh
 blood pkg fetch
-blood check --all-errors
+blood check --all-errors src/
 blood lint src/
-blood test --all-reaching --timeout 60
+blood test src/ --all-reaching --timeout 60
 blood test -k jolt_jit_ --release --timeout 60
 mkdir -p ../target/blood-jolt
 blood build jolt.cli.main --opt 3 --lto thin -o ../target/blood-jolt/jolt

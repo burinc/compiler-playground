@@ -1,0 +1,13 @@
+namespace light_cljs.parser
+
+pub fn features() -> katamari.syntax.Features {
+    .Pair { first: "lcljs", second: "cljs" }
+}
+
+pub fn parse_bytes(bytes: [u8]) -> katamari.syntax.SyntaxTree fails { katamari.syntax.ParseError } {
+    katamari.syntax.parse_bytes(bytes, features())?
+}
+
+pub fn parse(source: str) -> katamari.syntax.SyntaxTree fails { katamari.syntax.ParseError } {
+    katamari.syntax.parse(source, features())?
+}

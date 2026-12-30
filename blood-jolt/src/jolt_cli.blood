@@ -3341,7 +3341,7 @@ priv fn set_file_var(mut vm: jolt.vm.eval.Vm, path: str) {
 
 priv fn is_incomplete_source(src: str) -> bool {
     let sbytes: [u8] = src
-    let t = jolt.tokenizer.Tokenizer.new()
+    let t = katamari.tokenizer.Tokenizer.new()
     let depth: i64 = 0
     let unterminated = false
     while t.next(sbytes) is .Some(tok) {

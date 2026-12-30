@@ -229,7 +229,8 @@ test "jolt_comp_deps_scan_ns_requires_full" {
         [macro.lib :as m :refer-macros [my-mac]]
         [alias.only :as-alias ao]
         [both.alias :as-alias ba :refer [fn1]]
-        #?(:jolt [jolt.only :as jo]
+        #?(:cljs #?(:else [inactive.lib])
+           :jolt [jolt.only :as jo]
            :clj  [clj.only :as co]
            :default [def.only :as do])
         #?@(:clj [[spliced.one :as s1] spliced.two]))

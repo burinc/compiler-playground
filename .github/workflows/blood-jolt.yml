@@ -4,6 +4,12 @@ on:
   pull_request:
     paths:
       - 'blood-jolt/**'
+      - 'katamari/**'
+      - 'light-cljs/**'
+      - 'workspace.blood'
+      - 'package.lock'
+      - 'ci/katamari*'
+      - 'benchmarks/blood-gate/**'
       - 'ci/blood-lint.sh'
       - 'ci/install-blood.sh'
       - 'Makefile'
@@ -20,18 +26,44 @@ jobs:
   blood-jolt:
     name: Blood Jolt
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Install Blood 0.0.26
         run: ci/install-blood.sh
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.12.0'
       - name: Lint
         run: make bloodlint
-      - name: Test
+      - name: Test shared libraries and benchmark staging
+        run: |
+          make katamari-test
+          bb benchmarks/blood-gate/test.bb
+      - name: Test Blood Jolt
         run: make bloodtest
-      - name: Build
-        run: make bloodbuild
-      - name: Smoke test
-        run: test "$(./target/blood-jolt/jolt -e '(+ 1 (* 2 3))')" = "7"
+      - name: Test light-cljs
+        run: make light-cljs-test
+      - name: Build and exercise both compilers
+        run: |
+          make katamari-smoke
+          test "$(./target/blood-jolt/jolt -e '(+ 1 (* 2 3))')" = "7"
+      - name: Test light-cljs namespace compilation and the JS runtime
+        working-directory: light-cljs
+        run: |
+          bb scripts/conformance.bb --suite namespaces
+          node tests/support/js_runtime.test.js
+          node tests/support/js_core_helpers.test.js
+          node tests/support/execution.test.js
+      - name: Build and test Wasm entry points
+        run: |
+          if ! command -v wasm-ld >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+          make light-cljs-wasm

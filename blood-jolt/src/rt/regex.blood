@@ -2,7 +2,7 @@ namespace jolt.rt.regex
 
 // Java/Clojure regular expression engine for Blood Jolt.
 //
-// Wraps `bbp.vm.regexp_{parse,compile,match}` with a Java-to-BBP pattern
+// Wraps `katamari.regex` with a Java-to-BBP pattern
 // translator supporting inline flags (`(?i)`, `(?m)`, `(?s)`, `(?u)`, `(?-i)`),
 // Java anchors (`\A`, `\z`, `\Z`), `\Q...\E` quoting, Unicode codepoint indexing,
 // compiled pattern caching, and full Clojure `re-find` / `re-matches` / `re-seq` /
@@ -26,10 +26,10 @@ pub enum FastRegexPlan {
 
 pub struct CompiledRegex {
     pub pattern: str
-    pub pat: bbp.vm.program.Pattern
-    pub ops: Vec<bbp.vm.program.PatternOp>
-    pub anchored_pat: bbp.vm.program.Pattern
-    pub anchored_ops: Vec<bbp.vm.program.PatternOp>
+    pub pat: katamari.regex.Pattern
+    pub ops: Vec<katamari.regex.PatternOp>
+    pub anchored_pat: katamari.regex.Pattern
+    pub anchored_ops: Vec<katamari.regex.PatternOp>
     pub plan: FastRegexPlan
 }
 
@@ -173,25 +173,6 @@ priv fn encode_utf16_text(text: str) -> Utf16Text {
 }
 
 @overflow(wrap)
-priv fn str_to_utf16(s: str) -> Vec<u16> {
-    let bytes = std.bytes.of_str(s)
-    let out: Vec<u16> = Vec.with_capacity(bytes.len())
-    let i: u64 = 0
-    while i < bytes.len() {
-        let (cp, next_i) = utf8_decode_next(bytes, i)
-        if cp < 0x1_0000u32 {
-            out.push(cp.to_u16())
-        } else {
-            let adj = cp - 0x1_0000u32
-            out.push((0xd800u32 | (adj >> 10u32)).to_u16())
-            out.push((0xdc00u32 | (adj & 0x03ffu32)).to_u16())
-        }
-        i = next_i
-    }
-    move out
-}
-
-@overflow(wrap)
 priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
     if cp < 0x80u32 {
         out.push_byte(cp.to_u8())
@@ -208,19 +189,6 @@ priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
         out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
         out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
     }
-}
-
-priv fn utf16_units_to_str(bytes: [u8], pl: bbp.vm.program.PatternLayout, start: i64, count: i64) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: i64 = 0
-    while i < count {
-        let u = bbp.vm.program.unit(bytes, pl.units, start + i)
-        if u >= 0 && u <= 0x10_ffff {
-            push_utf8_scalar(mut out, u.to_u32())
-        }
-        i += 1
-    }
-    out.to_str() ?? "Invalid regular expression"
 }
 
 // ============================================================================
@@ -410,9 +378,9 @@ priv fn prop_find_idx(
     allow_script: bool,
     allow_scx: bool
 ) -> Option<u64> {
-    let pcount = bbp.tables.regexp_properties.PROPERTY_COUNT
+    let pcount = katamari.tables.regexp_properties.PROPERTY_COUNT
     for idx in 0..pcount {
-        let g = bbp.tables.regexp_properties.property_group(idx)
+        let g = katamari.tables.regexp_properties.property_group(idx)
         let ok = match g {
             .Binary => allow_bin
             .Category => allow_cat
@@ -420,7 +388,7 @@ priv fn prop_find_idx(
             .ScriptExtensions => allow_scx
         }
         if !ok { continue }
-        if bbp.tables.regexp_properties.property_aliases_eq_at(idx, key) {
+        if katamari.tables.regexp_properties.property_aliases_eq_at(idx, key) {
             return .Some(idx)
         }
     }
@@ -428,24 +396,24 @@ priv fn prop_find_idx(
 }
 
 priv fn prop_canonical_alias(idx: u64) -> str {
-    let (start, end) = bbp.tables.regexp_properties.property_alias_range(idx)
+    let (start, end) = katamari.tables.regexp_properties.property_alias_range(idx)
     let buf = std.bytes.Bytes.new()
     let pos = start
-    while pos < end && bbp.tables.regexp_properties.PROPERTY_ALIAS_BYTES[pos] != ',' {
-        buf.push_byte(bbp.tables.regexp_properties.PROPERTY_ALIAS_BYTES[pos])
+    while pos < end && katamari.tables.regexp_properties.PROPERTY_ALIAS_BYTES[pos] != ',' {
+        buf.push_byte(katamari.tables.regexp_properties.PROPERTY_ALIAS_BYTES[pos])
         pos += 1
     }
     buf.to_str() ?? ""
 }
 
 priv fn append_prop_ranges(idx: u64, mut out: Vec<(u32, u32)>) {
-    let r_start = bbp.tables.regexp_properties.PROPERTY_STARTS[idx]
-    let r_count = bbp.tables.regexp_properties.PROPERTY_COUNTS[idx]
+    let r_start = katamari.tables.regexp_properties.PROPERTY_STARTS[idx]
+    let r_count = katamari.tables.regexp_properties.PROPERTY_COUNTS[idx]
     let pair_count = (r_count / 2).to_u64()
     for i in 0..pair_count {
         let j = r_start.to_u64() + 2 * i
-        let lo = bbp.tables.regexp_properties.RANGES[j]
-        let hi = bbp.tables.regexp_properties.RANGES[j + 1]
+        let lo = katamari.tables.regexp_properties.RANGES[j]
+        let hi = katamari.tables.regexp_properties.RANGES[j + 1]
         out.push((lo, hi))
     }
 }
@@ -737,7 +705,7 @@ priv fn translate_unicode_property(
         }
         let rest_b: [u8] = rest
         if prop_find_idx(rest_b, true, true, true, false) is .Some(idx) {
-            let g = bbp.tables.regexp_properties.property_group(idx)
+            let g = katamari.tables.regexp_properties.property_group(idx)
             let canon = prop_canonical_alias(idx)
             if g is .Script {
                 emit_bbp_prop(mut out, "sc=$canon", invert)
@@ -1112,28 +1080,18 @@ priv fn translate_java_pattern(pattern: str) -> Result<str, str> {
 
 priv fn compile_bbp_pattern(
     js_pattern: str
-) -> Result<(bbp.vm.program.Pattern, Vec<bbp.vm.program.PatternOp>), str> {
-    let pat_u = str_to_utf16(js_pattern)
-    let fl_u = str_to_utf16("u")
-    let bytes: Vec<u8> = []
-    let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(
-        mut bytes,
+) -> Result<(katamari.regex.Pattern, Vec<katamari.regex.PatternOp>), str> {
+    let pat_u = katamari.text.utf8_to_utf16(js_pattern)
+    let fl_u = katamari.text.utf8_to_utf16("u")
+    let program = katamari.regex.compile(
         pat_u.view_of(),
         fl_u.view_of(),
-        bbp.vm.regexp_parse.max_compile_steps()
+        katamari.regex.parser.max_compile_steps()
     )
-    let pl = bbp.vm.program.pattern_layout(bytes.view_of(), 0)
-    let p = bbp.vm.program.pattern_at(bytes.view_of(), pl, 0)
-    if p.failure != 0 {
-        let msg = utf16_units_to_str(bytes.view_of(), pl, p.units.to_i64(), p.unit_count.to_i64())
-        return .Err(move msg)
+    if program.pattern.failure != 0 {
+        return .Err(katamari.text.utf16_to_utf8_lossy(program.units.view_of()))
     }
-    let total_ops = p.instructions.to_i64() + p.members.to_i64() + p.names.to_i64()
-    let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity(total_ops.to_u64())
-    for i in 0..total_ops {
-        ops.push(bbp.vm.program.pattern_op(bytes.view_of(), pl, p.start.to_i64() + i))
-    }
-    .Ok((p, move ops))
+    .Ok((program.pattern, std.mem.take(mut program.ops)))
 }
 
 // ============================================================================
@@ -2032,9 +1990,9 @@ pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
 // ============================================================================
 
 priv fn run_match_u16_with_matcher(
-    mut m: bbp.vm.regexp_match.Matcher,
-    pat: bbp.vm.program.Pattern,
-    ops: [bbp.vm.program.PatternOp],
+    mut m: katamari.regex.matcher.Matcher,
+    pat: katamari.regex.Pattern,
+    ops: [katamari.regex.PatternOp],
     text: str,
     u16_text: Utf16Text,
     start_cp: u64
@@ -2043,12 +2001,12 @@ priv fn run_match_u16_with_matcher(
         return .Ok(.None)
     }
     let from_u16 = u16_cp_to_u16(u16_text, start_cp).to_i64()
-    bbp.vm.regexp_match.Matcher.reset(mut m, bbp.vm.regexp_match.max_match_steps())
-    let status = bbp.vm.regexp_match.search_u16(mut m, ops, pat, u16_text.units.view_of(), from_u16)
-    if status == bbp.vm.regexp_match.MATCH_LIMIT {
+    katamari.regex.matcher.Matcher.reset(mut m, katamari.regex.matcher.max_match_steps())
+    let status = katamari.regex.matcher.search_u16(mut m, ops, pat, u16_text.units.view_of(), from_u16)
+    if status == katamari.regex.matcher.MATCH_LIMIT {
         return .Err("Regex match step limit exceeded")
     }
-    if status != bbp.vm.regexp_match.MATCH_MATCHED {
+    if status != katamari.regex.matcher.MATCH_MATCHED {
         return .Ok(.None)
     }
     let s_u16 = m.caps[0].to_u64()
@@ -2081,13 +2039,13 @@ priv fn run_match_u16_with_matcher(
 }
 
 priv fn run_match_u16(
-    pat: bbp.vm.program.Pattern,
-    ops: [bbp.vm.program.PatternOp],
+    pat: katamari.regex.Pattern,
+    ops: [katamari.regex.PatternOp],
     text: str,
     u16_text: Utf16Text,
     start_cp: u64
 ) -> Result<Option<RegexMatch>, str> {
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
     run_match_u16_with_matcher(mut m, pat, ops, text, u16_text, start_cp)
 }
 
@@ -2200,7 +2158,7 @@ pub fn re_seq(
         return .Ok(re_seq_fast(mut heap, cache.compiled[cu].plan, text))
     }
     let u16_text = encode_utf16_text(text)
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
     let results: Vec<jolt.vm.value.JVal> = []
     let search_cp: u64 = 0
     while search_cp <= u16_text.num_cps {
@@ -2322,7 +2280,7 @@ pub fn re_replace_all(
         return re_replace_all_fast(cache.compiled[cu].plan, text, replacement)
     }
     let u16_text = encode_utf16_text(text)
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
     let out = std.bytes.Bytes.new()
     let last_copy_byte: u64 = 0
     let search_cp: u64 = 0
@@ -2368,7 +2326,7 @@ pub fn re_split(
         return .Ok(jolt.vm.ops.vec_from_slice(mut heap, [v]))
     }
     let u16_text = encode_utf16_text(text)
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
     let match_limited = limit > 0
     let jvals: Vec<jolt.vm.value.JVal> = []
     let index_byte: u64 = 0

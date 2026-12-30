@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>light-cljs playground</title>
+  <link rel="icon" href="logo.svg">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/codemirror.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <a class="brand" href="../"><img src="logo.svg" alt="">light-cljs</a>
+      <h1>Playground</h1>
+      <a class="playground" href="../" aria-label="Documentation"><svg class="icon"><use href="icons.svg#i-book"/></svg><span>Docs</span></a>
+      <a class="github" href="https://github.com/isaksky/light-cljs" aria-label="GitHub"><svg class="icon"><use href="icons.svg#i-github"/></svg><span>GitHub</span></a>
+      <button id="theme" aria-label="Toggle color theme" title="Toggle color theme">
+        <svg class="icon"><use href="icons.svg#i-moon"/></svg><svg class="icon"><use href="icons.svg#i-sun"/></svg>
+      </button>
+    </div>
+  </header>
+  <div class="controls">
+    <div class="toolbar">
+      <label>Example
+        <select id="examples" title="Replace all files with an example"></select>
+      </label>
+      <button id="reset" title="Reload the chosen example's files">Reset</button>
+
+      <label>Entry <input id="entry" type="text" spellcheck="false" size="14"></label>
+      <label>Optimize
+        <select id="optimize">
+          <option value="none">none</option>
+          <option value="prepare" selected>prepare</option>
+          <option value="advanced">advanced</option>
+        </select>
+      </label>
+    </div>
+    <div class="toolbar">
+      <label><input id="warnings" type="checkbox"> Warnings</label>
+      <label><input id="pseudo" type="checkbox"> Pseudo names</label>
+      <label><input id="sizes" type="checkbox"> Size report</label>
+      <button id="run" class="primary" title="Cmd/Ctrl+Enter"><svg class="icon"><use href="icons.svg#i-play"/></svg>Compile &amp; run</button>
+      <button id="compile" title="Shift+Cmd/Ctrl+Enter">Compile</button>
+      <button id="stop" title="Stop the compile or the running program" disabled>Stop</button>
+    </div>
+  </div>
+  <main>
+    <section class="pane" id="sources">
+      <div class="tabs" id="file-tabs"></div>
+      <div class="editor" id="editor"></div>
+    </section>
+    <section class="pane" id="results">
+      <div class="tabs">
+        <button class="tab active" data-view="console">Output</button>
+        <button class="tab" data-view="js">JavaScript</button>
+        <button class="tab" data-view="diagnostics">Diagnostics</button>
+      </div>
+      <div class="view active" id="console"><pre id="console-text"></pre></div>
+      <div class="view" id="js"><div class="editor" id="js-editor"></div></div>
+      <div class="view" id="diagnostics"><pre id="diagnostics-text"></pre></div>
+    </section>
+  </main>
+
+  <footer class="muted">
+    <div id="status" role="status">Loading WebAssembly…</div>
+    Compiled in WebAssembly by light-cljs in a worker that Stop cancels (macros
+    expand in this browser's engine, and a macro still running after 10 s ends
+    the compile);
+    the output runs in this browser inside
+    another worker, which is terminated after 10 s.
+    Call <code>(enable-console-print!)</code> before <code>println</code>, as in ClojureScript.
+    Files are kept in this browser's local storage.
+  </footer>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/codemirror.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/clojure/clojure.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/javascript/javascript.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/addon/edit/matchbrackets.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/addon/edit/closebrackets.min.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

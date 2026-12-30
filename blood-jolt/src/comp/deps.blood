@@ -69,10 +69,10 @@ priv fn ParsedDeps.empty() -> ParsedDeps {
 }
 
 // ---------------------------------------------------------------------------
-// SyntaxTree helpers (reusing jolt.tokenizer, jolt.parser, jolt.literals)
+// SyntaxTree helpers (reusing katamari.tokenizer, jolt.parser, katamari.literals)
 // ---------------------------------------------------------------------------
 
-priv fn span_text(bytes: [u8], span: jolt.tokenizer.Span) -> Option<str> {
+priv fn span_text(bytes: [u8], span: katamari.tokenizer.Span) -> Option<str> {
     let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
     res.ok()
 }
@@ -95,7 +95,7 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn decode_string_value(sv: jolt.literals.StringValue, bytes: [u8]) -> Result<str, str> {
+priv fn decode_string_value(sv: katamari.literals.StringValue, bytes: [u8]) -> Result<str, str> {
     match sv {
         .Source(span) => {
             let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
@@ -135,7 +135,7 @@ priv fn decode_string_value(sv: jolt.literals.StringValue, bytes: [u8]) -> Resul
     }
 }
 
-priv fn unwrap_meta(tree: jolt.parser.SyntaxTree, id: jolt.parser.NodeId) -> jolt.parser.NodeId {
+priv fn unwrap_meta(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> katamari.syntax.NodeId {
     let cur = id
     loop {
         match tree.nodes[cur.index].kind {
@@ -146,27 +146,20 @@ priv fn unwrap_meta(tree: jolt.parser.SyntaxTree, id: jolt.parser.NodeId) -> jol
     cur
 }
 
-/// Jolt's reader-conditional feature set: `{:jolt :clj :default}`, clause order wins.
-priv fn is_jolt_feature(bytes: [u8], span: jolt.tokenizer.Span) -> bool {
-    jolt.literals.bytes_eq(bytes, span.start, span.end, b":jolt")
-        || jolt.literals.bytes_eq(bytes, span.start, span.end, b":clj")
-        || jolt.literals.bytes_eq(bytes, span.start, span.end, b":default")
-}
-
 priv fn select_conditional_value(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    branches_id: jolt.parser.NodeId
-) -> Option<jolt.parser.NodeId> {
+    branches_id: katamari.syntax.NodeId
+) -> Option<katamari.syntax.NodeId> {
     let b_id = unwrap_meta(tree, branches_id)
     match tree.nodes[b_id.index].kind {
         .Collection { kind: .List, children } => {
             let i: u64 = 0
             while i + 1 < children.len() {
-                let feat_id = unwrap_meta(tree, children[i])
+                let feat_id = children[i]
                 let feat_node = tree.nodes[feat_id.index]
                 if feat_node.kind is .Keyword { auto_resolve: false } {
-                    if is_jolt_feature(bytes, feat_node.span) {
+                    if jolt.parser.features().selects(bytes[feat_node.span.start..feat_node.span.end]) {
                         return .Some(children[i + 1])
                     }
                 }
@@ -179,10 +172,10 @@ priv fn select_conditional_value(
 }
 
 priv fn expand_elements(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    raw: [jolt.parser.NodeId],
-    mut out: Vec<jolt.parser.NodeId>
+    raw: [katamari.syntax.NodeId],
+    mut out: Vec<katamari.syntax.NodeId>
 ) {
     for i in 0..raw.len() {
         let id = unwrap_meta(tree, raw[i])
@@ -193,8 +186,8 @@ priv fn expand_elements(
                     if splicing {
                         match tree.nodes[v.index].kind {
                             .Collection { kind, children } => {
-                                if kind == jolt.parser.CollectionKind.List
-                                    || kind == jolt.parser.CollectionKind.Vector
+                                if kind == katamari.syntax.CollectionKind.List
+                                    || kind == katamari.syntax.CollectionKind.Vector
                                 {
                                     expand_elements(tree, bytes, children.view_of(), mut out)
                                 }
@@ -212,9 +205,9 @@ priv fn expand_elements(
 }
 
 priv fn keyword_text(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     default_ns: Option<str>
 ) -> Option<str> {
     let nid = unwrap_meta(tree, id)
@@ -227,7 +220,7 @@ priv fn keyword_text(
             }
             let .Some(raw) = span_text(
                 bytes,
-                jolt.tokenizer.Span { start: node.span.start + prefix_len, end: node.span.end }
+                katamari.tokenizer.Span { start: node.span.start + prefix_len, end: node.span.end }
             ) else {
                 return .None
             }
@@ -250,9 +243,9 @@ priv fn keyword_text(
 }
 
 priv fn symbol_text(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId
+    id: katamari.syntax.NodeId
 ) -> Option<str> {
     let nid = unwrap_meta(tree, id)
     let node = tree.nodes[nid.index]
@@ -263,9 +256,9 @@ priv fn symbol_text(
 }
 
 priv fn string_text(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId
+    id: katamari.syntax.NodeId
 ) -> Result<Option<str>, str> {
     let nid = unwrap_meta(tree, id)
     match tree.nodes[nid.index].kind {
@@ -296,14 +289,14 @@ priv fn extend_unique(mut dst: Vec<str>, src: [str]) {
 // ---------------------------------------------------------------------------
 
 priv fn map_entries(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId
-) -> Option<(Vec<jolt.parser.NodeId>, Option<str>)> {
+    id: katamari.syntax.NodeId
+) -> Option<(Vec<katamari.syntax.NodeId>, Option<str>)> {
     let nid = unwrap_meta(tree, id)
     match tree.nodes[nid.index].kind {
         .Collection { kind: .Map, children } => {
-            let expanded: Vec<jolt.parser.NodeId> = []
+            let expanded: Vec<katamari.syntax.NodeId> = []
             expand_elements(tree, bytes, children.view_of(), mut expanded)
             .Some((move expanded, .None))
         }
@@ -317,7 +310,7 @@ priv fn map_entries(
             let mid = unwrap_meta(tree, map)
             match tree.nodes[mid.index].kind {
                 .Collection { kind: .Map, children } => {
-                    let expanded: Vec<jolt.parser.NodeId> = []
+                    let expanded: Vec<katamari.syntax.NodeId> = []
                     expand_elements(tree, bytes, children.view_of(), mut expanded)
                     .Some((move expanded, .Some(move ns)))
                 }
@@ -329,20 +322,20 @@ priv fn map_entries(
 }
 
 priv fn parse_string_vec(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     field_name: str
 ) -> Result<Vec<str>, str> {
     let nid = unwrap_meta(tree, id)
     match tree.nodes[nid.index].kind {
         .Collection { kind, children } => {
-            if kind != jolt.parser.CollectionKind.Vector
-                && kind != jolt.parser.CollectionKind.List
+            if kind != katamari.syntax.CollectionKind.Vector
+                && kind != katamari.syntax.CollectionKind.List
             {
                 return .Err("$field_name must be a vector or list of strings")
             }
-            let expanded: Vec<jolt.parser.NodeId> = []
+            let expanded: Vec<katamari.syntax.NodeId> = []
             expand_elements(tree, bytes, children.view_of(), mut expanded)
             let out: Vec<str> = Vec.with_capacity(expanded.len())
             for i in 0..expanded.len() {
@@ -359,9 +352,9 @@ priv fn parse_string_vec(
 }
 
 priv fn extract_local_roots_from_deps_map(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     mut out: Vec<str>
 ) -> Result<(), str> {
     let .Some((entries, _)) = map_entries(tree, bytes, id) else {
@@ -394,9 +387,9 @@ priv fn extract_local_roots_from_deps_map(
 }
 
 priv fn parse_alias_entry(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     mut alias_local_roots: Vec<str>
 ) -> Result<AliasConfig, str> {
     let cfg = empty_alias_config()
@@ -451,7 +444,7 @@ priv fn parse_deps_edn_raw(source: str) -> Result<ParsedDeps, str> {
     let tree = jolt.parser.parse_bytes(bytes) catch {
         err => return .Err(err.message())
     }
-    let roots: Vec<jolt.parser.NodeId> = []
+    let roots: Vec<katamari.syntax.NodeId> = []
     expand_elements(tree, bytes, tree.roots.view_of(), mut roots)
     if roots.is_empty() {
         return .Ok(ParsedDeps.empty())
@@ -864,9 +857,9 @@ priv fn join_prefix(prefix: str, sub: str) -> str {
 }
 
 priv fn collect_libspec(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     prefix: str,
     mut out: Vec<str>
 ) {
@@ -881,12 +874,12 @@ priv fn collect_libspec(
             collect_libspec(tree, bytes, form, prefix, mut out)
         }
         .Collection { kind, children } => {
-            if kind != jolt.parser.CollectionKind.Vector
-                && kind != jolt.parser.CollectionKind.List
+            if kind != katamari.syntax.CollectionKind.Vector
+                && kind != katamari.syntax.CollectionKind.List
             {
                 return
             }
-            let elems: Vec<jolt.parser.NodeId> = []
+            let elems: Vec<katamari.syntax.NodeId> = []
             expand_elements(tree, bytes, children.view_of(), mut elems)
             if elems.is_empty() {
                 return
@@ -931,8 +924,8 @@ priv fn collect_libspec(
                         i += 1
                     }
                     .Collection { kind: ck, .. } => {
-                        if ck == jolt.parser.CollectionKind.Vector
-                            || ck == jolt.parser.CollectionKind.List
+                        if ck == katamari.syntax.CollectionKind.Vector
+                            || ck == katamari.syntax.CollectionKind.List
                         {
                             has_prefix_children = true
                             collect_libspec(tree, bytes, eid, full_head, mut out)
@@ -955,9 +948,9 @@ priv fn collect_libspec(
 }
 
 priv fn scan_ns_form(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    elems: [jolt.parser.NodeId],
+    elems: [katamari.syntax.NodeId],
     mut hdr: NsHeader
 ) {
     if elems.len() < 2 {
@@ -988,7 +981,7 @@ priv fn scan_ns_form(
         let cid = unwrap_meta(tree, elems[idx])
         match tree.nodes[cid.index].kind {
             .Collection { kind: .List, children } => {
-                let celems: Vec<jolt.parser.NodeId> = []
+                let celems: Vec<katamari.syntax.NodeId> = []
                 expand_elements(tree, bytes, children.view_of(), mut celems)
                 if !celems.is_empty() {
                     if keyword_text(tree, bytes, celems[0], .None) is .Some(kw) {
@@ -1006,7 +999,7 @@ priv fn scan_ns_form(
     }
 }
 
-priv fn has_conditional_child(tree: jolt.parser.SyntaxTree, raw: [jolt.parser.NodeId]) -> bool {
+priv fn has_conditional_child(tree: katamari.syntax.SyntaxTree, raw: [katamari.syntax.NodeId]) -> bool {
     for i in 0..raw.len() {
         let id = unwrap_meta(tree, raw[i])
         if tree.nodes[id.index].kind is .Conditional { .. } {
@@ -1017,15 +1010,15 @@ priv fn has_conditional_child(tree: jolt.parser.SyntaxTree, raw: [jolt.parser.No
 }
 
 priv fn contains_defmacro(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId
+    id: katamari.syntax.NodeId
 ) -> bool {
     let nid = unwrap_meta(tree, id)
     match tree.nodes[nid.index].kind {
         .Prefix { kind, form } => {
-            if kind == jolt.parser.PrefixKind.Quote
-                || kind == jolt.parser.PrefixKind.SyntaxQuote
+            if kind == katamari.syntax.PrefixKind.Quote
+                || kind == katamari.syntax.PrefixKind.SyntaxQuote
             {
                 false
             } else {
@@ -1040,7 +1033,7 @@ priv fn contains_defmacro(
             }
         }
         .Collection { kind, children } => {
-            if kind == jolt.parser.CollectionKind.List {
+            if kind == katamari.syntax.CollectionKind.List {
                 if !has_conditional_child(tree, children.view_of()) {
                     if children.is_empty() {
                         return false
@@ -1060,7 +1053,7 @@ priv fn contains_defmacro(
                     }
                     return false
                 }
-                let elems: Vec<jolt.parser.NodeId> = []
+                let elems: Vec<katamari.syntax.NodeId> = []
                 expand_elements(tree, bytes, children.view_of(), mut elems)
                 if elems.is_empty() {
                     return false
@@ -1093,9 +1086,9 @@ priv fn contains_defmacro(
 }
 
 priv fn scan_top_level_form(
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     mut hdr: NsHeader
 ) {
     let nid = unwrap_meta(tree, id)
@@ -1106,10 +1099,10 @@ priv fn scan_top_level_form(
                 if splicing {
                     match tree.nodes[v.index].kind {
                         .Collection { kind, children } => {
-                            if kind == jolt.parser.CollectionKind.List
-                                || kind == jolt.parser.CollectionKind.Vector
+                            if kind == katamari.syntax.CollectionKind.List
+                                || kind == katamari.syntax.CollectionKind.Vector
                             {
-                                let elems: Vec<jolt.parser.NodeId> = []
+                                let elems: Vec<katamari.syntax.NodeId> = []
                                 expand_elements(tree, bytes, children.view_of(), mut elems)
                                 for i in 0..elems.len() {
                                     scan_top_level_form(tree, bytes, elems[i], mut hdr)
@@ -1124,7 +1117,7 @@ priv fn scan_top_level_form(
             }
         }
         .Collection { kind: .List, children } => {
-            let elems: Vec<jolt.parser.NodeId> = []
+            let elems: Vec<katamari.syntax.NodeId> = []
             expand_elements(tree, bytes, children.view_of(), mut elems)
             if elems.is_empty() {
                 return
@@ -1165,7 +1158,7 @@ priv fn scan_top_level_form(
     }
 }
 
-pub fn scan_ns_requires_tree(tree: jolt.parser.SyntaxTree, bytes: [u8]) -> NsHeader {
+pub fn scan_ns_requires_tree(tree: katamari.syntax.SyntaxTree, bytes: [u8]) -> NsHeader {
     let hdr = empty_ns_header()
     if !has_conditional_child(tree, tree.roots.view_of()) {
         for i in 0..tree.roots.len() {
@@ -1173,7 +1166,7 @@ pub fn scan_ns_requires_tree(tree: jolt.parser.SyntaxTree, bytes: [u8]) -> NsHea
         }
         return hdr
     }
-    let roots: Vec<jolt.parser.NodeId> = []
+    let roots: Vec<katamari.syntax.NodeId> = []
     expand_elements(tree, bytes, tree.roots.view_of(), mut roots)
     for i in 0..roots.len() {
         scan_top_level_form(tree, bytes, roots[i], mut hdr)
@@ -1186,7 +1179,7 @@ pub fn scan_ns_requires_tree(tree: jolt.parser.SyntaxTree, bytes: [u8]) -> NsHea
 pub fn scan_ns_requires(source: str) -> NsHeader {
     let bytes: [u8] = source
     let tree = jolt.parser.parse_bytes(bytes) catch {
-        jolt.parser.ParseError { .. } => return empty_ns_header()
+        katamari.syntax.ParseError { .. } => return empty_ns_header()
     }
     scan_ns_requires_tree(tree, bytes)
 }

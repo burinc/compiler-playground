@@ -19,8 +19,8 @@ priv fn read_all_forms_bytes(
     allow_digit_seps: bool
 ) -> ReadResult {
     ctx.set_source_bytes(bytes)
-    let parser = jolt.parser.Parser.with_capacity(bytes.len() / 6 + 8)
-    let roots: Vec<jolt.parser.NodeId> = []
+    let parser = katamari.syntax.Parser.with_capacity(bytes.len() / 6 + 8, ctx.features.clone())
+    let roots: Vec<katamari.syntax.NodeId> = []
     let diags: Vec<ReadDiag> = []
     loop {
         match try parser.read_form(bytes) {
@@ -37,7 +37,7 @@ priv fn read_all_forms_bytes(
             }
         }
     }
-    let tree = jolt.parser.SyntaxTree { nodes: parser.into_nodes(), roots }
+    let tree = katamari.syntax.SyntaxTree { nodes: parser.into_nodes(), roots }
     let forms: Vec<jolt.vm.value.JVal> = []
     for root in tree.roots {
         let rr = convert_root(mut heap, mut ctx, tree, root, bytes)

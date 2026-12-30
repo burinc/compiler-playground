@@ -477,7 +477,7 @@ priv fn parse_bigint_from_str(s: str) -> bbp.vm.integer.BigInt {
     let bytes = std.bytes.of_str(s)
     let units: Vec<u16> = Vec.with_capacity(bytes.len())
     for b in bytes { units.push(b.to_u16()) }
-    bbp.vm.bigint_core.parse_bigint_u16(units) ?? bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.parse_ecma_utf16(units) ?? bbp.vm.integer.BigInt.zero()
 }
 
 priv fn expt_i64(mut heap: jolt.vm.heap.Heap, base_v: jolt.vm.value.JVal, exp_v: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
