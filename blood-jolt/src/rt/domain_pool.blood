@@ -1556,6 +1556,9 @@ priv fn try_intercept_multicore_host_inner(
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
 ) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if host_fn_id.to_u64() < vm.host_fns.len() && vm.host_fns[host_fn_id.to_u64()].name.starts_with("jolt.ffi/") {
+        return .Some(jolt.rt.core_natives.res_to_step(jolt.rt.ffi.dispatch(mut vm, mut rt, host_fn_id, args)))
+    }
     let nil_v = jolt.vm.value.JVal.nil()
     reap_dead_fiber_shared_monitors(mut vm, h)
 
@@ -2703,6 +2706,7 @@ pub fn worker_domain_loop(
     }
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    jolt.rt.ffi.release(mut rt.ffi)
     jit_engine.destroy()
     DomainPoolHandle.release(move h)
 }

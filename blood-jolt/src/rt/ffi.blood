@@ -1,0 +1,350 @@
+namespace jolt.rt.ffi
+
+pub struct Callback {
+    pub callee: jolt.vm.value.JVal
+    pub signature: str
+    pub storage: u64
+}
+
+pub struct State {
+    pub callbacks: Map<u64, Callback>
+    pub sizes: Map<u64, u64>
+    depth: u32
+    pending_release: Vec<u64>
+}
+
+pub fn State.new() -> State {
+    State { callbacks: Map.new(), sizes: Map.new(), depth: 0u32, pending_release: [] }
+}
+
+pub fn release(mut state: State) needs { bbp.host.sys.BbpHostSys } {
+    for cb in state.callbacks.values_view() { bbp.host.sys.BbpHostSys.ffi_release(cb.storage) }
+    state.callbacks = Map.new()
+}
+
+pub fn host_names() -> Vec<str> {
+    [
+        "null?", "ptr->string", "load-library", "load-native", "loaded?", "find-symbol", "dlsym-native",
+        "free-callable", "register-export", "load-system-library", "system-library-candidates",
+        "__calloc", "__free", "__copy", "__read", "__write", "__sizeof", "__size",
+        "__remember-size!", "__forget-size!", "__forget-sizes!", "__string->ptr", "__utf8-length",
+        "__read-array", "__write-array", "__read-into!", "__read-into-typed!", "__write-array-typed",
+        "__read-bytes", "__write-bytes", "__cfn", "__cfn-pointer", "__invoke", "__ccallable",
+        "__layout", "__auto-guard!", "__auto-reclaimed", "__byte-buffer",
+        "__gc-stall-reporter!", "__with-byte-array-pointer"
+    ]
+}
+
+priv fn field(mut heap: jolt.vm.heap.Heap, val: jolt.vm.value.JVal, name: str) -> jolt.vm.value.JVal {
+    let key = jolt.vm.heap.intern_keyword(mut heap, .None, name)
+    jolt.vm.ops.map_get(heap, val, key, jolt.vm.value.JVal.nil())
+}
+
+priv fn candidates(mut heap: jolt.vm.heap.Heap, spec: jolt.vm.value.JVal) -> Result<Vec<str>, str> {
+    let names = spec
+    if jolt.vm.ops.is_map_val(heap, spec) {
+        names = field(mut heap, spec, if std.os.macos() { "darwin" } else { "linux" })
+        if std.os.macos() && names.is_nil() { names = field(mut heap, spec, "mac") }
+    }
+    if names.is_string() { return .Ok([jolt.rt.core_natives.get_str_arg(heap, names)?]) }
+    let result: Vec<str> = []
+    for item in jolt.rt.seq_transduce.seq_items_pure(heap, names) {
+        result.push(jolt.rt.core_natives.get_str_arg(heap, item)?)
+    }
+    .Ok(move result)
+}
+
+pub fn open_first(paths: [str]) -> Option<(str, u64)> needs { bbp.host.sys.BbpHostSys } {
+    for path in paths {
+        let h = bbp.host.sys.BbpHostSys.ffi_open(path)
+        if h != 0u64 { return .Some((path.clone(), h)) }
+    }
+    .None
+}
+
+priv fn library_operation(mut heap: jolt.vm.heap.Heap, name: str, args: [jolt.vm.value.JVal])
+    -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let n = args.len()
+    if name == "load-library" && (n == 0 || (n == 1 && args[0].is_nil())) { return .Ok(nil_v) }
+    if (name == "find-symbol" && (n == 1 || n == 2)) || (name == "dlsym-native" && n == 1) {
+        let path = if n == 2 && !args[0].is_nil() {
+            let v = field(mut heap, args[0], "path")
+            jolt.rt.core_natives.get_str_arg(heap, v)?
+        } else { "" }
+        let symbol = jolt.rt.core_natives.get_str_arg(heap, args[n - 1])?
+        let only = name == "dlsym-native"
+        let address = bbp.host.sys.BbpHostSys.ffi_lookup(path, symbol, if only { 1i32 } else { 0i32 })
+        if address == 0u64 { return .Ok(if only { jolt.vm.value.JVal.false_val() } else { nil_v }) }
+        return .Ok(jolt.rt.ffi_memory.word_val(mut heap, address))
+    }
+    if n != 1 || args[0].is_nil() { return .Err("expected a library name") }
+    let paths: Vec<str> = if name == "load-system-library" || name == "system-library-candidates" {
+        let lib = jolt.rt.core_natives.get_str_arg(heap, args[0])?
+        if std.os.macos() { ["lib$lib.dylib", "$lib.dylib"] }
+        else { ["lib$lib.so", "lib$lib.so.6", "lib$lib.so.1", "lib$lib.so.0"] }
+    } else { candidates(mut heap, args[0])? }
+    if name == "system-library-candidates" {
+        let values: Vec<jolt.vm.value.JVal> = []
+        for path in paths { values.push(jolt.vm.heap.alloc_string(mut heap, path)) }
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, values))
+    }
+    let loaded = open_first(paths.view_of())
+    if name == "loaded?" { return .Ok(jolt.vm.value.JVal.bool_val(loaded.is_some())) }
+    let .Some((path, handle)) = loaded else {
+        if name == "load-native" { return .Ok(jolt.vm.value.JVal.false_val()) }
+        let choices = ""
+        for candidate in paths { if !choices.is_empty() { choices.push(", ") }; choices.push(candidate) }
+        return .Err("could not load library: $choices")
+    }
+    if name == "load-native" { return .Ok(jolt.rt.ffi_memory.word_val(mut heap, handle)) }
+    let key = jolt.vm.heap.intern_keyword(mut heap, .None, "path")
+    let val = jolt.vm.heap.alloc_string(mut heap, path)
+    .Ok(jolt.vm.ops.map_from_pairs(mut heap, [(key, val)]))
+}
+
+// The first byte is the return type. Store a compact immutable signature
+// inside a regular partial, so a binding also travels through worker domains.
+priv fn signature(heap: jolt.vm.heap.Heap, params: jolt.vm.value.JVal, result: jolt.vm.value.JVal, callback: bool)
+    -> Result<(str, i32), str> {
+    if !jolt.vm.ops.is_persistent_vector(heap, params) { return .Err("expected a vector of argument types") }
+    let sig = std.bytes.Bytes.new()
+    sig.push_byte(jolt.rt.ffi_memory.scalar(heap, result)?)
+    let fixed = -1i32
+    let count = jolt.vm.ops.vec_count(heap, params)
+    for i in 0u32..count {
+        let arg = jolt.vm.ops.vec_nth(heap, params, i)?
+        if arg.is_keyword() && heap.intern.keywords.entries[arg.as_keyword_id().to_u64()].name == "&" {
+            if callback || fixed >= 0 || i == 0u32 { return .Err("invalid variadic marker") }
+            fixed = i.to_i32()
+            continue
+        }
+        let code = jolt.rt.ffi_memory.scalar(heap, arg)?
+        if code == 'v' { return .Err("void is not an argument type") }
+        if fixed >= 0 && (jolt.rt.ffi_memory.width(code) < 4u64 || code == 'f') {
+            return .Err("variadic types must use C's default argument promotions")
+        }
+        sig.push_byte(code)
+    }
+    .Ok((sig.to_str() ?? "", fixed))
+}
+
+priv fn bind_function(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, by_pointer: bool, args: [jolt.vm.value.JVal])
+    -> Result<jolt.vm.value.JVal, str> {
+    let base = if by_pointer { 0u64 } else { 1u64 }
+    if args.len() < base + 2 || args.len() > base + 3 { return .Err("wrong foreign-fn arity") }
+    if !by_pointer && !args[0].is_string() { return .Err("expected a C symbol name") }
+    let (sig, fixed) = signature(vm.heap, args[base], args[base + 1], false)?
+    let capture = false
+    if args.len() == base + 3 {
+        let opts = args[base + 2]
+        if jolt.vm.ops.is_map_val(vm.heap, opts) {
+            capture = jolt.vm.value.is_truthy(field(mut vm.heap, opts, "capture-native-error"))
+        } else if opts.word != jolt.vm.heap.intern_keyword(mut vm.heap, .None, "blocking").word {
+            return .Err("unknown foreign-fn option")
+        }
+    }
+    if capture && sig.starts_with("v") { return .Err("cannot capture native error with a void result") }
+    let .Some(id) = jolt.vm.eval.find_host_fn(vm, "jolt.ffi/__invoke") else { return .Err("missing invocation host") }
+    let invoke = jolt.vm.value.JVal.host_fn_id(id)
+    let target = if by_pointer { jolt.vm.value.JVal.nil() } else { args[0] }
+    let desc = jolt.vm.heap.alloc_string(mut vm.heap, sig)
+    let fixed_arg = jolt.vm.value.JVal.fixnum(fixed.to_i64())
+    let captured = jolt.vm.value.JVal.bool_val(capture)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "partial", [invoke, target, desc, fixed_arg, captured]) {
+        .Ok(f) => .Ok(f)
+        .Err(_) => .Err("could not bind foreign function")
+    }
+}
+
+priv fn callback_op(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, name: str, args: [jolt.vm.value.JVal])
+    -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
+    if name == "free-callable" && args.len() == 1 {
+        let ptr = jolt.rt.ffi_memory.unsigned(vm.heap, args[0])?
+        if rt.ffi.callbacks.remove(ptr) is .Some(cb) {
+            // A callback may unregister itself while its trampoline is active.
+            if rt.ffi.depth > 0u32 { rt.ffi.pending_release.push(cb.storage) }
+            else { bbp.host.sys.BbpHostSys.ffi_release(cb.storage) }
+        }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if name != "__ccallable" || (args.len() != 3 && args.len() != 4) {
+        return .Err("wrong foreign-callable arity")
+    }
+    let (sig, _) = signature(vm.heap, args[1], args[2], true)?
+    let storage = 0u64
+    let ptr = bbp.host.sys.BbpHostSys.ffi_callback(sig, mut storage)
+    if ptr == 0u64 { return .Err("could not create native callback") }
+    if vm.heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut vm.heap) }
+    rt.ffi.callbacks.insert(ptr, Callback { callee: args[0], signature: move sig, storage })
+    .Ok(jolt.rt.ffi_memory.word_val(mut vm.heap, ptr))
+}
+
+// The current thread lends its VM to libffi for the dynamic extent of a
+// synchronous call. Nothing in C retains a Blood pointer. A nested call
+// creates another loan, and the native bridge restores the enclosing token.
+priv struct Call {
+    vm: jolt.vm.eval.Vm
+    rt: jolt.rt.core_natives.RuntimeHost
+    temps: Vec<u64>
+    error: Option<jolt.vm.value.JVal>
+}
+
+priv fn run_callback(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost) needs { bbp.host.sys.BbpHostSys } {
+    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut v, ev, hid, args, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut v, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            if hid.to_u64() < v.host_fns.len() && v.host_fns[hid.to_u64()].name.starts_with("jolt.ffi/") {
+                jolt.rt.core_natives.res_to_step(dispatch(mut v, mut rt, hid, args))
+            } else {
+                jolt.rt.core_natives.dispatch_host_resumable(mut v, mut rt, hid, args)
+            }
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut v, mut rt, ri, args)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+}
+
+priv fn call_guest(mut call: Call, ptr: u64, words: [u64]) -> Result<u64, str> needs { bbp.host.sys.BbpHostSys } {
+    if call.error.is_some() { return .Ok(0u64) }
+    let .Some(cb) = call.rt.ffi.callbacks.get_view(ptr) else { return .Err("callback is not registered on this domain") }
+    let sig = cb.signature.clone()
+    let callee = cb.callee
+    let types: [u8] = sig
+    if types.len() != words.len() + 1 { return .Err("callback arity mismatch") }
+    let args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(words.len())
+    for i in 0..words.len() {
+        args.push(jolt.rt.ffi_memory.decode(mut call.vm.heap, types[i + 1], words[i])?)
+    }
+    match jolt.rt.core_natives.call_in_fiber(mut call.vm, mut call.rt, callee, args, true, run_callback) {
+        .Ok(v) => jolt.rt.ffi_memory.encode(call.vm.heap, types[0], v, mut call.temps)
+        .Err(e) => {
+            // Let C unwind normally. Rethrow at the original call site.
+            call.error = .Some(e)
+            .Ok(0u64)
+        }
+    }
+}
+
+@c_fn("jolt_ffi_dispatch")
+pub fn enter_callback(token: u64, code: u64, args: [u64]) -> u64 {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let call = std.hot.box_take<Call>(token)
+        let bits = match call_guest(mut call, code, args) {
+            .Ok(word) => word
+            .Err(msg) => {
+                call.error = .Some(jolt.rt.core_natives.err_val(mut call.vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg))
+                0u64
+            }
+        }
+        std.hot.box_put(token, move call)
+        bits
+    }
+    }
+}
+
+priv fn free_temps(temps: Vec<u64>) needs { bbp.host.sys.BbpHostSys } {
+    for p in temps { bbp.host.sys.BbpHostSys.ffi_free(p) }
+}
+
+priv fn invoke(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, args: [jolt.vm.value.JVal],
+    mut guest_error: Option<jolt.vm.value.JVal>) -> Result<jolt.vm.value.JVal, str> needs { bbp.host.sys.BbpHostSys } {
+    if args.len() < 4 { return .Err("missing foreign function signature") }
+    let sig = jolt.rt.core_natives.get_str_arg(vm.heap, args[1])?
+    if sig.is_empty() || !args[2].is_fixnum() { return .Err("invalid signature") }
+    let fixed = args[2].as_fixnum().to_i32()
+    let capture = jolt.vm.value.is_truthy(args[3])
+    let start = if args[0].is_nil() { 5u64 } else { 4u64 }
+    if args.len() < start { return .Err("expected a function pointer") }
+    let ptr = if args[0].is_nil() {
+        jolt.rt.ffi_memory.unsigned(vm.heap, args[4])?
+    } else {
+        let symbol = jolt.rt.core_natives.get_str_arg(vm.heap, args[0])?
+        let address = bbp.host.sys.BbpHostSys.ffi_lookup([], symbol, 0i32)
+        if address == 0u64 { return .Err("no such native symbol: $symbol") }
+        address
+    }
+    if ptr == 0u64 { return .Err("null function pointer") }
+    let count = args.len() - start
+    // Infer a bare :& tail according to the C default promotions.
+    if fixed >= 0 && fixed.to_u64() + 1 == sig.len() && count > fixed.to_u64() {
+        for k in (start + fixed.to_u64())..args.len() {
+            let value = args[k]
+            if value.is_string() { sig.push("s") }
+            else if jolt.vm.ops.is_floating_val(vm.heap, value) { sig.push("d") }
+            else { sig.push("q") }
+        }
+    }
+    if sig.len() != count + 1 { return .Err("wrong number of foreign function arguments") }
+    let types: [u8] = sig
+    let temps: Vec<u64> = []
+    defer { free_temps(temps) }
+    let words: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let v = args[start + i]
+        if fixed >= 0 && i >= fixed.to_u64() && (v.is_nil() || v.is_bool()) && types[i + 1] == 'q' {
+            words.push(if jolt.vm.value.is_truthy(v) { 1u64 } else { 0u64 })
+        } else {
+            words.push(jolt.rt.ffi_memory.encode(vm.heap, types[i + 1], v, mut temps)?)
+        }
+    }
+    let result = 0u64
+    let native_error = 0i32
+    let token = if rt.ffi.callbacks.is_empty() {
+        0u64
+    } else {
+        rt.ffi.depth += 1u32
+        std.hot.box_new(Call {
+            vm: std.mem.replace(mut vm, jolt.vm.eval.Vm.new())
+            rt: std.mem.replace(mut rt, jolt.rt.core_natives.RuntimeHost.new())
+            temps: []
+            error: .None
+        })
+    }
+    let ok = bbp.host.sys.BbpHostSys.ffi_invoke(token, ptr, types, fixed, words, mut result, mut native_error)
+    if token != 0u64 {
+        let call = std.hot.box_into_inner<Call>(token)
+        vm = move call.vm
+        rt = move call.rt
+        guest_error = call.error
+        for p in call.temps { temps.push(p) }
+        rt.ffi.depth -= 1u32
+        if rt.ffi.depth == 0u32 {
+            for storage in rt.ffi.pending_release { bbp.host.sys.BbpHostSys.ffi_release(storage) }
+            rt.ffi.pending_release.clear()
+        }
+        if guest_error.is_some() { return .Ok(jolt.vm.value.JVal.nil()) }
+    }
+    if ok == 0i32 { return .Err("invalid native call signature") }
+    // A returned char* can alias an input, so decode it before freeing temps.
+    let v = jolt.rt.ffi_memory.decode(mut vm.heap, types[0], result)?
+    if !capture { return .Ok(v) }
+    .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [v, jolt.vm.value.JVal.fixnum(native_error.to_i64())]))
+}
+
+pub fn dispatch(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, id: u32, args: [jolt.vm.value.JVal])
+    -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { bbp.host.sys.BbpHostSys } {
+    let full = vm.host_fns[id.to_u64()].name.clone()
+    let name: view str = full[9..full.len()]
+    let guest_error: Option<jolt.vm.value.JVal> = .None
+    let res: Result<jolt.vm.value.JVal, str> = match name {
+        "__auto-reclaimed" => .Ok(jolt.vm.value.JVal.nil())
+        "__layout" => jolt.rt.ffi_layout.compile_layout(mut vm.heap, args)
+        "load-library" | "load-native" | "loaded?" | "load-system-library" | "system-library-candidates" | "find-symbol" | "dlsym-native" =>
+            library_operation(mut vm.heap, name, args)
+        "__cfn" | "__cfn-pointer" => bind_function(mut vm, mut rt, name == "__cfn-pointer", args)
+        "__invoke" => invoke(mut vm, mut rt, args, mut guest_error)
+        "__ccallable" | "free-callable" => callback_op(mut vm, mut rt, name, args)
+        _ => jolt.rt.ffi_memory.operation(mut vm, mut rt, name, args)
+    }
+    if guest_error is .Some(err) { return .Err(err) }
+    match res {
+        .Ok(v) => .Ok(v)
+        .Err(msg) => .Err(jolt.rt.core_natives.err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "jolt.ffi/$name: $msg"))
+    }
+}

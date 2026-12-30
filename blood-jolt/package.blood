@@ -7,7 +7,10 @@ Package {
         Dep { name: "katamari.prims", source: .Path { path: "../katamari/prims" }, caps: [] }
     ]
     ffi: Ffi {
+        common: Link { c_sources: ["native/ffi.c"], libs: ["ffi"] }
+        linux: Link { libs: ["dl"] }
         symbols: [
+            "jolt_ffi_*"
             "_NSGetArgv"
             "setenv"
             "unsetenv"

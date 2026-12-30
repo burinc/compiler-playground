@@ -1,0 +1,107 @@
+namespace jolt.rt.ffi_layout
+
+// ABI layout for pointers to ordinary, naturally aligned C aggregates on
+// the supported 64-bit targets. Emit the compact path tables consumed by
+// the shared jolt.ffi implementation. Arrays contribute only one element.
+@derive(Copy)
+priv struct Member {
+    path: jolt.vm.value.JVal
+    offset: u64
+    scalar: jolt.vm.value.JVal
+    count: u64
+    stride: u64
+}
+
+priv fn align_up(size: u64, alignment: u64) -> Result<u64, str> {
+    if size > std.i64.MAX.to_u64() - (alignment - 1) { return .Err("layout too large") }
+    .Ok((size + alignment - 1) / alignment * alignment)
+}
+
+priv fn layout(mut heap: jolt.vm.heap.Heap, desc: jolt.vm.value.JVal, path: jolt.vm.value.JVal,
+    mut members: Vec<Member>, depth: u32) -> Result<(u64, u64), str> {
+    if depth > 128u32 { return .Err("layout nesting too deep") }
+    let index = members.len()
+    members.push(Member { path, offset: 0u64, scalar: jolt.vm.value.JVal.nil(), count: 0u64, stride: 0u64 })
+    if desc.is_keyword() {
+        let size = jolt.rt.ffi_memory.width(jolt.rt.ffi_memory.scalar(heap, desc)?)
+        if size == 0u64 { return .Err("void field in layout") }
+        members[index].scalar = desc
+        return .Ok((size, size))
+    }
+    if !jolt.vm.ops.is_persistent_vector(heap, desc) { return .Err("expected a layout descriptor") }
+    let n = jolt.vm.ops.vec_count(heap, desc)
+    let kind = jolt.vm.ops.vec_nth(heap, desc, 0u32)?
+    let body = jolt.vm.ops.vec_nth(heap, desc, 1u32)?
+    if kind.word == jolt.vm.heap.intern_keyword(mut heap, .None, "array").word && n == 3u32 {
+        let count = jolt.rt.ffi_memory.unsigned(heap, jolt.vm.ops.vec_nth(heap, desc, 2u32)?)?
+        let marker = jolt.vm.heap.intern_keyword(mut heap, .Some("jolt.ffi"), "index")
+        let child_path = jolt.vm.ops.vec_conj(mut heap, path, marker)?
+        let (stride, alignment) = layout(mut heap, body, child_path, mut members, depth + 1u32)?
+        if count == 0u64 || count > std.i64.MAX.to_u64() / stride { return .Err("invalid array length in layout") }
+        members[index].count = count
+        members[index].stride = stride
+        return .Ok((count * stride, alignment))
+    }
+    let union = kind.word == jolt.vm.heap.intern_keyword(mut heap, .None, "union").word
+    if (!union && kind.word != jolt.vm.heap.intern_keyword(mut heap, .None, "struct").word)
+        || n != 2u32 || !jolt.vm.ops.is_persistent_vector(heap, body) || jolt.vm.ops.vec_count(heap, body) == 0u32 {
+        return .Err("expected a nonempty struct or union")
+    }
+    let size = 0u64
+    let alignment = 1u64
+    let names: Set<u64> = Set.new()
+    for i in 0u32..jolt.vm.ops.vec_count(heap, body) {
+        let field = jolt.vm.ops.vec_nth(heap, body, i)?
+        if !jolt.vm.ops.is_persistent_vector(heap, field) || jolt.vm.ops.vec_count(heap, field) != 2u32 {
+            return .Err("expected a [name type] pair")
+        }
+        let key = jolt.vm.ops.vec_nth(heap, field, 0u32)?
+        if !key.is_keyword() || heap.intern.keywords.entries[key.as_keyword_id().to_u64()].ns.is_some() || !names.insert(key.word) {
+            return .Err("expected a unique unqualified field keyword")
+        }
+        let child = jolt.vm.ops.vec_nth(heap, field, 1u32)?
+        let child_path = jolt.vm.ops.vec_conj(mut heap, path, key)?
+        let start = members.len()
+        let (width, align) = layout(mut heap, child, child_path, mut members, depth + 1u32)?
+        alignment = std.num.max(alignment, align)
+        if union {
+            size = std.num.max(size, width)
+        } else {
+            let offset = align_up(size, align)?
+            if width > std.i64.MAX.to_u64() - offset { return .Err("layout too large") }
+            for j in start..members.len() { members[j].offset += offset }
+            size = offset + width
+        }
+    }
+    .Ok((align_up(size, alignment)?, alignment))
+}
+
+pub fn compile_layout(mut heap: jolt.vm.heap.Heap, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() != 1 || args[0].is_keyword() { return .Err("expected a composite layout") }
+    let members: Vec<Member> = []
+    let empty = jolt.vm.ops.vec_from_slice(mut heap, [])
+    let (size, alignment) = layout(mut heap, args[0], empty, mut members, 0u32)?
+    let offsets: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    let types: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    let counts: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    let strides: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    for m in members {
+        offsets.push((m.path, jolt.rt.ffi_memory.word_val(mut heap, m.offset)))
+        if !m.scalar.is_nil() { types.push((m.path, m.scalar)) }
+        if m.count != 0u64 {
+            counts.push((m.path, jolt.rt.ffi_memory.word_val(mut heap, m.count)))
+            strides.push((m.path, jolt.rt.ffi_memory.word_val(mut heap, m.stride)))
+        }
+    }
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "size"), jolt.rt.ffi_memory.word_val(mut heap, size)),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "alignment"), jolt.rt.ffi_memory.word_val(mut heap, alignment)),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "descriptor"), args[0]),
+        (jolt.vm.heap.intern_keyword(mut heap, .Some("jolt.ffi"), "layout"), jolt.vm.value.JVal.true_val()),
+        (jolt.vm.heap.intern_keyword(mut heap, .Some("jolt.ffi"), "offsets"), jolt.vm.ops.map_from_pairs(mut heap, offsets)),
+        (jolt.vm.heap.intern_keyword(mut heap, .Some("jolt.ffi"), "types"), jolt.vm.ops.map_from_pairs(mut heap, types)),
+        (jolt.vm.heap.intern_keyword(mut heap, .Some("jolt.ffi"), "array-counts"), jolt.vm.ops.map_from_pairs(mut heap, counts)),
+        (jolt.vm.heap.intern_keyword(mut heap, .Some("jolt.ffi"), "array-strides"), jolt.vm.ops.map_from_pairs(mut heap, strides))
+    ]
+    .Ok(jolt.vm.ops.map_from_pairs(mut heap, pairs))
+}

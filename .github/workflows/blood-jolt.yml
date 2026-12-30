@@ -39,6 +39,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
+      - name: Ensure libffi headers are available
+        run: |
+          if ! pkg-config --exists libffi; then
+            sudo apt-get update
+            sudo apt-get install -y libffi-dev
+          fi
       - name: Lint
         run: make bloodlint
       - name: Test shared libraries and benchmark staging

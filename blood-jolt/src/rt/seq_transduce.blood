@@ -2025,6 +2025,11 @@ pub fn dispatch_seq_host(
     }
 
     // --- Collection predicates ---
+    if fn_name == "array?" {
+        let is_array = args.len() == 1 && jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, kind, _))
+            && jolt.rt.jvm_nio_util.is_array_kind(kind)
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(is_array)))
+    }
     if fn_name == "seqable?" {
         let ok = !args.is_empty() && (is_seqable_val(vm.heap, args[0])
             || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.Seqable")
@@ -10418,6 +10423,7 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let h_vec_concat = reg_st(mut vm, "vec-concat")
 
     // Pure predicates & collection primitives bound in clojure.core
+    let _ = bind_st(mut vm, "array?")
     let _ = bind_st(mut vm, "seqable?")
     let _ = bind_st(mut vm, "counted?")
     let _ = bind_st(mut vm, "sequential?")

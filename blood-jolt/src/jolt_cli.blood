@@ -556,7 +556,7 @@ priv fn resolve_cli_project(project_dir: str, parsed: ParsedCli) -> Result<jolt.
         let roots: Vec<str> = []
         for p in parsed.source_paths { push_unique_root(mut roots, p) }
         if roots.is_empty() { roots.push(project_dir.clone()) }
-        return .Ok(jolt.comp.deps.ResolvedProject { roots: move roots, main_opts: [] })
+        return .Ok(jolt.comp.deps.ResolvedProject { roots: move roots, main_opts: [], natives: [] })
     }
     jolt.comp.deps.resolve_project(project_dir, parsed.deps_file, parsed.aliases.view_of(), parsed.sdeps)
 }
@@ -884,8 +884,11 @@ pub fn dispatch_cli_host_leaf(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     let hu = host_fn_id.to_u64()
+    if hu < vm.host_fns.len() && vm.host_fns[hu].name.starts_with("jolt.ffi/") {
+        return jolt.rt.ffi.dispatch(mut vm, mut rt, host_fn_id, args)
+    }
     if hu >= vm.host_fns.len() {
         return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
     }
@@ -957,8 +960,11 @@ pub fn dispatch_cli_host_leaf_resumable(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
-) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     let hu = host_fn_id.to_u64()
+    if hu < vm.host_fns.len() && vm.host_fns[hu].name.starts_with("jolt.ffi/") {
+        return jolt.rt.core_natives.res_to_step(jolt.rt.ffi.dispatch(mut vm, mut rt, host_fn_id, args))
+    }
     if hu >= vm.host_fns.len() {
         return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
     }
@@ -1030,11 +1036,14 @@ pub fn dispatch_cli_host_resumable(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
-) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     if host_fn_id >= jolt.vm.eval.HFN_MC_DEREF && host_fn_id <= jolt.vm.eval.HFN_MC_MUT_CELL_SET {
         return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
     }
     let hu = host_fn_id.to_u64()
+    if hu < vm.host_fns.len() && vm.host_fns[hu].name.starts_with("jolt.ffi/") {
+        return jolt.rt.core_natives.res_to_step(jolt.rt.ffi.dispatch(mut vm, mut rt, host_fn_id, args))
+    }
     if hu >= vm.host_fns.len() {
         return .Throw(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
     }
@@ -1112,7 +1121,7 @@ priv fn load_ns_leaf(
     ns_name: str,
     reload: bool,
     reload_all: bool
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
     let saved_ns_root = vm.env.vars[vm.env.ns_var_id.to_u64()].root
     jolt.vm.heap.push_root(mut vm.heap, saved_ns_root)
@@ -1148,7 +1157,7 @@ priv fn load_ns_cli(
     ns_name: str,
     reload: bool,
     reload_all: bool
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
     let res = if reload || reload_all {
         jolt.comp.loader.load_ns_reload_with_gc(mut loader, mut vm, ns_name, reload_all) { mut vm2, is_gc, hid, args =>
@@ -1306,7 +1315,7 @@ priv fn eval_libspec_with_prefix_cli(
     is_use: bool,
     top_reload: bool,
     top_reload_all: bool
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     if sym_or_str_name(vm.heap, spec) is .Some(raw_ns) {
         let ns_name = if prefix.is_empty() { raw_ns } else { "$prefix.$raw_ns" }
         load_ns_leaf(cfg, mut loader, mut vm, mut rt, ns_name, top_reload, top_reload_all)?
@@ -1433,7 +1442,7 @@ priv fn eval_libspec_cli(
     is_use: bool,
     top_reload: bool,
     top_reload_all: bool
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     eval_libspec_with_prefix_cli(cfg, mut loader, mut vm, mut rt, caller_ns, "", spec, is_use, top_reload, top_reload_all)
 }
 
@@ -1445,7 +1454,7 @@ priv fn eval_require_args_cli(
     caller_ns: str,
     args: [jolt.vm.value.JVal],
     is_use: bool
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     let reload = false
     let reload_all = false
     let specs: Vec<jolt.vm.value.JVal> = []
@@ -1882,7 +1891,7 @@ priv fn exec_proto_leaf(
     proto_id: u32,
     args: [jolt.vm.value.JVal],
     ns_id: u32
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     let saved_cur = vm.cur_fiber_slot
     let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
         && saved_cur.to_u64() < vm.fibers.len()
@@ -2038,7 +2047,7 @@ priv fn eval_top_form_leaf(
     mut cur_ns: str,
     form_in: jolt.vm.value.JVal,
     file: str
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
 
@@ -2185,7 +2194,7 @@ priv fn eval_top_form_leaf_jval(
     mut cur_ns: str,
     form_in: jolt.vm.value.JVal,
     file: str
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
 
@@ -2313,7 +2322,7 @@ priv fn eval_source_leaf(
     mut cur_ns: str,
     source: str,
     file: str
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     let sbytes: [u8] = source
     let tree = jolt.parser.parse_bytes(sbytes) catch {
         perr => {
@@ -2368,7 +2377,7 @@ pub fn dispatch_cli_host(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     let hu = host_fn_id.to_u64()
     if hu >= vm.host_fns.len() {
         return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
@@ -2499,7 +2508,7 @@ priv fn try_eval_cli_directive(
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut cur_ns: str,
     form_in: jolt.vm.value.JVal
-) -> Result<Option<jolt.vm.value.JVal>, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+) -> Result<Option<jolt.vm.value.JVal>, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys } {
     if !jolt.comp.form.is_list(vm.heap, form_in) {
         return .Ok(.None)
     }
@@ -3376,6 +3385,13 @@ pub fn run_jolt_cli_in_dir(
         _ => ()
     }
 
+    for spec in project.natives {
+        if jolt.rt.ffi.open_first(spec.paths.view_of()).is_none() && !spec.optional {
+            let tried = format_path_output(spec.paths.view_of())
+            std.sys.Stdio.eprintln("error: could not load :jolt/native library '${spec.name}' (candidates: $tried)")
+            return 2
+        }
+    }
     let cache_cfg = make_cache_cfg(env_cfg)
     let env_map = std.sys.Env.snapshot()
     let cfg = CliLoaderConfig {
@@ -3418,6 +3434,7 @@ pub fn run_jolt_cli_in_dir(
     }
     let opt = jolt.opt.runtime.OptEngine.disabled()
     defer {
+        jolt.rt.ffi.release(mut rt.ffi)
         opt.destroy()
         jit_engine.destroy()
         jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)

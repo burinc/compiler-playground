@@ -89,6 +89,7 @@ pub struct StmTxnState {
 }
 
 pub struct RuntimeHost {
+    pub ffi: jolt.rt.ffi.State
     pub classes: jolt.rt.jvm_classes.ClassRegistry
     pub jvm: jolt.rt.jvm_nio_util.JvmStore
     pub regex: jolt.rt.regex.RegexCache
@@ -167,6 +168,7 @@ pub struct RuntimeHost {
 
 pub fn RuntimeHost.new() -> RuntimeHost {
     RuntimeHost {
+        ffi: jolt.rt.ffi.State.new()
         classes: jolt.rt.jvm_classes.ClassRegistry.new()
         jvm: jolt.rt.jvm_nio_util.JvmStore.new()
         regex: jolt.rt.regex.RegexCache.new()
@@ -242,7 +244,7 @@ pub fn RuntimeHost.new() -> RuntimeHost {
 // Common helpers
 // ============================================================================
 
-priv fn err_val(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
+pub fn err_val(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
     jolt.vm.eval.make_throwable(mut vm, class_id, msg, jolt.vm.value.JVal.nil())
 }
 
@@ -518,7 +520,7 @@ priv fn reg_ns_fn(mut vm: jolt.vm.eval.Vm, ns_name: str, name: str) -> u32 {
     jolt.rt.seq_transduce.reg_bind_host(mut vm, ns_name, name)
 }
 
-priv fn get_str_arg(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
+pub fn get_str_arg(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<str, str> {
     if v.is_string() {
         return .Ok(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id()))
     }
@@ -4052,6 +4054,7 @@ pub fn read_stdin_line(mut rt: RuntimeHost) -> Option<str> needs { std.sys.Stdio
 pub fn push_runtime_roots(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost) -> u64 {
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, rt.hierarchy)
+    for cb in rt.ffi.callbacks.values_view() { jolt.vm.heap.push_root(mut vm.heap, cb.callee) }
     for v in rt.scheme_env.values_view() {
         jolt.vm.heap.push_root(mut vm.heap, v)
     }
@@ -4511,6 +4514,20 @@ pub fn call_with_host(
             }
         }
     }
+    call_in_fiber(mut vm, mut rt, callee, args, false, run_vm)
+}
+
+// Native callbacks use the same scheduler suspension and GC roots as a
+// regular host re-entry, with a driver that also services nested FFI calls.
+pub fn call_in_fiber(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    callee: jolt.vm.value.JVal,
+    args: [jolt.vm.value.JVal],
+    foreign: bool,
+    drive: (mut jolt.vm.eval.Vm, mut RuntimeHost) -> ()
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let nil_v = jolt.vm.value.JVal.nil()
     // Re-enter VM via pre-registered trampoline proto on a temporary fiber slot,
     // saving/restoring outer scheduler state so concurrent ready fibers are untouched.
     let saved_cur = vm.cur_fiber_slot
@@ -4537,6 +4554,7 @@ pub fn call_with_host(
 
     let su = slot.to_u64()
     vm.fibers[su].pm_depth = parent_pm
+    vm.fibers[su].in_foreign_callback = foreign
     vm.fibers[su].regs = [callee, args_vec, nil_v]
     vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
         proto_id: rt.tramp_proto_id
@@ -4558,7 +4576,7 @@ pub fn call_with_host(
     vm.saved_ready_queues.push(move suspended_slots)
 
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
-    run_vm(mut vm, mut rt)
+    drive(mut vm, mut rt)
 
     let sq_len = vm.saved_ready_queues.len()
     if sq_len > 0 {
@@ -4622,6 +4640,7 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
     }
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, rt.hierarchy)
+    for cb in rt.ffi.callbacks.values_view() { jolt.vm.heap.push_root(mut vm.heap, cb.callee) }
     for v in rt.scheme_env.values_view() {
         jolt.vm.heap.push_root(mut vm.heap, v)
     }
@@ -5110,7 +5129,7 @@ priv fn is_ws_cp(cp: u32) -> bool {
     false
 }
 
-priv fn realize_seq_items(
+pub fn realize_seq_items(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
     coll: jolt.vm.value.JVal
@@ -8736,6 +8755,15 @@ priv fn dispatch_jolt_host(
     name: str,
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if name == "find-var" && args.len() == 2 {
+        let .Ok(ns) = get_str_arg(vm.heap, args[0]) else { return .Ok(jolt.vm.value.JVal.nil()) }
+        let .Ok(sym) = get_str_arg(vm.heap, args[1]) else { return .Ok(jolt.vm.value.JVal.nil()) }
+        if jolt.vm.var_ns.find_var(vm.env, ns, sym) is .Some(vid) { return .Ok(jolt.vm.value.JVal.var_id(vid)) }
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    if name == "thread-id" && args.is_empty() {
+        return .Ok(jolt.vm.ops.make_long(mut vm.heap, vm.heap.domain_id.to_i64()))
+    }
     if name == "bytes-allocated" || name == "current-memory-bytes" || name == "static-memory-bytes" {
         let live = jolt.rt.jvm_lang_math.approx_heap_live_bytes_with_jvm(vm.heap, rt.jvm)
         return .Ok(jolt.vm.ops.make_long(mut vm.heap, live))
@@ -12638,9 +12666,11 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         "reset-maximum-memory-bytes!", "static-memory-bytes",
         "gc-count", "gc-trip-bytes", "gc-old-growth-bytes",
         "mutex-allocations", "set-source-roots!", "delete-file!", "drain-cleaners!",
-        "offload-sleep", "offload-hash"
+        "offload-sleep", "offload-hash", "find-var", "thread-id"
     ]
     for nm in jhost_names { let _ = reg_ns_fn(mut vm, "jolt.host", nm) }
+    for nm in jolt.rt.ffi.host_names() { let _ = reg_ns_fn(mut vm, "jolt.ffi", nm) }
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.ffi", "null", jolt.vm.value.JVal.fixnum(0))
     init_default_java_lang_imports(mut vm.env, vm.env.user_ns_id)
     init_default_java_lang_imports(mut vm.env, vm.env.core_ns_id)
 
@@ -12670,7 +12700,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     }
     // 2. seq_transduce bound `clojure.core/*` (host fn name is `__st/$nm`)
     let st_core: [str] = [
-        "seqable?", "counted?", "sequential?", "coll?", "vector?", "list?",
+        "seqable?", "array?", "counted?", "sequential?", "coll?", "vector?", "list?",
         "map?", "set?", "seq?", "record?", "associative?", "indexed?",
         "reversible?", "reduced?", "reduced", "unreduced", "ensure-reduced",
         "cons", "conj", "empty", "get", "get-in", "contains?", "find",
@@ -12784,9 +12814,10 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "reset-maximum-memory-bytes!", "static-memory-bytes",
         "gc-count", "gc-trip-bytes", "gc-old-growth-bytes",
         "mutex-allocations", "set-source-roots!", "delete-file!", "drain-cleaners!",
-        "offload-sleep", "offload-hash"
+        "offload-sleep", "offload-hash", "find-var", "thread-id"
     ]
     for nm in jhost_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.host/$nm") }
+    for nm in jolt.rt.ffi.host_names() { let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.ffi/$nm") }
     // 8. Compiler / interop host fns (exact 35 registered by `ensure_compiler_runtime`)
     let comp_names: [str] = [
         "jolt.comp/record-get", "jolt.comp/record-assoc",
@@ -13187,6 +13218,16 @@ priv fn dispatch_interop_resumable(
     for i in 2..args.len() { rest.push(args[i]) }
     let nil_v = jolt.vm.value.JVal.nil()
 
+    // jolt.ffi arenas expose their close operation as a function in the
+    // arena map. Keep it on the active driver so it can release native blocks.
+    if mname == "close" && rest.is_empty() && jolt.vm.ops.is_map_val(vm.heap, recv) {
+        let marker = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt.ffi"), "arena")
+        if jolt.vm.ops.map_get(vm.heap, recv, marker, nil_v).is_true() {
+            let key = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "close")
+            let close = jolt.vm.ops.map_get(vm.heap, recv, key, nil_v)
+            return .Some(.TailCall { callee: close, args: [] })
+        }
+    }
     if recv.is_var() {
         let vid = recv.as_var_id()
         let vu = vid.to_u64()
