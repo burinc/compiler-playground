@@ -1677,7 +1677,7 @@ test "jolt_cli_e2e_bundle_nested_require_and_partial_fixture" {
             std.path.join(sdir, "inner.clj"),
             """
             (ns dyn.inner)
-            (def v @(requiring-resolve 'dyn.leaf/lv))
+            (def v (let [r (requiring-resolve 'dyn.leaf/lv)] @r))
             """
         )
         write_text_checked(
@@ -1688,6 +1688,62 @@ test "jolt_cli_e2e_bundle_nested_require_and_partial_fixture" {
             (defn -main [& _] (println (str "DYN|" x)))
             """
         )
+        // S8: Macro executing requiring-resolve during macroexpansion.
+        let mdir = std.path.join(tmp.path(), "macdep")
+        let _ = try std.sys.Fs.make_dir_all(mdir)
+        write_text_checked(
+            std.path.join(mdir, "helper.clj"),
+            """
+            (ns macdep.helper)
+            (def val 123)
+            """
+        )
+        write_text_checked(
+            std.path.join(mdir, "user.clj"),
+            """
+            (ns macdep.user)
+            (defmacro pull-val [] @(requiring-resolve 'macdep.helper/val))
+            (def got (pull-val))
+            (defn -main [& _] (println (str "MAC|" got)))
+            """
+        )
+        let (cm, om, em) = run_captured(
+            ["--source-paths", tmp.path().clone(), "run", "-m", "macdep.user"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(cm == 0, "S8 macro requiring-resolve failed stderr='$em'")
+        assert_msg(om.contains("MAC|123\n"), "S8 macro output mismatch: '$om'")
+
+        // S9 + S10: Dynamic *ns* binding in eval, load-string root isolation, and ex-info preservation in nested eval.
+        write_text_checked(
+            std.path.join(sdir, "semantics.clj"),
+            """
+            (ns dyn.semantics)
+            (create-ns 'dyn.other)
+            (def before-ns (ns-name *ns*))
+            (binding [*ns* (the-ns 'dyn.other)]
+              (eval '(def bound-x 42)))
+            (def after-bind-ns (ns-name *ns*))
+            (def _ (load-string "(in-ns 'dyn.other)"))
+            (def after-ls-ns (ns-name *ns*))
+            (def ex-k (try
+                        (eval '(throw (ex-info "boom" {:k 9})))
+                        (catch clojure.lang.ExceptionInfo e
+                          (:k (ex-data e)))))
+            (defn -main [& _]
+              (println (str "SEM|" @(resolve 'dyn.other/bound-x) "|" before-ns "|" after-bind-ns "|" after-ls-ns "|" ex-k)))
+            """
+        )
+        let (cs, os, es) = run_captured(
+            ["--source-paths", tmp.path().clone(), "run", "-m", "dyn.semantics"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(cs == 0, "S9/S10 semantics failed stderr='$es'")
+        assert_msg(os.contains("SEM|42|dyn.semantics|dyn.semantics|dyn.semantics|9\n"), "S9/S10 output mismatch: '$os'")
         let dbundle = std.path.join(tmp.path(), "dyn.jbl1")
         let (cdb, _odb, edb) = run_captured(
             ["--source-paths", tmp.path().clone(), "bundle", "--stats", "-o", dbundle.clone(), "-m", "dyn.outer", "--include", "dyn.inner"],

@@ -770,16 +770,43 @@ priv fn current_warn_on_reflection(vm: jolt.vm.eval.Vm) -> jolt.vm.value.JVal {
 
 priv fn active_loader_ns_name(vm: jolt.vm.eval.Vm) -> str {
     let slot = vm.cur_fiber_slot
-    if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() {
+    if vm.env.ns_var_id != jolt.vm.value.NO_ID {
+        let nv = if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() && vm.fibers[slot.to_u64()].alive {
+            jolt.vm.eval.resolve_var_value(vm, slot, vm.env.ns_var_id)
+        } else {
+            vm.env.vars[vm.env.ns_var_id.to_u64()].root
+        }
+        if nv.is_obj() {
+            let u = nv.as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                    let tu = type_id.to_u64()
+                    if tu < vm.env.types.len() && vm.env.types[tu].ns_name == "__jolt.rt" && vm.env.types[tu].name == "Namespace" && !fields.is_empty() {
+                        if jolt.vm.ops.as_i64_exact(vm.heap, fields[0]) is .Some(id) {
+                            let nu = id.to_u64()
+                            if nu < vm.env.namespaces.len() {
+                                return vm.env.namespaces[nu].name.clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if nv.is_string() {
+            let s = jolt.vm.intern.get_str(vm.heap.intern.strings, nv.as_string_id())
+            if jolt.vm.var_ns.find_ns(vm.env, s).is_some() {
+                return s
+            }
+        } else if jolt.comp.form.symbol_name(vm.heap, nv) is .Some(s) {
+            if jolt.vm.var_ns.find_ns(vm.env, s).is_some() {
+                return s
+            }
+        }
+    }
+    if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() && vm.fibers[slot.to_u64()].alive {
         let nid = vm.fibers[slot.to_u64()].current_ns_id.to_u64()
         if nid < vm.env.namespaces.len() {
             return vm.env.namespaces[nid].name.clone()
-        }
-    }
-    if vm.env.ns_var_id != jolt.vm.value.NO_ID {
-        let rv = vm.env.vars[vm.env.ns_var_id.to_u64()].root
-        if rv.is_string() {
-            return jolt.vm.intern.get_str(vm.heap.intern.strings, rv.as_string_id())
         }
     }
     "user"
@@ -992,10 +1019,9 @@ priv fn dispatch_loader_host(
             let res = eval_string_in_ns(mut loader, mut vm, mut st, src, "<load-string>", mut reloaded, host_dispatch_gc)
             jolt.vm.heap.pop_roots(mut vm.heap, ns_rm)
             if vm.env.ns_var_id != jolt.vm.value.NO_ID {
-                let restored_dyn = saved_slot != jolt.vm.value.NO_ID
-                    && jolt.vm.eval.set_var_in_fiber(mut vm, saved_slot, vm.env.ns_var_id, saved_ns_dyn).is_ok()
-                if !restored_dyn {
-                    jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
+                jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
+                if saved_slot != jolt.vm.value.NO_ID {
+                    let _ = jolt.vm.eval.set_var_in_fiber(mut vm, saved_slot, vm.env.ns_var_id, saved_ns_dyn)
                 }
             }
             if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
@@ -1033,13 +1059,132 @@ priv fn dispatch_loader_host(
                 warn_on_reflection: current_warn_on_reflection(vm)
             }
             let reloaded: Set<str> = Set.new()
-            return match eval_top_level_form(mut loader, mut vm, mut st, args[0], mut reloaded, host_dispatch_gc) {
-                .Ok(v) => .Ok(v)
-                .Err(d) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message, jolt.vm.value.JVal.nil()))
-            }
+            return eval_runtime_form_jval(mut loader, mut vm, mut st, args[0], mut reloaded, host_dispatch_gc)
         }
     }
     host_dispatch_gc(mut vm, false, host_fn_id, args)
+}
+
+priv fn eval_runtime_form_jval(
+    mut loader: Loader,
+    mut vm: jolt.vm.eval.Vm,
+    mut st: EvalFrameState,
+    form_in: jolt.vm.value.JVal,
+    mut reloaded_set: Set<str>,
+    host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, form_in)
+
+    let form_cur = if jolt.comp.form.is_seq_form(vm.heap, form_in) {
+        vm.gc_inhibit += 1u32
+        let r_res = jolt.comp.expander.realize_list_spine(mut vm, st.cur_ns_id, form_in) { mut vm2, hid, hargs =>
+            host_dispatch_gc(mut vm2, false, hid, hargs)
+        }
+        vm.gc_inhibit -= 1u32
+        match r_res {
+            .Ok(f) => f
+            .Err(msg) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, msg, jolt.vm.value.JVal.nil()))
+            }
+        }
+    } else {
+        form_in
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form_cur)
+
+    if jolt.comp.form.list_first_head(vm.heap, form_cur) is .Some(h1) {
+        if is_bare_sym(vm.heap, h1, "do") {
+            let items = jolt.comp.form.seq_items(vm.heap, form_cur)
+            let last_v = jolt.vm.value.JVal.nil()
+            for i in 1..items.len() {
+                match eval_runtime_form_jval(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch_gc) {
+                    .Ok(v) => last_v = v
+                    .Err(exc) => {
+                        jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                        return .Err(exc)
+                    }
+                }
+            }
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(last_v)
+        }
+    }
+
+    let dir1 = try_eval_loader_directive(mut loader, mut vm, mut st, form_cur, mut reloaded_set, host_dispatch_gc)
+    match move dir1 {
+        .Ok(.Some(v)) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Ok(v)
+        }
+        .Ok(.None) => ()
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message, jolt.vm.value.JVal.nil()))
+        }
+    }
+
+    let exp_ctx = jolt.comp.expander.ExpandCtx.new(st.cur_ns)
+    exp_ctx.cur_ns_id = st.cur_ns_id
+    vm.gc_inhibit += 1u32
+    let exp_res = jolt.comp.expander.macroexpand_with(mut vm, mut exp_ctx, form_cur) { mut vm2, hid, hargs =>
+        host_dispatch_gc(mut vm2, false, hid, hargs)
+    }
+    vm.gc_inhibit -= 1u32
+    let form = match exp_res {
+        .Ok(f) => f
+        .Err(msg) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, msg, jolt.vm.value.JVal.nil()))
+        }
+    }
+    jolt.vm.heap.push_root(mut vm.heap, form)
+    if form.word != form_cur.word {
+        if jolt.comp.form.list_first_head(vm.heap, form) is .Some(h2) {
+            if is_bare_sym(vm.heap, h2, "do") {
+                let items = jolt.comp.form.seq_items(vm.heap, form)
+                let last_v = jolt.vm.value.JVal.nil()
+                for i in 1..items.len() {
+                    match eval_runtime_form_jval(mut loader, mut vm, mut st, items[i], mut reloaded_set, host_dispatch_gc) {
+                        .Ok(v) => last_v = v
+                        .Err(exc) => {
+                            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                            return .Err(exc)
+                        }
+                    }
+                }
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(last_v)
+            }
+        }
+        let dir2 = try_eval_loader_directive(mut loader, mut vm, mut st, form, mut reloaded_set, host_dispatch_gc)
+        match move dir2 {
+            .Ok(.Some(v)) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Ok(v)
+            }
+            .Ok(.None) => ()
+            .Err(d) => {
+                jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+                return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message, jolt.vm.value.JVal.nil()))
+            }
+        }
+    }
+
+    let pid_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, st.cur_ns, form, "__loader_eval__") { mut vm2, hid, hargs =>
+        host_dispatch_gc(mut vm2, false, hid, hargs)
+    }
+    let pid = match move pid_res {
+        .Ok(p) => p
+        .Err(d) => {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+            return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message, jolt.vm.value.JVal.nil()))
+        }
+    }
+    let exec_res = exec_init_proto(mut loader, mut vm, pid, st.cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+    exec_res
 }
 
 priv fn exec_proto_with_host(
@@ -2530,6 +2675,9 @@ priv fn is_preregistered_ns(
 ) -> bool needs { std.sys.Fs } {
     if loader.builtins.contains(ns_name) {
         return true
+    }
+    if vm.load_state.identities.get_view(ns_name) is .Some(ident) {
+        return ident.origin is .Builtin
     }
     if loader.failed_ns.contains(ns_name) || vm.load_state.failed_ns.contains(ns_name) {
         return false

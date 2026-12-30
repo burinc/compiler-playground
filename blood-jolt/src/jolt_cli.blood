@@ -1497,7 +1497,7 @@ priv fn load_ns_cli(
                 let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
                 .Ok(jolt.vm.value.JVal.nil())
             } else {
-                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, args)
+                dispatch_cli_host(cfg, mut vm2, mut rt, hid, args)
             }
         }
     } else {
@@ -1506,7 +1506,7 @@ priv fn load_ns_cli(
                 let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
                 .Ok(jolt.vm.value.JVal.nil())
             } else {
-                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, args)
+                dispatch_cli_host(cfg, mut vm2, mut rt, hid, args)
             }
         }
     }

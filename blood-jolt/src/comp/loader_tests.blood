@@ -4437,6 +4437,22 @@ priv fn run_bundle_review_regressions(base: str) -> Result<(), str> needs { std.
     if var_i64(vm_s7, "rv.flagbad", "ans") != .Some(55) || l_s7.bundle_stats.source_reads_avoided != 0 {
         return .Err("S7 fallback value or avoided counter mismatch")
     }
+
+    // S11: Deleting source for a previously loaded source ns must fail explicit reload.
+    let s11_path = pjoin(pkg, "ephemeral.clj")
+    write_file(s11_path, "(ns rv.ephemeral)\n(def val 11)\n")
+    let vm_s11 = make_loader_vm()
+    let l_s11 = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.disabled())
+    if jolt.comp.loader.load_ns_with_gc(mut l_s11, mut vm_s11, "rv.ephemeral", loader_test_host_gc) is .Err(d) {
+        return .Err("S11 initial load failed: ${d.message}")
+    }
+    std.sys.Fs.remove(s11_path) catch { err => return .Err("S11 remove failed: ${err.path}") }
+    match jolt.comp.loader.load_ns_reload_with_gc(mut l_s11, mut vm_s11, "rv.ephemeral", false, loader_test_host_gc) {
+        .Ok(()) => return .Err("S11 reload silently succeeded after source deletion")
+        .Err(d) => if !d.message.contains("Could not locate namespace") {
+            return .Err("S11 unexpected reload error: ${d.message}")
+        }
+    }
     .Ok(())
 }
 
