@@ -5630,9 +5630,8 @@ pub fn run_jolt_cli_in_dir(
                 expected_fingerprint: fp
                 host_lookup: move lookup
                 run_restore_hooks: true
-                ffi_sizes: hook_sizes
             }
-            match jolt.comp.snapshot.read_app_snapshot_file_io(app_path, thaw_opts) {
+            match jolt.comp.snapshot.read_app_snapshot_file_io(app_path, thaw_opts, hook_sizes) {
                 .Ok(thawed) => {
                     pre_ffi_sizes = hook_sizes
                     let fup = if thawed.meta.first_user_proto_id > 0u32 && thawed.meta.first_user_proto_id.to_u64() <= thawed.vm.protos.len() {

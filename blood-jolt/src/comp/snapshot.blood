@@ -256,7 +256,6 @@ pub struct SnapshotThawOptions {
     pub expected_fingerprint: u64
     pub host_lookup: Map<str, u32>
     pub run_restore_hooks: bool = true
-    pub ffi_sizes: u64 = 0u64
 }
 
 @derive(Eq, Show)
@@ -2923,15 +2922,18 @@ priv fn call_hook_io(
 
 priv fn thaw_app_snapshot_io_impl(
     bytes: [u8],
-    opts: SnapshotThawOptions
+    opts: SnapshotThawOptions,
+    ffi_sizes: u64
 ) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
+    if ffi_sizes == 0u64 {
+        return .Err(.PolicyViolation {
+            detail: "IO snapshot thaw requires an initialized FFI registry handle"
+        })
+    }
     let run_hooks = opts.run_restore_hooks
-    let ffi_sizes = opts.ffi_sizes
     let (vm, rt, header, meta, hooks, native_manifest, pre_restore_init_events) =
         thaw_core_before_hooks(bytes, opts)?
-    if ffi_sizes != 0u64 {
-        rt.ffi.sizes = ffi_sizes
-    }
+    rt.ffi.sizes = ffi_sizes
 
     let executed: Vec<RestoreHookSpec> = []
     if run_hooks {
@@ -3081,7 +3083,8 @@ priv fn read_app_snapshot_file_impl(
 
 priv fn read_app_snapshot_file_io_impl(
     path: str,
-    opts: SnapshotThawOptions
+    opts: SnapshotThawOptions,
+    ffi_sizes: u64
 ) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     let bytes = std.sys.Fs.read(path) catch {
         err => {
@@ -3092,7 +3095,7 @@ priv fn read_app_snapshot_file_io_impl(
             })
         }
     }
-    thaw_app_snapshot_io_impl(bytes.view_of(), opts)
+    thaw_app_snapshot_io_impl(bytes.view_of(), opts, ffi_sizes)
 }
 
 // ============================================================================
@@ -3129,7 +3132,8 @@ pub fn write_app_snapshot_file(
 
 pub fn read_app_snapshot_file_io(
     path: str,
-    opts: SnapshotThawOptions
+    opts: SnapshotThawOptions,
+    ffi_sizes: u64
 ) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
-    read_app_snapshot_file_io_impl(path, opts)
+    read_app_snapshot_file_io_impl(path, opts, ffi_sizes)
 }

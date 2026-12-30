@@ -45,9 +45,10 @@ priv fn thaw_app_snapshot(
 
 priv fn thaw_app_snapshot_io(
     bytes: [u8],
-    opts: SnapshotThawOptions
+    opts: SnapshotThawOptions,
+    ffi_sizes: u64
 ) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
-    thaw_app_snapshot_io_impl(bytes, opts)
+    thaw_app_snapshot_io_impl(bytes, opts, ffi_sizes)
 }
 
 priv fn read_app_snapshot_file(
@@ -892,7 +893,9 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
             host_lookup: default_core_host_lookup()
             run_restore_hooks: true
         }
-        let .Ok(thawed) = read_app_snapshot_file_io(snap_path, topts) else {
+        let sz_hooks = jolt.rt.ffi.new_registry()
+        let .Ok(thawed) = read_app_snapshot_file_io(snap_path, topts, sz_hooks) else {
+            jolt.rt.ffi.drop_registry(sz_hooks)
             tmp.close_quiet()
             assert false
             return
@@ -909,12 +912,13 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
 
         // Verify the process-local resource was reopened with the post-thaw disk content
         // AND that the live IoReader handle created by the restore hook works via `.readLine`!
-        let .Some(rc_vid) = jolt.vm.var_ns.find_var(thawed.vm.env, "app.hooks", "reopened-content") else { tmp.close_quiet(); assert false; return }
+        let .Some(rc_vid) = jolt.vm.var_ns.find_var(thawed.vm.env, "app.hooks", "reopened-content") else { jolt.rt.ffi.drop_registry(sz_hooks); tmp.close_quiet(); assert false; return }
         let rc_atom = thawed.vm.env.vars[rc_vid.to_u64()].root
         if thawed.vm.heap.objs[rc_atom.as_obj_id().to_u64()].obj is .Atom { val, .. } {
             assert val.is_string()
             assert jolt.vm.intern.get_str(thawed.vm.heap.intern.strings, val.as_string_id()) == "reopened-post-thaw-v2"
         } else {
+            jolt.rt.ffi.drop_registry(sz_hooks)
             tmp.close_quiet()
             assert false
             return
@@ -922,6 +926,7 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
         let tv_h = move thawed.vm
         let trt_h = move thawed.rt
         let .Ok(line_v) = jolt.rt.core_natives.eval_var_call(mut tv_h, mut trt_h, "app.hooks", "read-reopened-line", []) else {
+            jolt.rt.ffi.drop_registry(sz_hooks)
             tmp.close_quiet()
             assert false
             return
@@ -930,6 +935,7 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
         assert jolt.vm.intern.get_str(tv_h.heap.intern.strings, line_v.as_string_id()) == "reopened-post-thaw-v2"
         // Now that the restore hook opened a live IoReader handle, re-checking saveability rejects it!
         assert check_snapshot_saveable(tv_h, trt_h) is .Err(_)
+        jolt.rt.ffi.drop_registry(sz_hooks)
 
         // Verify `run_restore_hooks: false` skips hooks cleanly.
         let topts_no_hooks = SnapshotThawOptions {
@@ -955,11 +961,14 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
             host_lookup: default_core_host_lookup()
             run_restore_hooks: true
         }
-        let .Ok(thawed_io) = thaw_app_snapshot_io(snap_bytes_io.view_of(), topts_io) else {
+        let sz_io = jolt.rt.ffi.new_registry()
+        let .Ok(thawed_io) = thaw_app_snapshot_io(snap_bytes_io.view_of(), topts_io, sz_io) else {
+            jolt.rt.ffi.drop_registry(sz_io)
             tmp.close_quiet()
             assert false
             return
         }
+        jolt.rt.ffi.drop_registry(sz_io)
         let .Some(rc_vid2) = jolt.vm.var_ns.find_var(thawed_io.vm.env, "app.hooks", "reopened-content") else { tmp.close_quiet(); assert false; return }
         let rc_atom2 = thawed_io.vm.env.vars[rc_vid2.to_u64()].root
         if thawed_io.vm.heap.objs[rc_atom2.as_obj_id().to_u64()].obj is .Atom { val, .. } {
@@ -1145,10 +1154,17 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
             }
             let .Ok(bs_throw) = freeze_app_snapshot(mut vm_io, mut rt_io, opts_throw) else { tmp.close_quiet(); assert false; return }
             let to_io = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true }
-            match thaw_app_snapshot_io(bs_throw.view_of(), to_io) {
+            let sz_throw = jolt.rt.ffi.new_registry()
+            match thaw_app_snapshot_io(bs_throw.view_of(), to_io, sz_throw) {
                 .Err(.RestoreHookFailed { message, .. }) => assert message.contains("fd-boom")
-                _ => { tmp.close_quiet(); assert false; return }
+                _ => {
+                    jolt.rt.ffi.drop_registry(sz_throw)
+                    tmp.close_quiet()
+                    assert false
+                    return
+                }
             }
+            jolt.rt.ffi.drop_registry(sz_throw)
 
             let opts_miss = SnapshotFreezeOptions {
                 app_name: "fd-miss"
@@ -1160,10 +1176,17 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
                 discover_restore_hooks: false
             }
             let .Ok(bs_miss) = freeze_app_snapshot(mut vm_io, mut rt_io, opts_miss) else { tmp.close_quiet(); assert false; return }
-            match thaw_app_snapshot_io(bs_miss.view_of(), to_io) {
+            let sz_fd_miss = jolt.rt.ffi.new_registry()
+            match thaw_app_snapshot_io(bs_miss.view_of(), to_io, sz_fd_miss) {
                 .Err(.RestoreHookMissing { var_name, .. }) => assert var_name == "no-such-hook!"
-                _ => { tmp.close_quiet(); assert false; return }
+                _ => {
+                    jolt.rt.ffi.drop_registry(sz_fd_miss)
+                    tmp.close_quiet()
+                    assert false
+                    return
+                }
             }
+            jolt.rt.ffi.drop_registry(sz_fd_miss)
 
             // Directly verify cleanup_io_fds resets raw_fd, fd_backed, closed, and drains deferred_close_fds.
             let (vm_c, rt_c) = boot_app_vm()
@@ -1257,9 +1280,18 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
                 discover_restore_hooks: false
             }
             let .Ok(bs_ok) = freeze_app_snapshot(mut vm_f, mut rt_f, opts_ok) else { tmp.close_quiet(); assert false; return }
+            let to_zero = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true }
+            match thaw_app_snapshot_io(bs_ok.view_of(), to_zero, 0u64) {
+                .Err(.PolicyViolation { detail }) => assert detail.contains("FFI registry")
+                _ => { tmp.close_quiet(); assert false; return }
+            }
+            match read_app_snapshot_file_io(snap_path, to_zero, 0u64) {
+                .Err(.PolicyViolation { detail }) => assert detail.contains("FFI registry")
+                _ => { tmp.close_quiet(); assert false; return }
+            }
             let sz_ok = jolt.rt.ffi.new_registry()
-            let to_ok = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true, ffi_sizes: sz_ok }
-            match thaw_app_snapshot_io(bs_ok.view_of(), to_ok) {
+            let to_ok = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true }
+            match thaw_app_snapshot_io(bs_ok.view_of(), to_ok, sz_ok) {
                 .Ok(th_ok) => {
                     let (a_cnt, s_cnt) = jolt.rt.ffi.live_registry_counts(sz_ok)
                     assert a_cnt == 1u64
@@ -1284,8 +1316,8 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
             }
             let .Ok(bs_fail) = freeze_app_snapshot(mut vm_f, mut rt_f, opts_fail) else { tmp.close_quiet(); assert false; return }
             let sz_fail = jolt.rt.ffi.new_registry()
-            let to_fail = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true, ffi_sizes: sz_fail }
-            match thaw_app_snapshot_io(bs_fail.view_of(), to_fail) {
+            let to_fail = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true }
+            match thaw_app_snapshot_io(bs_fail.view_of(), to_fail, sz_fail) {
                 .Err(.RestoreHookFailed { message, .. }) => assert message.contains("ffi-boom")
                 _ => {
                     jolt.rt.ffi.drop_registry(sz_fail)
@@ -1308,8 +1340,8 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
             }
             let .Ok(bs_miss_hk) = freeze_app_snapshot(mut vm_f, mut rt_f, opts_miss_hk) else { tmp.close_quiet(); assert false; return }
             let sz_miss = jolt.rt.ffi.new_registry()
-            let to_miss = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true, ffi_sizes: sz_miss }
-            match thaw_app_snapshot_io(bs_miss_hk.view_of(), to_miss) {
+            let to_miss = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true }
+            match thaw_app_snapshot_io(bs_miss_hk.view_of(), to_miss, sz_miss) {
                 .Err(.RestoreHookMissing { var_name, .. }) => assert var_name == "no-such-hook!"
                 _ => {
                     jolt.rt.ffi.drop_registry(sz_miss)

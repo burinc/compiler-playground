@@ -1579,7 +1579,10 @@ test "jolt_cli_e2e_main_aliases" {
             """)
         let (co4, oo4, eo4) = run_captured(["--tier2", "-M:notier2", "w"], tmp.path(), empty_src_cfg, "")
         assert_msg(co4 == 0 && oo4 == "42 [first w]\n", "outer --tier2 override: $co4 $oo4 $eo4")
-        assert_msg(eo4.contains("opt_lazy_inited=1"), "expected outer --tier2 to override alias --no-tier2: '$eo4'")
+        let target = jolt.jit.host.detect_target()
+        if ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported() {
+            assert_msg(eo4.contains("opt_lazy_inited=1"), "expected outer --tier2 to override alias --no-tier2: '$eo4'")
+        }
         let (co5, oo5, eo5) = run_captured(["-M:notier2", "v"], tmp.path(), empty_src_cfg, "")
         assert_msg(co5 == 0 && oo5 == "42 [first v]\n", "alias --no-tier2: $co5 $oo5 $eo5")
         assert_msg(eo5.contains("opt_lazy_inited=0"), "expected alias --no-tier2 to disable lazy tier2: '$eo5'")
@@ -2809,16 +2812,51 @@ test "jolt_cli_e2e_ffi_native_declarations_and_struct_pointer" {
                 return p->id + p->x + p->samples[2];
             }
             """)
-        let cmd = std.sys.command("cc")
-        cmd.args = ["-shared", "-fPIC", "-o", "native/point.so", "point.c"]
-        cmd.cwd = dep.clone()
-        let cc = try std.sys.Process.run_status(cmd)
-        assert cc.is_ok()
-        if cc is .Ok(result) { assert_msg(result.status == std.sys.Exit.Code { code: 0u8 }, result.stderr) }
+        write_text_checked(std.path.join(dep, "point_bundle.c"), """
+            #include <stdint.h>
+            struct point { int32_t id; double x; int16_t samples[3]; };
+            double blood_jolt_read_point_bundle(const struct point *p) {
+                return p->id + p->x + p->samples[2];
+            }
+            """)
+        write_text_checked(std.path.join(dep, "point_snap.c"), """
+            #include <stdint.h>
+            struct point { int32_t id; double x; int16_t samples[3]; };
+            double blood_jolt_read_point_snap(const struct point *p) {
+                return p->id + p->x + p->samples[2];
+            }
+            """)
+        let libs: Vec<(str, str)> = [
+            ("native/point.so", "point.c"),
+            ("native/point_bundle.so", "point_bundle.c"),
+            ("native/point_snap.so", "point_snap.c")
+        ]
+        for pair in libs {
+            let cmd = std.sys.command("cc")
+            cmd.args = ["-shared", "-fPIC", "-o", pair.0.clone(), pair.1.clone()]
+            cmd.cwd = dep.clone()
+            let cc = try std.sys.Process.run_status(cmd)
+            assert cc.is_ok()
+            if cc is .Ok(result) { assert_msg(result.status == std.sys.Exit.Code { code: 0u8 }, result.stderr) }
+        }
         let spec = """
             {:jolt/native [{:name "point"
                             :darwin ["native/missing.dylib" "native/point.so"]
                             :linux "native/point.so"}
+                           {:name "optional" :optional true :darwin "missing" :linux "missing"}
+                           {:name "libc" :process true}]}
+            """
+        let spec_bundle = """
+            {:jolt/native [{:name "point-bundle"
+                            :darwin ["native/missing.dylib" "native/point_bundle.so"]
+                            :linux "native/point_bundle.so"}
+                           {:name "optional" :optional true :darwin "missing" :linux "missing"}
+                           {:name "libc" :process true}]}
+            """
+        let spec_snap = """
+            {:jolt/native [{:name "point-snap"
+                            :darwin ["native/missing.dylib" "native/point_snap.so"]
+                            :linux "native/point_snap.so"}
                            {:name "optional" :optional true :darwin "missing" :linux "missing"}
                            {:name "libc" :process true}]}
             """
@@ -2835,10 +2873,25 @@ test "jolt_cli_e2e_ffi_native_declarations_and_struct_pointer" {
         write_text_checked(manifest, "{:paths [\"src\"] :deps {local/point {:local/root \"dep\"}}}")
         assert (try std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "src/natapp"))).is_ok()
         write_text_checked(
+            std.path.join(tmp.path(), "src/natapp/bundle.clj"),
+            """
+            (ns natapp.bundle (:require [jolt.ffi :as f]))
+            (f/defcfn point-sum "blood_jolt_read_point_bundle" [:pointer] :double)
+            (def point (f/layout [:struct [[:id :int] [:x :double] [:samples [:array :short 3]]]]))
+            (def precomputed
+              (with-open [a (f/confined-arena)]
+                (let [p (f/alloc a point)]
+                  (f/write p point {:id 10 :x 3.5 :samples [5 6 7]})
+                  (assert (= 24 (f/size p)))
+                  (assert (= 20.5 (point-sum p)))
+                  (point-sum p))))
+            """
+        )
+        write_text_checked(
             std.path.join(tmp.path(), "src/natapp/core.clj"),
             """
             (ns natapp.core (:require [jolt.ffi :as f]))
-            (f/defcfn point-sum "blood_jolt_read_point" [:pointer] :double)
+            (f/defcfn point-sum "blood_jolt_read_point_snap" [:pointer] :double)
             (def point (f/layout [:struct [[:id :int] [:x :double] [:samples [:array :short 3]]]]))
             (def precomputed
               (with-open [a (f/confined-arena)]
@@ -2858,14 +2911,16 @@ test "jolt_cli_e2e_ffi_native_declarations_and_struct_pointer" {
                 (throw (ex-info "ffi-hook-boom" {}))))
             """
         )
-        for dir in [tmp.path(), dep] {
+        for dir in [tmp.path(), dep.clone()] {
             let (code, out, err) = run_captured(["-e", expr.clone()], dir, cfg, "")
             assert_msg(code == 0 && out == "[24 20 20.5]\n", "native spec: $code $out $err")
         }
-        // S1 + S2: bundle and snapshot load required :jolt/native and initialize rt.ffi.sizes.
+        // S1 + S2 + S10: bundle and snapshot each load a distinct un-preloaded :jolt/native library and initialize rt.ffi.sizes.
+        write_text_checked(std.path.join(dep, "deps.edn"), spec_bundle)
         let nat_bundle = std.path.join(tmp.path(), "nat.jbl1")
-        let (cbn, _, ebn) = run_captured(["bundle", "-o", nat_bundle.clone(), "-m", "natapp.core"], tmp.path(), cfg, "")
+        let (cbn, _, ebn) = run_captured(["bundle", "-o", nat_bundle.clone(), "-m", "natapp.bundle"], tmp.path(), cfg, "")
         assert_msg(cbn == 0, "native bundle failed: $ebn")
+        write_text_checked(std.path.join(dep, "deps.edn"), spec_snap)
         let nat_snap = std.path.join(tmp.path(), "nat.japp")
         let (csn, _, esn) = run_captured(
             ["snapshot", "-o", nat_snap.clone(), "--restore-hook", "natapp.core/reopen-point!", "-m", "natapp.core"],
