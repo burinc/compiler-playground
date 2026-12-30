@@ -1013,6 +1013,9 @@ pub fn make_cli_loader(cfg: CliLoaderConfig) -> jolt.comp.loader.Loader {
 
 priv fn make_cli_loader_for_vm(cfg: CliLoaderConfig, mut vm: jolt.vm.eval.Vm) -> jolt.comp.loader.Loader {
     let loader = make_cli_loader(cfg)
+    if vm.load_state.bundle_capture_enabled {
+        loader.enable_bundle_capture()
+    }
     let slot = vm.cur_fiber_slot
     let fid = if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() {
         vm.fibers[slot.to_u64()].id
@@ -1494,7 +1497,7 @@ priv fn load_ns_cli(
                 let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
                 .Ok(jolt.vm.value.JVal.nil())
             } else {
-                dispatch_cli_host(cfg, mut vm2, mut rt, hid, args)
+                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, args)
             }
         }
     } else {
@@ -1503,7 +1506,7 @@ priv fn load_ns_cli(
                 let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
                 .Ok(jolt.vm.value.JVal.nil())
             } else {
-                dispatch_cli_host(cfg, mut vm2, mut rt, hid, args)
+                dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, args)
             }
         }
     }
@@ -3729,9 +3732,10 @@ priv fn run_bundle_cmd(
 
     let loader = make_cli_loader(cfg)
     loader.enable_bundle_capture()
+    vm.load_state.enable_bundle_capture()
 
     let skipped_count: u64 = 0
-    if stdlib && main_ns.is_none() && includes.is_empty() {
+    if stdlib {
         let inv = jolt.comp.bundle.embedded_stdlib_inventory()
         for i in 0..inv.len() {
             let ns_name = inv[i].0
@@ -3745,7 +3749,9 @@ priv fn run_bundle_cmd(
                 skipped_count += 1
             }
         }
-    } else {
+    }
+    let has_app = main_ns.is_some() || !includes.is_empty()
+    if has_app {
         // Build application bundle in fresh VM WITHOUT invoking -main!
         if main_ns is .Some(mns) {
             if load_ns_cli(cfg, mut loader, mut vm, mut rt, mns, false, false) is .Err(d) {
@@ -3762,9 +3768,10 @@ priv fn run_bundle_cmd(
         }
     }
 
-    let items = loader.take_captured_bundle_items()
-    let bflags = (if stdlib { jolt.comp.bundle.BUNDLE_FLAG_STDLIB } else { jolt.comp.bundle.BUNDLE_FLAG_APP })
-        | jolt.comp.bundle.BUNDLE_FLAG_SEALED
+    let items = jolt.comp.loader.take_vm_captured_bundle_items(mut vm)
+    let bflags = jolt.comp.bundle.BUNDLE_FLAG_SEALED
+        | (if stdlib { jolt.comp.bundle.BUNDLE_FLAG_STDLIB } else { 0u32 })
+        | (if has_app { jolt.comp.bundle.BUNDLE_FLAG_APP } else { 0u32 })
     match jolt.comp.bundle.write_bundle(resolved_out, bflags, items.view_of()) {
         .Ok(total_bytes) => {
             if stats || env_cfg.profile_boot {

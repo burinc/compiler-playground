@@ -1662,6 +1662,69 @@ test "jolt_cli_e2e_bundle_nested_require_and_partial_fixture" {
             assert_msg(extract_profile_u64(epo, "bundle_fallbacks") == .Some(1u64), "expected 1 uncacheable fallback for partial.optional: '$epo'")
         }
 
+        // S1 + S2: Dynamic load via requiring-resolve (without preceding require) MUST still capture
+        // into the bundle AND preserve loader-aware dispatch inside the dynamically loaded initializer.
+        let sdir = std.path.join(tmp.path(), "dyn")
+        let _ = try std.sys.Fs.make_dir_all(sdir)
+        write_text_checked(
+            std.path.join(sdir, "leaf.clj"),
+            """
+            (ns dyn.leaf)
+            (def lv 9)
+            """
+        )
+        write_text_checked(
+            std.path.join(sdir, "inner.clj"),
+            """
+            (ns dyn.inner)
+            (def v @(requiring-resolve 'dyn.leaf/lv))
+            """
+        )
+        write_text_checked(
+            std.path.join(sdir, "outer.clj"),
+            """
+            (ns dyn.outer)
+            (def x (let [v (requiring-resolve 'dyn.inner/v)] @v))
+            (defn -main [& _] (println (str "DYN|" x)))
+            """
+        )
+        let dbundle = std.path.join(tmp.path(), "dyn.jbl1")
+        let (cdb, _odb, edb) = run_captured(
+            ["--source-paths", tmp.path().clone(), "bundle", "--stats", "-o", dbundle.clone(), "-m", "dyn.outer", "--include", "dyn.inner"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(cdb == 0, "dyn bundle build failed stderr='$edb'")
+        assert_msg(edb.contains("entries=3"), "dyn bundle must capture dyn.outer, dyn.inner, and dyn.leaf: '$edb'")
+        let (cdr, odr, edr) = run_captured(
+            ["--no-deps", "--source-paths", empty_dir.clone(), "--bundle", dbundle, "run", "-m", "dyn.outer"],
+            empty_dir,
+            prof_cfg,
+            ""
+        )
+        assert_msg(cdr == 0, "dyn sealed run failed stderr='$edr'")
+        assert_msg(odr.contains("DYN|9\n"), "dyn sealed output mismatch: '$odr'")
+
+        // S4: Combining --stdlib with -m packages both stdlib and app entries and sets both flags.
+        let comb_bundle = std.path.join(tmp.path(), "comb.jbl1")
+        let (ccb, _ocb, ecb) = run_captured(
+            ["bundle", "--stdlib", "--stats", "-o", comb_bundle.clone(), "-m", "nest.inner"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(ccb == 0, "combined stdlib+app bundle failed stderr='$ecb'")
+        match jolt.comp.bundle.BundleIndex.open(comb_bundle) {
+            .Ok(comb_idx) => {
+                assert_msg((comb_idx.flags & jolt.comp.bundle.BUNDLE_FLAG_STDLIB) != 0u32, "combined bundle missing STDLIB flag")
+                assert_msg((comb_idx.flags & jolt.comp.bundle.BUNDLE_FLAG_APP) != 0u32, "combined bundle missing APP flag")
+                assert_msg(comb_idx.lookup_entry("nest.inner").is_some(), "combined bundle missing app ns nest.inner")
+                assert_msg(comb_idx.lookup_entry("babashka.cli.internal").is_some(), "combined bundle missing stdlib ns babashka.cli.internal")
+            }
+            .Err(emsg) => assert_msg(false, "failed to open combined bundle: $emsg")
+        }
+
         tmp.close()?
     }
     } }

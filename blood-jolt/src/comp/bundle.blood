@@ -123,6 +123,12 @@ pub fn BundleEntry.has_artifact(e: BundleEntry) -> bool {
     e.artifact_len > 0
 }
 
+pub fn BundleEntry.has_sealed_artifact(e: BundleEntry) -> bool {
+    e.artifact_len > 0
+        && (e.entry_flags & ENTRY_FLAG_SEALED) != 0
+        && (e.entry_flags & ENTRY_FLAG_UNCACHEABLE) == 0
+}
+
 pub fn BundleEntry.has_fallback(e: BundleEntry) -> bool {
     e.fallback_len > 0
 }
@@ -977,132 +983,13 @@ pub fn write_bundle(path: str, flags: u32, items: [BundleBuildItem]) -> Result<u
 }
 
 // ============================================================================
-// Embedded stdlib inventory (aligned with gen_embedded_stdlib.bb)
+// Embedded stdlib inventory (backed by generated embedded_stdlib.blood)
 // ============================================================================
-
-priv fn embedded_stdlib_paths_raw() -> Vec<str> {
-    [
-        "babashka/cli.cljc",
-        "babashka/cli/exec.clj",
-        "babashka/cli/internal.cljc",
-        "babashka/fs.cljc",
-        "babashka/process.cljc",
-        "babashka/process/pprint.clj",
-        "babashka/tasks.clj",
-        "bencode/core.clj",
-        "cheshire/core.clj",
-        "clojure/core/async.clj",
-        "clojure/core/async/flow.clj",
-        "clojure/core/async/flow/impl.clj",
-        "clojure/core/async/flow/impl/graph.clj",
-        "clojure/core/async/flow/spi.clj",
-        "clojure/core/async/impl/channels.clj",
-        "clojure/core/async/impl/dispatch.clj",
-        "clojure/core/async/impl/protocols.clj",
-        "clojure/core/async/lab.clj",
-        "clojure/core/protocols.clj",
-        "clojure/core/reducers.clj",
-        "clojure/core/rrb_vector.clj",
-        "clojure/core/strint.clj",
-        "clojure/data.clj",
-        "clojure/data/json.clj",
-        "clojure/datafy.clj",
-        "clojure/edn.clj",
-        "clojure/instant.clj",
-        "clojure/java/basis.clj",
-        "clojure/java/basis/impl.clj",
-        "clojure/java/browse.clj",
-        "clojure/java/javadoc.clj",
-        "clojure/java/shell.clj",
-        "clojure/main.clj",
-        "clojure/pprint.clj",
-        "clojure/reflect.clj",
-        "clojure/repl.clj",
-        "clojure/repl/deps.clj",
-        "clojure/sci/host_stubs.clj",
-        "clojure/sci/io_stubs.clj",
-        "clojure/sci/lang_stubs.clj",
-        "clojure/set.clj",
-        "clojure/stacktrace.clj",
-        "clojure/string.clj",
-        "clojure/template.clj",
-        "clojure/test.clj",
-        "clojure/walk.clj",
-        "clojure/zip.clj",
-        "jolt/cli.clj",
-        "jolt/configure.clj",
-        "jolt/continuations.clj",
-        "jolt/debug.clj",
-        "jolt/ffi.clj",
-        "jolt/fibers.clj",
-        "jolt/fs.clj",
-        "jolt/gpu.clj",
-        "jolt/gpu/check.clj",
-        "jolt/gpu/linalg.clj",
-        "jolt/gpu/lower.clj",
-        "jolt/gpu/matrix.clj",
-        "jolt/gpu/metal.clj",
-        "jolt/gpu/msl.clj",
-        "jolt/gpu/spirv.clj",
-        "jolt/gpu/vulkan.clj",
-        "jolt/image.clj",
-        "jolt/infix.clj",
-        "jolt/infix/core.clj",
-        "jolt/infix/grammar.clj",
-        "jolt/infix/math.clj",
-        "jolt/infix/math/bit_shuffling.clj",
-        "jolt/infix/math/constants.clj",
-        "jolt/infix/math/core.clj",
-        "jolt/infix/math/trig.clj",
-        "jolt/io_poller.clj",
-        "jolt/line_editor.clj",
-        "jolt/loader.clj",
-        "jolt/mvn_http.clj",
-        "jolt/native.clj",
-        "jolt/native/ast.clj",
-        "jolt/native/emit.clj",
-        "jolt/native/layout.clj",
-        "jolt/native/memory.clj",
-        "jolt/native/range.clj",
-        "jolt/native/rt.clj",
-        "jolt/native/stack.clj",
-        "jolt/parinfer.clj",
-        "jolt/parser.clj",
-        "jolt/parser/basic.clj",
-        "jolt/parser/collections.clj",
-        "jolt/parser/combinators.clj",
-        "jolt/parser/monad.clj",
-        "jolt/parser/position.clj",
-        "jolt/process.clj",
-        "jolt/profile.clj",
-        "jolt/reader.clj",
-        "jolt/reload.clj",
-        "jolt/reload/keep.clj",
-        "jolt/reload/parse.clj",
-        "jolt/reload/util.clj",
-        "jolt/scheme.clj",
-        "jolt/socket.clj",
-        "jolt/socket/native.clj",
-        "jolt/time/amount.clj",
-        "jolt/time/base.clj",
-        "jolt/time/enums.clj",
-        "jolt/time/fields.clj",
-        "jolt/time/impl.clj",
-        "jolt/time/instant.clj",
-        "jolt/time/local.clj",
-        "jolt/time/temporal.clj",
-        "jolt/time/util.clj",
-        "jolt/time/year.clj",
-        "jolt/util.clj",
-        "jolt/winsock.clj",
-        "jsonista/core.clj"
-    ]
-}
 
 /// Returns `(ns_name, rel_path)` pairs for every embedded stdlib namespace
 /// present in `jolt.comp.embedded_stdlib`.
 pub fn embedded_stdlib_inventory() -> Vec<(str, str)> {
-    let raw = embedded_stdlib_paths_raw()
+    let raw = jolt.comp.embedded_stdlib.embedded_resource_paths()
     let out: Vec<(str, str)> = Vec.with_capacity(raw.len())
     for rel in raw {
         if jolt.comp.deps.rel_path_to_ns_name(rel) is .Some(ns_name) {

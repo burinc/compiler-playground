@@ -3980,7 +3980,7 @@ priv fn build_test_bundle_from_roots(
             return .Err("bundle build load ${seeds[i]} failed: ${d.message}")
         }
     }
-    let items = loader.take_captured_bundle_items()
+    let items = std.mem.take(mut loader.captured_bundle_items)
     let flags = jolt.comp.bundle.BUNDLE_FLAG_APP | jolt.comp.bundle.BUNDLE_FLAG_SEALED
     jolt.comp.bundle.write_bundle(out_path, flags, items.view_of())
 }
@@ -4183,7 +4183,7 @@ priv fn run_bundle_fallback_and_init_failure_test(base: str) -> Result<(), str> 
             return .Err("build $nm failed: ${d.message}")
         }
     }
-    let items = lb.take_captured_bundle_items()
+    let items = std.mem.take(mut lb.captured_bundle_items)
     let bundle_path = pjoin(base, "bf.jbl1")
     let _blen = jolt.comp.bundle.write_bundle(
         bundle_path,
@@ -4348,6 +4348,102 @@ test "jolt_comp_loader_bundle_diamond_cycle_reload_and_persistent_state" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt_bundle_dc_")?
         let r = run_bundle_diamond_cycle_reload_and_persistent_state_test(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+priv fn run_bundle_review_regressions(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let pkg = pjoin(src, "rv")
+    let empty_dir = pjoin(base, "empty")
+    mkdir_all(pkg)
+    mkdir_all(empty_dir)
+
+    // S3: :reload-all with a preregistered builtin must succeed and keep it loaded.
+    write_file(pjoin(pkg, "uses_builtin.clj"), "(ns rv.uses-builtin (:require [rv.builtin]))\n(def out 1)\n")
+    let vm_b = make_loader_vm()
+    let _ = jolt.vm.var_ns.intern_ns(mut vm_b.env, "rv.builtin")
+    let l_b = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.disabled())
+    l_b.register_builtin_ns("rv.builtin")
+    if jolt.comp.loader.load_ns_with_gc(mut l_b, mut vm_b, "rv.uses-builtin", loader_test_host_gc) is .Err(d) {
+        return .Err("S3 initial load failed: ${d.message}")
+    }
+    if jolt.comp.loader.load_ns_reload_with_gc(mut l_b, mut vm_b, "rv.uses-builtin", true, loader_test_host_gc) is .Err(d) {
+        return .Err("S3 reload-all failed on preregistered builtin: ${d.message}")
+    }
+    if vm_b.load_state.claim_of("rv.builtin") != .Some(.Loaded) {
+        return .Err("S3 preregistered builtin did not stay Loaded after reload-all")
+    }
+
+    // S5: Rejected sealed chunk (macro mismatch -> fallback source) must NOT increment source_reads_avoided.
+    write_file(pjoin(pkg, "mac.clj"), "(ns rv.mac)\n(defmacro k [] 1)\n")
+    write_file(pjoin(pkg, "use.clj"), "(ns rv.use (:require [rv.mac :as m]))\n(def v (m/k))\n")
+    let bpath = pjoin(base, "rv.jbl1")
+    let _bl = build_test_bundle_from_roots([src.clone()], ["rv.use"], bpath)?
+    // Change macro source and provide local override for rv.mac so rv.use chunk rejects on dep_macro_hash.
+    let ov_src = pjoin(base, "ov")
+    let ov_pkg = pjoin(ov_src, "rv")
+    mkdir_all(ov_pkg)
+    write_file(pjoin(ov_pkg, "mac.clj"), "(ns rv.mac)\n(defmacro k [] 2)\n")
+    let .Ok(idx_s5) = jolt.comp.bundle.BundleIndex.open(bpath) else { return .Err("S5 open failed") }
+    let vm_s5 = make_loader_vm()
+    let l_s5 = jolt.comp.loader.Loader.new([ov_src], jolt.comp.cache.CacheConfig.disabled())
+    l_s5.add_bundle(move idx_s5)
+    if jolt.comp.loader.load_ns_with_gc(mut l_s5, mut vm_s5, "rv.use", loader_test_host_gc) is .Err(d) {
+        return .Err("S5 load failed: ${d.message}")
+    }
+    if var_i64(vm_s5, "rv.use", "v") != .Some(2) {
+        return .Err("S5 expected macro-recompiled value 2")
+    }
+    if l_s5.bundle_stats.source_reads_avoided != 0 {
+        return .Err("S5 expected source_reads_avoided == 0 when chunk rejected, got ${l_s5.bundle_stats.source_reads_avoided}")
+    }
+
+    // S7: Inconsistent entry flags (artifact present + ENTRY_FLAG_UNCACHEABLE) must fall back safely.
+    let bad_src = "(ns rv.flagbad)\n(def ans 55)\n"
+    let bad_bpath = pjoin(base, "flagbad.jbl1")
+    let _ = jolt.comp.bundle.write_bundle(bad_bpath, jolt.comp.bundle.BUNDLE_FLAG_APP | jolt.comp.bundle.BUNDLE_FLAG_SEALED, [
+        jolt.comp.bundle.BundleBuildItem {
+            ns_name: "rv.flagbad"
+            origin: .App
+            origin_path: "rv/flagbad.clj"
+            entry_flags: jolt.comp.bundle.ENTRY_FLAG_SEALED | jolt.comp.bundle.ENTRY_FLAG_UNCACHEABLE
+            source_hash: 1u64
+            source_fingerprint: 1u64
+            dep_macro_hash: 0u64
+            artifact_bytes: [1u8, 2u8, 3u8, 4u8]
+            summary_bytes: []
+            fallback_source: .Some(bad_src)
+        }
+    ])?
+    let .Ok(idx_s7) = jolt.comp.bundle.BundleIndex.open(bad_bpath) else { return .Err("S7 open failed") }
+    if idx_s7.lookup_entry("rv.flagbad") is .Some(e7) {
+        if e7.has_sealed_artifact() {
+            return .Err("S7 has_sealed_artifact must reject UNCACHEABLE flag")
+        }
+    } else {
+        return .Err("S7 entry missing")
+    }
+    let vm_s7 = make_loader_vm()
+    let l_s7 = jolt.comp.loader.Loader.new([empty_dir], jolt.comp.cache.CacheConfig.disabled())
+    l_s7.add_bundle(move idx_s7)
+    if jolt.comp.loader.load_ns_with_gc(mut l_s7, mut vm_s7, "rv.flagbad", loader_test_host_gc) is .Err(d) {
+        return .Err("S7 fallback load failed: ${d.message}")
+    }
+    if var_i64(vm_s7, "rv.flagbad", "ans") != .Some(55) || l_s7.bundle_stats.source_reads_avoided != 0 {
+        return .Err("S7 fallback value or avoided counter mismatch")
+    }
+    .Ok(())
+}
+
+test "jolt_comp_loader_bundle_review_regressions_s3_s5_s7" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_bundle_rv_")?
+        let r = run_bundle_review_regressions(tmp.path())
         tmp.close()?
         match r {
             .Ok(()) => ()
