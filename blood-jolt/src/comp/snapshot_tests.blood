@@ -46,7 +46,7 @@ priv fn thaw_app_snapshot(
 priv fn thaw_app_snapshot_io(
     bytes: [u8],
     opts: SnapshotThawOptions
-) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     thaw_app_snapshot_io_impl(bytes, opts)
 }
 
@@ -796,7 +796,7 @@ test "japp_v1_live_resource_rejection_matrix_and_zero_file_written" {
 // ============================================================================
 
 test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
-    provide { std.sys.Host } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks } { provide { bbp.host.sys.BbpHostSys } {
         let tmp = std.r#test.TempDir.with_prefix("japp_hooks_")?
         let data_file = pjoin(tmp.path(), "resource.txt")
         let snap_path = pjoin(tmp.path(), "hooks.japp")
@@ -1225,8 +1225,105 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
             }
         }
 
+        // (j) S4: IO restore hook can invoke jolt.ffi with initialized registry,
+        // and failing hooks release leaked FFI allocations and callbacks.
+        {
+            let (vm_f, rt_f) = boot_app_vm()
+            assert eval_forms_in_ns(
+                mut vm_f,
+                mut rt_f,
+                "app.ffihk",
+                """
+                (def state (atom nil))
+                (defn alloc-ok! []
+                  (let [p (jolt.ffi/__calloc 16)]
+                    (jolt.ffi/__remember-size! p 16)
+                    (jolt.ffi/__write p :int 4242 0)
+                    (assert (= 16 (jolt.ffi/__size p)))
+                    (assert (= 4242 (jolt.ffi/__read p :int 0)))
+                    (reset! state p)))
+                (defn alloc-cb-throw! []
+                  (let [p (jolt.ffi/__calloc 16)
+                        _ (jolt.ffi/__remember-size! p 16)
+                        _cb (jolt.ffi/__ccallable (fn [x] x) [:int] :int)]
+                    (throw (ex-info "ffi-boom" {}))))
+                """
+            ).is_ok()
+
+            let opts_ok = SnapshotFreezeOptions {
+                app_name: "ffi-ok"
+                build_fingerprint: SNAP_TEST_FP
+                restore_hooks: [RestoreHookSpec { ns_name: "app.ffihk", var_name: "alloc-ok!", order: 1i64, description: "" }]
+                discover_restore_hooks: false
+            }
+            let .Ok(bs_ok) = freeze_app_snapshot(mut vm_f, mut rt_f, opts_ok) else { tmp.close_quiet(); assert false; return }
+            let sz_ok = jolt.rt.ffi.new_registry()
+            let to_ok = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true, ffi_sizes: sz_ok }
+            match thaw_app_snapshot_io(bs_ok.view_of(), to_ok) {
+                .Ok(th_ok) => {
+                    let (a_cnt, s_cnt) = jolt.rt.ffi.live_registry_counts(sz_ok)
+                    assert a_cnt == 1u64
+                    assert s_cnt == 1u64
+                    jolt.rt.ffi.release_owned(mut th_ok.rt.ffi)
+                    assert jolt.rt.ffi.live_registry_counts(sz_ok) == (0u64, 0u64)
+                    jolt.rt.ffi.drop_registry(sz_ok)
+                }
+                .Err(_) => {
+                    jolt.rt.ffi.drop_registry(sz_ok)
+                    tmp.close_quiet()
+                    assert false
+                    return
+                }
+            }
+
+            let opts_fail = SnapshotFreezeOptions {
+                app_name: "ffi-fail"
+                build_fingerprint: SNAP_TEST_FP
+                restore_hooks: [RestoreHookSpec { ns_name: "app.ffihk", var_name: "alloc-cb-throw!", order: 1i64, description: "" }]
+                discover_restore_hooks: false
+            }
+            let .Ok(bs_fail) = freeze_app_snapshot(mut vm_f, mut rt_f, opts_fail) else { tmp.close_quiet(); assert false; return }
+            let sz_fail = jolt.rt.ffi.new_registry()
+            let to_fail = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true, ffi_sizes: sz_fail }
+            match thaw_app_snapshot_io(bs_fail.view_of(), to_fail) {
+                .Err(.RestoreHookFailed { message, .. }) => assert message.contains("ffi-boom")
+                _ => {
+                    jolt.rt.ffi.drop_registry(sz_fail)
+                    tmp.close_quiet()
+                    assert false
+                    return
+                }
+            }
+            assert jolt.rt.ffi.live_registry_counts(sz_fail) == (0u64, 0u64)
+            jolt.rt.ffi.drop_registry(sz_fail)
+
+            let opts_miss_hk = SnapshotFreezeOptions {
+                app_name: "ffi-miss"
+                build_fingerprint: SNAP_TEST_FP
+                restore_hooks: [
+                    RestoreHookSpec { ns_name: "app.ffihk", var_name: "alloc-ok!", order: 1i64, description: "" },
+                    RestoreHookSpec { ns_name: "app.ffihk", var_name: "no-such-hook!", order: 2i64, description: "" }
+                ]
+                discover_restore_hooks: false
+            }
+            let .Ok(bs_miss_hk) = freeze_app_snapshot(mut vm_f, mut rt_f, opts_miss_hk) else { tmp.close_quiet(); assert false; return }
+            let sz_miss = jolt.rt.ffi.new_registry()
+            let to_miss = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true, ffi_sizes: sz_miss }
+            match thaw_app_snapshot_io(bs_miss_hk.view_of(), to_miss) {
+                .Err(.RestoreHookMissing { var_name, .. }) => assert var_name == "no-such-hook!"
+                _ => {
+                    jolt.rt.ffi.drop_registry(sz_miss)
+                    tmp.close_quiet()
+                    assert false
+                    return
+                }
+            }
+            assert jolt.rt.ffi.live_registry_counts(sz_miss) == (0u64, 0u64)
+            jolt.rt.ffi.drop_registry(sz_miss)
+        }
+
         tmp.close()?
-    }
+    } } }
 }
 
 // ============================================================================

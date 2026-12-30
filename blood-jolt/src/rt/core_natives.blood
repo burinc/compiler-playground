@@ -4213,26 +4213,6 @@ pub fn handle_manual_wait_events(mut vm: jolt.vm.eval.Vm) -> jolt.vm.eval.HostSt
     .Return(jolt.vm.value.JVal.nil())
 }
 
-pub fn run_vm_io(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
-    let prev_auto = vm.auto_advance_manual_clock
-    vm.auto_advance_manual_clock = true
-    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, args, ri =>
-        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
-            let _ = gc_collect(mut vm2, mut rt)
-            .Return(jolt.vm.value.JVal.nil())
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
-            dispatch_host_io_resumable(mut vm2, mut rt, hid, args)
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-            resume_host_cont(mut vm2, mut rt, ri, args)
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
-            handle_manual_wait_events(mut vm2)
-        } else {
-            .Return(jolt.vm.value.JVal.nil())
-        }
-    }
-    vm.auto_advance_manual_clock = prev_auto
-}
-
 // ============================================================================
 // Host <-> VM Reentry & Execution API
 // ============================================================================
@@ -4333,99 +4313,6 @@ pub fn exec_proto_with_host(
     vm.saved_ready_queues.push(move suspended)
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
     run_vm(mut vm, mut rt)
-    let sq_len = vm.saved_ready_queues.len()
-    if sq_len > 0 { vm.saved_ready_queues.truncate(sq_len - 1) }
-    let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
-        .Done => .Ok(vm.fibers[su].result)
-        .Dead => .Err(vm.fibers[su].error)
-        _ => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "fiber did not terminate"))
-    }
-    jolt.vm.heap.pop_roots(mut vm.heap, saved)
-    vm.ready_queue = move saved_ready
-    vm.ready_head = saved_head
-    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
-    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
-        vm.fibers[saved_cur.to_u64()].state = .Running
-    }
-    move out
-}
-
-pub fn exec_proto_with_host_io(
-    mut vm: jolt.vm.eval.Vm,
-    mut rt: RuntimeHost,
-    proto_id: u32,
-    args: [jolt.vm.value.JVal]
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
-    let saved_cur = vm.cur_fiber_slot
-    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
-        && saved_cur.to_u64() < vm.fibers.len()
-        && vm.fibers[saved_cur.to_u64()].alive
-        && (vm.fibers[saved_cur.to_u64()].state is .Running)
-    let saved_ready = std.mem.replace(mut vm.ready_queue, [])
-    let saved_head = vm.ready_head
-    vm.ready_head = 0
-    let (inherit_ns, inherit_bf) = if saved_cur != jolt.vm.value.NO_ID && saved_cur.to_u64() < vm.fibers.len() && vm.fibers[saved_cur.to_u64()].alive {
-        (vm.fibers[saved_cur.to_u64()].current_ns_id, vm.fibers[saved_cur.to_u64()].binding_frame_obj)
-    } else {
-        (vm.env.user_ns_id, jolt.vm.value.NO_ID)
-    }
-    let saved = jolt.vm.heap.root_mark(vm.heap)
-    for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
-    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
-        mut vm, inherit_ns, inherit_bf, 0u32, 1u64, true
-    )
-    jolt.vm.heap.push_root(mut vm.heap, hval)
-    let pu = proto_id.to_u64()
-    let ar_opt: Option<u64> = .None
-    let var_opt: Option<u64> = .None
-    for i in 0..vm.protos[pu].arities.len() {
-        let ar = vm.protos[pu].arities[i]
-        if ar.is_variadic {
-            if args.len().to_u16() >= ar.param_count { var_opt = .Some(i) }
-        } else if ar.param_count == args.len().to_u16() {
-            ar_opt = .Some(i)
-        }
-    }
-    let chosen = if ar_opt.is_some() { ar_opt } else { var_opt }
-    let .Some(arity_idx) = chosen else {
-        jolt.vm.heap.pop_roots(mut vm.heap, saved)
-        vm.ready_queue = move saved_ready
-        vm.ready_head = saved_head
-        jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
-        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args (${args.len()})"))
-    }
-    let ar = vm.protos[pu].arities[arity_idx]
-    let max_r = vm.protos[pu].max_regs.to_u64()
-    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
-    let nil_v = jolt.vm.value.JVal.nil()
-    let rest_val = if ar.is_variadic && ar.param_count.to_u64() < args.len() {
-        let tail: Vec<jolt.vm.value.JVal> = []
-        for i in ar.param_count.to_u64()..args.len() { tail.push(args[i]) }
-        jolt.vm.ops.list_from_slice(mut vm.heap, tail)
-    } else { nil_v }
-    for i in 0..max_r {
-        if i < ar.param_count.to_u64() { regs.push(args[i]) }
-        else if ar.is_variadic && i == ar.param_count.to_u64() { regs.push(rest_val) }
-        else { regs.push(nil_v) }
-    }
-    let su = slot.to_u64()
-    vm.fibers[su].regs = move regs
-    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
-        proto_id
-        closure_val: nil_v
-        pc: ar.entry_pc
-        base: 0
-        ret_reg: 0
-        argc: args.len().to_u16()
-        extent_base: 0
-        flags: jolt.vm.stack.FRAME_NONE
-    }]
-    let suspended: Vec<u32> = []
-    if saved_cur != jolt.vm.value.NO_ID { suspended.push(saved_cur) }
-    for i in saved_head..saved_ready.len() { suspended.push(saved_ready[i]) }
-    vm.saved_ready_queues.push(move suspended)
-    jolt.vm.fiber.enqueue_ready(mut vm, slot)
-    run_vm_io(mut vm, mut rt)
     let sq_len = vm.saved_ready_queues.len()
     if sq_len > 0 { vm.saved_ready_queues.truncate(sq_len - 1) }
     let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
@@ -13170,6 +13057,21 @@ priv fn start_walk_children(
     .Ok(.None)
 }
 
+// jolt.ffi arenas expose their close operation as a function in the
+// arena map. Keep it on the active driver so it can release native blocks.
+pub fn ffi_arena_close_fn(mut heap: jolt.vm.heap.Heap, args: [jolt.vm.value.JVal]) -> Option<jolt.vm.value.JVal> {
+    if args.len() != 2 { return .None }
+    let recv = args[0]
+    if !jolt.vm.ops.is_map_val(heap, recv) { return .None }
+    let mname = get_name_str(heap, args[1]).ok() ?? ""
+    if mname != "close" { return .None }
+    let nil_v = jolt.vm.value.JVal.nil()
+    let marker = jolt.vm.heap.intern_keyword(mut heap, .Some("jolt.ffi"), "arena")
+    if !jolt.vm.ops.map_get(heap, recv, marker, nil_v).is_true() { return .None }
+    let key = jolt.vm.heap.intern_keyword(mut heap, .None, "close")
+    .Some(jolt.vm.ops.map_get(heap, recv, key, nil_v))
+}
+
 priv fn dispatch_interop_resumable(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
@@ -13224,15 +13126,8 @@ priv fn dispatch_interop_resumable(
     for i in 2..args.len() { rest.push(args[i]) }
     let nil_v = jolt.vm.value.JVal.nil()
 
-    // jolt.ffi arenas expose their close operation as a function in the
-    // arena map. Keep it on the active driver so it can release native blocks.
-    if mname == "close" && rest.is_empty() && jolt.vm.ops.is_map_val(vm.heap, recv) {
-        let marker = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt.ffi"), "arena")
-        if jolt.vm.ops.map_get(vm.heap, recv, marker, nil_v).is_true() {
-            let key = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "close")
-            let close = jolt.vm.ops.map_get(vm.heap, recv, key, nil_v)
-            return .Some(.TailCall { callee: close, args: [] })
-        }
+    if ffi_arena_close_fn(mut vm.heap, args) is .Some(close) {
+        return .Some(.TailCall { callee: close, args: [] })
     }
     if recv.is_var() {
         let vid = recv.as_var_id()

@@ -317,8 +317,12 @@ pub linear struct SharedWorld {
 }
 
 pub fn SharedWorld.new() -> SharedWorld {
+    SharedWorld.new_with_ffi_sizes(jolt.rt.ffi.new_registry())
+}
+
+pub fn SharedWorld.new_with_ffi_sizes(ffi_sizes: u64) -> SharedWorld {
     let imm_st = SharedImmState {
-        ffi_sizes: std.hot.box_new_shared<Map<u64, u64>>(Map.new())
+        ffi_sizes
         obj_pins: Map.new(), str_pins: Map.new()
         free_objs: [], free_vecs: [], free_strs: [], free_large_ids: [], free_large_slabs: []
         unsupported_count: 0u64
@@ -420,7 +424,7 @@ pub fn SharedWorld.share(w: SharedWorld) -> SharedWorld {
 pub fn SharedWorld.release(move w: SharedWorld) {
     let SharedWorld { imm, code, code_epoch, txn_clock, next_txn_id, gc_epoch, wait_notify, monitor_notify } = move w
     std.sync.Shared.release_mutex_with(move imm) { move st =>
-        std.hot.box_drop<Map<u64, u64>>(st.ffi_sizes)
+        jolt.rt.ffi.drop_registry(st.ffi_sizes)
         for entry in st.objs {
             if entry.kind is .PrimitiveArray(v) { jolt.rt.shared_arrays.release(v) }
         }

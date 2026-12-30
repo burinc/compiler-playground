@@ -194,8 +194,8 @@ pub struct ParsedCli {
     pub native_cache_dir: Option<str> = .None
     pub app_image_path: Option<str> = .None
     pub train_out_path: Option<str> = .None
-    pub train_min_calls: u64 = DEFAULT_TRAIN_MIN_CALLS
-    pub train_min_backedges: u64 = DEFAULT_TRAIN_MIN_BACKEDGES
+    pub train_min_calls: Option<u64> = .None
+    pub train_min_backedges: Option<u64> = .None
 }
 
 priv fn parse_restore_hook_flag(raw: str) -> Result<jolt.comp.snapshot.RestoreHookSpec, str> {
@@ -1340,7 +1340,7 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                     return move parsed
                 }
                 match parse_u64_flag("--train-min-calls", args[i + 1], 1u64) {
-                    .Ok(v) => parsed.train_min_calls = v
+                    .Ok(v) => parsed.train_min_calls = .Some(v)
                     .Err(msg) => {
                         parsed.mode = .Error { message: move msg }
                         return move parsed
@@ -1352,7 +1352,7 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
             if tok.starts_with("--train-min-calls=") {
                 let tail: view str = tok[18..tok.len()]
                 match parse_u64_flag("--train-min-calls", tail.to_owned(), 1u64) {
-                    .Ok(v) => parsed.train_min_calls = v
+                    .Ok(v) => parsed.train_min_calls = .Some(v)
                     .Err(msg) => {
                         parsed.mode = .Error { message: move msg }
                         return move parsed
@@ -1367,7 +1367,7 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                     return move parsed
                 }
                 match parse_u64_flag("--train-min-backedges", args[i + 1], 1u64) {
-                    .Ok(v) => parsed.train_min_backedges = v
+                    .Ok(v) => parsed.train_min_backedges = .Some(v)
                     .Err(msg) => {
                         parsed.mode = .Error { message: move msg }
                         return move parsed
@@ -1379,7 +1379,7 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
             if tok.starts_with("--train-min-backedges=") {
                 let tail: view str = tok[22..tok.len()]
                 match parse_u64_flag("--train-min-backedges", tail.to_owned(), 1u64) {
-                    .Ok(v) => parsed.train_min_backedges = v
+                    .Ok(v) => parsed.train_min_backedges = .Some(v)
                     .Err(msg) => {
                         parsed.mode = .Error { message: move msg }
                         return move parsed
@@ -2184,6 +2184,11 @@ pub fn dispatch_cli_host_leaf(
             let a0 = args[0]
             if a0.is_string() || a0.is_fixnum() || jolt.vm.value.is_inline_f64_bits(a0.word) || a0.is_float32() || a0.is_bool() || a0.is_char() || a0.is_keyword() {
                 return jolt.rt.core_natives.dispatch_host(mut vm, mut rt, host_fn_id, args)
+            }
+            if jolt.rt.core_natives.ffi_arena_close_fn(mut vm.heap, args) is .Some(close_fn) {
+                return jolt.rt.core_natives.call_in_fiber(mut vm, mut rt, close_fn, [], false) { mut v, mut host =>
+                    drive_leaf(cfg, mut v, mut host)
+                }
             }
         }
         return provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
@@ -3318,7 +3323,6 @@ priv fn exec_proto_leaf(
     }
     vm.saved_ready_queues.push(move suspended_slots)
 
-    jolt.vm.fiber.enqueue_ready(mut vm, slot)
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
     let prev_auto = vm.auto_advance_manual_clock
     vm.auto_advance_manual_clock = true
@@ -4798,8 +4802,11 @@ priv fn run_bundle_cmd(
     let boot = boot_vm(env_cfg)
     let vm = move boot.vm
     let rt = move boot.rt
+    let ffi_sizes = jolt.rt.ffi.new_registry()
+    rt.ffi.sizes = ffi_sizes
     defer {
-        jolt.rt.ffi.release(mut rt.ffi)
+        jolt.rt.ffi.release_owned(mut rt.ffi)
+        jolt.rt.ffi.drop_registry(ffi_sizes)
         jolt.comp.snapshot.cleanup_io_fds(mut rt)
     }
     vm.min_gc_threshold = 0u64
@@ -5184,10 +5191,13 @@ priv fn run_snapshot_cmd(
     let boot = boot_vm(env_cfg)
     let vm = move boot.vm
     let rt = move boot.rt
+    let ffi_sizes = jolt.rt.ffi.new_registry()
+    rt.ffi.sizes = ffi_sizes
     let first_user_proto_id = vm.protos.len().to_u32()
     let opt = jolt.opt.runtime.OptEngine.disabled()
     defer {
-        jolt.rt.ffi.release(mut rt.ffi)
+        jolt.rt.ffi.release_owned(mut rt.ffi)
+        jolt.rt.ffi.drop_registry(ffi_sizes)
         opt.destroy()
         jolt.comp.snapshot.cleanup_io_fds(mut rt)
     }
@@ -5387,31 +5397,6 @@ pub fn run_jolt_cli_in_dir(
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let cli_start_ns = std.perf.now_ns()
     let parsed = parse_cli_args(args.view_of())
-    let effective_opt_summaries = match parsed.opt_summaries {
-        .Some(v) => v
-        .None => env_cfg.opt_summaries_enabled
-    }
-    let effective_native_cache_dir: Option<str> = match parsed.native_cache_dir {
-        .Some(raw_d) => .Some(resolve_cli_path(project_dir, raw_d))
-        .None => match env_cfg.native_cache_dir {
-            .Some(raw_d) => .Some(resolve_cli_path(project_dir, raw_d))
-            .None => .None
-        }
-    }
-    let effective_app_image_path: Option<str> = match parsed.app_image_path {
-        .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
-        .None => match env_cfg.app_image_path {
-            .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
-            .None => .None
-        }
-    }
-    let effective_train_out_path: Option<str> = match parsed.train_out_path {
-        .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
-        .None => match env_cfg.train_out_path {
-            .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
-            .None => .None
-        }
-    }
     if parsed.mode is .Help { print_help(); return 0 }
     if parsed.mode is .Version { write_stdout_line(JOLT_VERSION); return 0 }
     if parsed.mode is .Error { message } { std.sys.Stdio.eprintln("error: $message"); return 2 }
@@ -5438,13 +5423,85 @@ pub fn run_jolt_cli_in_dir(
             return 2
         }
         parsed.mode = move expanded.mode
+        if parsed.opt_summaries.is_none() {
+            parsed.opt_summaries = expanded.opt_summaries
+        }
+        if parsed.tier2.is_none() {
+            parsed.tier2 = expanded.tier2
+        }
+        if expanded.stats {
+            parsed.stats = true
+        }
+        if parsed.native_cache_dir.is_none() {
+            parsed.native_cache_dir = move expanded.native_cache_dir
+        }
+        if parsed.app_image_path.is_none() {
+            parsed.app_image_path = move expanded.app_image_path
+        }
+        if parsed.train_out_path.is_none() {
+            parsed.train_out_path = move expanded.train_out_path
+        }
+        if parsed.train_min_calls.is_none() {
+            parsed.train_min_calls = expanded.train_min_calls
+        }
+        if parsed.train_min_backedges.is_none() {
+            parsed.train_min_backedges = expanded.train_min_backedges
+        }
+        for bp in expanded.bundle_paths {
+            parsed.bundle_paths.push(bp.clone())
+        }
     }
+    let effective_opt_summaries = match parsed.opt_summaries {
+        .Some(v) => v
+        .None => env_cfg.opt_summaries_enabled
+    }
+    let effective_native_cache_dir: Option<str> = match parsed.native_cache_dir {
+        .Some(raw_d) => .Some(resolve_cli_path(project_dir, raw_d))
+        .None => match env_cfg.native_cache_dir {
+            .Some(raw_d) => .Some(resolve_cli_path(project_dir, raw_d))
+            .None => .None
+        }
+    }
+    let effective_app_image_path: Option<str> = match parsed.app_image_path {
+        .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
+        .None => match env_cfg.app_image_path {
+            .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
+            .None => .None
+        }
+    }
+    let effective_train_out_path: Option<str> = match parsed.train_out_path {
+        .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
+        .None => match env_cfg.train_out_path {
+            .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
+            .None => .None
+        }
+    }
+    let effective_train_min_calls = parsed.train_min_calls ?? DEFAULT_TRAIN_MIN_CALLS
+    let effective_train_min_backedges = parsed.train_min_backedges ?? DEFAULT_TRAIN_MIN_BACKEDGES
     let roots = move project.roots
     match parsed.mode {
         .Help => { print_help(); return 0 }
         .Version => { write_stdout_line(JOLT_VERSION); return 0 }
         .Error { message } => { std.sys.Stdio.eprintln("error: $message"); return 2 }
         .PrintPath => { write_stdout_line(format_path_output(roots.view_of())); return 0 }
+        _ => ()
+    }
+    let is_standalone_stdlib_bundle = match parsed.mode {
+        .Bundle { stdlib, main_ns, includes, .. } => {
+            stdlib && !parsed.has_source_paths_flag && main_ns.is_none() && includes.is_empty()
+        }
+        _ => false
+    }
+    if !is_standalone_stdlib_bundle {
+        for spec in project.natives {
+            if jolt.rt.ffi.open_first(spec.paths.view_of()).is_none() && !spec.optional {
+                let tried = format_path_output(spec.paths.view_of())
+                std.sys.Stdio.eprintln("error: could not load :jolt/native library '${spec.name}' (candidates: $tried)")
+                return 2
+            }
+        }
+    }
+    match parsed.mode {
         .Bundle { stdlib, out_path, main_ns, includes, stats } => {
             return run_bundle_cmd(project_dir, move roots, env_cfg, stdlib, out_path, main_ns, includes.view_of(), stats, effective_opt_summaries)
         }
@@ -5513,13 +5570,6 @@ pub fn run_jolt_cli_in_dir(
         }
     }
 
-    for spec in project.natives {
-        if jolt.rt.ffi.open_first(spec.paths.view_of()).is_none() && !spec.optional {
-            let tried = format_path_output(spec.paths.view_of())
-            std.sys.Stdio.eprintln("error: could not load :jolt/native library '${spec.name}' (candidates: $tried)")
-            return 2
-        }
-    }
     // Isolate training capture from the production JBC1 namespace cache so training
     // neither reads cached production macro expansions nor writes *training-active*-tainted
     // JBC1 artifacts into the production cache directory.
@@ -5570,17 +5620,21 @@ pub fn run_jolt_cli_in_dir(
         opt_summaries_enabled: loader_opt_summaries
         write_opt_summaries: effective_opt_summaries
     }
+    let pre_ffi_sizes: u64 = 0u64
     let (vm, rt, boot_ms, core_img_status, mapped_thaw_stats, first_user_proto_id, app_hooks_executed, app_loaded_ns) = match effective_app_image_path {
         .Some(app_path) => {
             let t_thaw = std.time.Timer.start()
             let (fp, lookup) = init_core_host_meta()
+            let hook_sizes = jolt.rt.ffi.new_registry()
             let thaw_opts = jolt.comp.snapshot.SnapshotThawOptions {
                 expected_fingerprint: fp
                 host_lookup: move lookup
                 run_restore_hooks: true
+                ffi_sizes: hook_sizes
             }
             match jolt.comp.snapshot.read_app_snapshot_file_io(app_path, thaw_opts) {
                 .Ok(thawed) => {
+                    pre_ffi_sizes = hook_sizes
                     let fup = if thawed.meta.first_user_proto_id > 0u32 && thawed.meta.first_user_proto_id.to_u64() <= thawed.vm.protos.len() {
                         thawed.meta.first_user_proto_id
                     } else {
@@ -5592,6 +5646,7 @@ pub fn run_jolt_cli_in_dir(
                     (move thawed.vm, move thawed.rt, t_thaw.elapsed_ms(), "app_snapshot", move no_mapped, fup, hooks_n, loaded_n)
                 }
                 .Err(err) => {
+                    jolt.rt.ffi.drop_registry(hook_sizes)
                     let detail = jolt.comp.snapshot.format_snapshot_error(err)
                     if jolt.comp.snapshot.is_stale_or_version_error(err) {
                         std.sys.Stdio.eprintln("error: stale/incompatible application snapshot '$app_path': $detail (rebuild with 'jolt snapshot')")
@@ -5666,8 +5721,14 @@ pub fn run_jolt_cli_in_dir(
             lazy_tier2_active = promo.enabled
         }
     }
+    let sizes_transferred = false
     defer {
-        jolt.rt.ffi.release(mut rt.ffi)
+        if !sizes_transferred && pre_ffi_sizes != 0u64 {
+            jolt.rt.ffi.release_owned(mut rt.ffi)
+            jolt.rt.ffi.drop_registry(pre_ffi_sizes)
+        } else {
+            jolt.rt.ffi.release(mut rt.ffi)
+        }
         opt.destroy()
         jit_engine.destroy()
         jolt.comp.snapshot.cleanup_io_fds(mut rt)
@@ -5689,7 +5750,12 @@ pub fn run_jolt_cli_in_dir(
     // fork cost was 42,792 ns across 11 runs. Worker VMs start on demand.
     vm.heap.domain_id = 0u32
     vm.multicore_active = false
-    let mc_world = jolt.vm.shared_world.SharedWorld.new()
+    let mc_world = if pre_ffi_sizes != 0u64 {
+        sizes_transferred = true
+        jolt.vm.shared_world.SharedWorld.new_with_ffi_sizes(pre_ffi_sizes)
+    } else {
+        jolt.vm.shared_world.SharedWorld.new()
+    }
     rt.ffi.sizes = mc_world.imm.with_mutex { st => st.ffi_sizes }
     let mc_task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask> = std.sync.Channel.unbounded()
     let mc_task_sink = mc_task_ch.sink()
@@ -6203,8 +6269,8 @@ pub fn run_jolt_cli_in_dir(
             let profile = jolt.opt.training.collect_training_profile_from_vm(
                 vm,
                 first_user_proto_id,
-                parsed.train_min_calls,
-                parsed.train_min_backedges
+                effective_train_min_calls,
+                effective_train_min_backedges
             )
             ensure_parent_dir_for_file(tout_path)
             match jolt.opt.training.write_training_profile_file(tout_path, profile) {

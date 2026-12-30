@@ -21,7 +21,7 @@ This document is the consolidated measurement protocol, Wave 1 baseline report, 
 ### 2.1 Suites and Fixtures
 
 1. **`benchmarks/opt-spike/bench.bb`** — Numeric & dispatch microbenchmark suite (`kernels.clj` + scalar `ref.c`):
-   - Compares `c-O2`, `blood-interp` (`JOLT_NO_JIT=1`), `blood-run` (Sparkplug Tier-1 JIT), `blood-comp` (`jolt compile --stats --require-native`), `chez-run`, `chez-build`, and `chez-opt-cw` (`--opt --closed-world`).
+   - Compares `c-O2`, `blood-interp` (`JOLT_NO_JIT=1`), `blood-run` (Wave 1 baseline: Sparkplug Tier-1 JIT, now explicitly selectable via `jolt run --no-tier2`; current default `jolt run` enables lazy Tier-2 promotion on top of Tier-1), `blood-comp` (`jolt compile --stats --require-native`), `chez-run`, `chez-build`, and `chez-opt-cw` (`--opt --closed-world`).
    - Fails nonzero on any failed subprocess, missing workload row, malformed `OPTBENCH|` output, or normalized checksum disagreement across modes.
 2. **`benchmarks/opt-roadmap/partial/`** — Small realistic multi-namespace CLI fixture (`deps.edn`, `partial.util` <- `partial.core` <- `partial.main`, delayed `partial.optional`, and unused sentinel `partial.unused`):
    - Verifies deterministic namespace initialization order (`INIT|<ns>` + `TRACE|...`), checksum agreement across Blood Jolt and Chez Jolt, and that `partial.unused` is **never** loaded or initialized.
@@ -252,17 +252,17 @@ bb --version
 jolt --version
 /usr/bin/time -v true 2>&1 | grep -i "Maximum resident set size"
 
-# 2. Lint, test (including native & release JIT/opt suites), and build Blood Jolt
+# 2. Lint, test, and build Blood Jolt
 make bloodlint
+make katamari-test
 make bloodtest
-(cd blood-jolt && blood test -k jolt_jit_ --release --timeout 60)
-(cd blood-jolt && blood test -k jolt_opt_ --release --timeout 60)
 make bloodbuild
 
-# 3. Verify opt-spike checksums & native x86-64 codegen
-bb benchmarks/opt-spike/bench.bb --edn /tmp/opt-spike-linux-amd64.edn
+# 3. Run Debian native x86-64 opt_ / jolt_jit_ release suites and opt-spike parity (run --no-tier2 vs compile --require-native)
+ci/opt-debian.sh --skip-lint-build
 
-# 4. Run opt-roadmap suites with GNU /usr/bin/time -v RSS capture
+# 4. Run full opt-spike benchmark comparison & opt-roadmap suites with GNU /usr/bin/time -v RSS capture
+bb benchmarks/opt-spike/bench.bb --edn /tmp/opt-spike-linux-amd64.edn
 bb benchmarks/opt-roadmap/bench.bb --case partial --runs 10 --batches 5 \
   --out /tmp/opt-roadmap-partial-linux-amd64.edn
 bb benchmarks/opt-roadmap/bench.bb --case 50k --runs 10 --batches 5 \

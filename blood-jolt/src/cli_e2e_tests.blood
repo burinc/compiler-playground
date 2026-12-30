@@ -1537,6 +1537,52 @@ test "jolt_cli_e2e_main_aliases" {
         assert_msg(code == 0 && out == "[\"arg\"]\n", "expression: $out $err")
         let (bad, _, msg) = run_captured(["-M:missing"], tmp.path(), cfg, "")
         assert_msg(bad != 0 && msg.contains("unknown alias :missing"), "missing alias: $msg")
+
+        // S5: -M :main-opts merges execution flags (--no-tier2, --stats, --bundle, --train-out)
+        // and lets explicit outer CLI options win while preserving program args.
+        let alias_bundle = std.path.join(tmp.path(), "alias.jbl1")
+        let (cb, _, eb) = run_captured(
+            ["bundle", "--source-paths", std.path.join(tmp.path(), "lib/src"), "--include", "helper", "-o", alias_bundle.clone()],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(cb == 0, "alias bundle build failed: $eb")
+        let alias_train = std.path.join(tmp.path(), "alias.jtr1")
+        let outer_train = std.path.join(tmp.path(), "outer.jtr1")
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), """
+            {:aliases {:deps {:extra-deps {demo/lib {:local/root "lib"}} :main-opts ["-e" ":old"]}
+                       :check {:extra-paths ["extra"] :main-opts ["-m" "app.check" "first"]}
+                       :expr {:main-opts ["-e" "(vec *command-line-args*)"]}
+                       :opts {:extra-paths ["extra"]
+                              :main-opts ["--no-tier2" "--stats" "--bundle" "$alias_bundle" "--train-out" "$alias_train" "-m" "app.check" "first"]}}}
+            """)
+        write_text_checked(std.path.join(tmp.path(), "extra/app/check.clj"),
+            "(ns app.check (:require [helper :as h])) (defn hot [n] (loop [i 0 s 0] (if (< i n) (recur (inc i) (+ s i)) s))) (defn -main [& xs] (hot 1200) (println h/answer (vec xs)))")
+        let empty_src_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache_alias_opts"), false, false, false)
+        let (co, oo, eo) = run_captured(["-M:opts", "--help", "x"], tmp.path(), empty_src_cfg, "")
+        assert_msg(co == 0 && oo == "42 [first --help x]\n", "opts alias: $co $oo $eo")
+        assert_msg(eo.contains("opt_lazy_inited=0"), "expected --no-tier2 from :main-opts: '$eo'")
+        assert_msg((try std.sys.Fs.exists(alias_train)).unwrap_or(false), "expected --train-out from :main-opts to write '$alias_train'")
+
+        // Explicit outer --tier2 and --train-out override alias :main-opts.
+        let _ = try std.sys.Fs.remove(alias_train)
+        let (co2, oo2, eo2) = run_captured(["--tier2", "--train-out", outer_train.clone(), "-M:opts", "y"], tmp.path(), empty_src_cfg, "")
+        assert_msg(co2 == 0 && oo2 == "42 [first y]\n", "outer override alias: $co2 $oo2 $eo2")
+        assert_msg(eo2.contains("opt_lazy_inited=0"), "training capture keeps lazy tier2 disabled: '$eo2'")
+        assert_msg((try std.sys.Fs.exists(outer_train)).unwrap_or(false), "expected outer --train-out to write '$outer_train'")
+        assert_msg(!(try std.sys.Fs.exists(alias_train)).unwrap_or(true), "alias --train-out must NOT be written when outer overrides")
+
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), """
+            {:aliases {:notier2 {:extra-paths ["extra"]
+                                 :main-opts ["--no-tier2" "--stats" "--bundle" "$alias_bundle" "-m" "app.check" "first"]}}}
+            """)
+        let (co4, oo4, eo4) = run_captured(["--tier2", "-M:notier2", "w"], tmp.path(), empty_src_cfg, "")
+        assert_msg(co4 == 0 && oo4 == "42 [first w]\n", "outer --tier2 override: $co4 $oo4 $eo4")
+        assert_msg(eo4.contains("opt_lazy_inited=1"), "expected outer --tier2 to override alias --no-tier2: '$eo4'")
+        let (co5, oo5, eo5) = run_captured(["-M:notier2", "v"], tmp.path(), empty_src_cfg, "")
+        assert_msg(co5 == 0 && oo5 == "42 [first v]\n", "alias --no-tier2: $co5 $oo5 $eo5")
+        assert_msg(eo5.contains("opt_lazy_inited=0"), "expected alias --no-tier2 to disable lazy tier2: '$eo5'")
         tmp.close()?
     }
     } }
@@ -2786,16 +2832,78 @@ test "jolt_cli_e2e_ffi_native_declarations_and_struct_pointer" {
                 [(f/size p) (f/field-offset point [:samples 2]) (point-sum p)]))
             """
         write_text_checked(std.path.join(dep, "deps.edn"), spec)
-        write_text_checked(manifest, "{:deps {local/point {:local/root \"dep\"}}}")
+        write_text_checked(manifest, "{:paths [\"src\"] :deps {local/point {:local/root \"dep\"}}}")
+        assert (try std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "src/natapp"))).is_ok()
+        write_text_checked(
+            std.path.join(tmp.path(), "src/natapp/core.clj"),
+            """
+            (ns natapp.core (:require [jolt.ffi :as f]))
+            (f/defcfn point-sum "blood_jolt_read_point" [:pointer] :double)
+            (def point (f/layout [:struct [[:id :int] [:x :double] [:samples [:array :short 3]]]]))
+            (def precomputed
+              (with-open [a (f/confined-arena)]
+                (let [p (f/alloc a point)]
+                  (f/write p point {:id 10 :x 3.5 :samples [5 6 7]})
+                  (assert (= 24 (f/size p)))
+                  (point-sum p))))
+            (def reopened (atom nil))
+            (defn reopen-point! []
+              (let [a (f/shared-arena)
+                    p (f/alloc a point)]
+                (f/write p point {:id 10 :x 3.5 :samples [5 6 7]})
+                (assert (= 24 (f/size p)))
+                (reset! reopened {:arena a :ptr p})))
+            (defn fail-after-ffi! []
+              (let [_p (f/alloc 16)]
+                (throw (ex-info "ffi-hook-boom" {}))))
+            """
+        )
         for dir in [tmp.path(), dep] {
             let (code, out, err) = run_captured(["-e", expr.clone()], dir, cfg, "")
             assert_msg(code == 0 && out == "[24 20 20.5]\n", "native spec: $code $out $err")
         }
+        // S1 + S2: bundle and snapshot load required :jolt/native and initialize rt.ffi.sizes.
+        let nat_bundle = std.path.join(tmp.path(), "nat.jbl1")
+        let (cbn, _, ebn) = run_captured(["bundle", "-o", nat_bundle.clone(), "-m", "natapp.core"], tmp.path(), cfg, "")
+        assert_msg(cbn == 0, "native bundle failed: $ebn")
+        let nat_snap = std.path.join(tmp.path(), "nat.japp")
+        let (csn, _, esn) = run_captured(
+            ["snapshot", "-o", nat_snap.clone(), "--restore-hook", "natapp.core/reopen-point!", "-m", "natapp.core"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(csn == 0, "native snapshot failed: $esn")
+        // S4: --app-image executes FFI restore hook cleanly and exposes reopened struct/size.
+        let (crn, orn, ern) = run_captured(
+            ["run", "--app-image", nat_snap, "-e", "(let [r @natapp.core/reopened a (:arena r) p (:ptr r) out [natapp.core/precomputed (jolt.ffi/size p) (natapp.core/point-sum p)]] (.close a) out)"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(crn == 0 && orn == "[20.5 24 20.5]\n", "native snapshot thaw+hook failed: $crn o='$orn' e='$ern'")
+        let bad_hk_snap = std.path.join(tmp.path(), "nat_bad_hk.japp")
+        let (csnb, _, esnb) = run_captured(
+            ["snapshot", "-o", bad_hk_snap.clone(), "--restore-hook", "natapp.core/fail-after-ffi!", "-m", "natapp.core"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(csnb == 0, "bad-hook snapshot build failed: $esnb")
+        let (crnb, _, ernb) = run_captured(["run", "--app-image", bad_hk_snap, "-e", "42"], tmp.path(), cfg, "")
+        assert_msg(crnb == 1 && ernb.contains("ffi-hook-boom"), "expected failing FFI hook exit 1: $crnb '$ernb'")
+
         write_text_checked(manifest, """
-            {:jolt/native [{:name "required" :darwin ["./missing.dylib"] :linux ["./missing.so"]}]}
+            {:paths ["src"] :jolt/native [{:name "required" :darwin ["./missing.dylib"] :linux ["./missing.so"]}]}
             """)
         let (bad, _, err) = run_captured(["-e", "42"], tmp.path(), cfg, "")
         assert_msg(bad != 0 && err.contains(":jolt/native") && err.contains("required"), err)
+        let (bad_b, _, err_b) = run_captured(["bundle", "-o", std.path.join(tmp.path(), "bad.jbl1"), "-m", "natapp.core"], tmp.path(), cfg, "")
+        assert_msg(bad_b != 0 && err_b.contains(":jolt/native") && err_b.contains("required"), "bundle missing native: $err_b")
+        let (bad_s, _, err_s) = run_captured(["snapshot", "-o", std.path.join(tmp.path(), "bad.japp"), "-m", "natapp.core"], tmp.path(), cfg, "")
+        assert_msg(bad_s != 0 && err_s.contains(":jolt/native") && err_s.contains("required"), "snapshot missing native: $err_s")
+        let (std_b, _, err_std) = run_captured(["bundle", "--stdlib", "-o", std.path.join(tmp.path(), "std.jbl1")], tmp.path(), cfg, "")
+        assert_msg(std_b == 0, "standalone stdlib bundle must skip project natives: $err_std")
         let (info, _, _) = run_captured(["-Spath"], tmp.path(), cfg, "")
         assert info == 0
         tmp.close()?
@@ -2914,6 +3022,57 @@ test "jolt_cli_e2e_app_snapshot_help_env_and_live_resource_rejection" {
         assert_msg(er2.contains("snapshot rejected") && er2.contains("IoWriter"), "expected clear IoWriter diagnostic, got '$er2'")
         let kept = read_text_or_empty(existing_out)
         assert_msg(kept == "original-bytes-untouched", "rejected snapshot must NOT clobber existing file, got '$kept'")
+
+        // 5. S3: Reject live FFI allocations, C strings, and unclosed arenas before writing .japp or .jnc1.
+        let ffi_train = std.path.join(tmp.path(), "ffi_train.jtr1")
+        let ffi_nc = std.path.join(tmp.path(), "ffi_nc")
+        let _ = try std.sys.Fs.make_dir_all(ffi_nc)
+        let (ct, _, et) = run_captured(
+            ["run", "--train-out", ffi_train.clone(), "--train-min-calls", "1", "--train-min-backedges", "1", "-e", "(do (defn hot [n] (loop [i 0 s 0] (if (< i n) (recur (inc i) (+ s i)) s))) (hot 200))"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(ct == 0, "ffi train failed: $et")
+        let ffi_bad_out = std.path.join(tmp.path(), "ffi_bad.japp")
+        let (cf1, _, ef1) = run_captured(
+            ["snapshot", "-o", ffi_bad_out.clone(), "--training", ffi_train.clone(), "--native-cache", ffi_nc.clone(), "--eval", "(do (require '[jolt.ffi :as ffi]) (def p (ffi/alloc 8)))"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cf1 == 1 && ef1.contains("snapshot rejected") && ef1.contains("jolt.ffi allocations"), "expected live ffi/alloc rejection: $cf1 '$ef1'")
+        assert_msg(!(try std.sys.Fs.exists(ffi_bad_out)).unwrap_or(true), "live ffi/alloc must NOT write .japp")
+        let (cf2, _, ef2) = run_captured(
+            ["snapshot", "-o", ffi_bad_out.clone(), "--eval", "(do (require '[jolt.ffi :as ffi]) (def s (ffi/string->ptr \"hi\")))"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cf2 == 1 && ef2.contains("snapshot rejected") && ef2.contains("jolt.ffi allocations"), "expected live ffi/string->ptr rejection: $cf2 '$ef2'")
+        let (cf3, _, ef3) = run_captured(
+            ["snapshot", "-o", ffi_bad_out.clone(), "--eval", "(do (require '[jolt.ffi :as ffi]) (def a (ffi/confined-arena)) (def p (ffi/alloc a 16)))"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cf3 == 1 && ef3.contains("snapshot rejected") && ef3.contains("jolt.ffi allocations") && ef3.contains("jolt.ffi remembered pointer sizes"), "expected unclosed arena rejection: $cf3 '$ef3'")
+        assert_msg(!(try std.sys.Fs.exists(ffi_bad_out)).unwrap_or(true), "unclosed arena must NOT write .japp")
+        let nc_entries: u64 = 0u64
+        if (try std.sys.Fs.list(ffi_nc)) is .Ok(ents) {
+            nc_entries = ents.len()
+        }
+        assert_msg(nc_entries == 0u64, "rejected snapshot must NOT populate native cache, got $nc_entries entries")
+
+        let ffi_ok_out = std.path.join(tmp.path(), "ffi_ok.japp")
+        let (cfok, _, efok) = run_captured(
+            ["snapshot", "-o", ffi_ok_out.clone(), "--eval", "(do (require '[jolt.ffi :as ffi]) (let [p (ffi/alloc 8)] (ffi/free p)))"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cfok == 0, "freed ffi/alloc snapshot should succeed: $cfok '$efok'")
+        assert_msg((try std.sys.Fs.exists(ffi_ok_out)).unwrap_or(false), "accepted snapshot must write .japp")
 
         tmp.close()?
     }

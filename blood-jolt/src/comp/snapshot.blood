@@ -256,6 +256,7 @@ pub struct SnapshotThawOptions {
     pub expected_fingerprint: u64
     pub host_lookup: Map<str, u32>
     pub run_restore_hooks: bool = true
+    pub ffi_sizes: u64 = 0u64
 }
 
 @derive(Eq, Show)
@@ -767,11 +768,31 @@ priv fn check_snapshot_saveable_impl(
 ) -> Result<(), Vec<SnapshotRejectReason>> {
     let reasons: Vec<SnapshotRejectReason> = []
 
-    // 1. Training side-effects marker var (`jolt.snapshot/*training-active*`).
-    if !rt.ffi.callbacks.is_empty() {
+    // 1. Live FFI resources & training side-effects marker var (`jolt.snapshot/*training-active*`).
+    let (ffi_cb_n, ffi_pend_n) = jolt.rt.ffi.live_callback_counts(rt.ffi)
+    if ffi_cb_n > 0u64 {
         push_reason(mut reasons, .LiveHostResource {
             slot_idx: 0u64
-            resource_name: "jolt.ffi callbacks (${rt.ffi.callbacks.len()})"
+            resource_name: "jolt.ffi callbacks ($ffi_cb_n)"
+        })
+    }
+    if ffi_pend_n > 0u64 {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "jolt.ffi pending callback releases ($ffi_pend_n)"
+        })
+    }
+    let (ffi_alloc_n, ffi_size_n) = jolt.rt.ffi.live_registry_counts(rt.ffi.sizes)
+    if ffi_alloc_n > 0u64 {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "jolt.ffi allocations ($ffi_alloc_n)"
+        })
+    }
+    if ffi_size_n > 0u64 {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "jolt.ffi remembered pointer sizes ($ffi_size_n)"
         })
     }
     if jolt.vm.var_ns.find_var(vm.env, RESTORE_HOOKS_NS, TRAINING_ACTIVE_VAR) is .Some(tvid) {
@@ -2862,25 +2883,55 @@ pub fn cleanup_io_fds(mut rt: jolt.rt.core_natives.RuntimeHost) needs { std.sys.
     jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
 }
 
+priv fn run_hook_io(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
+    let prev_auto = vm.auto_advance_manual_clock
+    vm.auto_advance_manual_clock = true
+    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, args, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            if hid.to_u64() < vm2.host_fns.len() && vm2.host_fns[hid.to_u64()].name.starts_with("jolt.ffi/") {
+                jolt.rt.core_natives.res_to_step(jolt.rt.ffi.dispatch(mut vm2, mut rt, hid, args))
+            } else {
+                jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, args)
+            }
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, args)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    vm.auto_advance_manual_clock = prev_auto
+}
+
 priv fn call_hook_io(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     callee: jolt.vm.value.JVal
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     if rt.tramp_proto_id == jolt.vm.value.NO_ID {
         return jolt.rt.core_natives.call_with_host(mut vm, mut rt, callee, [])
     }
-    let empty_args = jolt.vm.ops.vec_empty(vm.heap)
-    jolt.rt.core_natives.exec_proto_with_host_io(mut vm, mut rt, rt.tramp_proto_id, [callee, empty_args])
+    jolt.rt.core_natives.call_in_fiber(mut vm, mut rt, callee, [], false, run_hook_io)
 }
 
 priv fn thaw_app_snapshot_io_impl(
     bytes: [u8],
     opts: SnapshotThawOptions
-) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     let run_hooks = opts.run_restore_hooks
+    let ffi_sizes = opts.ffi_sizes
     let (vm, rt, header, meta, hooks, native_manifest, pre_restore_init_events) =
         thaw_core_before_hooks(bytes, opts)?
+    if ffi_sizes != 0u64 {
+        rt.ffi.sizes = ffi_sizes
+    }
 
     let executed: Vec<RestoreHookSpec> = []
     if run_hooks {
@@ -2888,6 +2939,7 @@ priv fn thaw_app_snapshot_io_impl(
             let callee = match resolve_callable_hook(vm, hook) {
                 .Ok(c) => c
                 .Err(e) => {
+                    jolt.rt.ffi.release_owned(mut rt.ffi)
                     cleanup_io_fds(mut rt)
                     return .Err(move e)
                 }
@@ -2896,6 +2948,7 @@ priv fn thaw_app_snapshot_io_impl(
                 .Ok(_) => executed.push(clone_hook(hook))
                 .Err(exc) => {
                     let msg = format_thrown_hook_error(vm, rt, exc)
+                    jolt.rt.ffi.release_owned(mut rt.ffi)
                     cleanup_io_fds(mut rt)
                     return .Err(.RestoreHookFailed {
                         ns_name: hook.ns_name.clone()
@@ -3029,7 +3082,7 @@ priv fn read_app_snapshot_file_impl(
 priv fn read_app_snapshot_file_io_impl(
     path: str,
     opts: SnapshotThawOptions
-) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     let bytes = std.sys.Fs.read(path) catch {
         err => {
             return .Err(.IoError {
@@ -3077,6 +3130,6 @@ pub fn write_app_snapshot_file(
 pub fn read_app_snapshot_file_io(
     path: str,
     opts: SnapshotThawOptions
-) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys } {
     read_app_snapshot_file_io_impl(path, opts)
 }

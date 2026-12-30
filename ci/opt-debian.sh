@@ -54,7 +54,7 @@ trap 'rm -rf "$tmp_dir"' EXIT
 
 (
   cd "$root/benchmarks/opt-spike"
-  "$jolt_bin" run -m kernels >"$tmp_dir/run.out" 2>"$tmp_dir/run.err"
+  "$jolt_bin" run --no-tier2 -m kernels >"$tmp_dir/run.out" 2>"$tmp_dir/run.err"
   "$jolt_bin" compile --stats --require-native -m kernels >"$tmp_dir/comp.out" 2>"$tmp_dir/comp.err"
 )
 
@@ -78,7 +78,7 @@ if [[ "$row_count" -ne 7 ]]; then
 fi
 
 if ! diff -u "$tmp_dir/run.chk" "$tmp_dir/comp.chk"; then
-  echo "ERROR: checksum mismatch between jolt run and jolt compile --require-native" >&2
+  echo "ERROR: checksum mismatch between jolt run --no-tier2 and jolt compile --require-native" >&2
   exit 1
 fi
 
