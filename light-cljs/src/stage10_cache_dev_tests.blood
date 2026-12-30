@@ -428,7 +428,7 @@ test "refreshing a header replaces barrier waits and preserves running work" {
     let files: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
     for name in ["base", "provider", "consumer", "independent"] {
         files.push(light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
-            name, "", katamari.syntax.SyntaxTree { nodes: [], roots: [] }, [], [], [], [], []
+            name, "", katamari.syntax.SyntaxTree.new(), [], [], [], [], []
         ))
     }
     files[1].has_coordinator_form = true

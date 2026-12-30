@@ -105,7 +105,7 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn decode_string_value(sv: katamari.literals.StringValue, bytes: [u8]) -> Result<str, str> {
+priv fn decode_string_value(tree: katamari.syntax.SyntaxTree, sv: katamari.literals.StringValue, bytes: [u8]) -> Result<str, str> {
     match sv {
         .Source(span) => {
             let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
@@ -114,7 +114,8 @@ priv fn decode_string_value(sv: katamari.literals.StringValue, bytes: [u8]) -> R
                 .Err(_) => .Err("invalid UTF-8 in string literal")
             }
         }
-        .Decoded(units) => {
+        .Decoded(range) => {
+            let units = tree.string_slice(range)
             let out = std.bytes.Bytes.with_capacity(units.len())
             let i: u64 = 0
             let n = units.len()
@@ -163,7 +164,8 @@ priv fn select_conditional_value(
 ) -> Option<katamari.syntax.NodeId> {
     let b_id = unwrap_meta(tree, branches_id)
     match tree.nodes[b_id.index].kind {
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = tree.child_slice(range)
             let i: u64 = 0
             while i + 1 < children.len() {
                 let feat_id = children[i]
@@ -195,11 +197,12 @@ priv fn expand_elements(
                     let v = unwrap_meta(tree, val_id)
                     if splicing {
                         match tree.nodes[v.index].kind {
-                            .Collection { kind, children } => {
+                            .Collection { kind, children: range } => {
+                                let children = tree.child_slice(range)
                                 if kind == katamari.syntax.CollectionKind.List
                                     || kind == katamari.syntax.CollectionKind.Vector
                                 {
-                                    expand_elements(tree, bytes, children.view_of(), mut out)
+                                    expand_elements(tree, bytes, children, mut out)
                                 }
                             }
                             _ => ()
@@ -273,7 +276,7 @@ priv fn string_text(
     let nid = unwrap_meta(tree, id)
     match tree.nodes[nid.index].kind {
         .String(sv) => {
-            let s = decode_string_value(sv, bytes)?
+            let s = decode_string_value(tree, sv, bytes)?
             .Ok(.Some(move s))
         }
         _ => .Ok(.None)
@@ -305,12 +308,14 @@ priv fn map_entries(
 ) -> Option<(Vec<katamari.syntax.NodeId>, Option<str>)> {
     let nid = unwrap_meta(tree, id)
     match tree.nodes[nid.index].kind {
-        .Collection { kind: .Map, children } => {
+        .Collection { kind: .Map, children: range } => {
+            let children = tree.child_slice(range)
             let expanded: Vec<katamari.syntax.NodeId> = []
-            expand_elements(tree, bytes, children.view_of(), mut expanded)
+            expand_elements(tree, bytes, children, mut expanded)
             .Some((move expanded, .None))
         }
-        .NamespacedMap { auto_resolve, namespace_span, map } => {
+        .NamespacedMap { auto_resolve, namespace_end, map } => {
+            let namespace_span = katamari.syntax.namespace_span(tree.nodes[nid.index].span, auto_resolve, namespace_end)
             if auto_resolve {
                 return .None
             }
@@ -319,9 +324,10 @@ priv fn map_entries(
             }
             let mid = unwrap_meta(tree, map)
             match tree.nodes[mid.index].kind {
-                .Collection { kind: .Map, children } => {
+                .Collection { kind: .Map, children: range } => {
+                    let children = tree.child_slice(range)
                     let expanded: Vec<katamari.syntax.NodeId> = []
-                    expand_elements(tree, bytes, children.view_of(), mut expanded)
+                    expand_elements(tree, bytes, children, mut expanded)
                     .Some((move expanded, .Some(move ns)))
                 }
                 _ => .None
@@ -339,14 +345,15 @@ priv fn parse_string_vec(
 ) -> Result<Vec<str>, str> {
     let nid = unwrap_meta(tree, id)
     match tree.nodes[nid.index].kind {
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = tree.child_slice(range)
             if kind != katamari.syntax.CollectionKind.Vector
                 && kind != katamari.syntax.CollectionKind.List
             {
                 return .Err("$field_name must be a vector or list of strings")
             }
             let expanded: Vec<katamari.syntax.NodeId> = []
-            expand_elements(tree, bytes, children.view_of(), mut expanded)
+            expand_elements(tree, bytes, children, mut expanded)
             let out: Vec<str> = Vec.with_capacity(expanded.len())
             for i in 0..expanded.len() {
                 let s_opt = string_text(tree, bytes, expanded[i])?
@@ -370,7 +377,7 @@ priv fn parse_natives(tree: katamari.syntax.SyntaxTree, bytes: [u8], id: katamar
         return .Err(":jolt/native must be a vector of library declarations")
     }
     let items: Vec<katamari.syntax.NodeId> = []
-    expand_elements(tree, bytes, children.view_of(), mut items)
+    expand_elements(tree, bytes, tree.child_slice(children), mut items)
     let specs: Vec<NativeSpec> = []
     let platform = if std.os.macos() { "darwin" } else if std.os.linux() { "linux" } else { "windows" }
     for item in items {
@@ -955,14 +962,15 @@ priv fn collect_libspec(
         .Prefix { kind: .Quote, form } => {
             collect_libspec(tree, bytes, form, prefix, mut out)
         }
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = tree.child_slice(range)
             if kind != katamari.syntax.CollectionKind.Vector
                 && kind != katamari.syntax.CollectionKind.List
             {
                 return
             }
             let elems: Vec<katamari.syntax.NodeId> = []
-            expand_elements(tree, bytes, children.view_of(), mut elems)
+            expand_elements(tree, bytes, children, mut elems)
             if elems.is_empty() {
                 return
             }
@@ -1062,9 +1070,10 @@ priv fn scan_ns_form(
     while idx < elems.len() {
         let cid = unwrap_meta(tree, elems[idx])
         match tree.nodes[cid.index].kind {
-            .Collection { kind: .List, children } => {
+            .Collection { kind: .List, children: range } => {
+                let children = tree.child_slice(range)
                 let celems: Vec<katamari.syntax.NodeId> = []
-                expand_elements(tree, bytes, children.view_of(), mut celems)
+                expand_elements(tree, bytes, children, mut celems)
                 if !celems.is_empty() {
                     if keyword_text(tree, bytes, celems[0], .None) is .Some(kw) {
                         if kw == "require" || kw == "require-macros" || kw == "use" {
@@ -1114,9 +1123,10 @@ priv fn contains_defmacro(
                 false
             }
         }
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = tree.child_slice(range)
             if kind == katamari.syntax.CollectionKind.List {
-                if !has_conditional_child(tree, children.view_of()) {
+                if !has_conditional_child(tree, children) {
                     if children.is_empty() {
                         return false
                     }
@@ -1136,7 +1146,7 @@ priv fn contains_defmacro(
                     return false
                 }
                 let elems: Vec<katamari.syntax.NodeId> = []
-                expand_elements(tree, bytes, children.view_of(), mut elems)
+                expand_elements(tree, bytes, children, mut elems)
                 if elems.is_empty() {
                     return false
                 }
@@ -1180,12 +1190,13 @@ priv fn scan_top_level_form(
                 let v = unwrap_meta(tree, val_id)
                 if splicing {
                     match tree.nodes[v.index].kind {
-                        .Collection { kind, children } => {
+                        .Collection { kind, children: range } => {
+                            let children = tree.child_slice(range)
                             if kind == katamari.syntax.CollectionKind.List
                                 || kind == katamari.syntax.CollectionKind.Vector
                             {
                                 let elems: Vec<katamari.syntax.NodeId> = []
-                                expand_elements(tree, bytes, children.view_of(), mut elems)
+                                expand_elements(tree, bytes, children, mut elems)
                                 for i in 0..elems.len() {
                                     scan_top_level_form(tree, bytes, elems[i], mut hdr)
                                 }
@@ -1198,9 +1209,10 @@ priv fn scan_top_level_form(
                 }
             }
         }
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = tree.child_slice(range)
             let elems: Vec<katamari.syntax.NodeId> = []
-            expand_elements(tree, bytes, children.view_of(), mut elems)
+            expand_elements(tree, bytes, children, mut elems)
             if elems.is_empty() {
                 return
             }

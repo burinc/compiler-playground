@@ -670,7 +670,8 @@ priv fn metadata_has_macro(source: str, syntax: katamari.syntax.SyntaxTree, node
             let txt: view str = source[sp.start..sp.end]
             txt == ":macro"
         }
-        .Collection { kind: .Map, children } => {
+        .Collection { kind: .Map, children: range } => {
+            let children = syntax.child_slice(range)
             let pairs = children.len() / 2
             for pi in 0..pairs {
                 let ksp = syntax.nodes[children[pi * 2].index].span
@@ -717,7 +718,8 @@ priv fn is_deferred_def_op(op: str) -> bool {
 priv fn is_fn_literal(source: str, syntax: katamari.syntax.SyntaxTree, node_in: katamari.syntax.NodeId) -> bool {
     let node = unwrap_meta(syntax, node_in)
     match syntax.nodes[node.index].kind {
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = syntax.child_slice(range)
             if children.is_empty() { return false }
             let head = unwrap_meta(syntax, children[0])
             if !(syntax.nodes[head.index].kind is .Symbol) { return false }
@@ -770,7 +772,8 @@ priv fn scan_form_summary(
                 }
             }
         }
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = syntax.child_slice(range)
             if children.is_empty() { return }
             let head = unwrap_meta(syntax, children[0])
             if !(syntax.nodes[head.index].kind is .Symbol) {
@@ -866,7 +869,8 @@ priv fn scan_form_summary(
                 scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
             }
         }
-        .Collection { children, .. } => {
+        .Collection { children: range, .. } => {
+            let children = syntax.child_slice(range)
             for ci in 0..children.len() {
                 scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
             }

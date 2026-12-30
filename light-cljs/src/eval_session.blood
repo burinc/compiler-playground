@@ -1297,7 +1297,7 @@ pub fn EvalSession.read_input_form_bridged(
                 return .Ok(.None)
             }
             .Ok(.Some(id)) => {
-                let sp = p.nodes[id.index].span
+                let sp = p.tree.nodes[id.index].span
                 let rest_str = (try std.text.from_utf8_slice(rest_bs)).ok() ?? ""
                 let inp = light_cljs.source_provider.SourceInput.new("<stdin>.cljc", rest_str)
                 let cur: u64 = 0
