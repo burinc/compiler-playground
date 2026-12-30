@@ -2577,29 +2577,29 @@ test "jolt_cli_e2e_s3_directive_gc_preserves_opt_roots" {
         let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
         let ncache_dir = std.path.join(tmp.path(), "ncache_s3")
         let expected_out = "\"s3-surviving-str\" 9000000000000000000\n\"s3-surviving-str\" 9000000000000000000\n"
-        // Process 1: cold compile populates .jnc1 cache.
+        // Run 1 (cold): compile populates .jnc1 cache.
         let (code1, out1, err1) = run_captured(
             ["compile", "--stats", "--require-native", "--native-cache", ncache_dir.clone(), main_script.clone()],
             tmp.path(),
             base_cfg,
             ""
         )
-        assert_msg(code1 == 0, "s3 process 1 failed: o='$out1' e='$err1'")
-        assert_msg(out1 == expected_out, "s3 process 1 output mismatch: o='$out1' e='$err1'")
-        assert_msg((extract_ncache_u64(err1, "writes") ?? 0u64) >= 2u64, "s3 process 1 expected writes>=2: '$err1'")
+        assert_msg(code1 == 0, "s3 cold run failed: o='$out1' e='$err1'")
+        assert_msg(out1 == expected_out, "s3 cold run output mismatch: o='$out1' e='$err1'")
+        assert_msg((extract_ncache_u64(err1, "writes") ?? 0u64) >= 2u64, "s3 cold run expected writes>=2: '$err1'")
 
-        // Process 2: restore from populated cache, then run (require 's3helper) GC with live restored roots.
+        // Run 2 (warm): fresh VM restores from populated cache, then runs (require 's3helper) GC with live restored roots.
         let (code2, out2, err2) = run_captured(
             ["compile", "--stats", "--require-native", "--native-cache", ncache_dir, main_script],
             tmp.path(),
             base_cfg,
             ""
         )
-        assert_msg(code2 == 0, "s3 process 2 failed: o='$out2' e='$err2'")
-        assert_msg(out2 == expected_out, "s3 process 2 output mismatch: o='$out2' e='$err2'")
-        assert_msg((extract_ncache_u64(err2, "hits") ?? 0u64) >= 2u64, "s3 process 2 expected hits>=2: '$err2'")
-        assert_msg((extract_ncache_u64(err2, "writes") ?? 1u64) == 0u64, "s3 process 2 expected writes=0: '$err2'")
-        assert_msg(err2.contains("ra=0 emit=0"), "s3 process 2 expected zero regalloc/emit on restored units: '$err2'")
+        assert_msg(code2 == 0, "s3 warm run failed: o='$out2' e='$err2'")
+        assert_msg(out2 == expected_out, "s3 warm run output mismatch: o='$out2' e='$err2'")
+        assert_msg((extract_ncache_u64(err2, "hits") ?? 0u64) >= 2u64, "s3 warm run expected hits>=2: '$err2'")
+        assert_msg((extract_ncache_u64(err2, "writes") ?? 1u64) == 0u64, "s3 warm run expected writes=0: '$err2'")
+        assert_msg(err2.contains("ra=0 emit=0"), "s3 warm run expected zero regalloc/emit on restored units: '$err2'")
         tmp.close()?
     }
     } }
