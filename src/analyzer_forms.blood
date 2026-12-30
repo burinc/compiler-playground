@@ -4860,6 +4860,13 @@ priv fn an_resolve(
                         }
                         .None => ()
                     }
+                    if a.allow_late_bindings && r.ns != a.ns {
+                        let g = an_reserve_global(mut a, r.ns, r.original, id)
+                        if g.index >= a.base_globals {
+                            an_late_binding(mut a, g)
+                            return .Global(g)
+                        }
+                    }
                     fail an_error(a, id, .UnresolvedSymbol(name.clone()))
                 }
                 (a.ns.clone(), name.clone())
@@ -4881,7 +4888,7 @@ priv fn an_resolve(
     if qualified.is_none() && name.contains(".") {
         if an_rsplit_once_byte(name, '.') is .Some((prefix, member)) {
             if member.len() > 0 {
-                let loaded = prefix == a.ns || an_has_loaded_namespace(mut a, prefix)
+                let loaded = prefix == a.ns || (a.allow_late_bindings && an_required(a, prefix)) || an_has_loaded_namespace(mut a, prefix)
                 if loaded {
                     return an_resolve(mut a, id, "$prefix/$member")?
                 }
@@ -4894,6 +4901,13 @@ priv fn an_resolve(
     }
     if an_metadata_is(a, id, "cljs.analyzer/no-resolve", "true") {
         return .Global(an_reserve_global(mut a, target_ns, target_sym, id))
+    }
+    if a.allow_late_bindings && target_ns != a.ns && an_required(a, target_ns) {
+        let g = an_reserve_global(mut a, target_ns, target_sym, id)
+        if g.index >= a.base_globals {
+            an_late_binding(mut a, g)
+            return .Global(g)
+        }
     }
     an_warn(mut a, id, "undeclared-var", "Use of undeclared Var $target_ns/$target_sym")
     if a.options.warning_mode {
@@ -6345,6 +6359,9 @@ priv fn an_assignment_target(
     }
     match a.program.exprs[an_expr_idx(a, target)].kind {
         .Global(g) => {
+            if a.allow_late_bindings && g.index >= a.base_globals && a.late_bindings.contains(g.index - a.base_globals) {
+                let _ = a.late_writes.insert(g.index - a.base_globals)
+            }
             if an_global_flags(a, g.index).constant {
                 fail an_error(a, node, .InvalidForm("Can't set! a constant"))
             }

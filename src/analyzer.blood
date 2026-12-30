@@ -876,7 +876,11 @@ priv fn apply_entry_value_at(mut prog: light_cljs.ir.Program, entry: u64, entry_
 
 priv fn skip_ns_header_roots(nodes: [light_cljs.parser.Node], source: str, roots: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
     let start_idx: u64 = if roots.len() > 0 {
-        match nodes[roots[0].index].kind {
+        let first_root = roots[0]
+        while nodes[first_root.index].kind is .Metadata { target, .. } {
+            first_root = target
+        }
+        match nodes[first_root.index].kind {
             .Collection { kind: .List, children } => {
                 if children.len() > 0 {
                     let sp = nodes[children[0].index].span
@@ -1456,7 +1460,7 @@ priv fn delta_op_needs_global_classify(op: light_cljs.macro_host.MacroDeltaOp) -
     match op {
         .EvalUnit { unit_js, .. } => unit_needs_global_classify(unit_js)
         .RegisterMacro { unit_js, .. } => unit_needs_global_classify(unit_js)
-        .DefineLazy { unit_js, .. } => unit_needs_global_classify(unit_js)
+        .DefineLazy { unit_js, .. } => unit_js.contains("lightCljsBuild") || unit_js.contains("classify")
         .AddTrigger { unit_js, .. } => unit_needs_global_classify(unit_js)
         .AddNsSideEffect { unit_js, .. } => unit_needs_global_classify(unit_js)
         _ => false
@@ -1742,12 +1746,14 @@ pub fn NamespaceAnalysis.queued_ir_add(mut na: NamespaceAnalysis, bytes: u64, un
     if bytes == 0 && units == 0 { return }
     na.queued_ir_cur_bytes += bytes
     na.queued_ir_cur_units += units
-    if na.queued_ir_cur_bytes > na.queued_ir_peak_bytes {
-        na.queued_ir_peak_bytes = na.queued_ir_cur_bytes
-    }
-    if na.queued_ir_cur_units > na.queued_ir_peak_units {
-        na.queued_ir_peak_units = na.queued_ir_cur_units
-    }
+    na.observe_ready_ir(0, 0)
+}
+
+pub fn NamespaceAnalysis.observe_ready_ir(mut na: NamespaceAnalysis, bytes: u64, units: u64) {
+    let b = na.queued_ir_cur_bytes + bytes
+    let u = na.queued_ir_cur_units + units
+    if b > na.queued_ir_peak_bytes { na.queued_ir_peak_bytes = b }
+    if u > na.queued_ir_peak_units { na.queued_ir_peak_units = u }
 }
 
 pub fn NamespaceAnalysis.queued_ir_sub(mut na: NamespaceAnalysis, bytes: u64, units: u64) {
@@ -1961,19 +1967,7 @@ pub fn NamespaceAnalysis.clone_delta_tail_since(
     na: NamespaceAnalysis
     from_len: u64
 ) -> Vec<light_cljs.macro_host.MacroDeltaOp> {
-    let dl = na.macro_host.delta_len()
-    if dl <= from_len { return [] }
-    let all = na.macro_host.clone_delta_log()
-    if from_len == 0 { return move all }
-    let out: Vec<light_cljs.macro_host.MacroDeltaOp> = Vec.with_capacity(all.len() - from_len)
-    let i: u64 = 0
-    std.Vec.drain_with(move all) { move op =>
-        if i >= from_len {
-            out.push(move op)
-        }
-        i += 1
-    }
-    move out
+    na.macro_host.clone_delta_since(from_len)
 }
 
 pub fn NamespaceAnalysis.capture_engine_snapshot_light_io(
@@ -4304,7 +4298,11 @@ pub fn analyze_namespaces(
         )
         // Skip leading (ns ...) form when present
         let start_idx: u64 = if prepared.roots.len() > 0 {
-            match a.nodes[prepared.roots[0].index].kind {
+            let first_root = prepared.roots[0]
+            while a.nodes[first_root.index].kind is .Metadata { target, .. } {
+                first_root = target
+            }
+            match a.nodes[first_root.index].kind {
                 .Collection { kind: .List, children } => {
                     if children.len() > 0 && an_spelling(a, children[0]) == "ns" { 1 } else { 0 }
                 }

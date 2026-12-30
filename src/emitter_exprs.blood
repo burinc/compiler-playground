@@ -1704,6 +1704,7 @@ priv fn Emitter.value_expr(
         .DefinitionTest { .. } | .NamespaceView { .. } => e.wrapper_value(prog, manifest, app, shared, fns, id)
         .Var { .. } => e.var_value(prog, manifest, app, shared, fns, id)
         .CoreFn(core) => {
+            if core == .CurrentNs { e.reads_current_ns = true }
             let used: light_cljs.runtime_slice.NameUse = if e.extended_class == .Some(id) {
                 .Extend
             } else if (e.application_roots || e.has_chunks) && e.cell_callee == .Some(id) {
