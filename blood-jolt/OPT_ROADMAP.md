@@ -118,23 +118,71 @@ Collected with `bb benchmarks/opt-roadmap/bench.bb --case 50k --runs 10 --batche
 
 ---
 
-## 4. Wave-by-Wave Roadmap Ledger (Waves 1–11)
+## 4. Wave-by-Wave Roadmap Ledger (Waves 1–11 Completed)
 
-Future wave rows remain `pending Wave N` until that wave lands and is re-measured under Section 2's protocol.
+All 14 Epic #11 workstreams (`A1–A5` and `#13–#21`) have been implemented, independently reviewed via cross-family GPT-6.3 Astra `review-loop`, merged with `origin/main` (`59ed0b6c6` -> `bbf8c4d96`), and verified on both macOS ARM64 and Debian 13 (`trixie`) `x86_64`.
 
-| Wave | Scope | `opt-spike` Blood compile geomean vs Chez opt+cw | `partial` warm CLI med / p95 (ms) | `partial` opt 1st / 2nd use (ms) | `partial` steady (ms/iter) | `50k` cold / warm load med (ms) | `50k` steady med (ms/iter) | Peak RSS `partial` / `50k` (MB) | Artifact bytes `partial` / `50k` | Notes / Status |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Wave 1** | Measurement foundation (`8f9bb6516`) | 6/7 faster (1.20x–9.82x; gamma 0.82x) | 9.72 / 10.76 | 0.724 / 0.603 | 0.2495 | 114.9 / 97.1 | 5.06 | 9.0 / 91.5 | 202 KB / 268 KB | Baseline recorded; `requiring-resolve` re-init & 8/126 50k cache hits logged |
-| **Wave 2** | Loader / `requiring-resolve` single-init & bundle foundation | `pending Wave 2` | `pending Wave 2` | `pending Wave 2` | `pending Wave 2` | `pending Wave 2` | `pending Wave 2` | `pending Wave 2` | `pending Wave 2` | Enable `--strict-init` gate |
-| **Wave 3** | Namespace summary / metadata index (`--summary`) | `pending Wave 3` | `pending Wave 3` | `pending Wave 3` | `pending Wave 3` | `pending Wave 3` | `pending Wave 3` | `pending Wave 3` | `pending Wave 3` | Track JBC1 / summary hit rate on 50k |
-| **Wave 4** | Lazy bundle loading (`--bundle`) | `pending Wave 4` | `pending Wave 4` | `pending Wave 4` | `pending Wave 4` | `pending Wave 4` | `pending Wave 4` | `pending Wave 4` | `pending Wave 4` | Verify `partial.unused` never read/loaded |
-| **Wave 5** | Snapshot / fast boot image & cold load reduction | `pending Wave 5` | `pending Wave 5` | `pending Wave 5` | `pending Wave 5` | `pending Wave 5` | `pending Wave 5` | `pending Wave 5` | `pending Wave 5` | Measure cold vs warm RSS & artifact size |
-| **Wave 6** | IR coverage expansion (collections, closures, protocols) | `pending Wave 6` | `pending Wave 6` | `pending Wave 6` | `pending Wave 6` | `pending Wave 6` | `pending Wave 6` | `pending Wave 6` | `pending Wave 6` | Track `OptStats` compiled vs skipped regions |
-| **Wave 7** | Tier-2 promotion policy (`--tier2`) | `pending Wave 7` | `pending Wave 7` | `pending Wave 7` | `pending Wave 7` | `pending Wave 7` | `pending Wave 7` | `pending Wave 7` | `pending Wave 7` | Track promotion counts, compile time, deopts |
-| **Wave 8** | Tier-2 optimization passes (inlining, escape, specialization) | `pending Wave 8` | `pending Wave 8` | `pending Wave 8` | `pending Wave 8` | `pending Wave 8` | `pending Wave 8` | `pending Wave 8` | `pending Wave 8` | Target `double-array gamma` >= 1.0x vs Chez |
-| **Wave 9** | Async / background Tier-2 compilation | `pending Wave 9` | `pending Wave 9` | `pending Wave 9` | `pending Wave 9` | `pending Wave 9` | `pending Wave 9` | `pending Wave 9` | `pending Wave 9` | Track p95 latency & promotion lag |
-| **Wave 10** | Persistent native code cache (`--native-cache`) | `pending Wave 10` | `pending Wave 10` | `pending Wave 10` | `pending Wave 10` | `pending Wave 10` | `pending Wave 10` | `pending Wave 10` | `pending Wave 10` | Track warm Tier-2 startup & cache size |
-| **Wave 11** | x86-64 parity, hardening & Debian 13 amd64 sign-off | `pending Wave 11` | `pending Wave 11` | `pending Wave 11` | `pending Wave 11` | `pending Wave 11` | `pending Wave 11` | `pending Wave 11` | `pending Wave 11` | Full arm64 + amd64 verification |
+| Wave | Workstreams | Key Deliverables | Review Loop |
+| --- | --- | --- | --- |
+| **Wave 1** | `#13`, Bench, `A2` | Cached ns `init_ns` timing (`#13`), `benchmarks/opt-roadmap/` & hardened `opt-spike/bench.bb`, live-module prescreening & hot-pass speedup (`A2`) | Astra `medium` R2 APPROVE |
+| **Wave 2** | `A5a`, `#14`, `#16` | x86-64 assembler encodings (`A5a`), indexed `JBL1` v1 namespace bundles & `VmLoadState` (`#14`), immutable closure capture lifting (`#16`) | Astra `medium`/`high` APPROVE (R1/R3/R4) |
+| **Wave 3** | `#15`, `#20a` | Per-arity `JOS1` v1 optimizer summaries (`#15`), experimental `JIMG` v2 memory-mapped core image codec (`#20a`) | Astra `medium`/`high` APPROVE (R2/R4) |
+| **Wave 4** | `A3` | Sparkplug and loop-only Opt coexistence (`BAIL_OPT_HEADER`) | Astra `high` R2 APPROVE |
+| **Wave 5** | `A1` | Lazy Tier 2 promotion for `jolt run` (`--tier2` / `--no-tier2`, `JOLT_TIER2`, `opt/promotion.blood`) | Astra `high` R3 APPROVE |
+| **Wave 6** | `#20b`, `A4` | Mapped core image boot (`JOLT_MAPPED_IMAGE=FILE`, [MAPPED_IMAGE.md](MAPPED_IMAGE.md)), `.Nth`/`.NthDefault`/`.GetKeywordIc` & `byte[]`/`short[]` views + bounded nested native recovery (`A4`) | Astra `high` R2 APPROVE |
+| **Wave 7** | `#21a`, `#17` | `JAPP` v1 application snapshot codec & restore hooks (`#21a`), unboxed native function groups (`#17`, `opt/groups.blood`) | Astra `high` APPROVE (R2/R3) |
+| **Wave 8** | `#19a`, `A5b` | Bounded relocatable `JNC1` native format codec (`#19a`), full x86-64 SysV AMD64 optimizing backend (`A5b`) | Astra `medium`/`high` APPROVE (R2) |
+| **Wave 9** | `#21-train`, `#19b` | `JTR1` v1 PGO training profile codec & selector (`#21-train`), relocatable `JNC1` v2 native code cache & x86-64 lazy promotion (`#19b`) | Astra `medium`/`high` APPROVE |
+| **Wave 10** | `#18` | ABCL-style on-demand native entry materialization, `CodePoolCheckpoint` rollback, `verify` spec `promotion_spec.blood`, [ON_DEMAND_PROMOTION.md](ON_DEMAND_PROMOTION.md) | Astra `high` R3 APPROVE |
+| **Wave 11** | `#21b` | `jolt snapshot`, `JOLT_APP_IMAGE` / `--app-image`, `JOLT_TRAIN_OUT` / `--train-out`, `jolt compile --training`, [APPLICATION_SNAPSHOTS.md](APPLICATION_SNAPSHOTS.md) | Astra `high` R4 APPROVE |
+
+---
+
+## 4.1 Final Post-Merge Verification & Benchmark Sweep (`2567f541a` / `bbf8c4d96`)
+
+### macOS ARM64 (`Darwin 24.6.0 arm64`, `blood 0.0.26 (#26b18274)`)
+
+- **Workspace checks (`bbf8c4d96`)**: `make bloodlint` (`0 lint findings` across `blood-jolt`, `katamari`, `light-cljs`), `make katamari-test` (`13/13`), `bb benchmarks/blood-gate/test.bb` (`11 tests, 131 assertions, 0 failures`), `make bloodtest` (`888/888`), `make light-cljs-test` (`590/590`), `make katamari-smoke` passed, smoke `(+ 1 (* 2 3))` = `7`.
+- **`opt-spike` (7/7 parity, `blood-run=314.4ms`, `blood-comp=193.1ms`, `chez-run=380.3ms`, `chez-build=307.7ms`, `chez-opt-cw=276.7ms`, `c-O2=9.9ms`)**:
+  - `OptStats`: `regions=16 (fn=16, loop=0, skip=32)`, `code=22,388B`, `compile_ns=2.054ms`, `groups(compiled=2 specs=3 shared=0 unboxed_calls=15)`, `entries=50`, `exits(ok=50, all bailouts=0)`.
+
+| Workload | C `-O2` (ms) | Blood interp (ms) | Blood run (ms) | Blood compile (ms) | Chez run (ms) | Chez build (ms) | Chez opt+cw (ms) | compile vs opt+cw | Checksum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `sum-squares 500k` | n/a | 51.319 | 1.677 | 1.733 | 3.714 | 3.065 | 2.846 | 1.64x faster | `375084213` |
+| `fib 32` | n/a | 866.078 | 12.206 | 12.430 | 13.428 | 15.055 | 15.223 | 1.22x faster | `2178309` |
+| `tak 24 16 8` | n/a | 284.739 | 4.531 | 4.460 | 5.912 | 5.456 | 5.402 | 1.21x faster | `9` |
+| `protocol dispatch 500k` | n/a | 164.963 | 0.324 | 0.350 | 4.969 | 2.159 | 2.104 | 6.01x faster | `125020750000` |
+| `record field 500k` | n/a | 128.499 | 0.348 | 0.350 | 4.313 | 3.010 | 2.950 | 8.42x faster | `21000000` |
+| `double-array gamma 64k` | 0.409 | 41.696 | 0.863 | 0.952 | 0.697 | 0.660 | 0.666 | 0.70x | `206052459` |
+| `float-array rgb-pow 32k` | 0.645 | 69.978 | 1.247 | 1.370 | 3.498 | 3.363 | 3.363 | 2.45x faster | `70406087` |
+
+- **`opt-roadmap` `partial` (`runs=10, batches=5, --strict-flags --strict-init --summary --tier2`)**:
+  - `cold-basic`: `12.53ms` (p95 `16.19ms`, RSS `12.3MB`) vs Chez `169.22ms` (`152.7MB`).
+  - `warm-basic`: `10.62ms` (p95 `11.28ms`, RSS `10.3MB`) vs Chez `117.93ms` (`136.2MB`).
+  - `optional (cold feature)`: 1st `0.871ms`, 2nd **`0.098ms`** (vs `0.606ms` baseline, **6.2x faster**).
+  - `optional (warm cache)`: 1st `0.699ms`, 2nd **`0.094ms`** (vs `0.603ms` baseline, **6.4x faster**).
+  - `persistent steady-state`: `0.2682ms/iter` vs Chez `0.0742ms/iter`.
+- **`opt-roadmap` `50k` (`calibrated`, seed 7, `runs=10, batches=5, --strict-flags --summary --tier2`)**:
+  - `cold-load`: **`94.1ms`** (p95 `94.6ms`, RSS `90.7MB`) vs Chez `8780.7ms` (`521.2MB`) — **93.3x faster** (`114.9ms` baseline).
+  - `warm-load`: **`86.3ms`** (p95 `92.9ms`, RSS `89.6MB`) vs Chez `896.9ms` (`363.6MB`) — **10.4x faster** (`97.1ms` baseline).
+  - `steady-state`: **`4.79ms/iter`** (`work=3.30`, `pipe=1.29`) vs Chez `3.96ms/iter` (`5.06ms` baseline).
+- **50k warm IR compile (`n=5`, `--summary --stats --compile-only`)**:
+  - `calibrated`: **`91.28ms` median** (`max 95.51ms`, `regions=288 [fn=109, loop=179]`, `code=276,700B`).
+  - `compute-maxxer`: **`144.98ms` median** (`max 147.57ms`, `regions=757 [fn=184, loop=573]`, `code=754,104B`).
+  - `happy-path-bare-metal`: **`204.86ms` median** (`max 205.98ms`, `regions=1,092 [fn=172, loop=920]`, `code=1,273,900B`).
+- **`chez-gaps all`**:
+  - Summary (`22 rows`): **Blood faster `18`, `<=1.5x` `4`, `<=3x` `0`, `>3x` `0`, geomean Blood/Chez = `0.44x`**.
+  - Warm throughput incl. final GC (`17 rows`): **geomean Blood/Chez = `0.62x`**.
+  - `protocol dispatch 500k AOT`: Blood `0.327ms` vs Chez `run 4.970ms` / `build 2.168ms` / `opt+cw 2.059ms`.
+
+### Debian 13 (`trixie`) `x86_64` (`Linux 6.12.121+deb13-amd64`, `blood 0.0.26 (#9278c48e)`)
+
+- **`bbf8c4d96` full tests**: `make bloodlint` (`0 lint findings`), `make katamari-test` (`13/13`), `make bloodtest` (`888/888`), `make bloodbuild` + smoke `7`.
+- **`2567f541a` (`ci/opt-debian.sh` scoped to `blood-jolt/src/`)**:
+  - `make bloodlint`: `ok: check`, `ok: 0 lint findings`.
+  - `make bloodbuild` + smoke `7`: passed.
+  - `ci/opt-debian.sh --skip-lint-build`: `opt_` release **`167/167`**, `jolt_jit_` release **`177/177`**, native `x86_64` `opt-spike` **7/7 parity verified** (`regions=16`, `code=23,256B`, `compile_ns=2.666ms`, `groups(compiled=2 specs=3 shared=0 unboxed_calls=15)`, `exits(ok=50, all bailouts=0)`): `sum-squares 500k 1.179ms`, `fib 32 12.106ms`, `tak 24 16 8 5.087ms`, `protocol dispatch 500k 0.357ms`, `record field 500k 0.357ms`, `double-array gamma 64k 1.013ms`, `float-array rgb-pow 32k 1.424ms`.
+  - Epic `#11` release suites (`promotion_spec`, `promotion_tests`, `snapshot_tests`, `training_tests`, `mapped_image_tests`, `native_format_tests`, `native_cache_tests`, `cli_e2e_tests`): **`118/118 passed`**.
 
 ---
 
