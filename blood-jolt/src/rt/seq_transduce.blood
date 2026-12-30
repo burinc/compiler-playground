@@ -4935,6 +4935,35 @@ priv fn build_folds_and_preds(
     let _ = reduce_vid
     let _ = h_is_reduced
 
+    // min-key / max-key. Invoke the key function on the caller's fiber, so
+    // it can use native functions or suspend. Keep the later value on ties.
+    for name in ["min-key", "max-key"] {
+        let pb = ProtoBuilder.new(name, "clojure.core", 8u16)
+        pb.add_arity(2u16, false)
+        pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+        // r0 = key fn, r1 = best, r2 = remaining args, r3 = best key
+        pb.add_arity(2u16, true)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 0, 1)
+        let next = pb.pc()
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6, first_vid.to_u16())
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 2, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 4, 6, 1)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 0, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 4, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 5, 6, 1)
+        pb.emit_abc(if name == "min-key" { jolt.vm.bytecode.OP_LT } else { jolt.vm.bytecode.OP_GT }, 6, 3, 5)
+        let keep = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 6)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 1, 4, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 5, 0)
+        pb.patch_jump(keep, pb.pc())
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6, next_vid.to_u16())
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 2, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 2, 6, 1)
+        pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2, next)
+        pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+        let _ = bind_var(mut vm, "clojure.core", name, make_proto_closure(mut vm, pb.finish(mut vm)))
+    }
+
     // mapv(f, coll) / mapv(f, c1, c2) / mapv(f, c1, c2, & more)
     // C3-SAFE: builds immutable persistent Vector with OP_CONJ!
     let map_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "map")

@@ -3253,36 +3253,57 @@ priv fn apply_default_data_readers(
     }
 }
 
+priv fn array_constructor(name: view str) -> bool {
+    match name {
+        "int-array" | "long-array" | "short-array" | "byte-array" | "double-array" | "float-array"
+        | "char-array" | "boolean-array" | "object-array" | "to-array" | "into-array" => true
+        _ => false
+    }
+}
+
+priv fn array_host(full: view str) -> bool {
+    full.starts_with("clojure.core/") && array_constructor(full[13..full.len()])
+}
+
+// Return the collection to realize. A size or scalar initializer needs no
+// callback. Bound the prefix before realization, since it may be infinite.
+priv fn array_source(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, name: str, args: [jolt.vm.value.JVal])
+    -> Result<Option<jolt.vm.value.JVal>, jolt.vm.value.JVal> {
+    if name == "to-array" || name == "into-array" {
+        if args.len() != 1 && !(name == "into-array" && args.len() == 2) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects a collection"))
+        }
+        return .Ok(.Some(args[args.len() - 1]))
+    }
+    if args.is_empty() || args.len() > 2 {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects a collection or a size and optional initializer"))
+    }
+    let .Some(size) = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) else {
+        if args.len() == 1 { return .Ok(.Some(args[0])) }
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "$name requires an integer size"))
+    }
+    if size <= 0 || args.len() == 1 || args[1].is_nil() { return .Ok(.None) }
+    let init = args[1]
+    if !jolt.rt.seq_transduce.is_seqable_val(vm.heap, init) && !val_implements_iface(vm, init, "clojure.lang.Seqable") {
+        return .Ok(.None)
+    }
+    if jolt.vm.ops.is_persistent_vector(vm.heap, init) { return .Ok(.Some(init)) }
+    .Ok(.Some(eval_var_call(mut vm, mut rt, "clojure.core", "take", [args[0], init])?))
+}
+
 priv fn construct_array(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
     name: str,
-    args: [jolt.vm.value.JVal]
+    args: [jolt.vm.value.JVal],
+    source: Option<jolt.vm.value.JVal>
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
-    if args.is_empty() || args.len() > 2 {
-        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects a collection or a size and optional initializer"))
+    let items = if source is .Some(xs) { realize_seq_items(mut vm, mut rt, xs)? } else { [] }
+    if name == "to-array" || name == "into-array" {
+        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT))
     }
-    let items: Vec<jolt.vm.value.JVal> = []
-    let fill = false
-    let n = if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(size) {
-        if size > 0 && args.len() == 2 {
-            let init = args[1]
-            if !init.is_nil() && (jolt.rt.seq_transduce.is_seqable_val(vm.heap, init) || val_implements_iface(vm, init, "clojure.lang.Seqable")) {
-                // Bound realization before copying. The initializer may be infinite.
-                let prefix = eval_var_call(mut vm, mut rt, "clojure.core", "take", [args[0], init])?
-                items = realize_seq_items(mut vm, mut rt, prefix)?
-            } else {
-                fill = true
-            }
-        }
-        size
-    } else {
-        if args.len() != 1 {
-            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "$name requires an integer size"))
-        }
-        items = realize_seq_items(mut vm, mut rt, args[0])?
-        items.len().to_i64()
-    }
+    let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? items.len().to_i64()
+    let fill = source.is_none() && args.len() == 2 && !args[1].is_nil()
     let arr = map_str_err(mut vm, match name {
         "long-array" => jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, n)
         "int-array" => jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, n)
@@ -3294,7 +3315,7 @@ priv fn construct_array(
         "boolean-array" => jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n)
         _ => jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, jolt.rt.jvm_classes.CLS_OBJECT)
     })?
-    let count = if fill { n.to_u64() } else { items.len() }
+    let count = if fill || n.to_u64() < items.len() { n.to_u64() } else { items.len() }
     for i in 0..count {
         let v = if fill { args[1] } else { items[i] }
         let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), v))?
@@ -4157,6 +4178,7 @@ pub const RT_CONT_FUTURE_GET_TIMED: u32 = 32u32
 pub const RT_CONT_FOREIGN_CALLBACK: u32 = 33u32
 pub const RT_CONT_DOSYNC: u32 = 34u32
 pub const RT_CONT_SHARED_FORCE: u32 = 35u32
+pub const RT_CONT_ARRAY: u32 = 36u32
 pub const RT_CONT_STDLIB_EXTRA_BASE: u32 = 100u32
 pub const RT_CONT_MAP_BASE: u32 = 200u32
 pub const RT_CONT_MAP_HM: u32 = 200u32
@@ -9154,26 +9176,6 @@ priv fn dispatch_clojure_core(
     }
     if name == "unchecked-inc" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_inc(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
     if name == "unchecked-dec" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_dec(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
-    if name == "max-key" || name == "min-key" {
-        if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name requires a key function and at least one value")) }
-        if args.len() == 2 { return .Ok(args[1]) }
-        let best = args[1]
-        let key = call_with_host(mut vm, mut rt, args[0], [best])?
-        for i in 2..args.len() {
-            let mark = jolt.vm.heap.root_mark(vm.heap)
-            jolt.vm.heap.push_root(mut vm.heap, key)
-            let candidate = call_with_host(mut vm, mut rt, args[0], [args[i]])
-            jolt.vm.heap.pop_roots(mut vm.heap, mark)
-            let other = candidate?
-            let keep = if name == "max-key" { jolt.vm.ops.num_gt(vm.heap, key, other) } else { jolt.vm.ops.num_lt(vm.heap, key, other) }
-            match keep {
-                .Ok(true) => ()
-                .Ok(false) => { best = args[i]; key = other }
-                .Err(msg) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg))
-            }
-        }
-        return .Ok(best)
-    }
     if name == "max" || name == "min" {
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name requires at least 1 arg")) }
         let best = args[0]
@@ -10666,16 +10668,9 @@ priv fn dispatch_clojure_core(
         return .Ok(jolt.vm.value.JVal.fixnum(len))
     }
     if name == "aclone" { return map_str_err(mut vm, jolt.rt.jvm_nio_util.array_clone(mut vm.heap, mut rt.jvm, args[0])) }
-    if name == "to-array" || name == "into-array" {
-        if args.len() != 1 && !(name == "into-array" && args.len() == 2) {
-            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects a collection"))
-        }
-        let items = realize_seq_items(mut vm, mut rt, args[args.len() - 1])?
-        return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT))
-    }
-    if name == "object-array" || name == "long-array" || name == "int-array" || name == "short-array"
-        || name == "double-array" || name == "float-array" || name == "byte-array" || name == "char-array" || name == "boolean-array" {
-        return construct_array(mut vm, mut rt, name, args)
+    if array_constructor(name) {
+        let source = array_source(mut vm, mut rt, name, args)?
+        return construct_array(mut vm, mut rt, name, args, source)
     }
 
     // --- Misc ---
@@ -11574,8 +11569,8 @@ priv fn dispatch_clojure_core(
     }
     if name == "bytes?" {
         let ok = if !args.is_empty() {
-            if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, k, _)) {
-                k == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY
+            if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((cid, _, _)) {
+                cid == jolt.rt.jvm_classes.CLS_BYTE_ARRAY
             } else { false }
         } else { false }
         return .Ok(jolt.vm.value.JVal.bool_val(ok))
@@ -12368,7 +12363,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     let core_names: Vec<str> = [
         "+", "-", "*", "/", "+'", "-'", "*'",
         "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-inc-int", "unchecked-dec",
-        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs", "max-key", "min-key",
+        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs",
         "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
         "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
         "float?", "double?", "ratio?", "decimal?", "string?", "char?", "keyword?", "symbol?", "fn?", "ifn?", "var?", "class?", "instance?",
@@ -12752,7 +12747,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     let core_names: [str] = [
         "+", "-", "*", "/", "+'", "-'", "*'",
         "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-inc-int", "unchecked-dec",
-        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs", "max-key", "min-key",
+        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs",
         "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
         "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
         "float?", "double?", "ratio?", "decimal?", "string?", "char?", "keyword?", "symbol?", "fn?", "ifn?", "var?", "class?", "instance?",
@@ -13458,6 +13453,7 @@ pub fn is_resumable_host_name(full: view str) -> bool {
         || full == "clojure.string/replace"
         || full == "clojure.string/replace-first"
         || full == "clojure.string/join"
+        || array_host(full)
         || full == "clojure.set/select"
         || full == "clojure.walk/walk"
         || full == "clojure.walk/postwalk"
@@ -14005,6 +14001,31 @@ pub fn dispatch_host_resumable(
         }
         return res_to_step(dispatch_host(mut vm, mut rt, host_fn_id, args))
     }
+    if array_host(full) {
+        let name = full[13..full.len()]
+        let source = match array_source(mut vm, mut rt, name, args) {
+            .Ok(val) => val
+            .Err(e) => return .Throw(e)
+        }
+        // The scheduler driving this fiber also services FFI, I/O and worker
+        // requests raised by a map function while realizing a lazy source.
+        if source is .Some(xs) && !xs.is_nil() && !jolt.vm.ops.is_persistent_vector(vm.heap, xs)
+            && jolt.vm.var_ns.find_var(vm.env, "clojure.core", "vec") is .Some(vid) {
+            return .CallAndResume {
+                cont_kind: RT_CONT_ARRAY
+                step: 0u32
+                meta0: hu
+                meta1: 0u64
+                state_regs: [args[0]]
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: true
+                callee: jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid)
+                args: [xs]
+            }
+        }
+        return res_to_step(construct_array(mut vm, mut rt, name, args, source))
+    }
     if full == "clojure.string/join" {
         if args.len() == 1 || args.len() == 2 {
             let coll = if args.len() == 1 { args[0] } else { args[1] }
@@ -14279,6 +14300,7 @@ pub fn dispatch_host_io_resumable(
         || full == "clojure.string/replace"
         || full == "clojure.string/replace-first"
         || full == "clojure.string/join"
+        || array_host(full)
         || full == "clojure.set/select"
         || full == "clojure.walk/walk"
         || full == "clojure.walk/postwalk"
@@ -14486,6 +14508,11 @@ pub fn resume_host_cont(
                 return .Return(jolt.vm.heap.alloc_string(mut vm.heap, out.to_str() ?? ""))
             }
             step_str_replace_resumable(mut vm, mut rt, text_v, pat_v, r_arg, out.to_str() ?? "", last_byte, search_cp, false)
+        }
+        RT_CONT_ARRAY => {
+            let full = vm.host_fns[ri.meta0].name.clone()
+            let name = full[13..full.len()]
+            res_to_step(construct_array(mut vm, mut rt, name, state, .Some(ri.val)))
         }
         RT_CONT_STR_JOIN => {
             let opts = jolt.rt.print_read.PrintOpts.print_defaults()

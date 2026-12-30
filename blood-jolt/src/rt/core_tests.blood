@@ -4927,6 +4927,7 @@ test "jolt_rt_compat_array_constructors_realize_seqables" {
            (= [0 1 2] (vec (int-array 3 (range))))
            (= [9 8 0] (vec (int-array 3 (cons 9 (list 8)))))
            (= [7 7] (vec (int-array 2 7)))
+           (= [0 0] (vec (int-array 2 (seq []))))
            (= [1 2 3] (vec (int-array (Source. [1 2 3]))))
            (= #{1 2} (set (int-array #{1 2})))
            (= [0 1 2 3] (vec (short-array (range 4))))
