@@ -1143,6 +1143,17 @@ priv fn eliminate_trivial_phis(mut b: SsaBuilder) {
     }
 }
 
+priv fn call_snap_flags(word_len: u32, is_tail: bool) -> u8 {
+    let f: u8 = if is_tail { jolt.opt.ir.SNAP_FLAG_TAIL_CALL } else { 0u8 }
+    if word_len == 2u32 {
+        f | jolt.opt.ir.SNAP_FLAG_INSN_LEN_2
+    } else if word_len == 3u32 {
+        f | jolt.opt.ir.SNAP_FLAG_INSN_LEN_3
+    } else {
+        f
+    }
+}
+
 priv fn build_snapshot(
     mut b: SsaBuilder,
     blk: u32,
@@ -1592,6 +1603,7 @@ priv fn emit_non_term_insn(
             }
             let (op_start, op_cnt) = add_builder_operands(mut b, vals)
             let (oidx, sidx) = build_snapshot(mut b, blk, insn.pc, completed_steps, live_regs, deopt_reason, insn.a)
+            b.snapshots[sidx.to_u64()].flags = call_snap_flags(insn.word_len, false)
             let irop: jolt.opt.ir.Opcode = if op == jolt.vm.bytecode.OP_CALL { .Call } else { .Apply }
             let n = jolt.opt.ir.Node {
                 op: irop
@@ -1623,6 +1635,9 @@ priv fn emit_non_term_insn(
             }
             let (op_start, op_cnt) = add_builder_operands(mut b, vals)
             let (oidx, sidx) = build_snapshot(mut b, blk, insn.pc, completed_steps, live_regs, deopt_reason, insn.a)
+            if op == jolt.vm.bytecode.OP_CALL_DIRECT_IC || op == jolt.vm.bytecode.OP_PROTOCOL_CALL_IC {
+                b.snapshots[sidx.to_u64()].flags = call_snap_flags(insn.word_len, false)
+            }
             let irop: jolt.opt.ir.Opcode = match op {
                 jolt.vm.bytecode.OP_CALL_DIRECT_IC => .CallDirectIc
                 jolt.vm.bytecode.OP_PROTOCOL_CALL_IC => .ProtocolCallIc
@@ -2319,6 +2334,7 @@ priv fn fill_cfg_block(
             }
             let (op_start, op_cnt) = add_builder_operands(mut b, vals)
             let (oidx, sidx) = build_snapshot(mut b, b_blk, last_insn.pc, last_completed, last_live, jolt.opt.abi.EXIT_DEOPT.to_u8(), 0xFFFFu16)
+            b.snapshots[sidx.to_u64()].flags = call_snap_flags(last_insn.word_len, true)
             let tc = jolt.opt.ir.Node {
                 op: .TailCall
                 rep: .JVal

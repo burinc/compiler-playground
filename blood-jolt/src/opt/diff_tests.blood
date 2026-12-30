@@ -2693,3 +2693,196 @@ test "opt_a4_diff_byte_and_short_arrays_signed_truncation_alias_empty" {
     }
     }
 }
+
+test "opt_a4_diff_nested_recovery_effectful_stores_recursion_tail_and_preempt" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+
+            let _ = eval_clj(mut vm, mut rt, """
+(defn leaf-store-exit [^doubles a ^longs cnt x mode]
+  (aset cnt 2 (+ (aget cnt 2) 1))
+  (aset a 2 (+ (aget a 2) 1000.0))
+  (cond
+    (= mode 0) (+ x 10)
+    (= mode 1) (aget a 999)
+    (= mode 2) (+ 140737488355327 1)
+    (= mode 3) (quot 10 0)
+    (= mode 4) (/ 0.0 0.0)
+    (= mode 5) (+ x 1)
+    :else (try (str "leaf-" x) (catch Exception _ ""))))
+
+(defn mid-store-call [^doubles a ^longs cnt x mode]
+  (aset cnt 1 (+ (aget cnt 1) 1))
+  (aset a 1 (+ (aget a 1) 100.0))
+  (let [r (leaf-store-exit a cnt x mode)]
+    (aset a 3 (+ (aget a 3) 1.0))
+    r))
+
+(defn outer-store-call [^doubles a ^longs cnt x mode]
+  (aset cnt 0 (+ (aget cnt 0) 1))
+  (aset a 0 (+ (aget a 0) 10.0))
+  (mid-store-call a cnt x mode))
+
+(defn outer-store-try [^doubles a ^longs cnt x mode]
+  (let [res (try (outer-store-call a cnt x mode) (catch Exception _ :caught))]
+    [res (aget cnt 0) (aget cnt 1) (aget cnt 2) (aget a 0) (aget a 1) (aget a 2) (aget a 3)]))
+
+;; Tail-call chain with stores in caller, mid, and leaf + child exit.
+(defn tc-leaf [^longs cnt x mode]
+  (aset cnt 2 (+ (aget cnt 2) 1))
+  (if (= mode 1)
+    (+ 140737488355327 x)
+    (+ x 7)))
+
+(defn tc-mid [^longs cnt x mode]
+  (aset cnt 1 (+ (aget cnt 1) 1))
+  (tc-leaf cnt (+ x 2) mode))
+
+(defn tc-outer [^longs cnt x mode]
+  (aset cnt 0 (+ (aget cnt 0) 1))
+  (let [r (tc-mid cnt (+ x 1) mode)]
+    (aset cnt 0 (+ (aget cnt 0) 10))
+    r))
+
+(defn tc-outer-wrap [^longs cnt x mode]
+  (let [r (tc-outer cnt x mode)]
+    [r (aget cnt 0) (aget cnt 1) (aget cnt 2)]))
+
+;; Multi-level effectful recursion past DEFAULT_NATIVE_DEPTH_LIMIT (256) mutating byte[] & long[].
+(defn rec-fill-bytes [^bytes b ^longs cnt n]
+  (aset cnt 0 (+ (aget cnt 0) 1))
+  (aset b n (- n 128))
+  (if (<= n 0)
+    (aget b 0)
+    (+ (aget b n) (rec-fill-bytes b cnt (- n 1)))))
+
+(defn byte-checksum [^bytes b ^longs cnt]
+  (loop [i 0 acc 0]
+    (if (< i (alength b))
+      (recur (+ i 1) (+ acc (* (+ i 1) (aget b i))))
+      [acc (aget cnt 0)])))
+
+;; Nested effectful loop for tiny-quantum preemption parity (zero replayed stores).
+(defn pre-leaf [^longs cnt ^doubles a i]
+  (aset cnt 2 (+ (aget cnt 2) 1))
+  (loop [k 0 s 0.0]
+    (if (< k 4)
+      (do
+        (aset a k (+ (aget a k) (double (+ i k))))
+        (recur (+ k 1) (+ s (aget a k))))
+      s)))
+
+(defn pre-mid [^longs cnt ^doubles a i]
+  (aset cnt 1 (+ (aget cnt 1) 1))
+  (pre-leaf cnt a i))
+
+(defn pre-outer [^longs cnt ^doubles a n]
+  (loop [i 0 acc 0.0]
+    (if (< i n)
+      (do
+        (aset cnt 0 (+ (aget cnt 0) 1))
+        (recur (+ i 1) (+ acc (double (pre-mid cnt a i)))))
+      acc)))
+
+(defn pre-state [^longs cnt ^doubles a]
+  [(aget cnt 0) (aget cnt 1) (aget cnt 2) (aget a 0) (aget a 1) (aget a 2) (aget a 3)])
+""")
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+            assert n_comp >= 9u64
+
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), var_proto_id(vm, "user", "outer-store-call"))
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), var_proto_id(vm, "user", "tc-outer"))
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), var_proto_id(vm, "user", "rec-fill-bytes"))
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), var_proto_id(vm, "user", "pre-outer"))
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let i5 = mk_i(mut vm, 5i64)
+            let d15 = jolt.vm.ops.make_double(mut vm.heap, 1.5f64)
+            jolt.vm.heap.push_root(mut vm.heap, d15)
+
+            // 1. Nested stores + child exit across all 7 modes (normal, bounds, overflow, div0, NaN, type-guard, deopt).
+            //    Completed stores in outer/mid/leaf MUST NEVER replay (`cnt == [1, 1, 1]`).
+            for mode in 0i64..7i64 {
+                let ai = eval_clj(mut vm, mut rt, "(double-array 4)")
+                jolt.vm.heap.push_root(mut vm.heap, ai)
+                let ci = eval_clj(mut vm, mut rt, "(long-array 3)")
+                jolt.vm.heap.push_root(mut vm.heap, ci)
+                let ao = eval_clj(mut vm, mut rt, "(double-array 4)")
+                jolt.vm.heap.push_root(mut vm.heap, ao)
+                let co = eval_clj(mut vm, mut rt, "(long-array 3)")
+                jolt.vm.heap.push_root(mut vm.heap, co)
+                let x_arg = if mode == 5i64 { d15 } else { i5 }
+                let m_arg = mk_i(mut vm, mode)
+                let exp = run_interp(mut vm, mut rt, "user", "outer-store-try", [ai, ci, x_arg, m_arg])
+                let ent_before = opt.stats.entries
+                let (got, _) = run_opt(mut opt, mut vm, mut rt, "user", "outer-store-try", [ao, co, x_arg, m_arg], 100_000u64)
+                assert opt.stats.entries > ent_before
+                assert_same_out(vm, rt, "nested-store-mode-$mode", exp, got)
+            }
+
+            // 2. Effectful tail-call chain (`tc-outer -> tc-mid -(tail)-> tc-leaf`) on normal + overflow exit.
+            for mode in 0i64..2i64 {
+                let ci = eval_clj(mut vm, mut rt, "(long-array 3)")
+                jolt.vm.heap.push_root(mut vm.heap, ci)
+                let co = eval_clj(mut vm, mut rt, "(long-array 3)")
+                jolt.vm.heap.push_root(mut vm.heap, co)
+                let m_arg = mk_i(mut vm, mode)
+                let exp = run_interp(mut vm, mut rt, "user", "tc-outer-wrap", [ci, i5, m_arg])
+                let ent_before = opt.stats.entries
+                let (got, _) = run_opt(mut opt, mut vm, mut rt, "user", "tc-outer-wrap", [co, i5, m_arg], 100_000u64)
+                assert opt.stats.entries > ent_before
+                assert_same_out(vm, rt, "tc-nested-mode-$mode", exp, got)
+            }
+
+            // 3. Multi-level effectful recursion past DEFAULT_NATIVE_DEPTH_LIMIT (n = 310 -> 311 frames!).
+            let bi = eval_clj(mut vm, mut rt, "(byte-array 312)")
+            jolt.vm.heap.push_root(mut vm.heap, bi)
+            let ci_r = eval_clj(mut vm, mut rt, "(long-array 1)")
+            jolt.vm.heap.push_root(mut vm.heap, ci_r)
+            let bo = eval_clj(mut vm, mut rt, "(byte-array 312)")
+            jolt.vm.heap.push_root(mut vm.heap, bo)
+            let co_r = eval_clj(mut vm, mut rt, "(long-array 1)")
+            jolt.vm.heap.push_root(mut vm.heap, co_r)
+            let n310 = mk_i(mut vm, 310i64)
+            let exp_r = run_interp(mut vm, mut rt, "user", "rec-fill-bytes", [bi, ci_r, n310])
+            let dep0 = opt.stats.exits_depth_limit
+            let (got_r, _) = run_opt(mut opt, mut vm, mut rt, "user", "rec-fill-bytes", [bo, co_r, n310], 500_000u64)
+            assert opt.stats.exits_depth_limit > dep0
+            assert_same_out(vm, rt, "rec-fill-bytes-310", exp_r, got_r)
+            // Verify byte array contents AND cnt[0] == 311 (ZERO replayed stores across depth unwind!).
+            let chk_exp = run_interp(mut vm, mut rt, "user", "byte-checksum", [bi, ci_r])
+            let chk_got = run_interp(mut vm, mut rt, "user", "byte-checksum", [bo, co_r])
+            assert_same_out(vm, rt, "rec-fill-bytes-checksum-and-cnt", chk_exp, chk_got)
+
+            // 4. Tiny-quantum preemption (budget = 25) inside nested effectful call chain (zero replayed stores!).
+            let pi_c = eval_clj(mut vm, mut rt, "(long-array 3)")
+            jolt.vm.heap.push_root(mut vm.heap, pi_c)
+            let pi_a = eval_clj(mut vm, mut rt, "(double-array 4)")
+            jolt.vm.heap.push_root(mut vm.heap, pi_a)
+            let po_c = eval_clj(mut vm, mut rt, "(long-array 3)")
+            jolt.vm.heap.push_root(mut vm.heap, po_c)
+            let po_a = eval_clj(mut vm, mut rt, "(double-array 4)")
+            jolt.vm.heap.push_root(mut vm.heap, po_a)
+            let n30 = mk_i(mut vm, 30i64)
+            let exp_p = run_interp(mut vm, mut rt, "user", "pre-outer", [pi_c, pi_a, n30])
+            let pre0 = opt.stats.exits_preempt
+            let (got_p, p_cnt) = run_opt(mut opt, mut vm, mut rt, "user", "pre-outer", [po_c, po_a, n30], 25u64)
+            assert p_cnt >= 2u64
+            assert opt.stats.exits_preempt >= pre0 + 2u64
+            assert_same_out(vm, rt, "nested-effectful-preempt", exp_p, got_p)
+            assert_same_out(vm, rt, "nested-effectful-preempt-state", run_interp(mut vm, mut rt, "user", "pre-state", [pi_c, pi_a]), run_interp(mut vm, mut rt, "user", "pre-state", [po_c, po_a]))
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}

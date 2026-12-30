@@ -219,6 +219,7 @@ struct WorkIr {
     pub vec_view_len_node: Map<u32, u32>
     pub coll_val_node: Map<u32, u32>
     pub coll_found_node: Map<u32, u32>
+    pub call_site_closures: Map<u32, jolt.opt.ir.CallSiteClosure>
     pub next_vclosure_id: u32
     pub cfg_dirty: bool
     pub fwd_dirty: bool
@@ -317,6 +318,12 @@ priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
         }
     }
 
+    let call_site_closures: Map<u32, jolt.opt.ir.CallSiteClosure> = Map.new()
+    for ci in 0..g.call_site_closures.len() {
+        let cc = g.call_site_closures[ci]
+        call_site_closures.insert(cc.node_id, cc)
+    }
+
     WorkIr {
         kind: g.kind
         proto_id: g.proto_id
@@ -366,6 +373,7 @@ priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
         vec_view_len_node: Map.new()
         coll_val_node: Map.new()
         coll_found_node: Map.new()
+        call_site_closures: move call_site_closures
         next_vclosure_id: max_vc_id + 1u32
         cfg_dirty: true
         fwd_dirty: false
@@ -1137,6 +1145,33 @@ priv fn work_to_graph(move w: WorkIr) -> jolt.opt.ir.Graph {
         g.uses_start.push(g.uses.len().to_u32())
         for ui in 0..tmp_uses[ni].len() {
             g.uses.push(tmp_uses[ni][ui])
+        }
+    }
+
+    for k in w.call_site_closures.keys_view() {
+        if w.call_site_closures.lookup(k) is .Some(cc) {
+            let ck = k
+            let steps: u32 = 0u32
+            while ck != jolt.opt.ir.NO_ID && ck.to_u64() < w.fwd.len() && steps < 128u32 {
+                let nxt = w.fwd[ck.to_u64()]
+                if nxt == jolt.opt.ir.NO_ID || nxt == ck || nxt.to_u64() >= w.fwd.len() {
+                    break
+                }
+                ck = nxt
+                steps += 1u32
+            }
+            if ck.to_u64() < old_to_new_node.len() {
+                let new_nid = old_to_new_node[ck.to_u64()]
+                if new_nid != jolt.opt.ir.NO_ID && new_nid.to_u64() < g.nodes.len()
+                    && (g.nodes[new_nid.to_u64()].op is .CallDirectNative) {
+                    g.call_site_closures.push(jolt.opt.ir.CallSiteClosure {
+                        node_id: new_nid
+                        kind: cc.kind
+                        id0: cc.id0
+                        id1: cc.id1
+                    })
+                }
+            }
         }
     }
 
@@ -3256,15 +3291,132 @@ pub fn is_inlineable_callee_template(callee: jolt.opt.ir.Graph, max_inline_nodes
     true
 }
 
-priv fn callee_has_mutating_host_call(callee: jolt.opt.ir.Graph, m: jolt.opt.module.ModuleIndex) -> bool {
+priv fn callee_has_mutating_host_call(callee: jolt.opt.ir.Graph, m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm) -> bool {
     for i in 0..callee.nodes.len() {
         let n = callee.nodes[i]
         if is_dead(n) { continue }
-        if n.op is .CallHost {
-            match jolt.opt.module.recognize_core_hid(m, n.aux) {
-                .Aset | .None => return true
-                _ => ()
+        match n.op {
+            .CallHost => {
+                match jolt.opt.module.recognize_core_hid(m, n.aux) {
+                    .Aset | .None => return true
+                    _ => ()
+                }
             }
+            .Call | .TailCall => {
+                if is_varargs(n) && n.b >= 1u32 {
+                    let cn_id = callee.operands[n.a.to_u64()]
+                    if cn_id.to_u64() < callee.nodes.len() {
+                        let vid = resolve_get_var_id(callee.nodes[cn_id.to_u64()], vm)
+                        if vid != jolt.opt.ir.NO_ID && (jolt.opt.module.recognize_core_op(m, vid) is .Aset) {
+                            return true
+                        }
+                    }
+                }
+            }
+            .CallDirectIc => {
+                if n.aux.to_u64() < vm.ics.call_direct.len() {
+                    let vid = vm.ics.call_direct[n.aux.to_u64()].var_id
+                    if jolt.opt.module.recognize_core_op(m, vid) is .Aset {
+                        return true
+                    }
+                }
+            }
+            .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreI8 => {
+                return true
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn callee_has_non_inlineable_call(
+    callee: jolt.opt.ir.Graph,
+    w: WorkIr,
+    cargs: [u32],
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    cur_live: u32,
+    cfg: OptConfig,
+    lift_callee: (u32, u16) -> Option<jolt.opt.ir.Graph>,
+    rem_depth: u32
+) -> bool {
+    let empty_cargs: Vec<u32> = []
+    for i in 0..callee.nodes.len() {
+        let n = callee.nodes[i]
+        if is_dead(n) { continue }
+        match n.op {
+            .Call | .TailCall => {
+                if !is_varargs(n) || n.b < 1u32 { return true }
+                let callee_n = callee.operands[n.a.to_u64()]
+                if callee_n.to_u64() >= callee.nodes.len() { return true }
+                let cn = callee.nodes[callee_n.to_u64()]
+                if cn.op is .MakeClosure {
+                    if rem_depth == 0u32 { return true }
+                    if lift_callee(cn.aux, (n.b - 1u32).to_u16()) is .Some(sub_g) {
+                        if can_inline_callee_with_caps(sub_g, m, vm, cur_live, cfg, (n.b - 1u32).to_u64(), cn.b.to_u64())
+                            && !callee_has_non_inlineable_call(sub_g, w, empty_cargs.view_of(), m, vm, cur_live, cfg, lift_callee, rem_depth - 1u32) {
+                            continue
+                        }
+                    }
+                    return true
+                }
+                if (cn.op is .EntryReg) && cn.aux.to_u64() < cargs.len() {
+                    if rem_depth == 0u32 { return true }
+                    let arg_nid = w_canon(w, cargs[cn.aux.to_u64()])
+                    if arg_nid.to_u64() < w.nodes.len() {
+                        let an = w.nodes[arg_nid.to_u64()]
+                        if (an.op is .MakeClosure) && is_immutable_make_closure(w, vm, an) {
+                            if lift_callee(an.aux, (n.b - 1u32).to_u16()) is .Some(sub_g) {
+                                if can_inline_callee_with_caps(sub_g, m, vm, cur_live, cfg, (n.b - 1u32).to_u64(), an.b.to_u64())
+                                    && !callee_has_non_inlineable_call(sub_g, w, empty_cargs.view_of(), m, vm, cur_live, cfg, lift_callee, rem_depth - 1u32) {
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    return true
+                }
+                let vid = resolve_get_var_id(cn, vm)
+                if vid != jolt.opt.ir.NO_ID && !(jolt.opt.module.recognize_core_op(m, vid) is .None) {
+                    continue
+                }
+                if rem_depth > 0u32 && vid != jolt.opt.ir.NO_ID {
+                    if jolt.opt.module.lookup_var(m, vid) is .Some(vi) && vi.direct_linkable {
+                        if closure_proto_if_no_upvals(vm, vi.root) is .Some(tpid) && tpid != callee.proto_id {
+                            if lift_callee(tpid, (n.b - 1u32).to_u16()) is .Some(sub_g) {
+                                if can_inline_callee_with_caps(sub_g, m, vm, cur_live, cfg, (n.b - 1u32).to_u64(), 0u64)
+                                    && !callee_has_non_inlineable_call(sub_g, w, empty_cargs.view_of(), m, vm, cur_live, cfg, lift_callee, rem_depth - 1u32) {
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+            .CallDirectIc => {
+                if n.aux.to_u64() >= vm.ics.call_direct.len() { return true }
+                let vid = vm.ics.call_direct[n.aux.to_u64()].var_id
+                if !(jolt.opt.module.recognize_core_op(m, vid) is .None) {
+                    continue
+                }
+                if rem_depth > 0u32 {
+                    if jolt.opt.module.lookup_var(m, vid) is .Some(vi) && vi.direct_linkable {
+                        if closure_proto_if_no_upvals(vm, vi.root) is .Some(tpid) && tpid != callee.proto_id {
+                            if lift_callee(tpid, n.b.to_u16()) is .Some(sub_g) {
+                                if can_inline_callee_with_caps(sub_g, m, vm, cur_live, cfg, n.b.to_u64(), 0u64)
+                                    && !callee_has_non_inlineable_call(sub_g, w, empty_cargs.view_of(), m, vm, cur_live, cfg, lift_callee, rem_depth - 1u32) {
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+            .ProtocolCallIc | .CallDirectNative | .Apply => return true
+            _ => ()
         }
     }
     false
@@ -3278,12 +3430,13 @@ priv fn can_inline_callee_budget(callee: jolt.opt.ir.Graph, cur_live: u32, cfg: 
 priv fn can_inline_callee_with_caps(
     callee: jolt.opt.ir.Graph,
     m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
     cur_live: u32,
     cfg: OptConfig,
     call_argc: u64,
     cap_argc: u64
 ) -> bool {
-    if !can_inline_callee_budget(callee, cur_live, cfg) || callee_has_mutating_host_call(callee, m) {
+    if !can_inline_callee_budget(callee, cur_live, cfg) || callee_has_mutating_host_call(callee, m, vm) {
         return false
     }
     for i in 0..callee.nodes.len() {
@@ -3570,9 +3723,11 @@ priv fn pass_inline_and_devirt(
                                 cargs.push(w_canon(w, w.operands[start + k]))
                             }
                             // Try bounded inlining first if depth allows.
+                            let inline_rem = if cfg.max_inline_depth > 0u32 { cfg.max_inline_depth - 1u32 } else { 0u32 }
                             if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id && !proto_in_inline_chain(w, orig, impl_pid) {
                                 if lift_callee(impl_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                    if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), 0u64) {
+                                    if can_inline_callee_with_caps(callee_g, m, vm, cur_live, cfg, cargs.len(), 0u64)
+                                        && !callee_has_non_inlineable_call(callee_g, w, cargs.view_of(), m, vm, cur_live, cfg, lift_callee, inline_rem) {
                                         let before_out = out_list.len()
                                         if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                             cur_live += (out_list.len() - before_out).to_u32()
@@ -3586,6 +3741,7 @@ priv fn pass_inline_and_devirt(
                             }
                             let (sp_start, sp_cnt) = w_add_span(mut w, cargs)
                             let cn = w_new_node(mut w, jolt.opt.ir.Node { op: .CallDirectNative, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_start, b: sp_cnt, aux: impl_pid }, jolt.opt.ir.Fact.top(), orig, snap)
+                            w.call_site_closures.insert(cn, jolt.opt.ir.CallSiteClosure { node_id: cn, kind: jolt.opt.ir.CALLEE_CLOSURE_PROTO, id0: sub_pid, id1: recv_tid })
                             out_list.push(cn)
                             w_replace(mut w, nid, cn)
                             continue
@@ -3611,7 +3767,7 @@ priv fn pass_inline_and_devirt(
                         cap_args.push(w_canon(w, w.operands[cn_obj.a.to_u64() + k]))
                     }
                     if lift_callee(target_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                        if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), cap_args.len()) {
+                        if can_inline_callee_with_caps(callee_g, m, vm, cur_live, cfg, cargs.len(), cap_args.len()) {
                             let before_out = out_list.len()
                             if splice_single_block_callee(mut w, callee_g, cargs, cap_args, orig, snap, mut out_list) is .Some(rv) {
                                 cur_live += (out_list.len() - before_out).to_u32()
@@ -3672,9 +3828,11 @@ priv fn pass_inline_and_devirt(
                                                     cargs[0] = gn
                                                 }
                                             }
+                                            let inline_rem = if cfg.max_inline_depth > 0u32 { cfg.max_inline_depth - 1u32 } else { 0u32 }
                                             if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id && !proto_in_inline_chain(w, orig, impl_pid) {
                                                 if lift_callee(impl_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                                    if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), 0u64) {
+                                                    if can_inline_callee_with_caps(callee_g, m, vm, cur_live, cfg, cargs.len(), 0u64)
+                                                        && !callee_has_non_inlineable_call(callee_g, w, cargs.view_of(), m, vm, cur_live, cfg, lift_callee, inline_rem) {
                                                         let before_out = out_list.len()
                                                         if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                                             cur_live += (out_list.len() - before_out).to_u32()
@@ -3688,6 +3846,7 @@ priv fn pass_inline_and_devirt(
                                             }
                                             let (sp_start, sp_cnt) = w_add_span(mut w, cargs)
                                             let cn = w_new_node(mut w, jolt.opt.ir.Node { op: .CallDirectNative, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_start, b: sp_cnt, aux: impl_pid }, jolt.opt.ir.Fact.top(), orig, snap)
+                                            w.call_site_closures.insert(cn, jolt.opt.ir.CallSiteClosure { node_id: cn, kind: jolt.opt.ir.CALLEE_CLOSURE_PROTO, id0: winfo.proto_id_obj, id1: recv_tid })
                                             out_list.push(cn)
                                             w_replace(mut w, nid, cn)
                                             continue
@@ -3698,9 +3857,11 @@ priv fn pass_inline_and_devirt(
                                 // Direct-link ordinary user closure (recursive calls like fib/tak or small helpers).
                                 w_add_dep_once(mut w, jolt.opt.ir.Dep { kind: .VarDep, id0: vid, id1: 0u32, version: vinfo.root_version, expected: vinfo.root.word })
                                 w_add_dep_once(mut w, jolt.opt.ir.Dep { kind: .ProtoDep, id0: target_pid, id1: cargs.len().to_u32(), version: 0u64, expected: 0u64 })
+                                let inline_rem = if cfg.max_inline_depth > 0u32 { cfg.max_inline_depth - 1u32 } else { 0u32 }
                                 if cfg.max_inline_depth > 0u32 && target_pid != w.proto_id && !proto_in_inline_chain(w, orig, target_pid) {
                                     if lift_callee(target_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                        if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), 0u64) {
+                                        if can_inline_callee_with_caps(callee_g, m, vm, cur_live, cfg, cargs.len(), 0u64)
+                                            && !callee_has_non_inlineable_call(callee_g, w, cargs.view_of(), m, vm, cur_live, cfg, lift_callee, inline_rem) {
                                             let before_out = out_list.len()
                                             if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                                 cur_live += (out_list.len() - before_out).to_u32()
@@ -3714,6 +3875,7 @@ priv fn pass_inline_and_devirt(
                                 }
                                 let (sp_start, sp_cnt) = w_add_span(mut w, cargs)
                                 let cn = w_new_node(mut w, jolt.opt.ir.Node { op: .CallDirectNative, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_VARARGS, a: sp_start, b: sp_cnt, aux: target_pid }, jolt.opt.ir.Fact.top(), orig, snap)
+                                w.call_site_closures.insert(cn, jolt.opt.ir.CallSiteClosure { node_id: cn, kind: jolt.opt.ir.CALLEE_CLOSURE_VAR, id0: vid, id1: 0u32 })
                                 out_list.push(cn)
                                 w_replace(mut w, nid, cn)
                                 continue
@@ -3729,8 +3891,10 @@ priv fn pass_inline_and_devirt(
                 for k in 0..n.b.to_u64() {
                     cargs.push(w_canon(w, w.operands[n.a.to_u64() + k]))
                 }
+                let inline_rem = cfg.max_inline_depth - 1u32
                 if lift_callee(n.aux, cargs.len().to_u16()) is .Some(callee_g) {
-                    if can_inline_callee_with_caps(callee_g, m, cur_live, cfg, cargs.len(), 0u64) {
+                    if can_inline_callee_with_caps(callee_g, m, vm, cur_live, cfg, cargs.len(), 0u64)
+                        && !callee_has_non_inlineable_call(callee_g, w, cargs.view_of(), m, vm, cur_live, cfg, lift_callee, inline_rem) {
                         let before_out = out_list.len()
                         if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                             cur_live += (out_list.len() - before_out).to_u32()
@@ -6484,6 +6648,7 @@ priv fn pass_rep_select(mut w: WorkIr) {
         let out_list: Vec<u32> = Vec.with_capacity(w.blk_nodes[bi].len())
         let unbox_cache: Map<u64, u32> = Map.new()
         let box_cache: Map<u32, u32> = Map.new()
+        let safe_since_effect: Set<u32> = Set.new()
         let orig_list = std.mem.replace(mut w.blk_nodes[bi], [])
 
         for ni in 0..orig_list.len() {
@@ -6492,6 +6657,13 @@ priv fn pass_rep_select(mut w: WorkIr) {
             if is_dead(n) { continue }
             let orig = w.node_origin[nid.to_u64()]
             let snap = w.node_snapshot[nid.to_u64()]
+            if !jolt.opt.ir.Opcode.is_terminator(n.op) {
+                if jolt.opt.ir.Opcode.has_side_effect(n.op) {
+                    safe_since_effect.clear()
+                } else if snap != jolt.opt.ir.NO_ID {
+                    let _ = safe_since_effect.insert(nid)
+                }
+            }
 
             if n.op is .PiRefine {
                 let src = w_canon(w, n.a)
@@ -6654,7 +6826,15 @@ priv fn pass_rep_select(mut w: WorkIr) {
                         if ai < w.blk_params[tgt].len() {
                             let trep = w.nodes[w.blk_params[tgt][ai].to_u64()].rep
                             let av = w.blk_edges[bi][ei].args[ai]
-                            w.blk_edges[bi][ei].args[ai] = ensure_value_rep(mut w, av, trep, orig, snap, mut out_list, mut unbox_cache, mut box_cache)
+                            let cav = w_canon(w, av)
+                            let (a_orig, a_snap) = if snap != jolt.opt.ir.NO_ID {
+                                (orig, snap)
+                            } else if safe_since_effect.contains(cav) {
+                                (w.node_origin[cav.to_u64()], w.node_snapshot[cav.to_u64()])
+                            } else {
+                                (orig, snap)
+                            }
+                            w.blk_edges[bi][ei].args[ai] = ensure_value_rep(mut w, av, trep, a_orig, a_snap, mut out_list, mut unbox_cache, mut box_cache)
                         }
                     }
                 }
@@ -6665,7 +6845,15 @@ priv fn pass_rep_select(mut w: WorkIr) {
             // Before any other terminator, convert outgoing edge args & Return operand.
             if jolt.opt.ir.Opcode.is_terminator(n.op) {
                 if n.op is .Return && n.a != jolt.opt.ir.NO_ID {
-                    w.nodes[nid.to_u64()].a = ensure_value_rep(mut w, n.a, w.return_rep, orig, snap, mut out_list, mut unbox_cache, mut box_cache)
+                    let cav = w_canon(w, n.a)
+                    let (a_orig, a_snap) = if snap != jolt.opt.ir.NO_ID {
+                        (orig, snap)
+                    } else if safe_since_effect.contains(cav) {
+                        (w.node_origin[cav.to_u64()], w.node_snapshot[cav.to_u64()])
+                    } else {
+                        (orig, snap)
+                    }
+                    w.nodes[nid.to_u64()].a = ensure_value_rep(mut w, n.a, w.return_rep, a_orig, a_snap, mut out_list, mut unbox_cache, mut box_cache)
                 } else if n.op is .Branch && n.a != jolt.opt.ir.NO_ID {
                     w.nodes[nid.to_u64()].a = ensure_value_rep(mut w, n.a, .Bool, orig, snap, mut out_list, mut unbox_cache, mut box_cache)
                 } else if n.op is .BranchNil && n.a != jolt.opt.ir.NO_ID {
@@ -6693,7 +6881,15 @@ priv fn pass_rep_select(mut w: WorkIr) {
                         if ai < w.blk_params[tgt].len() {
                             let trep = w.nodes[w.blk_params[tgt][ai].to_u64()].rep
                             let av = w.blk_edges[bi][ei].args[ai]
-                            w.blk_edges[bi][ei].args[ai] = ensure_value_rep(mut w, av, trep, orig, snap, mut out_list, mut unbox_cache, mut box_cache)
+                            let cav = w_canon(w, av)
+                            let (a_orig, a_snap) = if snap != jolt.opt.ir.NO_ID {
+                                (orig, snap)
+                            } else if safe_since_effect.contains(cav) {
+                                (w.node_origin[cav.to_u64()], w.node_snapshot[cav.to_u64()])
+                            } else {
+                                (orig, snap)
+                            }
+                            w.blk_edges[bi][ei].args[ai] = ensure_value_rep(mut w, av, trep, a_orig, a_snap, mut out_list, mut unbox_cache, mut box_cache)
                         }
                     }
                 }

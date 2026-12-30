@@ -536,6 +536,31 @@ pub struct RecoveryEntry {
     pub aux: u32
 }
 
+// Snapshot.flags bitmask for callsite continuation reconstruction.
+pub const SNAP_FLAG_TAIL_CALL: u8 = 1
+pub const SNAP_FLAG_INSN_LEN_2: u8 = 2
+pub const SNAP_FLAG_INSN_LEN_3: u8 = 4
+
+// Callee closure reconstruction source for CallDirectNative callsites.
+pub const CALLEE_CLOSURE_SYNTH: u8 = 0
+pub const CALLEE_CLOSURE_VAR: u8 = 1   // id0 = var_id
+pub const CALLEE_CLOSURE_PROTO: u8 = 2 // id0 = sub_pid, id1 = recv_type_id
+pub const CALLEE_CLOSURE_SELF: u8 = 3  // reuse caller frame's closure_val
+
+// Call-argument provenance for transitive callee EntryBind resolution.
+pub const CALL_ARG_DYNAMIC: u8 = 0
+pub const CALL_ARG_CALLER_REG: u8 = 1  // val = caller EntryReg vm_reg
+pub const CALL_ARG_CONST_WORD: u8 = 2  // const_word holds JVal word
+pub const CALL_ARG_CALLER_BIND: u8 = 3 // val = caller entry_bind index
+
+@derive(Copy, Eq, Show)
+pub struct CallSiteClosure {
+    pub node_id: u32
+    pub kind: u8
+    pub id0: u32
+    pub id1: u32
+}
+
 @derive(Copy, Eq, Show)
 pub struct Snapshot {
     pub origin_idx: u32
@@ -628,6 +653,7 @@ pub struct Graph {
     pub uses: Vec<u32>
     pub return_rep: Rep
     pub param_reps: Vec<Rep>
+    pub call_site_closures: Vec<CallSiteClosure>
 }
 
 pub fn Graph.empty(kind: OptRegionKind, proto_id: u32, entry_pc: u32, max_regs: u16) -> Graph {
@@ -663,6 +689,7 @@ pub fn Graph.empty(kind: OptRegionKind, proto_id: u32, entry_pc: u32, max_regs: 
         uses: []
         return_rep: .JVal
         param_reps: []
+        call_site_closures: []
     }
 }
 

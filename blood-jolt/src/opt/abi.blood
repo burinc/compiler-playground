@@ -24,7 +24,22 @@ pub const CTX_DEPTH_LIMIT: u64 = 13
 pub const CTX_CALL_TABLE_PTR: u64 = 14
 pub const CTX_CALL_TABLE_LEN: u64 = 15
 pub const CTX_CONST_POOL_PTR: u64 = 16
-pub const CTX_SLOT_COUNT: u64 = 17
+pub const CTX_EXIT_UNIT_ID: u64 = 17
+pub const CTX_REC_FRAMES_PTR: u64 = 18
+pub const CTX_REC_DEPTH: u64 = 19
+pub const CTX_REC_DEPTH_CAP: u64 = 20
+pub const CTX_REC_VALS_PTR: u64 = 21
+pub const CTX_REC_VAL_TOP: u64 = 22
+pub const CTX_REC_VAL_CAP: u64 = 23
+pub const CTX_REC_OVERFLOW: u64 = 24
+pub const CTX_UNIT_DESCS_PTR: u64 = 25
+pub const CTX_SLOT_COUNT: u64 = 26
+
+// Bounded native recovery frame record layout (2 x u64 = 16 bytes per frame).
+pub const REC_FRAME_META: u64 = 0      // (unit_id << 32) | callsite_exit_id
+pub const REC_FRAME_VAL_START: u64 = 1 // start index inside rec_vals buffer
+pub const REC_FRAME_WORDS: u64 = 2
+pub const REC_FRAME_BYTES: u64 = 16
 
 pub fn ctx_off(slot: u64) -> u64 {
     slot * 8u64
@@ -69,6 +84,7 @@ pub const EXIT_DEPTH_LIMIT: i64 = 8
 pub const EXIT_DEP_INVALID: i64 = 9
 
 pub const EXIT_ID_NESTED_RESTART: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const EXIT_ID_PROLOGUE_DEPTH: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
 
 pub const DEFAULT_NATIVE_DEPTH_LIMIT: u64 = 256u64
 

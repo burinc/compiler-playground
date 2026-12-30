@@ -258,6 +258,21 @@ pub struct LirExitRec {
 }
 
 @derive(Copy, Eq, Show)
+pub struct LirCallArgOrigin {
+    pub kind: u8
+    pub val: u32
+    pub const_word: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LirCallEdge {
+    pub target_proto: u32
+    pub target_argc: u16
+    pub arg_start: u32
+    pub arg_count: u16
+}
+
+@derive(Copy, Eq, Show)
 pub struct LirExit {
     pub origin: jolt.opt.ir.Origin
     pub exit_status: i64
@@ -266,11 +281,20 @@ pub struct LirExit {
     pub dst_reg: u16
     pub exit_pc: u32
     pub is_normal_loop_exit: bool
+    pub resume_pc: u32
+    pub is_tail_call: bool
+    pub callee_proto_id: u32
+    pub callee_argc: u16
+    pub callee_closure_kind: u8
+    pub callee_closure_id0: u32
+    pub callee_closure_id1: u32
 }
 
 pub struct LirGraph {
     pub kind: jolt.opt.ir.OptRegionKind
     pub proto_id: u32
+    pub unit_id: u32
+    pub has_entry_binds: bool
     pub entry_pc: u32
     pub exit_pc: u32
     pub param_count: u16
@@ -291,6 +315,9 @@ pub struct LirGraph {
     pub call_args: Vec<u32>
     pub call_target_protos: Vec<u32>
     pub call_target_argcs: Vec<u16>
+    pub call_target_global_slots: Vec<u32>
+    pub call_edges: Vec<LirCallEdge>
+    pub call_arg_origins: Vec<LirCallArgOrigin>
     pub has_side_effects: bool
     pub entry_binds: Vec<jolt.opt.ir.EntryBind>
     pub deps: Vec<jolt.opt.ir.Dep>
@@ -307,6 +334,8 @@ pub fn LirGraph.empty(
     LirGraph {
         kind
         proto_id
+        unit_id: 0u32
+        has_entry_binds: false
         entry_pc
         exit_pc
         param_count: 0u16
@@ -327,6 +356,9 @@ pub fn LirGraph.empty(
         call_args: []
         call_target_protos: []
         call_target_argcs: []
+        call_target_global_slots: []
+        call_edges: []
+        call_arg_origins: []
         has_side_effects: false
         entry_binds: []
         deps: []
@@ -338,6 +370,8 @@ pub fn LirGraph.duplicate(lir: LirGraph) -> LirGraph {
     LirGraph {
         kind: lir.kind
         proto_id: lir.proto_id
+        unit_id: lir.unit_id
+        has_entry_binds: lir.has_entry_binds
         entry_pc: lir.entry_pc
         exit_pc: lir.exit_pc
         param_count: lir.param_count
@@ -358,6 +392,9 @@ pub fn LirGraph.duplicate(lir: LirGraph) -> LirGraph {
         call_args: lir.call_args.clone()
         call_target_protos: lir.call_target_protos.clone()
         call_target_argcs: lir.call_target_argcs.clone()
+        call_target_global_slots: lir.call_target_global_slots.clone()
+        call_edges: lir.call_edges.clone()
+        call_arg_origins: lir.call_arg_origins.clone()
         has_side_effects: lir.has_side_effects
         entry_binds: lir.entry_binds.clone()
         deps: lir.deps.clone()
@@ -690,6 +727,13 @@ priv fn lower_exit(
             dst_reg: 0u16
             exit_pc: origin.pc
             is_normal_loop_exit
+            resume_pc: origin.pc + 1u32
+            is_tail_call: false
+            callee_proto_id: NO_ID
+            callee_argc: 0u16
+            callee_closure_kind: jolt.opt.ir.CALLEE_CLOSURE_SYNTH
+            callee_closure_id0: 0u32
+            callee_closure_id1: 0u32
         })
         return .Ok(exit_id)
     }
@@ -816,6 +860,14 @@ priv fn lower_exit(
         return .Err("lir: expanded recovery record count $expanded_count exceeds u16 limit")
     }
     let final_rec_count = expanded_count.to_u16()
+    let insn_len: u32 = if (snap.flags & jolt.opt.ir.SNAP_FLAG_INSN_LEN_3) != 0u8 {
+        3u32
+    } else if (snap.flags & jolt.opt.ir.SNAP_FLAG_INSN_LEN_2) != 0u8 {
+        2u32
+    } else {
+        1u32
+    }
+    let is_tail_call = (snap.flags & jolt.opt.ir.SNAP_FLAG_TAIL_CALL) != 0u8
     let exit_id = lir.exits.len().to_u32()
     lir.exits.push(LirExit {
         origin
@@ -825,8 +877,59 @@ priv fn lower_exit(
         dst_reg: snap.dst_reg
         exit_pc: origin.pc
         is_normal_loop_exit
+        resume_pc: origin.pc + insn_len
+        is_tail_call
+        callee_proto_id: NO_ID
+        callee_argc: 0u16
+        callee_closure_kind: jolt.opt.ir.CALLEE_CLOSURE_SYNTH
+        callee_closure_id0: 0u32
+        callee_closure_id1: 0u32
     })
     .Ok(exit_id)
+}
+
+priv fn classify_call_arg_origin(g: jolt.opt.ir.Graph, start_nid: u32) -> LirCallArgOrigin {
+    let cur = start_nid
+    let steps: u32 = 0u32
+    while cur != NO_ID && cur.to_u64() < g.nodes.len() && steps < 12u32 {
+        let n = g.nodes[cur.to_u64()]
+        match n.op {
+            .Copy | .PiRefine | .GuardFixnum | .GuardF64 | .GuardF32 | .GuardBool
+            | .GuardRecordType | .GuardArrayKind | .BoxI64Checked | .BoxI64Infallible
+            | .BoxF64Checked | .BoxF32 | .BoxBool | .UnboxI64 | .UnboxF64 | .UnboxF32 | .UnboxBool => {
+                cur = n.a
+                steps += 1u32
+            }
+            .EntryReg => {
+                return LirCallArgOrigin { kind: jolt.opt.ir.CALL_ARG_CALLER_REG, val: n.aux, const_word: 0u64 }
+            }
+            .EntryVarRoot | .EntryRecordField | .EntryCollectionVal => {
+                return LirCallArgOrigin { kind: jolt.opt.ir.CALL_ARG_CALLER_BIND, val: n.aux, const_word: 0u64 }
+            }
+            .ConstJVal => {
+                if n.aux.to_u64() < g.constants.len() {
+                    return LirCallArgOrigin { kind: jolt.opt.ir.CALL_ARG_CONST_WORD, val: n.aux, const_word: g.constants[n.aux.to_u64()] }
+                }
+                return LirCallArgOrigin { kind: jolt.opt.ir.CALL_ARG_DYNAMIC, val: 0u32, const_word: 0u64 }
+            }
+            _ => return LirCallArgOrigin { kind: jolt.opt.ir.CALL_ARG_DYNAMIC, val: 0u32, const_word: 0u64 }
+        }
+    }
+    LirCallArgOrigin { kind: jolt.opt.ir.CALL_ARG_DYNAMIC, val: 0u32, const_word: 0u64 }
+}
+
+priv fn lookup_call_site_closure(g: jolt.opt.ir.Graph, nid: u32, target_proto: u32) -> (u8, u32, u32) {
+    for i in 0..g.call_site_closures.len() {
+        let cc = g.call_site_closures[i]
+        if cc.node_id == nid {
+            return (cc.kind, cc.id0, cc.id1)
+        }
+    }
+    if target_proto == g.proto_id {
+        (jolt.opt.ir.CALLEE_CLOSURE_SELF, 0u32, 0u32)
+    } else {
+        (jolt.opt.ir.CALLEE_CLOSURE_SYNTH, 0u32, 0u32)
+    }
 }
 
 priv fn cmp_cond_i64(op: jolt.opt.ir.Opcode) -> Option<u32> {
@@ -1093,6 +1196,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
     let lir = LirGraph.empty(g.kind, g.proto_id, g.entry_pc, g.exit_pc, g.return_rep)
     lir.param_count = if g.kind is .Function { g.param_reps.len().to_u16() } else { 0u16 }
     lir.param_reps = g.param_reps.clone()
+    lir.has_entry_binds = !g.entry_binds.is_empty()
     lir.entry_binds = g.entry_binds.clone()
     lir.deps = g.deps.clone()
     lir.loop_header_regs = g.loop_header_regs.clone()
@@ -1503,6 +1607,11 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
 
                 // Direct native calls (AAPCS64-inspired internal regs, checks x8 != 0)
                 .CallDirectNative => {
+                    let orig_idx = if nid.to_u64() < g.node_origin.len() { g.node_origin[nid.to_u64()] } else { NO_ID }
+                    if orig_idx != NO_ID && orig_idx.to_u64() < g.origins.len()
+                        && g.origins[orig_idx.to_u64()].inline_parent != NO_ID {
+                        return .Err("lir: CallDirectNative inside inlined frame cannot preserve continuation PC")
+                    }
                     let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
                     let start = lir.operands.len().to_u32()
                     let op_count: u16 = 0u16
@@ -1515,13 +1624,16 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                     let gp_idx: u32 = 0u32
                     let fp_idx: u32 = 0u32
                     let target_argc: u16 = 0u16
+                    let arg_origin_start = lir.call_arg_origins.len().to_u32()
                     if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
                         for k in 0..n.b.to_u64() {
                             let oi = n.a.to_u64() + k
                             if oi >= g.operands.len() {
                                 return .Err("lir: CallDirectNative arg span out of bounds")
                             }
-                            let av = node_vreg(node_to_vreg, g.operands[oi])?
+                            let arg_nid = g.operands[oi]
+                            lir.call_arg_origins.push(classify_call_arg_origin(g, arg_nid))
+                            let av = node_vreg(node_to_vreg, arg_nid)?
                             let ac = lir.vreg_class[av.to_u64()]
                             let r: u8 = if ac is .Gp {
                                 if gp_idx >= jolt.opt.abi.MAX_GP_ARGS {
@@ -1545,6 +1657,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                         }
                     } else {
                         if n.a != NO_ID {
+                            lir.call_arg_origins.push(classify_call_arg_origin(g, n.a))
                             let av = node_vreg(node_to_vreg, n.a)?
                             let ac = lir.vreg_class[av.to_u64()]
                             let r: u8 = 0u8
@@ -1559,6 +1672,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                             target_argc = target_argc + 1u16
                         }
                         if n.b != NO_ID {
+                            lir.call_arg_origins.push(classify_call_arg_origin(g, n.b))
                             let av = node_vreg(node_to_vreg, n.b)?
                             let ac = lir.vreg_class[av.to_u64()]
                             let r: u8 = if ac is .Gp {
@@ -1577,6 +1691,18 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                         }
                     }
                     let target_proto = n.aux
+                    let (ckind, cid0, cid1) = lookup_call_site_closure(g, nid, target_proto)
+                    lir.exits[ex.to_u64()].callee_proto_id = target_proto
+                    lir.exits[ex.to_u64()].callee_argc = target_argc
+                    lir.exits[ex.to_u64()].callee_closure_kind = ckind
+                    lir.exits[ex.to_u64()].callee_closure_id0 = cid0
+                    lir.exits[ex.to_u64()].callee_closure_id1 = cid1
+                    lir.call_edges.push(LirCallEdge {
+                        target_proto
+                        target_argc
+                        arg_start: arg_origin_start
+                        arg_count: target_argc
+                    })
                     let call_slot: u64 = lir.call_target_protos.len()
                     for ci in 0..lir.call_target_protos.len() {
                         if lir.call_target_protos[ci] == target_proto && lir.call_target_argcs[ci] == target_argc {
