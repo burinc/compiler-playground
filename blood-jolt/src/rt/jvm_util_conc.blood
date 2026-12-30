@@ -4168,7 +4168,7 @@ pub fn concurrent_map_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
         return hm
     }
     let u = hm.as_obj_id().to_u64()
-    heap.objs[u].obj = .JvmObj { class_id: jolt.rt.jvm_classes.CLS_CONCURRENT_HASH_MAP, kind: jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP, payload_idx: pidx }
+    heap.objs[u].obj = .JvmObj { class_id: jolt.rt.jvm_classes.CLS_CONCURRENT_HASH_MAP, kind: jolt.rt.jvm_nio_util.JVM_KIND_CONCURRENT_MAP, payload_idx: pidx, shared_array: 0u64 }
     hm
 }
 

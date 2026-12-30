@@ -1916,7 +1916,7 @@ pub fn dispatch_jvm_static_pure(
             if heap.arena_depth > 0u32 {
                 jolt.vm.arena.arena_commit_all(mut heap)
             }
-            return jolt.rt.jvm_lang_math.system_arraycopy(heap, mut store, args)
+            return jolt.rt.jvm_lang_math.system_arraycopy(mut heap, mut store, args)
         }
         if member == "gc" && args.is_empty() {
             store.gc_count += 1u64
@@ -2928,7 +2928,7 @@ pub fn dispatch_jvm_method(
         {
             return jolt.rt.jvm_io_zip_net.dispatch_enum_opt_method(mut heap, kind, pidx, method, args)
         }
-        if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+        if jolt.rt.jvm_nio_util.is_array_kind(kind) {
             if method == "clone" && args.is_empty() {
                 return jolt.rt.jvm_nio_util.array_clone(mut heap, mut store, recv)
             }

@@ -317,7 +317,7 @@ pub fn is_seqable_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
         let u = v.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
             if heap.objs[u].obj is .JvmObj { kind, .. } {
-                return (kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY)
+                return (jolt.rt.jvm_nio_util.is_array_kind(kind))
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP
@@ -614,7 +614,7 @@ priv fn seq_items_with_jvm(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives
                 return move out
             }
             if vm.heap.objs[u].obj is .JvmObj { kind, payload_idx, .. } {
-                if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+                if jolt.rt.jvm_nio_util.is_array_kind(kind) {
                     let n = jolt.rt.jvm_nio_util.array_length(vm.heap, rt.jvm, v).ok() ?? 0
                     let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n.to_u64())
                     for i in 0..n {
@@ -910,7 +910,7 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
                 }
                 return seq_step(mut vm, mut rt, s)
             }
-            if !((kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY)
+            if !((jolt.rt.jvm_nio_util.is_array_kind(kind))
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP
@@ -1862,7 +1862,7 @@ pub fn dispatch_seq_host(
         let index = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1
         let lookup: Option<Result<jolt.vm.value.JVal, str>> = .None
         if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, c) is .Some((_, kind, payload)) {
-            if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+            if jolt.rt.jvm_nio_util.is_array_kind(kind) {
                 lookup = .Some(jolt.rt.jvm_nio_util.array_get(mut vm.heap, rt.jvm, c, index))
             } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST {
                 lookup = .Some(jolt.rt.jvm_nio_util.array_list_get(vm.heap, rt.jvm, c, index))

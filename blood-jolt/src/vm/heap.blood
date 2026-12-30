@@ -371,7 +371,7 @@ pub enum HeapObj {
         cause: jolt.vm.value.JVal
         stack_trace: jolt.vm.value.JVal
     }
-    JvmObj { class_id: u32, kind: u32, payload_idx: u32 }
+    JvmObj { class_id: u32, kind: u32, payload_idx: u32, shared_array: u64 }
 
     // Keep payloads with a native destructor together. Generated drop
     // code then skips dispatch for scalar and slab-backed objects. Image

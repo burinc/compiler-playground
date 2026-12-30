@@ -92,6 +92,7 @@ pub enum SharedObjKind {
     SchemePair { car: SharedVal, cdr: SharedVal }
     SchemeVec { items: Vec<SharedVal> }
     SchemeProc { name: str, proc_id: u32 }
+    PrimitiveArray(jolt.rt.shared_arrays.View)
     Unsupported { type_name: str }
 }
 
@@ -415,7 +416,11 @@ pub fn SharedWorld.share(w: SharedWorld) -> SharedWorld {
 
 pub fn SharedWorld.release(move w: SharedWorld) {
     let SharedWorld { imm, code, code_epoch, txn_clock, next_txn_id, gc_epoch, wait_notify, monitor_notify } = move w
-    std.sync.Shared.release_mutex(move imm)
+    std.sync.Shared.release_mutex_with(move imm) { move st =>
+        for entry in st.objs {
+            if entry.kind is .PrimitiveArray(v) { jolt.rt.shared_arrays.release(v) }
+        }
+    }
     std.sync.Shared.release_mutex(move code)
     std.sync.Shared.release_atomic(move code_epoch)
     std.sync.Shared.release_atomic(move txn_clock)
@@ -533,10 +538,10 @@ priv fn finalize_shared_obj(w: SharedWorld, sid: u64, move kind: SharedObjKind) 
     }
 }
 
-priv fn export_val_vec(mut heap: jolt.vm.heap.Heap, w: SharedWorld, vs: [jolt.vm.value.JVal], ref_type_id: u32) -> Vec<SharedVal> {
+priv fn export_val_vec(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.JvmStore, w: SharedWorld, vs: [jolt.vm.value.JVal], ref_type_id: u32) -> Vec<SharedVal> {
     let out: Vec<SharedVal> = Vec.with_capacity(vs.len())
     for v in vs {
-        out.push(export_jval(mut heap, w, v, ref_type_id))
+        out.push(export_jval(mut heap, mut jvm, w, v, ref_type_id))
     }
     move out
 }
@@ -613,7 +618,7 @@ priv fn trace_edges(st: SharedImmState, k: SharedObjKind, mut out: Vec<SharedVal
             for e in entries { out.push(e.1) }
         }
         .SchemePair { car, cdr } => { out.push(car); out.push(cdr) }
-        .Inflating | .Long64(_) | .RawDouble { .. } | .BigInt { .. } | .RegexObj { .. } | .SchemeProc { .. } | .Unsupported { .. } => ()
+        .Inflating | .Long64(_) | .RawDouble { .. } | .BigInt { .. } | .RegexObj { .. } | .SchemeProc { .. } | .PrimitiveArray(_) | .Unsupported { .. } => ()
     }
 }
 
@@ -634,19 +639,19 @@ pub fn shared_val_unsupported_reason(w: SharedWorld, sv: SharedVal) -> Option<st
     }
 }
 
-pub fn export_jval_checked(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> Result<SharedVal, str> {
-    export_jval_strict(mut heap, w, v, ref_type_id)
+pub fn export_jval_checked(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.JvmStore, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> Result<SharedVal, str> {
+    export_jval_strict(mut heap, mut jvm, w, v, ref_type_id)
 }
 
-pub fn export_jval_strict(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> Result<SharedVal, str> {
-    let sv = export_jval(mut heap, w, v, ref_type_id)
+pub fn export_jval_strict(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.JvmStore, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> Result<SharedVal, str> {
+    let sv = export_jval(mut heap, mut jvm, w, v, ref_type_id)
     if shared_val_unsupported_reason(w, sv) is .Some(tn) {
         return .Err("cannot export unsupported value type '$tn' across domains")
     }
     .Ok(sv)
 }
 
-pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> SharedVal {
+pub fn export_jval(mut heap: jolt.vm.heap.Heap, mut jvm: jolt.rt.jvm_nio_util.JvmStore, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> SharedVal {
     if v.is_string() {
         let sid_local = v.as_string_id()
         let su = sid_local.to_u64()
@@ -751,7 +756,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
                 }
                 if needs_prop {
                     let is_err = !err.is_nil()
-                    let payload = if is_err { export_jval(mut heap, w, err, ref_type_id) } else { export_jval(mut heap, w, val, ref_type_id) }
+                    let payload = if is_err { export_jval(mut heap, mut jvm, w, err, ref_type_id) } else { export_jval(mut heap, mut jvm, w, val, ref_type_id) }
                     let _ = shared_delay_complete(w, cid, is_err, payload)
                 }
             }
@@ -769,8 +774,8 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
                 } else { false }
             }
             if needs_mm {
-                let mt_sv = export_jval(mut heap, w, local_mt, ref_type_id)
-                let pt_sv = export_jval(mut heap, w, local_pt, ref_type_id)
+                let mt_sv = export_jval(mut heap, mut jvm, w, local_mt, ref_type_id)
+                let pt_sv = export_jval(mut heap, mut jvm, w, local_pt, ref_type_id)
                 update_shared_mm_imm(w, existing_sid, mt_sv, pt_sv, local_ver)
             }
         }
@@ -802,11 +807,11 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             .BigInt { negative: bi.negative, limbs: move limbs }
         }
         .Ratio { num, den } => .Ratio {
-            num: export_jval(mut heap, w, num, ref_type_id)
-            den: export_jval(mut heap, w, den, ref_type_id)
+            num: export_jval(mut heap, mut jvm, w, num, ref_type_id)
+            den: export_jval(mut heap, mut jvm, w, den, ref_type_id)
         }
         .BigDecimal { unscaled, scale } => .BigDecimal {
-            unscaled: export_jval(mut heap, w, unscaled, ref_type_id)
+            unscaled: export_jval(mut heap, mut jvm, w, unscaled, ref_type_id)
             scale
         }
         .Symbol { spelling_id, meta } => {
@@ -822,10 +827,10 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             let csid = intern_shared_sym(w, ns_c, name_c)
             .Symbol {
                 canon_sym_id: csid
-                meta: export_jval(mut heap, w, meta, ref_type_id)
+                meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
             }
         }
-        .EmptyList { meta } => .EmptyList { meta: export_jval(mut heap, w, meta, ref_type_id) }
+        .EmptyList { meta } => .EmptyList { meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id) }
         .List { .. } => {
             let items_local: Vec<jolt.vm.value.JVal> = []
             let meta_local = jolt.vm.ops.coll_meta(heap, v)
@@ -840,22 +845,22 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
                 }
             }
             .List {
-                items: export_val_vec(mut heap, w, items_local, ref_type_id)
-                meta: export_jval(mut heap, w, meta_local, ref_type_id)
+                items: export_val_vec(mut heap, mut jvm, w, items_local, ref_type_id)
+                meta: export_jval(mut heap, mut jvm, w, meta_local, ref_type_id)
             }
         }
         .Cons { first, more, meta } => .Cons {
-            first: export_jval(mut heap, w, first, ref_type_id)
-            more: export_jval(mut heap, w, more, ref_type_id)
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            first: export_jval(mut heap, mut jvm, w, first, ref_type_id)
+            more: export_jval(mut heap, mut jvm, w, more, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .Vector { count, meta, .. } => {
             let items_local: Vec<jolt.vm.value.JVal> = Vec.with_capacity(count.to_u64())
             for i in 0..count {
                 items_local.push(jolt.vm.ops.vec_nth(heap, v, i).ok() ?? jolt.vm.value.JVal.nil())
             }
-            let exported_items = export_val_vec(mut heap, w, items_local, ref_type_id)
-            let emeta = export_jval(mut heap, w, meta, ref_type_id)
+            let exported_items = export_val_vec(mut heap, mut jvm, w, items_local, ref_type_id)
+            let emeta = export_jval(mut heap, mut jvm, w, meta, ref_type_id)
             if exported_items.len() >= LARGE_VEC_SLAB_THRESHOLD {
                 let slab_idx = w.imm.with_mutex { mut st =>
                     let si = st.free_vecs.pop() ?? st.large_vec_slabs.len()
@@ -870,10 +875,10 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             }
         }
         .SubVec { vec_val, start, end, meta } => .SubVec {
-            vec_val: export_jval(mut heap, w, vec_val, ref_type_id)
+            vec_val: export_jval(mut heap, mut jvm, w, vec_val, ref_type_id)
             start
             end
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .TransientVector { .. } => .Unsupported { type_name: "TransientVector" }
         .ArrayMap { meta, .. } => {
@@ -881,49 +886,49 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             let ks: Vec<SharedVal> = Vec.with_capacity(pairs.len())
             let vs: Vec<SharedVal> = Vec.with_capacity(pairs.len())
             for p in pairs {
-                ks.push(export_jval(mut heap, w, p.0, ref_type_id))
-                vs.push(export_jval(mut heap, w, p.1, ref_type_id))
+                ks.push(export_jval(mut heap, mut jvm, w, p.0, ref_type_id))
+                vs.push(export_jval(mut heap, mut jvm, w, p.1, ref_type_id))
             }
-            .ArrayMap { keys: move ks, vals: move vs, meta: export_jval(mut heap, w, meta, ref_type_id) }
+            .ArrayMap { keys: move ks, vals: move vs, meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id) }
         }
         .HashMap { meta, .. } => {
             let pairs = jolt.vm.ops.map_entries_raw(heap, v)
             let ks: Vec<SharedVal> = Vec.with_capacity(pairs.len())
             let vs: Vec<SharedVal> = Vec.with_capacity(pairs.len())
             for p in pairs {
-                ks.push(export_jval(mut heap, w, p.0, ref_type_id))
-                vs.push(export_jval(mut heap, w, p.1, ref_type_id))
+                ks.push(export_jval(mut heap, mut jvm, w, p.0, ref_type_id))
+                vs.push(export_jval(mut heap, mut jvm, w, p.1, ref_type_id))
             }
-            .HashMap { keys: move ks, vals: move vs, meta: export_jval(mut heap, w, meta, ref_type_id) }
+            .HashMap { keys: move ks, vals: move vs, meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id) }
         }
         .TransientMap { .. } => .Unsupported { type_name: "TransientMap" }
         .MapEntry { key, val } => .MapEntry {
-            key: export_jval(mut heap, w, key, ref_type_id)
-            val: export_jval(mut heap, w, val, ref_type_id)
+            key: export_jval(mut heap, mut jvm, w, key, ref_type_id)
+            val: export_jval(mut heap, mut jvm, w, val, ref_type_id)
         }
         .SortedMap { comparator, meta, .. } => {
             let pairs = jolt.vm.ops.map_entries_raw(heap, v)
             let ks: Vec<SharedVal> = Vec.with_capacity(pairs.len())
             let vs: Vec<SharedVal> = Vec.with_capacity(pairs.len())
             for p in pairs {
-                ks.push(export_jval(mut heap, w, p.0, ref_type_id))
-                vs.push(export_jval(mut heap, w, p.1, ref_type_id))
+                ks.push(export_jval(mut heap, mut jvm, w, p.0, ref_type_id))
+                vs.push(export_jval(mut heap, mut jvm, w, p.1, ref_type_id))
             }
             .SortedMap {
-                comparator: export_jval(mut heap, w, comparator, ref_type_id)
+                comparator: export_jval(mut heap, mut jvm, w, comparator, ref_type_id)
                 keys: move ks
                 vals: move vs
-                meta: export_jval(mut heap, w, meta, ref_type_id)
+                meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
             }
         }
         .HashSet { map_val, meta } => .HashSet {
-            map_val: export_jval(mut heap, w, map_val, ref_type_id)
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            map_val: export_jval(mut heap, mut jvm, w, map_val, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .TransientSet { .. } => .Unsupported { type_name: "TransientSet" }
         .SortedSet { smap_val, meta, .. } => .SortedSet {
-            smap_val: export_jval(mut heap, w, smap_val, ref_type_id)
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            smap_val: export_jval(mut heap, mut jvm, w, smap_val, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .BTreeSeq { ascending, mode, meta, .. } => {
             let elems = jolt.vm.ops.seq_to_elems(heap, v)
@@ -932,7 +937,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             for e in elems {
                 match e {
                     .Val(ev) => {
-                        let sev = export_jval(mut heap, w, ev, ref_type_id)
+                        let sev = export_jval(mut heap, mut jvm, w, ev, ref_type_id)
                         ks.push(sev)
                         vs.push(sev)
                     }
@@ -941,14 +946,14 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
                             SharedVal.Imm(jolt.vm.value.JVal.fixnum(n).word)
                         } else {
                             let l64 = jolt.vm.heap.alloc_obj(mut heap, .Long64(n))
-                            export_jval(mut heap, w, l64, ref_type_id)
+                            export_jval(mut heap, mut jvm, w, l64, ref_type_id)
                         }
                         ks.push(fv)
                         vs.push(fv)
                     }
                     .Entry(ek, ev) => {
-                        ks.push(export_jval(mut heap, w, ek, ref_type_id))
-                        vs.push(export_jval(mut heap, w, ev, ref_type_id))
+                        ks.push(export_jval(mut heap, mut jvm, w, ek, ref_type_id))
+                        vs.push(export_jval(mut heap, mut jvm, w, ev, ref_type_id))
                     }
                 }
             }
@@ -956,56 +961,56 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
                 ascending, mode
                 keys: move ks
                 vals: move vs
-                meta: export_jval(mut heap, w, meta, ref_type_id)
+                meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
             }
         }
         .VecSeq { vec_val, idx, end, rev, meta } => .VecSeq {
-            vec_val: export_jval(mut heap, w, vec_val, ref_type_id)
+            vec_val: export_jval(mut heap, mut jvm, w, vec_val, ref_type_id)
             idx, end, rev
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .Queue { front, rear, count, meta, .. } => .Queue {
-            front: export_jval(mut heap, w, front, ref_type_id)
-            rear: export_jval(mut heap, w, rear, ref_type_id)
+            front: export_jval(mut heap, mut jvm, w, front, ref_type_id)
+            rear: export_jval(mut heap, mut jvm, w, rear, ref_type_id)
             count
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .LongRange { cur, end, step, meta } => .LongRange {
             cur, end, step
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .Range { start, end, step, meta } => .Range {
-            start: export_jval(mut heap, w, start, ref_type_id)
-            end: export_jval(mut heap, w, end, ref_type_id)
-            step: export_jval(mut heap, w, step, ref_type_id)
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            start: export_jval(mut heap, mut jvm, w, start, ref_type_id)
+            end: export_jval(mut heap, mut jvm, w, end, ref_type_id)
+            step: export_jval(mut heap, mut jvm, w, step, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .ChunkedSeq { chunk_vec, offset, len, more, meta } => .ChunkedSeq {
-            chunk_vec: export_jval(mut heap, w, chunk_vec, ref_type_id)
+            chunk_vec: export_jval(mut heap, mut jvm, w, chunk_vec, ref_type_id)
             offset, len
-            more: export_jval(mut heap, w, more, ref_type_id)
-            meta: export_jval(mut heap, w, meta, ref_type_id)
+            more: export_jval(mut heap, mut jvm, w, more, ref_type_id)
+            meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
         }
         .ArrayChunk { items, off, end } => {
             let items_c: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
             Vec.append_copy(mut items_c, items)
             .ArrayChunk {
-                items: export_val_vec(mut heap, w, items_c, ref_type_id)
+                items: export_val_vec(mut heap, mut jvm, w, items_c, ref_type_id)
                 off, end
             }
         }
         .StringSeq { str_val, idx } => .StringSeq {
-            str_val: export_jval(mut heap, w, str_val, ref_type_id)
+            str_val: export_jval(mut heap, mut jvm, w, str_val, ref_type_id)
             idx
         }
-        .Reduced(iv) => .Reduced(export_jval(mut heap, w, iv, ref_type_id))
+        .Reduced(iv) => .Reduced(export_jval(mut heap, mut jvm, w, iv, ref_type_id))
         .Closure { proto_id, upvalues, meta } => {
             let uvs_copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(upvalues.len())
             for i in 0..upvalues.len() { uvs_copy.push(upvalues.get(i)) }
             .Closure {
                 proto_id: translated(heap.code_ids.protos, proto_id, true)
-                upvalues: export_val_vec(mut heap, w, uvs_copy, ref_type_id)
-                meta: export_jval(mut heap, w, meta, ref_type_id)
+                upvalues: export_val_vec(mut heap, mut jvm, w, uvs_copy, ref_type_id)
+                meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
             }
         }
         .RecordInstance { type_id, fields, ext_map, meta } => {
@@ -1013,9 +1018,9 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             Vec.append_copy(mut fs_copy, fields)
             .RecordInstance {
                 type_id
-                fields: export_val_vec(mut heap, w, fs_copy, ref_type_id)
-                ext_map: export_jval(mut heap, w, ext_map, ref_type_id)
-                meta: export_jval(mut heap, w, meta, ref_type_id)
+                fields: export_val_vec(mut heap, mut jvm, w, fs_copy, ref_type_id)
+                ext_map: export_jval(mut heap, mut jvm, w, ext_map, ref_type_id)
+                meta: export_jval(mut heap, mut jvm, w, meta, ref_type_id)
             }
         }
         .DeftypeInstance { type_id, fields } => {
@@ -1023,10 +1028,10 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             Vec.append_copy(mut fs_copy, fields)
             if type_id == ref_type_id && ref_type_id != jolt.vm.value.NO_ID && fs_copy.len() >= 4 {
                 // Lazy inflation of Ref into MVCC SharedRefState (Astra H1/H2)!
-                let rv = export_jval(mut heap, w, fs_copy[0], ref_type_id)
-                let rm = export_jval(mut heap, w, fs_copy[1], ref_type_id)
-                let rval = export_jval(mut heap, w, fs_copy[2], ref_type_id)
-                let rw = export_jval(mut heap, w, fs_copy[3], ref_type_id)
+                let rv = export_jval(mut heap, mut jvm, w, fs_copy[0], ref_type_id)
+                let rm = export_jval(mut heap, mut jvm, w, fs_copy[1], ref_type_id)
+                let rval = export_jval(mut heap, mut jvm, w, fs_copy[2], ref_type_id)
+                let rw = export_jval(mut heap, mut jvm, w, fs_copy[3], ref_type_id)
                 let cp = heap.local_ref_versions.lookup(oid) ?? 0u64
                 let cid = w.imm.with_mutex { mut st =>
                     let id = st.next_cell_id
@@ -1044,16 +1049,16 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             } else {
                 .DeftypeInstance {
                     type_id
-                    fields: export_val_vec(mut heap, w, fs_copy, ref_type_id)
+                    fields: export_val_vec(mut heap, mut jvm, w, fs_copy, ref_type_id)
                 }
             }
         }
         .Throwable { class_id, message, data, cause, stack_trace } => .Throwable {
             class_id
-            message: export_jval(mut heap, w, message, ref_type_id)
-            data: export_jval(mut heap, w, data, ref_type_id)
-            cause: export_jval(mut heap, w, cause, ref_type_id)
-            stack_trace: export_jval(mut heap, w, stack_trace, ref_type_id)
+            message: export_jval(mut heap, mut jvm, w, message, ref_type_id)
+            data: export_jval(mut heap, mut jvm, w, data, ref_type_id)
+            cause: export_jval(mut heap, mut jvm, w, cause, ref_type_id)
+            stack_trace: export_jval(mut heap, mut jvm, w, stack_trace, ref_type_id)
         }
         .RegexObj { pattern, .. } => .RegexObj { pattern: pattern.clone() }
         .Protocol(pb) => {
@@ -1075,7 +1080,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             }
             let shared_impls: Vec<(u32, Vec<SharedVal>)> = Vec.with_capacity(raw_impls.len())
             for pair in raw_impls {
-                shared_impls.push((pair.0, export_val_vec(mut heap, w, pair.1, ref_type_id)))
+                shared_impls.push((pair.0, export_val_vec(mut heap, mut jvm, w, pair.1, ref_type_id)))
             }
             .Protocol {
                 id: pid
@@ -1097,20 +1102,20 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             let mver = m.version
             .Multimethod {
                 name: move mname
-                dispatch_fn: export_jval(mut heap, w, mdisp, ref_type_id)
-                default_val: export_jval(mut heap, w, mdef, ref_type_id)
-                hierarchy_var: export_jval(mut heap, w, mhier, ref_type_id)
-                method_table: export_jval(mut heap, w, mtab, ref_type_id)
-                prefer_table: export_jval(mut heap, w, mpref, ref_type_id)
+                dispatch_fn: export_jval(mut heap, mut jvm, w, mdisp, ref_type_id)
+                default_val: export_jval(mut heap, mut jvm, w, mdef, ref_type_id)
+                hierarchy_var: export_jval(mut heap, mut jvm, w, mhier, ref_type_id)
+                method_table: export_jval(mut heap, mut jvm, w, mtab, ref_type_id)
+                prefer_table: export_jval(mut heap, mut jvm, w, mpref, ref_type_id)
                 version: mver
             }
         }
         .Atom { val, meta, validator, watches } => {
             // Lazy inflation of Atom into SharedAtomState (unshared atoms stay 100% local & lock-free!).
-            let sv = export_jval(mut heap, w, val, ref_type_id)
-            let sm = export_jval(mut heap, w, meta, ref_type_id)
-            let sval = export_jval(mut heap, w, validator, ref_type_id)
-            let sw = export_jval(mut heap, w, watches, ref_type_id)
+            let sv = export_jval(mut heap, mut jvm, w, val, ref_type_id)
+            let sm = export_jval(mut heap, mut jvm, w, meta, ref_type_id)
+            let sval = export_jval(mut heap, mut jvm, w, validator, ref_type_id)
+            let sw = export_jval(mut heap, mut jvm, w, watches, ref_type_id)
             let cid = w.imm.with_mutex { mut st =>
                 let id = st.next_cell_id
                 st.next_cell_id += 1u64
@@ -1126,7 +1131,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             .AtomRef { cell_id: cid }
         }
         .Volatile { val } => {
-            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let sv = export_jval(mut heap, mut jvm, w, val, ref_type_id)
             let cid = w.imm.with_mutex { mut st =>
                 let id = st.next_cell_id
                 st.next_cell_id += 1u64
@@ -1137,9 +1142,9 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
         }
         .Delay { fn_val, val, err, realized } => {
             // C10: Export Delay via SharedDelayState so realized/unrealized delays work across domains!
-            let s_fn = if realized { SharedVal.Imm(jolt.vm.value.VAL_NIL) } else { export_jval(mut heap, w, fn_val, ref_type_id) }
-            let s_val = if realized && err.is_nil() { export_jval(mut heap, w, val, ref_type_id) } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
-            let s_err = if realized && !err.is_nil() { export_jval(mut heap, w, err, ref_type_id) } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+            let s_fn = if realized { SharedVal.Imm(jolt.vm.value.VAL_NIL) } else { export_jval(mut heap, mut jvm, w, fn_val, ref_type_id) }
+            let s_val = if realized && err.is_nil() { export_jval(mut heap, mut jvm, w, val, ref_type_id) } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+            let s_err = if realized && !err.is_nil() { export_jval(mut heap, mut jvm, w, err, ref_type_id) } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
             let is_err = realized && !err.is_nil()
             let cid = w.imm.with_mutex { mut st =>
                 let id = st.next_cell_id
@@ -1158,7 +1163,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
         }
         .Promise { val, realized, waiters } => {
             let parked = !waiters.is_empty()
-            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let sv = export_jval(mut heap, mut jvm, w, val, ref_type_id)
             let cid = w.imm.with_mutex { mut st =>
                 let id = st.next_cell_id
                 st.next_cell_id += 1u64
@@ -1173,8 +1178,8 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             let f_err = fb.view().err
             let f_realized = fb.view().realized
             let f_cancelled = fb.view().cancelled
-            let sv = export_jval(mut heap, w, f_val, ref_type_id)
-            let se = export_jval(mut heap, w, f_err, ref_type_id)
+            let sv = export_jval(mut heap, mut jvm, w, f_val, ref_type_id)
+            let se = export_jval(mut heap, mut jvm, w, f_err, ref_type_id)
             let cid = w.imm.with_mutex { mut st =>
                 let id = st.next_cell_id
                 st.next_cell_id += 1u64
@@ -1190,7 +1195,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             .FutureRef { cell_id: cid }
         }
         .MutCell { val } => {
-            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let sv = export_jval(mut heap, mut jvm, w, val, ref_type_id)
             let cid = w.imm.with_mutex { mut st =>
                 let id = st.next_cell_id
                 st.next_cell_id += 1u64
@@ -1200,7 +1205,7 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
             .MutCellRef { cell_id: cid }
         }
         .BindingCell { val, owner_id } => {
-            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let sv = export_jval(mut heap, mut jvm, w, val, ref_type_id)
             let cid = w.imm.with_mutex { mut st =>
                 let id = st.next_cell_id
                 st.next_cell_id += 1u64
@@ -1212,11 +1217,11 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
         .BindingFrame { owner_id, parent, entries } => {
             let ec: Vec<(u32, u32)> = Vec.with_capacity(entries.len())
             Vec.append_copy(mut ec, entries)
-            let sp = export_jval(mut heap, w, parent, ref_type_id)
+            let sp = export_jval(mut heap, mut jvm, w, parent, ref_type_id)
             let se: Vec<(u32, SharedVal)> = Vec.with_capacity(ec.len())
             for pair in ec {
                 let cv = if pair.1 != jolt.vm.value.NO_ID {
-                    export_jval(mut heap, w, jolt.vm.value.JVal.obj_id(pair.1), ref_type_id)
+                    export_jval(mut heap, mut jvm, w, jolt.vm.value.JVal.obj_id(pair.1), ref_type_id)
                 } else {
                     SharedVal.Imm(jolt.vm.value.VAL_NIL)
                 }
@@ -1226,9 +1231,9 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
         }
         .LazySeq { thunk, seq_val, realized, meta } => {
             let empty = SharedVal.Imm(jolt.vm.value.VAL_NIL)
-            let fn_val = if realized { empty } else { export_jval(mut heap, w, thunk, ref_type_id) }
-            let val = if realized { export_jval(mut heap, w, seq_val, ref_type_id) } else { empty }
-            let shared_meta = export_jval(mut heap, w, meta, ref_type_id)
+            let fn_val = if realized { empty } else { export_jval(mut heap, mut jvm, w, thunk, ref_type_id) }
+            let val = if realized { export_jval(mut heap, mut jvm, w, seq_val, ref_type_id) } else { empty }
+            let shared_meta = export_jval(mut heap, mut jvm, w, meta, ref_type_id)
             let cell_id = w.imm.with_mutex { mut st =>
                 let id = st.next_cell_id
                 st.next_cell_id += 1u64
@@ -1246,15 +1251,22 @@ pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value
         .MultiShotCont { .. } => .Unsupported { type_name: "MultiShotCont" }
         .FiberHandle { .. } => .Unsupported { type_name: "FiberHandle" }
         .ChannelHandle { .. } => .Unsupported { type_name: "ChannelHandle" }
-        .JvmObj { kind: jkind, .. } => .Unsupported { type_name: "JvmObj($jkind)" }
+        .JvmObj { class_id, kind: jkind, payload_idx, .. } => {
+            if jolt.rt.shared_arrays.promote(mut jvm, class_id, jkind, payload_idx) is .Some(view) {
+                heap.objs[ou].obj = jolt.rt.shared_arrays.as_object(view)
+                .PrimitiveArray(view)
+            } else {
+                .Unsupported { type_name: "JvmObj($jkind)" }
+            }
+        }
         .SchemePair { car, cdr } => .SchemePair {
-            car: export_jval(mut heap, w, car, ref_type_id)
-            cdr: export_jval(mut heap, w, cdr, ref_type_id)
+            car: export_jval(mut heap, mut jvm, w, car, ref_type_id)
+            cdr: export_jval(mut heap, mut jvm, w, cdr, ref_type_id)
         }
         .SchemeVec { items } => {
             let ic: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
             Vec.append_copy(mut ic, items)
-            .SchemeVec { items: export_val_vec(mut heap, w, ic, ref_type_id) }
+            .SchemeVec { items: export_val_vec(mut heap, mut jvm, w, ic, ref_type_id) }
         }
         .SchemeProc { name, proc_id } => .SchemeProc { name: name.clone(), proc_id }
     }
@@ -1389,6 +1401,7 @@ priv fn clone_shared_obj_kind(k: SharedObjKind) -> SharedObjKind {
             .SchemeVec { items: move c }
         }
         .SchemeProc { name, proc_id } => .SchemeProc { name: name.clone(), proc_id }
+        .PrimitiveArray(v) => .PrimitiveArray(v)
         .Unsupported { type_name } => .Unsupported { type_name: type_name.clone() }
     }
 }
@@ -1920,6 +1933,7 @@ pub fn import_shared_val(mut heap: jolt.vm.heap.Heap, w: SharedWorld, shared: Sh
                     .Some(.SchemeVec { items: move vs })
                 }
                 .SchemeProc { name, proc_id } => .Some(.SchemeProc { name: move name, proc_id })
+                .PrimitiveArray(v) => .Some(jolt.rt.shared_arrays.as_object(v))
                 .Unsupported { type_name } => {
                     let msg_v = jolt.vm.heap.alloc_string(mut heap, "UnsupportedOperationException: cannot share $type_name across domains")
                     .Some(.Throwable {
@@ -2488,6 +2502,7 @@ priv fn clone_proto_impls_shared(src: [(u32, Vec<SharedVal>)]) -> Vec<(u32, Vec<
 
 priv fn export_type_proto_impls(
     mut heap: jolt.vm.heap.Heap,
+    mut jvm: jolt.rt.jvm_nio_util.JvmStore,
     w: SharedWorld,
     proto_impls: Map<u32, Vec<jolt.vm.value.JVal>>,
     ref_type_id: u32
@@ -2503,7 +2518,7 @@ priv fn export_type_proto_impls(
     }
     let out: Vec<(u32, Vec<SharedVal>)> = Vec.with_capacity(raw.len())
     for pair in raw {
-        out.push((pair.0, export_val_vec(mut heap, w, pair.1, ref_type_id)))
+        out.push((pair.0, export_val_vec(mut heap, mut jvm, w, pair.1, ref_type_id)))
     }
     move out
 }
@@ -2685,7 +2700,7 @@ priv fn update_shared_mm_imm(w: SharedWorld, sid: u64, mt: SharedVal, pt: Shared
     }
 }
 
-pub fn publish_vm_code_delta(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id: u32, future_type_id: u32, w: SharedWorld) -> u64 {
+pub fn publish_vm_code_delta(mut vm: jolt.vm.eval.Vm, mut jvm: jolt.rt.jvm_nio_util.JvmStore, ref_type_id: u32, agent_type_id: u32, future_type_id: u32, w: SharedWorld) -> u64 {
     loop {
         let claimed = w.code.with_mutex { mut c =>
             if c.publishing { false } else { c.publishing = true; true }
@@ -2693,7 +2708,7 @@ pub fn publish_vm_code_delta(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_ty
         if claimed { break }
         let _ = w.wait_notify.with { wf => wf.wait_timeout(100_000u64) }
     }
-    let ep = publish_serial(mut vm, ref_type_id, agent_type_id, future_type_id, w)
+    let ep = publish_serial(mut vm, mut jvm, ref_type_id, agent_type_id, future_type_id, w)
     vm.heap.published_vars = vm.env.vars.len()
     vm.heap.published_mm_ver = vm.env.multimethod_version
     vm.heap.published_proto_ver = vm.env.protocol_version
@@ -2701,7 +2716,7 @@ pub fn publish_vm_code_delta(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_ty
     ep
 }
 
-priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id: u32, future_type_id: u32, w: SharedWorld) -> u64 {
+priv fn publish_serial(mut vm: jolt.vm.eval.Vm, mut jvm: jolt.rt.jvm_nio_util.JvmStore, ref_type_id: u32, agent_type_id: u32, future_type_id: u32, w: SharedWorld) -> u64 {
     // C17: Read ALL baselines coherently in ONE single `w.code` lock acquisition!
     let (
         cur_proto_len,
@@ -2787,7 +2802,7 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
         let pid = translated(vm.heap.code_ids.protos, p.id, true)
         let max_regs = p.max_regs
 
-        let consts_shared = export_val_vec(mut vm.heap, w, consts_local, ref_type_id)
+        let consts_shared = export_val_vec(mut vm.heap, mut jvm, w, consts_local, ref_type_id)
         let switches: Vec<SharedSwitchEntry> = Vec.with_capacity(sw_count)
         for si in 0..sw_count {
             let dpc = vm.protos[pi].switches[si].default_pc
@@ -2804,7 +2819,7 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
                 is_int_dense: dense
                 min_int: mint
                 dense_targets: move dt
-                keys: export_val_vec(mut vm.heap, w, ks_l, ref_type_id)
+                keys: export_val_vec(mut vm.heap, mut jvm, w, ks_l, ref_type_id)
                 targets: move tg
             })
         }
@@ -2812,7 +2827,7 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
         for hi in 0..h_count {
             let h = vm.protos[pi].handlers[hi]
             handlers.push(SharedHandlerSpec {
-                catch_class: export_jval(mut vm.heap, w, h.catch_class, ref_type_id)
+                catch_class: export_jval(mut vm.heap, mut jvm, w, h.catch_class, ref_type_id)
                 catch_pc: h.catch_pc
                 finally_pc: h.finally_pc
                 exc_reg: h.exc_reg
@@ -2910,7 +2925,7 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
         let td_rec = td.is_record
         let td_cls = td.class_id
         // C17: Export TypeDef.proto_impls!
-        let pimpls = export_type_proto_impls(mut vm.heap, w, vm.env.types[ti].proto_impls, ref_type_id)
+        let pimpls = export_type_proto_impls(mut vm.heap, mut jvm, w, vm.env.types[ti].proto_impls, ref_type_id)
         new_types.push(SharedTypeSnap {
             id: td_id
             name: move td_name
@@ -2931,7 +2946,7 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
         let existing_limit = if cur_type_len < vm.env.types.len() { cur_type_len } else { vm.env.types.len() }
         for eti in 0..existing_limit {
             if !vm.env.types[eti].proto_impls.is_empty() {
-                let pimpls = export_type_proto_impls(mut vm.heap, w, vm.env.types[eti].proto_impls, ref_type_id)
+                let pimpls = export_type_proto_impls(mut vm.heap, mut jvm, w, vm.env.types[eti].proto_impls, ref_type_id)
                 updated_type_proto_impls.push((vm.env.types[eti].id, move pimpls))
             }
         }
@@ -2962,7 +2977,7 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
                     }
                     let shared_impls: Vec<(u32, Vec<SharedVal>)> = Vec.with_capacity(raw_impls.len())
                     for pair in raw_impls {
-                        shared_impls.push((pair.0, export_val_vec(mut vm.heap, w, pair.1, ref_type_id)))
+                        shared_impls.push((pair.0, export_val_vec(mut vm.heap, mut jvm, w, pair.1, ref_type_id)))
                     }
                     updated_protocols.push(SharedProtocolSnap {
                         id: pid
@@ -2994,8 +3009,8 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
             let v_mac = vm.env.vars[vi].is_macro
             let v_priv = vm.env.vars[vi].is_private
             let v_bnd = vm.env.vars[vi].is_bound
-            let s_root = export_jval(mut vm.heap, w, root_local, ref_type_id)
-            let s_meta = export_jval(mut vm.heap, w, meta_local, ref_type_id)
+            let s_root = export_jval(mut vm.heap, mut jvm, w, root_local, ref_type_id)
+            let s_meta = export_jval(mut vm.heap, mut jvm, w, meta_local, ref_type_id)
             updated_vars.push(SharedVarSnap {
                 id: v_id
                 ns_id: v_ns_id
@@ -3030,8 +3045,8 @@ priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id:
                 if mm_info is .Some((mt_l, pt_l, mver)) {
                     let shared_v = cur_mm_versions.lookup(sid) ?? 0u64
                     if mver > shared_v {
-                        let mt_sv = export_jval(mut vm.heap, w, mt_l, ref_type_id)
-                        let pt_sv = export_jval(mut vm.heap, w, pt_l, ref_type_id)
+                        let mt_sv = export_jval(mut vm.heap, mut jvm, w, mt_l, ref_type_id)
+                        let pt_sv = export_jval(mut vm.heap, mut jvm, w, pt_l, ref_type_id)
                         update_shared_mm_imm(w, sid, mt_sv, pt_sv, mver)
                         updated_multimethods.push(SharedMultimethodSnap {
                             sid
@@ -3962,6 +3977,7 @@ pub fn collect_quiescent(w: SharedWorld) {
                 .RefCellRef { cell_id } => { let _ = st.refs.remove(cell_id) }
                 .DelayRef { cell_id } | .LazySeqVal { cell_id, .. } => { let _ = st.delays.remove(cell_id) }
                 .VolatileRef { cell_id } | .MutCellRef { cell_id } | .BindingCellRef { cell_id, .. } => { let _ = st.cells.remove(cell_id) }
+                .PrimitiveArray(v) => jolt.rt.shared_arrays.release(v)
                 .Unsupported { .. } => { st.unsupported_count -= 1u64 }
                 _ => ()
             }

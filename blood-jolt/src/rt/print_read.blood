@@ -1283,7 +1283,7 @@ priv fn write_obj(
             out.push_str(pattern)
             out.push_byte('"')
         }
-        .JvmObj { class_id, kind, payload_idx } => {
+        .JvmObj { class_id, kind, payload_idx, .. } => {
             out.push_str("#object[jolt.JvmObj 0x")
             push_hex_u32(mut out, oid)
             out.push_str(" class=")

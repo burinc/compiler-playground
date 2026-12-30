@@ -570,14 +570,15 @@ test "jolt_review_promoted_string_hash_and_reverse_representative" {
     let outside = jolt.vm.heap.alloc_string(mut h, "outside")
     let a = jolt.vm.arena.arena_enter_id(mut h, 1u64)
     let dropped = jolt.vm.heap.alloc_string(mut h, "gone")
-    let _ = jolt.vm.shared_world.export_jval(mut h, w, dropped, jolt.vm.value.NO_ID)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let _ = jolt.vm.shared_world.export_jval(mut h, mut array_store, w, dropped, jolt.vm.value.NO_ID)
     let sid = dropped.as_string_id()
     let key = jolt.vm.heap.heap_str_gen_key(sid, h.intern.strings.entries[sid.to_u64()].gen)
     let tag = h.local_str_to_shared.lookup(key) ?? std.u64.MAX
     h.shared_str_to_local.insert(tag, outside.as_string_id())
     let escaped = jolt.vm.heap.alloc_string(mut h, "escape")
     let before = jolt.rt.jvm_lang_math.identity_hash_code_in_heap(mut h, escaped)
-    let _ = jolt.vm.shared_world.export_jval(mut h, w, escaped, jolt.vm.value.NO_ID)
+    let _ = jolt.vm.shared_world.export_jval(mut h, mut array_store, w, escaped, jolt.vm.value.NO_ID)
     let old = escaped.as_string_id()
     let old_key = jolt.vm.heap.heap_str_gen_key(old, h.intern.strings.entries[old.to_u64()].gen)
     let live_tag = h.local_str_to_shared.lookup(old_key) ?? std.u64.MAX
@@ -712,7 +713,8 @@ test "jolt_vm_arena_shared_root_keeps_identity_and_version_across_promotion" {
     let _ = jolt.vm.ops.vec_from_slice(mut h, [nil])
     let v = jolt.vm.ops.vec_from_slice(mut h, [jolt.vm.value.JVal.fixnum(17)])
     let old = v.as_obj_id()
-    let _ = jolt.vm.shared_world.export_jval(mut h, w, v, jolt.vm.value.NO_ID)
+    let array_store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let _ = jolt.vm.shared_world.export_jval(mut h, mut array_store, w, v, jolt.vm.value.NO_ID)
     let key = jolt.vm.heap.obj_gen_key(h, old)
     let tag = h.local_to_shared.lookup(key) ?? std.u64.MAX
     h.local_ref_versions.insert(old, 23u64)

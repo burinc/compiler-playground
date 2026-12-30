@@ -3769,7 +3769,7 @@ pub fn dispatch_piped_in_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.
         store.piped_streams[ou].connected = true
         if recv.is_obj() {
             let ru = recv.as_obj_id().to_u64()
-            heap.objs[ru].obj = .JvmObj { class_id: jolt.rt.jvm_classes.CLS_PIPED_INPUT_STREAM, kind: jolt.rt.jvm_nio_util.JVM_KIND_PIPED_INPUT_STREAM, payload_idx: op }
+            heap.objs[ru].obj = .JvmObj { class_id: jolt.rt.jvm_classes.CLS_PIPED_INPUT_STREAM, kind: jolt.rt.jvm_nio_util.JVM_KIND_PIPED_INPUT_STREAM, payload_idx: op, shared_array: 0u64 }
         }
         return .Ok(jolt.vm.value.JVal.nil())
     }
@@ -3830,7 +3830,7 @@ pub fn dispatch_piped_out_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
         store.piped_streams[ip.to_u64()].connected = true
         if recv.is_obj() {
             let ru = recv.as_obj_id().to_u64()
-            heap.objs[ru].obj = .JvmObj { class_id: jolt.rt.jvm_classes.CLS_PIPED_OUTPUT_STREAM, kind: jolt.rt.jvm_nio_util.JVM_KIND_PIPED_OUTPUT_STREAM, payload_idx: ip }
+            heap.objs[ru].obj = .JvmObj { class_id: jolt.rt.jvm_classes.CLS_PIPED_OUTPUT_STREAM, kind: jolt.rt.jvm_nio_util.JVM_KIND_PIPED_OUTPUT_STREAM, payload_idx: ip, shared_array: 0u64 }
         }
         return .Ok(jolt.vm.value.JVal.nil())
     }

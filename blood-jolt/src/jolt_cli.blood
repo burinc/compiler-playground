@@ -1643,7 +1643,7 @@ priv fn exec_proto_cli_with_opt(
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
             if !vm2.multicore_active && jolt.rt.domain_pool.is_parallel_trigger_host(vm2, rt, hid, hargs) {
                 vm2.multicore_active = true
-                jolt.rt.domain_pool.transfer_active_local_monitors(mut vm2, pool_h)
+                jolt.rt.domain_pool.transfer_active_local_monitors(mut vm2, mut rt, pool_h)
                 jolt.rt.domain_pool.migrate_stm_clock_to_shared(rt, pool_h.world)
             }
             if vm2.multicore_active {
@@ -1824,7 +1824,7 @@ priv fn exec_proto_cli(
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
             if !vm2.multicore_active && jolt.rt.domain_pool.is_parallel_trigger_host(vm2, rt, hid, hargs) {
                 vm2.multicore_active = true
-                jolt.rt.domain_pool.transfer_active_local_monitors(mut vm2, pool_h)
+                jolt.rt.domain_pool.transfer_active_local_monitors(mut vm2, mut rt, pool_h)
                 jolt.rt.domain_pool.migrate_stm_clock_to_shared(rt, pool_h.world)
             }
             if vm2.multicore_active {

@@ -1,0 +1,90 @@
+namespace jolt.rt.shared_arrays
+
+// At first publication transfer the actual Vec to a cross-thread Blood box.
+// The shared graph, not any one VM or task arena, owns it until the last
+// representative and any in-flight references have gone away. Guest code
+// never runs with the box claimed.
+@derive(Copy)
+pub struct View {
+    pub class_id: u32
+    pub len: u32
+    pub handle: u64
+}
+
+pub fn as_object(v: View) -> jolt.vm.heap.HeapObj {
+    .JvmObj { class_id: v.class_id, kind: jolt.rt.jvm_nio_util.JVM_KIND_SHARED_ARRAY, payload_idx: v.len, shared_array: v.handle }
+}
+
+priv fn publish<T: std.Portable + std.Storable>(class_id: u32, mut values: Vec<T>) -> View {
+    let len = values.len().to_u32()
+    let handle = std.hot.box_new_shared(std.mem.take(mut values))
+    View { class_id, len, handle }
+}
+
+pub fn promote(mut store: jolt.rt.jvm_nio_util.JvmStore, class_id: u32, kind: u32, slot: u32) -> Option<View> {
+    let i = slot.to_u64()
+    let shared = match kind {
+        jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY => publish(class_id, mut store.long_arrays[i])
+        jolt.rt.jvm_nio_util.JVM_KIND_INT_ARRAY => publish(class_id, mut store.int_arrays[i])
+        jolt.rt.jvm_nio_util.JVM_KIND_SHORT_ARRAY => publish(class_id, mut store.short_arrays[i])
+        jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY => publish(class_id, mut store.byte_arrays[i])
+        jolt.rt.jvm_nio_util.JVM_KIND_DOUBLE_ARRAY => publish(class_id, mut store.double_arrays[i])
+        jolt.rt.jvm_nio_util.JVM_KIND_FLOAT_ARRAY => publish(class_id, mut store.float_arrays[i])
+        jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY => publish(class_id, mut store.char_arrays[i])
+        jolt.rt.jvm_nio_util.JVM_KIND_BOOL_ARRAY => publish(class_id, mut store.bool_arrays[i])
+        _ => return .None
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_BYTE_ARRAY && store.byte_buffer_arrays.lookup(slot) is .Some(a) {
+        store.byte_buffer_arrays.insert(slot, jolt.rt.jvm_nio_util.BufferArray { value: a.value, handle: shared.handle })
+    }
+    if kind == jolt.rt.jvm_nio_util.JVM_KIND_CHAR_ARRAY && store.char_buffer_arrays.lookup(slot) is .Some(a) {
+        store.char_buffer_arrays.insert(slot, jolt.rt.jvm_nio_util.BufferArray { value: a.value, handle: shared.handle })
+    }
+    jolt.rt.jvm_nio_util.reclaim_unique_jvm_obj(mut store, kind, slot)
+    .Some(shared)
+}
+
+pub fn release(v: View) {
+    match v.class_id {
+        jolt.rt.jvm_classes.CLS_LONG_ARRAY => std.hot.box_drop<Vec<i64>>(v.handle)
+        jolt.rt.jvm_classes.CLS_INT_ARRAY => std.hot.box_drop<Vec<i32>>(v.handle)
+        jolt.rt.jvm_classes.CLS_SHORT_ARRAY => std.hot.box_drop<Vec<i16>>(v.handle)
+        jolt.rt.jvm_classes.CLS_BYTE_ARRAY => std.hot.box_drop<Vec<u8>>(v.handle)
+        jolt.rt.jvm_classes.CLS_DOUBLE_ARRAY => std.hot.box_drop<Vec<u64>>(v.handle)
+        jolt.rt.jvm_classes.CLS_FLOAT_ARRAY => std.hot.box_drop<Vec<u32>>(v.handle)
+        jolt.rt.jvm_classes.CLS_CHAR_ARRAY => std.hot.box_drop<Vec<u32>>(v.handle)
+        jolt.rt.jvm_classes.CLS_BOOL_ARRAY => std.hot.box_drop<Vec<bool>>(v.handle)
+        _ => assert false
+    }
+}
+
+pub fn claim<T: std.Portable + std.Storable>(handle: u64) -> Vec<T> {
+    loop {
+        match std.hot.try_box_claim<Vec<T>>(handle) {
+            .Claimed { value } => return move value
+            .Busy => continue
+            .Invalid => { assert false; return [] }
+        }
+    }
+}
+
+pub fn read<T: std.Portable + std.Storable + Copy + Clone>(handle: u64, i: u64) -> T {
+    let values = claim<T>(handle)
+    let v = values[i].clone()
+    std.hot.box_put(handle, move values)
+    v
+}
+
+pub fn write<T: std.Portable + std.Storable + Copy>(handle: u64, i: u64, value: T) {
+    let values = claim<T>(handle)
+    values[i] = value
+    std.hot.box_put(handle, move values)
+}
+
+pub fn copy<T: std.Portable + std.Storable + Copy>(handle: u64) -> Vec<T> {
+    let values = claim<T>(handle)
+    let result: Vec<T> = Vec.with_capacity(values.len())
+    Vec.append_copy(mut result, values)
+    std.hot.box_put(handle, move values)
+    move result
+}

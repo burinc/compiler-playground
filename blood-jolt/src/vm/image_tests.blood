@@ -855,7 +855,7 @@ test "jolt_vm_image_rejects_live_transient_and_runtime_handles" {
 
     // JvmObj
     let vm7 = jolt.vm.eval.Vm.new()
-    let _ = jolt.vm.heap.alloc_obj(mut vm7.heap, .JvmObj { class_id: 0, kind: 0, payload_idx: 0 })
+    let _ = jolt.vm.heap.alloc_obj(mut vm7.heap, .JvmObj { class_id: 0, kind: 0, payload_idx: 0, shared_array: 0u64 })
     assert jolt.vm.image.freeze_vm(vm7, TEST_FP).is_err()
 
     // TransientVector / TransientMap / TransientSet
