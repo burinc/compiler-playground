@@ -401,14 +401,17 @@ priv fn hash_sym_jval(h: u64, vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal, depth:
             .EmptyList { meta } => {
                 return hash_sym_jval(fnv1a_byte(h, 15u8), vm, meta, depth + 1u32)
             }
-            .Vector { count, shift, root, tail_off, tail_len, .. } => {
+            .Vector { meta, count, shift, root, tail_off, tail_len, .. } => {
                 let base = tail_off.to_u64()
                 let cnt = tail_len.to_u64()
-                if shift != 0u8 || root != jolt.vm.value.NO_ID
+                if shift != 0u8 || root != jolt.vm.value.NO_ID || count != tail_len.to_u32()
                     || base > vm.heap.jval_slab.len() || cnt > vm.heap.jval_slab.len() - base {
                     return .None
                 }
-                let x = fnv1a_u32(fnv1a_byte(h, 16u8), count)
+                let .Some(xm) = hash_sym_jval(fnv1a_byte(h, 16u8), vm, meta, depth + 1u32) else {
+                    return .None
+                }
+                let x = fnv1a_u32(xm, count)
                 x = fnv1a_u32(x, tail_len.to_u32())
                 for vi in 0u64..cnt {
                     let ew = vm.heap.jval_slab[base + vi]
@@ -419,14 +422,17 @@ priv fn hash_sym_jval(h: u64, vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal, depth:
                 }
                 return .Some(x)
             }
-            .ArrayMap { off, len, .. } => {
+            .ArrayMap { meta, off, len, .. } => {
                 let base = off.to_u64()
                 let cnt = len.to_u64()
                 if cnt > std.u64.MAX / 2u64
                     || base > vm.heap.pair_slab.len() || cnt * 2u64 > vm.heap.pair_slab.len() - base {
                     return .None
                 }
-                let x = fnv1a_u32(fnv1a_byte(h, 17u8), len.to_u32())
+                let .Some(xm) = hash_sym_jval(fnv1a_byte(h, 17u8), vm, meta, depth + 1u32) else {
+                    return .None
+                }
+                let x = fnv1a_u32(xm, len.to_u32())
                 for pi in 0u64..cnt {
                     let kw = vm.heap.pair_slab[base + pi * 2u64]
                     let vw = vm.heap.pair_slab[base + pi * 2u64 + 1u64]

@@ -1510,6 +1510,72 @@ test "jtr1_const_hash_proto_name_and_load_order_independence" {
     assert hash_canonical_proto_bytecode(vm_unsup, buns, 0u32).is_none()
     assert collect_training_profile_from_vm(vm_unsup, buns, 10u64, 100u64).records.is_empty()
 
+    // Vector and ArrayMap constants with identical contents but different metadata
+    // MUST produce distinct hashes and block stale matching.
+    let load_meta: Vec<u32> = [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ]
+    let vm_vm1 = jolt.vm.eval.Vm.new()
+    let vm_vm2 = jolt.vm.eval.Vm.new()
+    let bvm1 = vm_vm1.protos.len().to_u32()
+    let bvm2 = vm_vm2.protos.len().to_u32()
+    let vec_m1 = jolt.vm.heap.alloc_obj(mut vm_vm1.heap, .Vector {
+        meta: jolt.vm.value.JVal.fixnum(1i64), count: 0u32, root: jolt.vm.value.NO_ID,
+        tail_off: 0u32, hash_cache: 0i32, shift: 0u8, tail_len: 0u8, has_hash: false
+    })
+    let vec_m2 = jolt.vm.heap.alloc_obj(mut vm_vm2.heap, .Vector {
+        meta: jolt.vm.value.JVal.fixnum(2i64), count: 0u32, root: jolt.vm.value.NO_ID,
+        tail_off: 0u32, hash_cache: 0i32, shift: 0u8, tail_len: 0u8, has_hash: false
+    })
+    vm_vm1.protos.push(jolt.vm.bytecode.FnProto {
+        id: bvm1, name: "vec-meta", ns_name: "app.meta",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load_meta.clone(), consts: [vec_m1], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 50u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_vm2.protos.push(jolt.vm.bytecode.FnProto {
+        id: bvm2, name: "vec-meta", ns_name: "app.meta",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load_meta.clone(), consts: [vec_m2], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    let pv_m1 = collect_training_profile_from_vm(vm_vm1, bvm1, 10u64, 100u64)
+    assert pv_m1.records.len() == 1u64
+    assert hash_canonical_proto_bytecode(vm_vm1, bvm1, 0u32) != hash_canonical_proto_bytecode(vm_vm2, bvm2, 0u32)
+    assert match_training_targets_to_vm(vm_vm2, bvm2, pv_m1.records.view_of()).is_empty()
+
+    let vm_am1 = jolt.vm.eval.Vm.new()
+    let vm_am2 = jolt.vm.eval.Vm.new()
+    let bam1 = vm_am1.protos.len().to_u32()
+    let bam2 = vm_am2.protos.len().to_u32()
+    let map_m1 = jolt.vm.heap.alloc_obj(mut vm_am1.heap, .ArrayMap {
+        meta: jolt.vm.value.JVal.fixnum(1i64), off: 0u32, hash_cache: 0i32, len: 0u8, has_hash: false
+    })
+    let map_m2 = jolt.vm.heap.alloc_obj(mut vm_am2.heap, .ArrayMap {
+        meta: jolt.vm.value.JVal.fixnum(2i64), off: 0u32, hash_cache: 0i32, len: 0u8, has_hash: false
+    })
+    vm_am1.protos.push(jolt.vm.bytecode.FnProto {
+        id: bam1, name: "map-meta", ns_name: "app.meta",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load_meta.clone(), consts: [map_m1], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 50u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    vm_am2.protos.push(jolt.vm.bytecode.FnProto {
+        id: bam2, name: "map-meta", ns_name: "app.meta",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load_meta, consts: [map_m2], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    let pm_m1 = collect_training_profile_from_vm(vm_am1, bam1, 10u64, 100u64)
+    assert pm_m1.records.len() == 1u64
+    assert hash_canonical_proto_bytecode(vm_am1, bam1, 0u32) != hash_canonical_proto_bytecode(vm_am2, bam2, 0u32)
+    assert match_training_targets_to_vm(vm_am2, bam2, pm_m1.records.view_of()).is_empty()
+
     // End-to-end Clojure float constant change also blocks stale matching.
     let (vma, rta) = boot_training_vm()
     let ba = vma.protos.len().to_u32()
