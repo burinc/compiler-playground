@@ -44,6 +44,20 @@ pub const XMM4: u8 = 4
 pub const XMM5: u8 = 5
 pub const XMM6: u8 = 6
 pub const XMM7: u8 = 7
+pub const XMM8: u8 = 8
+pub const XMM9: u8 = 9
+pub const XMM10: u8 = 10
+pub const XMM11: u8 = 11
+pub const XMM12: u8 = 12
+pub const XMM13: u8 = 13
+pub const XMM14: u8 = 14
+pub const XMM15: u8 = 15
+
+// SSE4.1 `roundsd` immediate rounding modes (bit 3 suppresses precision exception `#P`)
+pub const ROUND_NEAREST: u8 = 0x08
+pub const ROUND_FLOOR: u8 = 0x09
+pub const ROUND_CEIL: u8 = 0x0A
+pub const ROUND_TRUNC: u8 = 0x0B
 
 // x86-64 condition codes (`0F 80+cc`)
 pub const CC_O: u8 = 0x0
@@ -162,6 +176,45 @@ priv fn emit_mem_modrm(mut code: Vec<u8>, reg_field: u8, base: u8, disp: i32) {
         if base_lo == 4 {
             code.push(0x24)
         }
+        emit_u32le(mut code, disp.to_u32())
+    }
+}
+
+priv fn scale_bits(scale: u8) -> u8 {
+    match scale {
+        1u8 => 0u8
+        2u8 => 1u8
+        4u8 => 2u8
+        8u8 => 3u8
+        _ => {
+            assert false
+            0u8
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn sib_byte(scale: u8, index: u8, base: u8) -> u8 {
+    let ss = scale_bits(scale)
+    ((ss & 3u8) << 6) | ((index & 7u8) << 3) | (base & 7u8)
+}
+
+priv fn emit_sib_modrm(mut code: Vec<u8>, reg_field: u8, base: u8, index: u8, scale: u8, disp: i32) {
+    assert_valid_gp(base)
+    assert_valid_gp(index)
+    assert index != RSP
+    let base_lo = base & 7u8
+    let sib = sib_byte(scale, index, base)
+    if disp == 0 && base_lo != 5u8 {
+        code.push(modrm_byte(0u8, reg_field, 4u8))
+        code.push(sib)
+    } else if disp >= -128 && disp <= 127 {
+        code.push(modrm_byte(1u8, reg_field, 4u8))
+        code.push(sib)
+        code.push(disp.to_u8())
+    } else {
+        code.push(modrm_byte(2u8, reg_field, 4u8))
+        code.push(sib)
         emit_u32le(mut code, disp.to_u32())
     }
 }
@@ -482,6 +535,52 @@ priv fn emit_sse_sd(mut a: AsmBuf, prefix: u8, opcode: u8, dst: u8, src: u8) {
     a.code.push(0x0F)
     a.code.push(opcode)
     a.code.push(modrm_byte(3, dst, src))
+}
+
+priv fn emit_sse_noprefix(mut a: AsmBuf, opcode: u8, dst: u8, src: u8) {
+    assert_valid_xmm(dst)
+    assert_valid_xmm(src)
+    if dst >= 8 || src >= 8 {
+        a.code.push(rex_byte(false, dst, 0, src))
+    }
+    a.code.push(0x0F)
+    a.code.push(opcode)
+    a.code.push(modrm_byte(3, dst, src))
+}
+
+priv fn emit_sse_mem(mut a: AsmBuf, prefix: u8, opcode: u8, xmm_reg: u8, base: u8, disp: i32) {
+    assert_valid_xmm(xmm_reg)
+    assert_valid_gp(base)
+    a.code.push(prefix)
+    if xmm_reg >= 8 || base >= 8 {
+        a.code.push(rex_byte(false, xmm_reg, 0, base))
+    }
+    a.code.push(0x0F)
+    a.code.push(opcode)
+    emit_mem_modrm(mut a.code, xmm_reg, base, disp)
+}
+
+priv fn emit_sse_sib(
+    mut a: AsmBuf,
+    prefix: u8,
+    opcode: u8,
+    xmm_reg: u8,
+    base: u8,
+    index: u8,
+    scale: u8,
+    disp: i32
+) {
+    assert_valid_xmm(xmm_reg)
+    assert_valid_gp(base)
+    assert_valid_gp(index)
+    assert index != RSP
+    a.code.push(prefix)
+    if xmm_reg >= 8 || index >= 8 || base >= 8 {
+        a.code.push(rex_byte(false, xmm_reg, index, base))
+    }
+    a.code.push(0x0F)
+    a.code.push(opcode)
+    emit_sib_modrm(mut a.code, xmm_reg, base, index, scale, disp)
 }
 
 pub fn AsmBuf.addsd(mut a: AsmBuf, dst: u8, src: u8) {
