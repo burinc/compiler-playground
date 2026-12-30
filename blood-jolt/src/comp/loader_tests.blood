@@ -330,7 +330,7 @@ priv fn var_str(vm: jolt.vm.eval.Vm, ns_name: str, var_name: str) -> Option<str>
 // Test 1: Diamond DAG (main -> a, b -> boot) with defonce boot-count == 1
 // ============================================================================
 
-priv fn run_diamond_dag(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_diamond_dag(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
     let src = pjoin(base, "src")
     let app = pjoin(src, "app")
     mkdir_all(app)

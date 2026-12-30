@@ -1269,3 +1269,51 @@ test "jolt_cli_e2e_main_aliases" {
     }
     } }
 }
+
+priv fn git_fixture(dir: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.args = move args
+    let out = try std.sys.Process.run_status(cmd)
+    let .Ok(result) = move out else { assert false; return "" }
+    assert_msg(result.status == std.sys.Exit.Code { code: 0u8 }, result.stderr)
+    result.stdout.trim()
+}
+
+test "jolt_cli_e2e_git_deps_pinned_cache_and_errors" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_git_")?
+        let base = tmp.path()
+        let cfg = mk_env_cfg("$base/cache", false, false, false)
+        std.sys.Env.Test.set("HOME", base)
+        let repo = "$base/test repo"
+        assert (try std.sys.Fs.make_dir_all("$repo/mod/code")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$repo/other/src")).is_ok()
+        write_text_checked("$repo/mod/deps.edn", "{:paths [\"code\"] :deps {demo/other {:local/root \"../other\"}}}")
+        write_text_checked("$repo/mod/code/lib.clj", "(ns lib (:require [other :as o])) (def result (inc o/n))")
+        write_text_checked("$repo/other/src/other.clj", "(ns other) (def n 41)")
+        let _ = git_fixture(repo, ["init", "--quiet"])
+        let _ = git_fixture(repo, ["add", "."])
+        let _ = git_fixture(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "fixture"])
+        let sha = git_fixture(repo, ["rev-parse", "HEAD"])
+        let _ = git_fixture(repo, ["tag", "v1"])
+        let short = sha[0..10]
+        write_text_checked("$base/deps.edn", """
+            {:aliases {:demo {:extra-deps {demo/lib {:git/url "$repo" :git/tag "v1" :git/sha "$short" :deps/root "mod"}}
+                              :main-opts ["-e" "(require 'lib) lib/result"]}}}
+            """)
+        let (first, out, err) = run_captured(["-M:demo"], base, cfg, "")
+        assert_msg(first == 0 && out == "42\n", "git load: $first $out $err")
+        assert (try std.sys.Fs.rename(repo, "$base/offline")).is_ok()
+        let (again, cached, err2) = run_captured(["-M:demo"], base, cfg, "")
+        assert_msg(again == 0 && cached == out, "offline git load: $again $cached $err2")
+        for bad in ["", ":git/sha \"invalid\"", ":git/sha \"0000000\" :git/tag \"v1\""] {
+            write_text_checked("$base/deps.edn", "{:deps {demo/lib {:git/url \"$repo\" $bad}}}")
+            let (code, _, msg) = run_captured(["-Spath"], base, cfg, "")
+            assert_msg(code != 0 && msg.contains(":git/sha"), "bad pin: $msg")
+        }
+        tmp.close()?
+    }
+    } }
+}

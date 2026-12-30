@@ -1,0 +1,127 @@
+namespace jolt.comp.git
+
+// Follow jolt.deps.git: read existing tools.gitlibs worktrees, but only
+// publish new checkouts in Jolt's own cache. Never shell-expand coordinates.
+pub struct Coordinate {
+    pub lib: str
+    pub url: str
+    pub sha: str
+    pub tag: str
+    pub root: str
+}
+
+priv fn segment(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for ch in value.chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' {
+            out.push_byte(ch.to_u8())
+        } else { out.push_byte('_') }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn valid_sha(s: str) -> bool {
+    if s.is_empty() || s.len() > 40 { return false }
+    for c in s.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn git(move args: Vec<str>, action: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = move args
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Err("git $action: could not start git")
+        std.sys.Nonzero { .. } => return .Err("git $action failed")
+    }
+    .Ok(out.stdout.trim())
+}
+
+priv fn resolve_tag(c: Coordinate, cache: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let tag = c.tag
+    let dir = "$cache/tags/${segment(c.url)}"
+    let path = "$dir/${segment(tag)}"
+    let cached = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let parts = cached.trim().split(" ")
+    let commit = ""
+    let obj = "-"
+    if parts.len() == 2 && parts[0].len() == 40 && valid_sha(parts[0]) {
+        commit = parts[0].clone()
+        obj = parts[1].clone()
+    } else {
+        let r = "refs/tags/$tag"
+        let peeled = "${r}^{}"
+        let data = git(["ls-remote", "--tags", "--", c.url.clone(), r.clone(), peeled.clone()], "ls-remote for ${c.lib} :git/tag $tag")?
+        for line in data.lines() {
+            let fields = line.split("\t")
+            if fields.len() != 2 || fields[0].len() != 40 || !valid_sha(fields[0]) { continue }
+            if fields[1] == r { obj = fields[0].clone() }
+            if fields[1] == peeled { commit = fields[0].clone() }
+        }
+        if obj == "-" { return .Err("git dep ${c.lib}: no such :git/tag $tag") }
+        if commit.is_empty() { commit = move obj; obj = "-" }
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.write_atomic(path, "$commit $obj")
+    }
+    if !commit.starts_with(c.sha) && !obj.starts_with(c.sha) {
+        return .Err("git dep ${c.lib}: :git/sha ${c.sha} does not match :git/tag $tag")
+    }
+    .Ok(move commit)
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn complete(path: str) -> bool needs { std.sys.Fs } {
+    exists("$path/.jolt-git-ok") || exists("$path/.git")
+}
+
+priv fn fetch(c: Coordinate, repo: str, sha: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.make_dir_all(repo) catch { std.sys.IoError { .. } => return .Err("cannot create git cache $repo") }
+    let (pid, nonce) = std.sys.Fs.temp_seed(sha)
+    let stage = "$repo/.part-$sha-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(stage, 448u32) catch { std.sys.IoError { .. } => return .Err("cannot stage git dep ${c.lib}") }
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let _ = git(["clone", "--quiet", "--no-checkout", "--", c.url.clone(), stage.clone()], "clone for ${c.lib}")?
+    let _ = git(["-C", stage.clone(), "checkout", "--quiet", "--detach", sha.clone(), "--"], "checkout for ${c.lib} :git/sha $sha")?
+    std.sys.Fs.write_atomic("$stage/.jolt-git-ok", "") catch { std.sys.IoError { .. } => return .Err("cannot mark git dep ${c.lib} complete") }
+    // A concurrent invocation may win the rename. Only accept a complete tree.
+    std.sys.Fs.rename(stage, "$repo/$sha") catch {
+        std.sys.IoError { .. } => if !complete("$repo/$sha") { return .Err("cannot publish git dep ${c.lib} at $sha") }
+    }
+    .Ok(())
+}
+
+pub fn checkout(c: Coordinate) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !valid_sha(c.sha) || (c.tag.is_empty() && c.sha.len() != 40) {
+        return .Err("git dep ${c.lib} needs :git/sha (a full commit SHA, or a prefix with :git/tag)")
+    }
+    let name = segment(c.url)
+    if name.is_empty() || name == "." || name == ".." || c.url.starts_with("-") || c.url.contains("::") {
+        return .Err("invalid :git/url for ${c.lib}")
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let gitlibs = std.sys.Env.var("GRENADINE_GITLIBS_DIR")
+    if gitlibs.is_none() { gitlibs = std.sys.Env.var("GITLIBS") }
+    let shared = gitlibs ?? "$home/.gitlibs"
+    let cache = std.sys.Env.var("JOLT_GITLIBS_DIR") ?? (if gitlibs.is_some() { "$shared/jolt" } else { "$home/.jolt/gitlibs" })
+    let sha = if c.tag.is_empty() { c.sha.clone() } else { resolve_tag(c, cache)? }
+    let repo = "$cache/$name"
+    let dir = "$repo/$sha"
+    if !complete(dir) {
+        let parts = c.lib.split("/")
+        if parts.len() == 2 && !c.lib.contains("\\") {
+            let existing = "$shared/libs/${c.lib}/$sha"
+            if parts[0] != ".." && parts[1] != ".." && exists(existing) { dir = move existing }
+        }
+        if dir == "$repo/$sha" { fetch(c, repo, sha)? }
+    }
+    if c.root.is_empty() { return .Ok(move dir) }
+    let sub = std.path.normalize(c.root)
+    if std.path.is_abs_in(std.path.host_flavor(), sub) || sub == ".." || sub.starts_with("../") || !exists("$dir/$sub") {
+        return .Err("git dep ${c.lib}: invalid :deps/root ${c.root}")
+    }
+    .Ok(std.path.join(dir, sub))
+}

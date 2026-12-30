@@ -551,7 +551,7 @@ priv fn push_unique_root(mut out: Vec<str>, root: str) {
     out.push(root.clone())
 }
 
-priv fn resolve_cli_project(project_dir: str, parsed: ParsedCli) -> Result<jolt.comp.deps.ResolvedProject, str> needs { std.sys.Fs } {
+priv fn resolve_cli_project(project_dir: str, parsed: ParsedCli) -> Result<jolt.comp.deps.ResolvedProject, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if parsed.has_source_paths_flag || parsed.no_deps {
         let roots: Vec<str> = []
         for p in parsed.source_paths { push_unique_root(mut roots, p) }
