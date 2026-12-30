@@ -1056,16 +1056,36 @@ priv fn expand_fn_arity(
     .Ok(mk_list(mut heap, clause))
 }
 
+priv fn meta_has_once(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> bool {
+    if meta.is_nil() {
+        return false
+    }
+    for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
+        if jolt.comp.form.is_bare_kw_eq(heap, pair.0, "once") {
+            return jolt.vm.value.is_truthy(pair.1)
+        }
+    }
+    false
+}
+
+priv fn mk_once_fn_sym(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
+    let once_k = jolt.vm.heap.intern_keyword(mut heap, .None, "once")
+    let once_m = jolt.vm.ops.map_from_pairs(mut heap, [(once_k, jolt.vm.value.JVal.true_val())])
+    jolt.comp.form.make_symbol_with_meta(mut heap, .None, "fn*", once_m)
+}
+
 priv fn expand_fn(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ExpandCtx,
-    args: [jolt.vm.value.JVal]
+    args: [jolt.vm.value.JVal],
+    is_once: bool
 ) -> Result<jolt.vm.value.JVal, str> {
     if args.is_empty() {
         return .Err("fn requires parameters or arity clauses")
     }
     let idx: u64 = 0
-    let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "fn*")]
+    let fn_head = if is_once { mk_once_fn_sym(mut heap) } else { mk_sym(mut heap, "fn*") }
+    let out: Vec<jolt.vm.value.JVal> = [fn_head]
     if jolt.comp.form.is_symbol(heap, args[0]) {
         out.push(args[0])
         idx = 1
@@ -1787,7 +1807,8 @@ priv fn expand_core_fast_path(
     mut ctx: ExpandCtx,
     head_name: str,
     args: [jolt.vm.value.JVal],
-    form_meta: jolt.vm.value.JVal
+    form_meta: jolt.vm.value.JVal,
+    head_meta: jolt.vm.value.JVal
 ) -> Result<Option<jolt.vm.value.JVal>, str> {
     match head_name {
         "defn" => .Ok(.Some(expand_defn(mut vm.heap, args, false, false, form_meta)?))
@@ -1871,7 +1892,7 @@ priv fn expand_core_fast_path(
             .Ok(.Some(mk_list(mut vm.heap, full)))
         }
         "let" => .Ok(.Some(expand_let(mut vm.heap, mut ctx, args)?))
-        "fn" => .Ok(.Some(expand_fn(mut vm.heap, mut ctx, args)?))
+        "fn" => .Ok(.Some(expand_fn(mut vm.heap, mut ctx, args, meta_has_once(vm.heap, form_meta) || meta_has_once(vm.heap, head_meta))?))
         "letfn" => .Ok(.Some(expand_letfn(mut vm.heap, args)?))
         "loop" => .Ok(.Some(expand_loop(mut vm.heap, mut ctx, args)?))
         "when" => {
@@ -2084,7 +2105,7 @@ priv fn expand_core_fast_path(
         }
         "with-open" => .Ok(.Some(expand_with_open(mut vm.heap, args)?))
         "lazy-seq" => {
-            let fn_form: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "fn*"), mk_vec(mut vm.heap, [])]
+            let fn_form: Vec<jolt.vm.value.JVal> = [mk_once_fn_sym(mut vm.heap), mk_vec(mut vm.heap, [])]
             for i in 0..args.len() {
                 fn_form.push(args[i])
             }
@@ -2919,9 +2940,10 @@ priv fn macroexpand_1_inner(
             .None
         }
         let fmeta = jolt.vm.ops.coll_meta(vm.heap, form)
+        let hmeta = jolt.vm.ops.coll_meta(vm.heap, head)
         let exp_opt = match realized_args_opt {
-            .Some(ra) => expand_core_fast_path(mut vm, mut ctx, sym_name, ra.view_of(), fmeta)?
-            .None => expand_core_fast_path(mut vm, mut ctx, sym_name, args, fmeta)?
+            .Some(ra) => expand_core_fast_path(mut vm, mut ctx, sym_name, ra.view_of(), fmeta, hmeta)?
+            .None => expand_core_fast_path(mut vm, mut ctx, sym_name, args, fmeta, hmeta)?
         }
         if exp_opt is .Some(expanded) {
             return .Ok((expanded, true))

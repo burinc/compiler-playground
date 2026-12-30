@@ -9036,6 +9036,9 @@ priv fn exec_inner_op(
             if !(vm.heap.objs[cou].obj is .Closure { .. }) {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "SET_UPVAL requires closure", nil_v))
             }
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(cou.to_u32()), val)
+            }
             let old = std.mem.replace(mut vm.heap.objs[cou].obj, .Free)
             let ok = false
             vm.heap.objs[cou].obj = match move old {
