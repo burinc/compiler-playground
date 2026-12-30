@@ -3023,7 +3023,12 @@ priv fn compile_symbol(
     // 6. Bare or qualified class name (e.g., Exception, String, java.nio.ByteBuffer, user Record) -> ClassId.
     if ns_opt.is_none() {
         if resolve_jvm_class_id(vm.env, cs.exp.current_ns, name) is .Some(cid) {
-            emit_load_const(mut cs, dst, jolt.vm.value.JVal.class_id(cid))
+            let val_cid = if cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT {
+                jolt.rt.jvm_classes.from_var_ns_throwable_id(cid)
+            } else {
+                cid
+            }
+            emit_load_const(mut cs, dst, jolt.vm.value.JVal.class_id(val_cid))
             return .Ok(())
         }
         if resolve_std_jvm_fqcn(vm.env, cs.exp.current_ns, name) is .Some(fqcn) {
@@ -3609,29 +3614,60 @@ priv fn try_compile_core_intrinsic(
         return .Ok(true)
     }
     if name == "instance?" && args.len() == 2 {
-        let saved = saved_regs(cs)
-        let cls_r = alloc_reg(mut cs)
-        let obj_r = alloc_reg(mut cs)
-        compile_expr(mut vm, mut cs, host_dispatch, args[1], obj_r, false, false)?
-        if jolt.comp.form.symbol_name(vm.heap, args[0]) is .Some(cname) {
+        if jolt.comp.form.symbol_name(vm.heap, args[0]) is .Some(cname)
+            && !jolt.comp.expander.is_local(cs.exp, cname)
+        {
             if is_builtin_type_name(cname) && resolve_user_type_id(vm.env, cs.exp.current_ns, cname).is_none() {
+                let saved = saved_regs(cs)
+                let cls_r = alloc_reg(mut cs)
+                let obj_r = alloc_reg(mut cs)
+                compile_expr(mut vm, mut cs, host_dispatch, args[1], obj_r, false, false)?
                 let tag_s = jolt.vm.heap.alloc_string(mut vm.heap, normalize_builtin_tag(cname))
                 emit_load_const(mut cs, cls_r, tag_s)
                 emit_host_call(mut vm, mut cs, "jolt.interop/is-builtin-type", dst, [obj_r, cls_r])
                 reset_regs_to(mut cs, saved)
                 return .Ok(true)
             }
-            if resolve_user_type_id(vm.env, cs.exp.current_ns, cname).is_none()
-                && resolve_jvm_class_id(vm.env, cs.exp.current_ns, cname).is_none()
+            if resolve_user_type_id(vm.env, cs.exp.current_ns, cname) is .Some(tid) {
+                let saved = saved_regs(cs)
+                let cls_r = alloc_reg(mut cs)
+                let obj_r = alloc_reg(mut cs)
+                compile_expr(mut vm, mut cs, host_dispatch, args[1], obj_r, false, false)?
+                emit_load_const(mut cs, cls_r, jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_USER_BASE + tid))
+                emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_INSTANCE_OF, dst, obj_r, cls_r)
+                reset_regs_to(mut cs, saved)
+                return .Ok(true)
+            }
+            if resolve_jvm_class_id(vm.env, cs.exp.current_ns, cname) is .Some(cid)
+                && cid < jolt.vm.var_ns.CLASS_SYSTEM_EXIT
             {
-                if resolve_std_jvm_fqcn(vm.env, cs.exp.current_ns, cname) is .Some(fqcn) {
-                    emit_load_const(mut cs, cls_r, jolt.vm.heap.alloc_string(mut vm.heap, fqcn))
-                    emit_host_call(mut vm, mut cs, "clojure.core/__jvm_instanceof", dst, [cls_r, obj_r])
-                    reset_regs_to(mut cs, saved)
-                    return .Ok(true)
-                }
+                let saved = saved_regs(cs)
+                let cls_r = alloc_reg(mut cs)
+                let obj_r = alloc_reg(mut cs)
+                compile_expr(mut vm, mut cs, host_dispatch, args[1], obj_r, false, false)?
+                emit_load_const(mut cs, cls_r, jolt.vm.value.JVal.class_id(cid))
+                emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_INSTANCE_OF, dst, obj_r, cls_r)
+                reset_regs_to(mut cs, saved)
+                return .Ok(true)
+            }
+            if resolve_std_jvm_fqcn(vm.env, cs.exp.current_ns, cname) is .Some(fqcn) {
+                let saved = saved_regs(cs)
+                let cls_r = alloc_reg(mut cs)
+                let obj_r = alloc_reg(mut cs)
+                compile_expr(mut vm, mut cs, host_dispatch, args[1], obj_r, false, false)?
+                emit_load_const(mut cs, cls_r, jolt.vm.heap.alloc_string(mut vm.heap, fqcn))
+                emit_host_call(mut vm, mut cs, "clojure.core/__jvm_instanceof", dst, [cls_r, obj_r])
+                reset_regs_to(mut cs, saved)
+                return .Ok(true)
             }
         }
+        if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "instance?").is_some() {
+            return .Ok(false)
+        }
+        let saved = saved_regs(cs)
+        let cls_r = alloc_reg(mut cs)
+        let obj_r = alloc_reg(mut cs)
+        compile_expr(mut vm, mut cs, host_dispatch, args[1], obj_r, false, false)?
         compile_expr(mut vm, mut cs, host_dispatch, args[0], cls_r, false, false)?
         emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_INSTANCE_OF, dst, obj_r, cls_r)
         reset_regs_to(mut cs, saved)

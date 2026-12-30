@@ -1389,9 +1389,19 @@ priv fn write_val(
             }
         }
         .Class => {
-            out.push_str("#object[java.lang.Class ")
-            out.push_u64(v.as_class_id().to_u64())
-            out.push_byte(']')
+            let cid = v.as_class_id()
+            let scid = if cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+                cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
+            } else {
+                cid
+            }
+            if jolt.rt.jvm_classes.std_class_fqcn_by_id(scid) is .Some(nm) {
+                out.push_str(nm)
+            } else {
+                out.push_str("#object[java.lang.Class ")
+                out.push_u64(cid.to_u64())
+                out.push_byte(']')
+            }
         }
         .Var => {
             out.push_str("#'var/")
@@ -1771,6 +1781,24 @@ pub fn str_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
         let out = std.bytes.Bytes.new()
         push_utf8_scalar(mut out, v.as_char())
         return out.to_str() ?? ""
+    }
+    if v.is_class() {
+        let cid = v.as_class_id()
+        let scid = if cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+            cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
+        } else {
+            cid
+        }
+        if jolt.rt.jvm_classes.std_class_fqcn_by_id(scid) is .Some(nm) {
+            if jolt.rt.jvm_classes.is_primitive_class(scid) {
+                return nm
+            }
+            if jolt.rt.jvm_classes.std_class_is_interface(scid) {
+                return "interface $nm"
+            }
+            return "class $nm"
+        }
+        return "#object[java.lang.Class $cid]"
     }
     if v.is_obj() {
         let u = v.as_obj_id().to_u64()

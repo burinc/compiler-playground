@@ -1947,6 +1947,12 @@ pub fn dispatch_class_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm
         }
         return .Ok(jolt.vm.heap.alloc_string(mut heap, pfx))
     }
+    if method == "equals" && args.len() == 1 {
+        return .Ok(jolt.vm.value.JVal.bool_val(args[0].is_class() && args[0].as_class_id() == cid))
+    }
+    if method == "getClass" && args.is_empty() {
+        return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_CLASS))
+    }
     .Err("NoSuchMethodError: Class.$method")
 }
 

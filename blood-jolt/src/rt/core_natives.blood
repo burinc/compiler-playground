@@ -3589,6 +3589,10 @@ priv fn write_val_with_rt(
             buf.push_str(if v.as_bool() { "true" } else { "false" })
             return .Ok(())
         }
+        if v.is_class() {
+            buf.push_str(class_print_name_with_rt(vm.env, rt, v.as_class_id()))
+            return .Ok(())
+        }
         buf.push_str(jolt.rt.print_read.pr_str_opts(vm.heap, v, opts))
         return .Ok(())
     }
@@ -3983,6 +3987,10 @@ priv fn write_str_arg_with_rt(
     }
     if v.is_string() {
         buf.push_str(jolt.vm.intern.get_str_view(vm.heap.intern.strings, v.as_string_id()))
+        return .Ok(())
+    }
+    if v.is_class() {
+        buf.push_str(class_to_string_with_rt(vm.env, rt, v.as_class_id()))
         return .Ok(())
     }
     if v.is_obj() {
@@ -4606,11 +4614,69 @@ pub fn eval_var_call(
     call_with_host(mut vm, mut rt, val, args)
 }
 
+priv fn class_print_name_with_rt(env: jolt.vm.var_ns.VmEnv, rt: RuntimeHost, cid: u32) -> str {
+    if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+        let tu = (cid - jolt.vm.var_ns.CLASS_USER_BASE).to_u64()
+        if tu < env.types.len() {
+            return user_type_jvm_name(env.types[tu])
+        }
+    }
+    let scid = if cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+        cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
+    } else {
+        cid
+    }
+    if jolt.rt.jvm_classes.class_name_by_id(rt.classes, scid) is .Some(nm) {
+        return nm
+    }
+    "#object[java.lang.Class $cid]"
+}
+
+priv fn class_to_string_std(reg: jolt.rt.jvm_classes.ClassRegistry, cid: u32) -> str {
+    let scid = if cid >= jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+        cid - jolt.vm.var_ns.STD_JVM_IMPORT_BASE
+    } else {
+        cid
+    }
+    if jolt.rt.jvm_classes.class_name_by_id(reg, scid) is .Some(nm) {
+        if jolt.rt.jvm_classes.is_primitive_class(scid) {
+            return nm
+        }
+        let u = scid.to_u64()
+        if u < reg.classes.len() && reg.classes[u].is_interface {
+            return "interface $nm"
+        }
+        return "class $nm"
+    }
+    "#object[java.lang.Class $cid]"
+}
+
+priv fn class_to_string_with_rt(env: jolt.vm.var_ns.VmEnv, rt: RuntimeHost, cid: u32) -> str {
+    if cid >= jolt.vm.var_ns.CLASS_USER_BASE && cid < jolt.vm.var_ns.STD_JVM_IMPORT_BASE {
+        let tu = (cid - jolt.vm.var_ns.CLASS_USER_BASE).to_u64()
+        if tu < env.types.len() {
+            let jn = user_type_jvm_name(env.types[tu])
+            return "class $jn"
+        }
+    }
+    class_to_string_std(rt.classes, cid)
+}
+
 pub fn str_val_with_rt(heap: jolt.vm.heap.Heap, rt: RuntimeHost, v: jolt.vm.value.JVal) -> str {
+    if v.is_class() {
+        return class_to_string_std(rt.classes, v.as_class_id())
+    }
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, v).is_some() {
         return jolt.rt.jvm_nio_util.jval_to_display_str(heap, rt.jvm, v)
     }
     jolt.rt.print_read.str_val(heap, v)
+}
+
+priv fn str_val_with_vm_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, v: jolt.vm.value.JVal) -> str {
+    if v.is_class() {
+        return class_to_string_with_rt(vm.env, rt, v.as_class_id())
+    }
+    str_val_with_rt(vm.heap, rt, v)
 }
 
 pub fn request_or_run_gc(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
@@ -6755,6 +6821,9 @@ pub fn dispatch_host_io(
                 .Ok(v) => .Ok(v)
                 .Err(m) => {
                     if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
+                        if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
+                            return move res
+                        }
                         .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err("clojure.lang.Var", member, rest.len())))
                     } else {
                         .Err(err_from_str_rt(mut vm, mut rt, m))
@@ -6788,6 +6857,9 @@ pub fn dispatch_host_io(
             .Ok(v) => .Ok(v)
             .Err(m) => {
                 if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
+                    if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
+                        return move res
+                    }
                     let fc = jolt.rt.jvm_classes.std_class_fqcn_by_name(cname) ?? cname
                     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(fc, member, rest.len())))
                 } else {
@@ -6884,6 +6956,9 @@ pub fn dispatch_host_io(
                 .Ok(v) => .Ok(v)
                 .Err(m) => {
                     if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
+                        if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
+                            return move res
+                        }
                         let fc = jolt.rt.jvm_classes.std_class_fqcn_by_name(cname) ?? cname
                         .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(fc, member, rest.len())))
                     } else {
@@ -7425,6 +7500,35 @@ priv fn dispatch_user_class_method(
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err("java.lang.Class", method, args.len())))
 }
 
+priv fn try_dispatch_std_class_method_for_static(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    cname: str,
+    member: str,
+    rest: [jolt.vm.value.JVal]
+) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    let .Some(cid) = jolt.rt.jvm_classes.resolve_class_name(rt.classes, cname) else {
+        return .None
+    }
+    match jolt.rt.jvm_lang_math.dispatch_class_method(
+        mut vm.heap,
+        mut rt.jvm,
+        rt.classes,
+        jolt.vm.value.JVal.class_id(cid),
+        member,
+        rest
+    ) {
+        .Ok(v) => .Some(.Ok(v))
+        .Err(cm) => {
+            if cm.starts_with("NoSuchMethodError") || cm.starts_with("NoSuchFieldError") {
+                .None
+            } else {
+                .Some(.Err(err_from_str_rt(mut vm, mut rt, cm)))
+            }
+        }
+    }
+}
+
 priv fn invoke_static_rt(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
@@ -7474,6 +7578,9 @@ priv fn invoke_static_rt(
             .Ok(v) => .Ok(v)
             .Err(m) => {
                 if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
+                    if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
+                        return move res
+                    }
                     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err("clojure.lang.Var", member, rest.len())))
                 } else {
                     .Err(err_from_str(mut vm, m))
@@ -7501,6 +7608,9 @@ priv fn invoke_static_rt(
         .Ok(v) => .Ok(v)
         .Err(m) => {
             if m.starts_with("NoSuchMethodError") || m.starts_with("NoSuchFieldError") {
+                if try_dispatch_std_class_method_for_static(mut vm, mut rt, cname, member, rest) is .Some(res) {
+                    return move res
+                }
                 let fc = jolt.rt.jvm_classes.std_class_fqcn_by_name(cname) ?? cname
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, format_missing_member_err(fc, member, rest.len())))
             }
@@ -8411,7 +8521,7 @@ priv fn invoke_method_rt(
     if is_deftype_of(vm.heap, recv, rt.io_writer_type_id) {
         let u = recv.as_obj_id().to_u64()
         if mname == "write" || mname == "append" {
-            let txt = if !rest.is_empty() { str_val_with_rt(vm.heap, rt, rest[0]) } else { "" }
+            let txt = if !rest.is_empty() { str_val_with_vm_rt(vm, rt, rest[0]) } else { "" }
             if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
                 let cur = if fields[2].is_string() { jolt.vm.intern.get_str(vm.heap.intern.strings, fields[2].as_string_id()) } else { "" }
                 cur.push(txt)
@@ -9995,7 +10105,7 @@ priv fn dispatch_clojure_core(
         return .Ok(nil_v)
     }
     if name == "ex-info" {
-        let msg = if !args.is_empty() { str_val_with_rt(vm.heap, rt, args[0]) } else { "" }
+        let msg = if !args.is_empty() { str_val_with_vm_rt(vm, rt, args[0]) } else { "" }
         let data = if args.len() >= 2 { args[1] } else { vm.heap.empty_map_val }
         let cause = if args.len() >= 3 { args[2] } else { nil_v }
         let msg_v = jolt.vm.heap.alloc_string(mut vm.heap, msg)
