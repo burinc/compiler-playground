@@ -1493,6 +1493,26 @@ priv fn expand_doseq_or_for(
     .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [acc_sym, init_vol]), inner, ret_seq]))
 }
 
+priv fn expand_areduce(
+    mut heap: jolt.vm.heap.Heap,
+    mut ctx: ExpandCtx,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, str> {
+    if args.len() != 5 || !jolt.comp.form.is_symbol(heap, args[1]) || !jolt.comp.form.is_symbol(heap, args[2]) {
+        return .Err("areduce requires array, index symbol, accumulator symbol, initial value and expression")
+    }
+    // Evaluate the array once, outside the loop and the scope of both bindings.
+    let n = next_gensym(mut heap, mut ctx, "len")
+    let len = mk_list(mut heap, [mk_core(mut heap, "alength"), args[0]])
+    let bindings = mk_vec(mut heap, [args[1], jolt.vm.value.JVal.fixnum(0), args[2], args[3]])
+    let test_expr = mk_list(mut heap, [mk_core(mut heap, "<"), args[1], n])
+    let step = mk_list(mut heap, [mk_core(mut heap, "inc"), args[1]])
+    let recur_expr = mk_list(mut heap, [mk_sym(mut heap, "recur"), step, args[4]])
+    let body = mk_list(mut heap, [mk_sym(mut heap, "if"), test_expr, recur_expr, args[2]])
+    let loop_expr = mk_list(mut heap, [mk_sym(mut heap, "loop*"), bindings, body])
+    .Ok(mk_list(mut heap, [mk_sym(mut heap, "let*"), mk_vec(mut heap, [n, len]), loop_expr]))
+}
+
 priv fn expand_dotimes(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ExpandCtx,
@@ -2009,6 +2029,7 @@ priv fn expand_core_fast_path(
             do_items.push(gx)
             .Ok(.Some(mk_list(mut vm.heap, [mk_sym(mut vm.heap, "let*"), mk_vec(mut vm.heap, [gx, args[0]]), mk_list(mut vm.heap, do_items)])))
         }
+        "areduce" => .Ok(.Some(expand_areduce(mut vm.heap, mut ctx, args)?))
         "dotimes" => {
             let has_long = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "long").is_some()
             .Ok(.Some(expand_dotimes(mut vm.heap, mut ctx, args, has_long)?))

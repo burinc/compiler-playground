@@ -9116,6 +9116,26 @@ priv fn dispatch_clojure_core(
     if name == "unchecked-negate" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_neg(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
     if name == "unchecked-inc" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_inc(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
     if name == "unchecked-dec" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_dec(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
+    if name == "max-key" || name == "min-key" {
+        if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name requires a key function and at least one value")) }
+        if args.len() == 2 { return .Ok(args[1]) }
+        let best = args[1]
+        let key = call_with_host(mut vm, mut rt, args[0], [best])?
+        for i in 2..args.len() {
+            let mark = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, key)
+            let candidate = call_with_host(mut vm, mut rt, args[0], [args[i]])
+            jolt.vm.heap.pop_roots(mut vm.heap, mark)
+            let other = candidate?
+            let keep = if name == "max-key" { jolt.vm.ops.num_gt(vm.heap, key, other) } else { jolt.vm.ops.num_lt(vm.heap, key, other) }
+            match keep {
+                .Ok(true) => ()
+                .Ok(false) => { best = args[i]; key = other }
+                .Err(msg) => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg))
+            }
+        }
+        return .Ok(best)
+    }
     if name == "max" || name == "min" {
         if args.is_empty() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name requires at least 1 arg")) }
         let best = args[0]
@@ -12310,7 +12330,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     let core_names: Vec<str> = [
         "+", "-", "*", "/", "+'", "-'", "*'",
         "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-dec",
-        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs",
+        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs", "max-key", "min-key",
         "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
         "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
         "float?", "double?", "ratio?", "decimal?", "string?", "char?", "keyword?", "symbol?", "fn?", "ifn?", "var?", "class?", "instance?",
@@ -12691,7 +12711,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     let core_names: [str] = [
         "+", "-", "*", "/", "+'", "-'", "*'",
         "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-dec",
-        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs",
+        "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs", "max-key", "min-key",
         "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
         "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
         "float?", "double?", "ratio?", "decimal?", "string?", "char?", "keyword?", "symbol?", "fn?", "ifn?", "var?", "class?", "instance?",
