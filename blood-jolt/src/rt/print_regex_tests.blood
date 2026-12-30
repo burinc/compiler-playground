@@ -130,11 +130,17 @@ test "jolt_rt_pr_regex_bigint_ratio_bigdec" {
     // BigInt
     let bi = make_bigint_from_str(mut heap, "123456789012345678901234567890")
     let bi_neg = make_bigint_from_str(mut heap, "-99999999999999999999")
+    let bi_25_fact = make_bigint_from_str(mut heap, "15511210043330985984000000")
+    let bi_two = make_bigint_from_str(mut heap, "2")
     assert jolt.rt.print_read.pr_str(heap, bi) == "123456789012345678901234567890N"
     let print_opts = jolt.rt.print_read.PrintOpts.print_defaults()
-    assert jolt.rt.print_read.pr_str_opts(heap, bi, print_opts) == "123456789012345678901234567890"
+    assert jolt.rt.print_read.pr_str_opts(heap, bi, print_opts) == "123456789012345678901234567890N"
     assert jolt.rt.print_read.str_val(heap, bi) == "123456789012345678901234567890"
     assert jolt.rt.print_read.pr_str(heap, bi_neg) == "-99999999999999999999N"
+    assert jolt.rt.print_read.pr_str_opts(heap, bi_neg, print_opts) == "-99999999999999999999N"
+    assert jolt.rt.print_read.str_val(heap, bi_neg) == "-99999999999999999999"
+    assert jolt.rt.print_read.pr_str_opts(heap, bi_25_fact, print_opts) == "15511210043330985984000000N"
+    assert jolt.rt.print_read.str_val(heap, bi_25_fact) == "15511210043330985984000000"
 
     // Ratio
     let r1 = must_ok_val(jolt.vm.ops.make_ratio(
@@ -148,6 +154,7 @@ test "jolt_rt_pr_regex_bigint_ratio_bigdec" {
         jolt.vm.value.JVal.fixnum(3)
     ))
     assert jolt.rt.print_read.pr_str(heap, r1) == "3/4"
+    assert jolt.rt.print_read.pr_str_opts(heap, r1, print_opts) == "3/4"
     assert jolt.rt.print_read.str_val(heap, r1) == "3/4"
     assert jolt.rt.print_read.pr_str(heap, r2) == "-7/3"
 
@@ -161,14 +168,23 @@ test "jolt_rt_pr_regex_bigint_ratio_bigdec" {
     let bd0 = make_bigdec_from_i64(mut heap, 0, 2)
 
     assert jolt.rt.print_read.pr_str(heap, bd1) == "1.50M"
-    assert jolt.rt.print_read.pr_str_opts(heap, bd1, print_opts) == "1.50"
+    assert jolt.rt.print_read.pr_str_opts(heap, bd1, print_opts) == "1.50M"
     assert jolt.rt.print_read.str_val(heap, bd1) == "1.50"
     assert jolt.rt.print_read.pr_str(heap, bd2) == "42M"
+    assert jolt.rt.print_read.pr_str_opts(heap, bd2, print_opts) == "42M"
+    assert jolt.rt.print_read.str_val(heap, bd2) == "42"
     assert jolt.rt.print_read.pr_str(heap, bd3) == "0.005M"
     assert jolt.rt.print_read.pr_str(heap, bd4) == "1E-7M"
     assert jolt.rt.print_read.pr_str(heap, bd5) == "-1.23E-8M"
     assert jolt.rt.print_read.pr_str(heap, bd6) == "5E+2M"
     assert jolt.rt.print_read.pr_str(heap, bd0) == "0.00M"
+
+    // Nested collections preserve N/M suffixes under non-readable print_opts
+    let k_a = jolt.vm.heap.intern_keyword(mut heap, .None, "a")
+    let nested_map = jolt.vm.ops.map_assoc(mut heap, heap.empty_map_val, k_a, bi_two).ok() ?? heap.empty_map_val
+    let nested_vec = jolt.vm.ops.vec_from_slice(mut heap, [bi_25_fact, nested_map, bd1])
+    assert jolt.rt.print_read.pr_str(heap, nested_vec) == "[15511210043330985984000000N {:a 2N} 1.50M]"
+    assert jolt.rt.print_read.pr_str_opts(heap, nested_vec, print_opts) == "[15511210043330985984000000N {:a 2N} 1.50M]"
 }
 
 test "jolt_rt_pr_regex_chars_strings_symbols_keywords_regex" {

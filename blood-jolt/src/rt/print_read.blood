@@ -750,9 +750,7 @@ priv fn write_obj(
         .BigInt(b) => {
             let copy = jolt.vm.ops.bigint_clone(b)
             bbp.vm.integer.format_digits(mut copy, 10, mut out)
-            if opts.readably {
-                out.push_byte('N')
-            }
+            out.push_byte('N')
         }
         .Ratio { num, den } => {
             push_exact_int_bare(mut out, heap, num)
@@ -760,7 +758,7 @@ priv fn write_obj(
             push_exact_int_bare(mut out, heap, den)
         }
         .BigDecimal { unscaled, scale } => {
-            fmt_java_bigdec(mut out, heap, unscaled, scale, opts.readably)
+            fmt_java_bigdec(mut out, heap, unscaled, scale, true)
         }
         .Symbol { spelling_id, meta } => {
             maybe_print_meta(mut out, heap, meta, opts, depth)
