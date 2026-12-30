@@ -1,51 +1,27 @@
 namespace jolt.comp.snapshot
 
-// Staged `#21b` public API surface & comprehensive tests for the "JAPP" v1
-// binary application snapshot codec (`jolt.comp.snapshot`, Epic #11, Issue #21a).
+// Comprehensive tests & test-only wrappers for the "JAPP" v1 binary
+// application snapshot codec (`jolt.comp.snapshot`, Epic #11, Issues #21a/#21b).
 //
-// Staging convention (matching `blood-jolt/src/vm/mapped_image_tests.blood`):
-//   `ci/blood-lint.sh` runs `blood --frozen --json lint src/` and fails on ANY
-//   `warning [unwired_export]` for a `pub fn` in a non-test file with no reachable
-//   production caller from `jolt.cli.main`. Until Wave 11 issue #21b wires
-//   application snapshots (`jolt snapshot`, `JOLT_APP_IMAGE`, `JOLT_TRAIN_OUT`,
-//   `--training`) into `src/jolt_cli.blood`, the public entrypoints below are
-//   staged here in `snapshot_tests.blood` (same `jolt.comp.snapshot` namespace)
-//   and delegate directly to the `priv fn *_impl` implementations in
-//   `snapshot.blood`. When #21b wires `jolt_cli.blood`, move these `pub fn`s
-//   verbatim into `snapshot.blood`.
+// Production entrypoints (`check_snapshot_saveable`, `format_reject_reason`,
+// `format_snapshot_error`, `is_stale_or_version_error`, `write_app_snapshot_file`,
+// `read_app_snapshot_file_io`) live in `snapshot.blood` and are wired into
+// `src/jolt_cli.blood`. Test-only inspection and in-memory helpers stay below
+// so `blood lint` remains at 0 `unwired_export` findings.
 
 // ============================================================================
-// Staged `#21b` Public Entrypoints (move into `snapshot.blood` in #21b)
+// Test-Only Wrappers (same namespace `jolt.comp.snapshot`)
 // ============================================================================
 
-pub fn snapshot_policy_info() -> SnapshotPolicyInfo {
+priv fn snapshot_policy_info() -> SnapshotPolicyInfo {
     snapshot_policy_info_impl()
 }
 
-pub fn format_reject_reason(reason: SnapshotRejectReason) -> str {
-    format_reject_reason_impl(reason)
-}
-
-pub fn format_snapshot_error(err: SnapshotError) -> str {
-    format_snapshot_error_impl(err)
-}
-
-pub fn is_stale_or_version_error(err: SnapshotError) -> bool {
-    is_stale_or_version_error_impl(err)
-}
-
-pub fn check_snapshot_saveable(
-    vm: jolt.vm.eval.Vm,
-    rt: jolt.rt.core_natives.RuntimeHost
-) -> Result<(), Vec<SnapshotRejectReason>> {
-    check_snapshot_saveable_impl(vm, rt)
-}
-
-pub fn discover_restore_hooks(vm: jolt.vm.eval.Vm) -> Result<Vec<RestoreHookSpec>, SnapshotError> {
+priv fn discover_restore_hooks(vm: jolt.vm.eval.Vm) -> Result<Vec<RestoreHookSpec>, SnapshotError> {
     discover_restore_hooks_impl(vm)
 }
 
-pub fn freeze_app_snapshot(
+priv fn freeze_app_snapshot(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     opts: SnapshotFreezeOptions
@@ -53,48 +29,32 @@ pub fn freeze_app_snapshot(
     freeze_app_snapshot_impl(mut vm, mut rt, opts)
 }
 
-pub fn inspect_app_snapshot(
+priv fn inspect_app_snapshot(
     bytes: [u8],
     expected_fingerprint: u64
 ) -> Result<SnapshotInspection, SnapshotError> {
     inspect_app_snapshot_impl(bytes, expected_fingerprint)
 }
 
-pub fn thaw_app_snapshot(
+priv fn thaw_app_snapshot(
     bytes: [u8],
     opts: SnapshotThawOptions
 ) -> Result<ThawedAppSnapshot, SnapshotError> {
     thaw_app_snapshot_impl(bytes, opts)
 }
 
-pub fn thaw_app_snapshot_io(
+priv fn thaw_app_snapshot_io(
     bytes: [u8],
     opts: SnapshotThawOptions
 ) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
     thaw_app_snapshot_io_impl(bytes, opts)
 }
 
-pub fn write_app_snapshot_file(
-    path: str,
-    mut vm: jolt.vm.eval.Vm,
-    mut rt: jolt.rt.core_natives.RuntimeHost,
-    opts: SnapshotFreezeOptions
-) -> Result<u64, SnapshotError> needs { std.sys.Fs } {
-    write_app_snapshot_file_impl(path, mut vm, mut rt, opts)
-}
-
-pub fn read_app_snapshot_file(
+priv fn read_app_snapshot_file(
     path: str,
     opts: SnapshotThawOptions
 ) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs } {
     read_app_snapshot_file_impl(path, opts)
-}
-
-pub fn read_app_snapshot_file_io(
-    path: str,
-    opts: SnapshotThawOptions
-) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
-    read_app_snapshot_file_io_impl(path, opts)
 }
 
 // ============================================================================

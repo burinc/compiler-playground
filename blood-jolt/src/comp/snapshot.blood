@@ -61,10 +61,12 @@ namespace jolt.comp.snapshot
 //   Explicit freeze-time hooks and var-discovered hooks are merged and sorted
 //   strictly by `(order, ns_name, var_name)` before serialization and execution.
 //
-// Staging rule (Blood 0.0.26 `unwired_export`):
-//   All `#21b` `pub fn` entrypoints are staged in `snapshot_tests.blood` under
-//   this same `jolt.comp.snapshot` namespace until Wave 11 wires `jolt_cli.blood`,
-//   delegating directly to the `priv fn *_impl` implementations below.
+// Public API layout (Blood 0.0.26 `unwired_export` discipline):
+//   Production entrypoints called by `jolt_cli.blood` (`check_snapshot_saveable`,
+//   `format_reject_reason`, `format_snapshot_error`, `is_stale_or_version_error`,
+//   `write_app_snapshot_file`, `read_app_snapshot_file_io`) are exported directly
+//   from this module. Test-only inspection/in-memory wrappers remain in
+//   `snapshot_tests.blood` (same namespace `jolt.comp.snapshot`).
 
 pub const APP_SNAPSHOT_FORMAT_VERSION: u32 = 1
 pub const APP_SNAPSHOT_HEADER_SIZE: u64 = 96
@@ -148,6 +150,7 @@ pub struct SnapshotMeta {
     pub restore_hook_count: u64
     pub policy_version: u32
     pub gensym_counter: u64
+    pub first_user_proto_id: u32 = 0u32
 }
 
 @derive(Eq, Show)
@@ -246,6 +249,7 @@ pub struct SnapshotFreezeOptions {
     pub gc_before_freeze: bool = true
     pub native_manifest: Option<NativeManifestRef> = .None
     pub include_empty_native_manifest_section: bool = false
+    pub first_user_proto_id: u32 = 0u32
 }
 
 pub struct SnapshotThawOptions {
@@ -1255,43 +1259,15 @@ priv fn collect_sequential_items(
                 out.push(first)
                 cur = more
             }
-            .Vector { .. } | .SubVec { .. } => {
+            .Vector { .. } | .SubVec { .. } | .VecSeq { .. } => {
                 let n = jolt.vm.ops.coll_count(heap, cur)
                 for i in 0u32..n {
-                    match jolt.vm.ops.vec_nth(heap, cur, i) {
+                    match jolt.vm.ops.coll_nth(heap, cur, i) {
                         .Ok(el) => out.push(el)
                         .Err(_) => {
                             return .Err(.PolicyViolation {
-                                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR failed to index vector element $i"
+                                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR failed to index sequential element $i"
                             })
-                        }
-                    }
-                }
-                return .Ok(move out)
-            }
-            .VecSeq { vec_val, idx, end, rev, .. } => {
-                if !rev {
-                    for i in idx..end {
-                        match jolt.vm.ops.vec_nth(heap, vec_val, i) {
-                            .Ok(el) => out.push(el)
-                            .Err(_) => {
-                                return .Err(.PolicyViolation {
-                                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR failed to index VecSeq element $i"
-                                })
-                            }
-                        }
-                    }
-                } else {
-                    let rem = end
-                    while rem > idx {
-                        rem -= 1u32
-                        match jolt.vm.ops.vec_nth(heap, vec_val, rem) {
-                            .Ok(el) => out.push(el)
-                            .Err(_) => {
-                                return .Err(.PolicyViolation {
-                                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR failed to index reversed VecSeq element $rem"
-                                })
-                            }
                         }
                     }
                 }
@@ -1603,6 +1579,7 @@ priv fn encode_sec_meta(meta: SnapshotMeta) -> Result<Vec<u8>, SnapshotError> {
     out.push_u64_le(meta.loaded_ns_count)
     out.push_u64_le(meta.restore_hook_count)
     out.push_u64_le(meta.gensym_counter)
+    out.push_u32_le(meta.first_user_proto_id)
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
@@ -1636,6 +1613,7 @@ priv fn decode_sec_meta(sec: [u8]) -> Result<SnapshotMeta, SnapshotError> {
             detail: "invalid gensym_counter 0 (must be >= 1)"
         })
     }
+    let first_user_proto_id = read_u32(sec, mut at, SEC_META, "first_user_proto_id")?
     if at != sec.len() {
         return .Err(.CorruptSection {
             section_id: SEC_META
@@ -1652,6 +1630,7 @@ priv fn decode_sec_meta(sec: [u8]) -> Result<SnapshotMeta, SnapshotError> {
         restore_hook_count
         policy_version
         gensym_counter
+        first_user_proto_id
     })
 }
 
@@ -2396,6 +2375,7 @@ priv fn freeze_app_snapshot_core(
         restore_hook_count: hooks.len()
         policy_version: SAVEABLE_POLICY_VERSION
         gensym_counter: rt.gensym_counter
+        first_user_proto_id: opts.first_user_proto_id
     }
     let meta_bytes = encode_sec_meta(meta)?
 
@@ -2876,9 +2856,6 @@ priv fn cleanup_io_fds(mut rt: jolt.rt.core_natives.RuntimeHost) needs { std.sys
     jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
 }
 
-// TODO(#21b): fold into `jolt.rt.core_natives.exec_proto_with_host_io` once `jolt_cli.blood`
-// wires `thaw_app_snapshot_io` as a production caller (calling it from a test-only module
-// triggers `blood lint` `unwired_export` on `src/rt/core_natives.blood:4302`).
 priv fn call_hook_io(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
@@ -2887,82 +2864,8 @@ priv fn call_hook_io(
     if rt.tramp_proto_id == jolt.vm.value.NO_ID {
         return jolt.rt.core_natives.call_with_host(mut vm, mut rt, callee, [])
     }
-    let nil_v = jolt.vm.value.JVal.nil()
-    let saved_cur = vm.cur_fiber_slot
-    let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
-        && saved_cur.to_u64() < vm.fibers.len()
-        && vm.fibers[saved_cur.to_u64()].alive
-        && (vm.fibers[saved_cur.to_u64()].state is .Running)
-    let saved_ready = std.mem.take(mut vm.ready_queue)
-    let saved_head = vm.ready_head
-    vm.ready_head = 0u64
-    let parent_ns = if saved_cur != jolt.vm.value.NO_ID { vm.fibers[saved_cur.to_u64()].current_ns_id } else { vm.env.user_ns_id }
-    let parent_bf = if saved_cur != jolt.vm.value.NO_ID { vm.fibers[saved_cur.to_u64()].binding_frame_obj } else { jolt.vm.value.NO_ID }
-
-    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
-    jolt.vm.heap.push_root(mut vm.heap, callee)
     let empty_args = jolt.vm.ops.vec_empty(vm.heap)
-    jolt.vm.heap.push_root(mut vm.heap, empty_args)
-    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, parent_ns, parent_bf, 0u32, 1u64, true)
-    jolt.vm.heap.push_root(mut vm.heap, hval)
-
-    let su = slot.to_u64()
-    vm.fibers[su].regs = [callee, empty_args, nil_v]
-    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
-        proto_id: rt.tramp_proto_id
-        closure_val: nil_v
-        pc: 0u32
-        base: 0u32
-        ret_reg: 0u16
-        argc: 2u16
-        extent_base: 0u32
-        flags: jolt.vm.stack.FRAME_NONE
-    }]
-    let suspended_slots: Vec<u32> = []
-    if saved_cur != jolt.vm.value.NO_ID {
-        suspended_slots.push(saved_cur)
-    }
-    for i in saved_head..saved_ready.len() {
-        suspended_slots.push(saved_ready[i])
-    }
-    vm.saved_ready_queues.push(move suspended_slots)
-
-    jolt.vm.fiber.enqueue_ready(mut vm, slot)
-    let prev_auto = vm.auto_advance_manual_clock
-    vm.auto_advance_manual_clock = true
-    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, hargs, ri =>
-        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
-            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
-            .Return(jolt.vm.value.JVal.nil())
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
-            jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
-        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
-            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
-        } else {
-            .Return(jolt.vm.value.JVal.nil())
-        }
-    }
-    vm.auto_advance_manual_clock = prev_auto
-
-    let sq_len = vm.saved_ready_queues.len()
-    if sq_len > 0u64 {
-        vm.saved_ready_queues.truncate(sq_len - 1u64)
-    }
-    let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
-        .Done => .Ok(vm.fibers[su].result)
-        .Dead => .Err(vm.fibers[su].error)
-        _ => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "restore hook fiber did not terminate", nil_v))
-    }
-    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
-    vm.ready_queue = move saved_ready
-    vm.ready_head = saved_head
-    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
-    if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
-        vm.fibers[saved_cur.to_u64()].state = .Running
-    }
-    move out
+    jolt.rt.core_natives.exec_proto_with_host_io(mut vm, mut rt, rt.tramp_proto_id, [callee, empty_args])
 }
 
 priv fn thaw_app_snapshot_io_impl(
@@ -3131,4 +3034,43 @@ priv fn read_app_snapshot_file_io_impl(
         }
     }
     thaw_app_snapshot_io_impl(bytes.view_of(), opts)
+}
+
+// ============================================================================
+// Production Public API (wired by `jolt_cli.blood`)
+// ============================================================================
+
+pub fn format_reject_reason(reason: SnapshotRejectReason) -> str {
+    format_reject_reason_impl(reason)
+}
+
+pub fn format_snapshot_error(err: SnapshotError) -> str {
+    format_snapshot_error_impl(err)
+}
+
+pub fn is_stale_or_version_error(err: SnapshotError) -> bool {
+    is_stale_or_version_error_impl(err)
+}
+
+pub fn check_snapshot_saveable(
+    vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost
+) -> Result<(), Vec<SnapshotRejectReason>> {
+    check_snapshot_saveable_impl(vm, rt)
+}
+
+pub fn write_app_snapshot_file(
+    path: str,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    opts: SnapshotFreezeOptions
+) -> Result<u64, SnapshotError> needs { std.sys.Fs } {
+    write_app_snapshot_file_impl(path, mut vm, mut rt, opts)
+}
+
+pub fn read_app_snapshot_file_io(
+    path: str,
+    opts: SnapshotThawOptions
+) -> Result<ThawedAppSnapshot, SnapshotError> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    read_app_snapshot_file_io_impl(path, opts)
 }

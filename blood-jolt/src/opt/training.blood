@@ -35,10 +35,14 @@ namespace jolt.opt.training
 // header_checksum, reserved bytes, unknown flags, file length / bounds,
 // and payload_checksum BEFORE checking `format_version`.
 //
-// Blood 0.0.26 `unwired_export` discipline:
-//   This file defines 0 `pub fn` items. All 9 `#21b` public entrypoints are
-//   staged in `training_tests.blood` (same namespace) until Wave 11 wires
-//   them into `jolt_cli.blood`.
+// Public API layout (Blood 0.0.26 `unwired_export` discipline):
+//   Production entrypoints called by `jolt_cli.blood` (`write_training_profile_file`,
+//   `read_training_profile_file`, `collect_training_profile_from_vm`,
+//   `merge_training_profiles`, `select_precompile_targets`,
+//   `match_training_targets_to_vm`, `format_training_error`,
+//   `format_training_summary`) live here. Raw in-memory byte codec test wrappers
+//   (`encode_training_profile`, `decode_training_profile`) stay in
+//   `training_tests.blood` (same namespace).
 
 // ---------------------------------------------------------------------------
 // Container constants & bounds
@@ -90,6 +94,16 @@ pub struct TrainingProfile {
     pub run_count: u32
     pub min_threshold: u64
     pub records: Vec<HotRegionRecord>
+}
+
+@derive(Copy, Eq, Show)
+pub struct MatchedRegionTarget {
+    pub proto_id: u32
+    pub entry_pc: u32
+    pub arity_idx: u16
+    pub param_count: u16
+    pub kind: jolt.opt.ir.OptRegionKind
+    pub total_weight: u64
 }
 
 @derive(Eq, Show)
@@ -1399,6 +1413,183 @@ priv fn select_precompile_targets_impl(
     out
 }
 
+@derive(Eq, Hash)
+priv struct ProtoMatchKey {
+    ns_name: str
+    proto_index: u32
+    proto_bytecode_hash: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MatchedDedupeKey {
+    proto_id: u32
+    entry_pc: u32
+    kind_tag: u8
+}
+
+priv fn match_training_targets_to_vm_impl(
+    vm: jolt.vm.eval.Vm,
+    first_user_proto_id: u32,
+    targets: [HotRegionRecord]
+) -> Vec<MatchedRegionTarget> {
+    if targets.is_empty() {
+        return []
+    }
+    let start_idx = first_user_proto_id.to_u64()
+    let total_protos = vm.protos.len()
+    if start_idx >= total_protos {
+        return []
+    }
+
+    let wanted_ns: Set<str> = Set.new()
+    for i in 0u64..targets.len() {
+        if !targets[i].ns_name.is_empty() {
+            let _ = wanted_ns.insert(targets[i].ns_name.clone())
+        }
+    }
+    if wanted_ns.is_empty() {
+        return []
+    }
+
+    let var_names = build_proto_var_names(vm)
+    let ns_ordinals: Map<str, u32> = Map.new()
+    let by_key: Map<ProtoMatchKey, Vec<u32>> = Map.new()
+
+    for pu in start_idx..total_protos {
+        let proto = vm.protos[pu]
+        let pid = pu.to_u32()
+        let ns_name = if !proto.ns_name.is_empty() {
+            proto.ns_name.clone()
+        } else if var_names.get_cloned(pid) is .Some(pair) {
+            pair.0
+        } else {
+            ""
+        }
+        if ns_name.is_empty() || !wanted_ns.contains(ns_name) {
+            continue
+        }
+        let ordinal = ns_ordinals.get_cloned(ns_name) ?? 0u32
+        ns_ordinals.insert(ns_name.clone(), saturating_add_u32(ordinal, 1u32))
+
+        if proto.jit_disabled || proto.code.is_empty() || proto.arities.is_empty() {
+            continue
+        }
+
+        let proto_index = resolve_symbolic_proto_index(vm, pid, ns_name, ordinal)
+        let proto_bytecode_hash = hash_canonical_proto_bytecode(vm, pid, 0u32)
+        let mk = ProtoMatchKey {
+            ns_name: move ns_name
+            proto_index
+            proto_bytecode_hash
+        }
+        if by_key.get_cloned(mk) is .Some(existing) {
+            existing.push(pid)
+            by_key.insert(move mk, move existing)
+        } else {
+            by_key.insert(move mk, [pid])
+        }
+    }
+
+    let matched: Vec<MatchedRegionTarget> = []
+    let seen: Set<MatchedDedupeKey> = Set.new()
+    let loop_headers_cache: Map<u32, Vec<u32>> = Map.new()
+
+    for ti in 0u64..targets.len() {
+        let rec = targets[ti]
+        let mk = ProtoMatchKey {
+            ns_name: rec.ns_name.clone()
+            proto_index: rec.proto_index
+            proto_bytecode_hash: rec.proto_bytecode_hash
+        }
+        let .Some(cands) = by_key.get_view(mk) else {
+            continue
+        }
+        for ci in 0u64..cands.len() {
+            let pid = cands[ci]
+            let proto = vm.protos[pid.to_u64()]
+            match rec.kind {
+                .Function => {
+                    let ai = rec.arity_idx.to_u64()
+                    if ai >= proto.arities.len() {
+                        continue
+                    }
+                    let ar = proto.arities[ai]
+                    if ar.is_variadic || ar.param_count != rec.param_count || ar.entry_pc != rec.entry_pc {
+                        continue
+                    }
+                    let dk = MatchedDedupeKey {
+                        proto_id: pid
+                        entry_pc: ar.entry_pc
+                        kind_tag: REGION_KIND_TAG_FUNCTION
+                    }
+                    if seen.insert(dk) {
+                        matched.push(MatchedRegionTarget {
+                            proto_id: pid
+                            entry_pc: ar.entry_pc
+                            arity_idx: rec.arity_idx
+                            param_count: ar.param_count
+                            kind: .Function
+                            total_weight: rec.total_weight
+                        })
+                    }
+                    break
+                }
+                .NaturalLoop => {
+                    if rec.arity_idx != 0u16 {
+                        continue
+                    }
+                    if !loop_headers_cache.contains(pid) {
+                        let hdrs: Vec<u32> = []
+                        if jolt.opt.decode.proto_has_possible_loop(proto) {
+                            if jolt.opt.decode.decode_proto(proto) is .Ok(insns) {
+                                let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+                                for li in 0u64..loops.len() {
+                                    if loops[li].is_reducible {
+                                        hdrs.push(loops[li].header_pc)
+                                    }
+                                }
+                            }
+                        }
+                        loop_headers_cache.insert(pid, move hdrs)
+                    }
+                    let has_hdr = if loop_headers_cache.get_view(pid) is .Some(hdrs) {
+                        for hi in 0u64..hdrs.len() {
+                            if hdrs[hi] == rec.entry_pc {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if !has_hdr {
+                        continue
+                    }
+                    let dk = MatchedDedupeKey {
+                        proto_id: pid
+                        entry_pc: rec.entry_pc
+                        kind_tag: REGION_KIND_TAG_NATURAL_LOOP
+                    }
+                    if seen.insert(dk) {
+                        matched.push(MatchedRegionTarget {
+                            proto_id: pid
+                            entry_pc: rec.entry_pc
+                            arity_idx: 0u16
+                            param_count: 0u16
+                            kind: .NaturalLoop
+                            total_weight: rec.total_weight
+                        })
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    move matched
+}
+
 // ---------------------------------------------------------------------------
 // Error & summary formatting
 // ---------------------------------------------------------------------------
@@ -1442,4 +1633,58 @@ priv fn format_training_summary_impl(profile: TrainingProfile) -> str {
         total_weight_sum = saturating_add_u64(total_weight_sum, rec.total_weight)
     }
     "JTR1 training profile: runs=${profile.run_count} records=${profile.records.len()} (functions=$fn_count loops=$loop_count) min_threshold=${profile.min_threshold} total_weight=$total_weight_sum flags=${profile.flags}"
+}
+
+// ---------------------------------------------------------------------------
+// Production Public API (wired by `jolt_cli.blood`)
+// ---------------------------------------------------------------------------
+
+pub fn write_training_profile_file(
+    path: str,
+    profile: TrainingProfile
+) -> Result<u64, TrainingError> needs { std.sys.Fs } {
+    write_training_profile_file_impl(path, profile)
+}
+
+pub fn read_training_profile_file(
+    path: str
+) -> Result<TrainingProfile, TrainingError> needs { std.sys.Fs } {
+    read_training_profile_file_impl(path)
+}
+
+pub fn collect_training_profile_from_vm(
+    vm: jolt.vm.eval.Vm,
+    first_user_proto_id: u32,
+    min_calls: u64,
+    min_backedges: u64
+) -> TrainingProfile {
+    collect_training_profile_from_vm_impl(vm, first_user_proto_id, min_calls, min_backedges)
+}
+
+pub fn merge_training_profiles(profiles: [TrainingProfile]) -> TrainingProfile {
+    merge_training_profiles_impl(profiles)
+}
+
+pub fn select_precompile_targets(
+    profile: TrainingProfile,
+    max_regions: u64,
+    min_weight: u64
+) -> Vec<HotRegionRecord> {
+    select_precompile_targets_impl(profile, max_regions, min_weight)
+}
+
+pub fn match_training_targets_to_vm(
+    vm: jolt.vm.eval.Vm,
+    first_user_proto_id: u32,
+    targets: [HotRegionRecord]
+) -> Vec<MatchedRegionTarget> {
+    match_training_targets_to_vm_impl(vm, first_user_proto_id, targets)
+}
+
+pub fn format_training_error(err: TrainingError) -> str {
+    format_training_error_impl(err)
+}
+
+pub fn format_training_summary(profile: TrainingProfile) -> str {
+    format_training_summary_impl(profile)
 }

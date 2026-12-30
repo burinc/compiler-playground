@@ -2604,3 +2604,457 @@ test "jolt_cli_e2e_s3_directive_gc_preserves_opt_roots" {
     }
     } }
 }
+
+@overflow(wrap)
+priv fn patch_u64_le_e2e(mut buf: Vec<u8>, off: u64, v: u64) {
+    buf[off] = (v & 0xFFu64).to_u8()
+    buf[off + 1u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    buf[off + 2u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    buf[off + 3u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    buf[off + 4u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    buf[off + 5u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    buf[off + 6u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    buf[off + 7u64] = ((v >> 56u64) & 0xFFu64).to_u8()
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let opt: Option<str> = try std.sys.Fs.read_text(path)
+    opt ?? ""
+}
+
+// Note: the E2E tests below execute in-process via `run_captured` with a fresh
+// VM, RuntimeHost, JitEngine, and OptEngine per invocation. Real fresh-OS-process
+// end-to-end runs and timing/RSS measurements are verified with `./target/blood-jolt/jolt`
+// (see `APPLICATION_SNAPSHOTS.md`).
+
+test "jolt_cli_e2e_app_snapshot_help_env_and_live_resource_rejection" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_snap_rej_")?
+        let src_dir = std.path.join(tmp.path(), "src/livebad")
+        let _ = try std.sys.Fs.make_dir_all(src_dir)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+
+        let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache_base"), false, false, false)
+
+        // 1. --help documents snapshot/PGO flags & env vars, and CliEnvConfig.from_env parses them.
+        let (ch, oh, _) = run_captured(["--help"], tmp.path(), base_cfg, "")
+        assert_msg(ch == 0, "help failed")
+        assert_msg(oh.contains("snapshot [opts] -o FILE"), "help missing snapshot subcommand: '$oh'")
+        assert_msg(oh.contains("--app-image FILE"), "help missing --app-image FILE: '$oh'")
+        assert_msg(oh.contains("--train-out FILE"), "help missing --train-out FILE: '$oh'")
+        assert_msg(oh.contains("--training FILE"), "help missing --training FILE: '$oh'")
+        assert_msg(oh.contains("--restore-hook NS/VAR"), "help missing --restore-hook NS/VAR: '$oh'")
+        assert_msg(oh.contains("JOLT_APP_IMAGE=FILE"), "help missing JOLT_APP_IMAGE=FILE: '$oh'")
+        assert_msg(oh.contains("JOLT_TRAIN_OUT=FILE"), "help missing JOLT_TRAIN_OUT=FILE: '$oh'")
+
+        let em_set = try std.sys.EnvMap.from([
+            ("JOLT_APP_IMAGE", "/tmp/demo_app.japp"),
+            ("JOLT_TRAIN_OUT", "/tmp/demo_train.jtr1")
+        ])
+        if em_set is .Ok(m) {
+            provide { std.sys.Env.Fixed(move m) } {
+                let pe = jolt.jolt_cli.CliEnvConfig.from_env()
+                assert_msg(pe.app_image_path == .Some("/tmp/demo_app.japp"), "expected parsed JOLT_APP_IMAGE")
+                assert_msg(pe.train_out_path == .Some("/tmp/demo_train.jtr1"), "expected parsed JOLT_TRAIN_OUT")
+            }
+        } else {
+            assert_msg(false, "EnvMap.from failed for JOLT_APP_IMAGE/JOLT_TRAIN_OUT")
+        }
+        let em_empty = try std.sys.EnvMap.from([
+            ("JOLT_APP_IMAGE", "   "),
+            ("JOLT_TRAIN_OUT", "")
+        ])
+        if em_empty is .Ok(m) {
+            provide { std.sys.Env.Fixed(move m) } {
+                let pe = jolt.jolt_cli.CliEnvConfig.from_env()
+                assert_msg(pe.app_image_path.is_none(), "blank JOLT_APP_IMAGE must parse as None")
+                assert_msg(pe.train_out_path.is_none(), "empty JOLT_TRAIN_OUT must parse as None")
+            }
+        } else {
+            assert_msg(false, "EnvMap.from failed for blank snapshot env vars")
+        }
+
+        // 2. CLI argument validation returns exit code 2.
+        let (cb1, _, eb1) = run_captured(["snapshot", "-m", "livebad.app"], tmp.path(), base_cfg, "")
+        assert_msg(cb1 == 2 && eb1.contains("-o FILE"), "missing -o must fail with exit 2: code=$cb1 e='$eb1'")
+        let (cb2, _, eb2) = run_captured(["snapshot", "-o", "out.japp"], tmp.path(), base_cfg, "")
+        assert_msg(cb2 == 2 && eb2.contains("requires -m NS"), "missing target must fail with exit 2: code=$cb2 e='$eb2'")
+        let (cb3, _, eb3) = run_captured(["snapshot", "-o", "out.japp", "--restore-hook", "no_slash", "-m", "livebad.app"], tmp.path(), base_cfg, "")
+        assert_msg(cb3 == 2 && eb3.contains("NS/VAR"), "bad --restore-hook must fail with exit 2: code=$cb3 e='$eb3'")
+        let (cb4, _, eb4) = run_captured(["snapshot", "-o", "out.japp", "--training", "p.jtr1", "-m", "livebad.app"], tmp.path(), base_cfg, "")
+        assert_msg(cb4 == 2 && eb4.contains("--native-cache"), "--training without native cache must fail with exit 2: code=$cb4 e='$eb4'")
+
+        // 3. Reject unsupported live resource: open FileOutputStream stored in a Var (in-process via run_captured).
+        let live_file = std.path.join(tmp.path(), "held_stream.bin")
+        write_text_checked(
+            std.path.join(src_dir, "app.clj"),
+            """
+            (ns livebad.app)
+            (def held-stream (java.io.FileOutputStream. "$live_file"))
+            (defn -main [] (println "hi"))
+            """
+        )
+        let bad_snap_out = std.path.join(tmp.path(), "should_not_exist.japp")
+        let (cr1, _, er1) = run_captured(["snapshot", "-o", bad_snap_out.clone(), "-m", "livebad.app"], tmp.path(), base_cfg, "")
+        assert_msg(cr1 == 1, "expected exit 1 for live FileOutputStream, got $cr1 stderr='$er1'")
+        assert_msg(er1.contains("snapshot rejected") && er1.contains("FileOutputStream"), "expected clear FileOutputStream diagnostic, got '$er1'")
+        let bad_exists = (try std.sys.Fs.exists(bad_snap_out)).unwrap_or(true)
+        assert_msg(!bad_exists, "rejected snapshot must NOT create output file")
+
+        // 4. Reject open clojure.java.io/writer AND ensure an existing file is NOT clobbered.
+        let writer_file = std.path.join(tmp.path(), "held_writer.txt")
+        let existing_out = std.path.join(tmp.path(), "keep_existing.japp")
+        write_text_checked(existing_out, "original-bytes-untouched")
+        let (cr2, _, er2) = run_captured(
+            ["snapshot", "-o", existing_out.clone(), "--eval", "(do (require '[clojure.java.io :as io]) (def w (io/writer \"$writer_file\")))"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cr2 == 1, "expected exit 1 for live IoWriter, got $cr2 stderr='$er2'")
+        assert_msg(er2.contains("snapshot rejected") && er2.contains("IoWriter"), "expected clear IoWriter diagnostic, got '$er2'")
+        let kept = read_text_or_empty(existing_out)
+        assert_msg(kept == "original-bytes-untouched", "rejected snapshot must NOT clobber existing file, got '$kept'")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_cli_e2e_app_snapshot_restore_hooks_init_once_and_cold_features" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_snap_ok_")?
+        let src_dir = std.path.join(tmp.path(), "src/snapapp")
+        let _ = try std.sys.Fs.make_dir_all(src_dir)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+
+        let init_marker = std.path.join(tmp.path(), "init_marker.txt")
+        write_text_checked(
+            std.path.join(src_dir, "main.clj"),
+            """
+            (ns snapapp.main
+              (:require [clojure.string :as str]))
+
+            (def init-runs (atom 0))
+            (def restore-count (atom 0))
+            (def cli-hook-ran (atom false))
+            (def log-stream (atom nil))
+
+            ;; Top-level init effect executed ONCE at snapshot build time.
+            (swap! init-runs inc)
+            (spit "$init_marker" "INIT\n" :append true)
+            (def precomputed-squares (vec (map (fn [i] (* i i)) (range 32))))
+
+            ;; Restore hook #1 (auto-discovered via jolt.snapshot/*restore-hooks*):
+            ;; reopens a fresh process-local FileOutputStream from env var SNAP_LOG_FILE.
+            (defn reopen-process-log! []
+              (swap! restore-count inc)
+              (when-let [p (System/getenv "SNAP_LOG_FILE")]
+                (let [fos (java.io.FileOutputStream. p true)]
+                  (.write fos (.getBytes "HOOK_OPENED\n"))
+                  (.flush fos)
+                  (reset! log-stream fos))))
+
+            ;; Restore hook #2 (registered via CLI --restore-hook):
+            (defn cli-restore-hook! []
+              (reset! cli-hook-ran true))
+
+            (intern (create-ns 'jolt.snapshot) '*restore-hooks*
+              [{:ns "snapapp.main" :var "reopen-process-log!" :order 10 :description "reopen log stream"}])
+
+            (defn cold-feature [label]
+              {:tag (str/upper-case label)
+               :sq7 (nth precomputed-squares 7)
+               :init @init-runs
+               :restores @restore-count
+               :cli-hook @cli-hook-ran})
+
+            (defn -main [& args]
+              (let [cmd (or (first args) "status")]
+                (when-let [fos @log-stream]
+                  (.write fos (.getBytes (str "MAIN_CMD=" cmd "\n")))
+                  (.close fos)
+                  (reset! log-stream nil))
+                (cond
+                  (= cmd "cold") (prn (cold-feature (or (second args) "none")))
+                  :else (prn {:cmd cmd
+                              :sq9 (nth precomputed-squares 9)
+                              :init @init-runs
+                              :restores @restore-count
+                              :cli-hook @cli-hook-ran}))))
+            """
+        )
+
+        let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache_base"), false, false, false)
+        let snap_path = std.path.join(tmp.path(), "out/snapapp.japp")
+
+        // 1. Build snapshot (in-process fresh VM via run_captured): init executes ONCE.
+        let (cs, os, es) = run_captured(
+            ["snapshot", "--stats", "-o", snap_path.clone(), "--restore-hook", "snapapp.main/cli-restore-hook!", "-m", "snapapp.main"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cs == 0, "snapshot build failed: code=$cs o='$os' e='$es'")
+        assert_msg(es.contains("snapshot: out="), "snapshot --stats missing summary: '$es'")
+        let init_txt1 = read_text_or_empty(init_marker)
+        assert_msg(init_txt1 == "INIT\n", "expected single INIT line after snapshot build, got '$init_txt1'")
+
+        // 2. Restore #1 via JOLT_APP_IMAGE env config (in-process fresh VM via run_captured):
+        //    init is NOT re-run; BOTH restore hooks execute; process-local FileOutputStream is reopened & written!
+        let log1 = std.path.join(tmp.path(), "restore1.log")
+        let cfg_snap = mk_env_cfg(std.path.join(tmp.path(), "cache_snap"), false, false, true)
+        cfg_snap.app_image_path = .Some(snap_path.clone())
+        let em1 = try std.sys.EnvMap.from([("SNAP_LOG_FILE", log1.clone())])
+        if em1 is .Ok(m) {
+            provide { std.sys.Env.Fixed(move m) } {
+                let (c1, o1, e1) = run_captured(["run", "--stats", "-m", "snapapp.main", "status"], tmp.path(), cfg_snap, "")
+                assert_msg(c1 == 0, "restore #1 failed: code=$c1 o='$o1' e='$e1'")
+                assert_msg(o1.contains(":cmd \"status\"") && o1.contains(":sq9 81") && o1.contains(":init 1") && o1.contains(":restores 1") && o1.contains(":cli-hook true"), "unexpected restore #1 output: '$o1'")
+                assert_msg(e1.contains("core_img=app_snapshot"), "expected core_img=app_snapshot in profile_boot: '$e1'")
+                assert_msg(e1.contains("app snapshot:") && e1.contains("hooks_run=2"), "expected hooks_run=2 in stats: '$e1'")
+            }
+        } else {
+            assert_msg(false, "EnvMap.from failed for SNAP_LOG_FILE #1")
+        }
+        let init_txt2 = read_text_or_empty(init_marker)
+        assert_msg(init_txt2 == "INIT\n", "init MUST NOT re-run on snapshot restore, got '$init_txt2'")
+        let log1_txt = read_text_or_empty(log1)
+        assert_msg(log1_txt == "HOOK_OPENED\nMAIN_CMD=status\n", "unexpected restore #1 log file: '$log1_txt'")
+
+        // 3. Restore #2 via CLI --app-image with a DIFFERENT process-local log file + cold feature execution.
+        let log2 = std.path.join(tmp.path(), "restore2.log")
+        let em2 = try std.sys.EnvMap.from([("SNAP_LOG_FILE", log2.clone())])
+        if em2 is .Ok(m) {
+            provide { std.sys.Env.Fixed(move m) } {
+                let (c2, o2, e2) = run_captured(["run", "--app-image", snap_path.clone(), "-m", "snapapp.main", "cold", "coldpath"], tmp.path(), base_cfg, "")
+                assert_msg(c2 == 0, "restore #2 cold feature failed: code=$c2 o='$o2' e='$e2'")
+                assert_msg(o2.contains(":tag \"COLDPATH\"") && o2.contains(":sq7 49") && o2.contains(":init 1") && o2.contains(":restores 1") && o2.contains(":cli-hook true"), "unexpected restore #2 cold output: '$o2'")
+            }
+        } else {
+            assert_msg(false, "EnvMap.from failed for SNAP_LOG_FILE #2")
+        }
+        let log2_txt = read_text_or_empty(log2)
+        assert_msg(log2_txt == "HOOK_OPENED\nMAIN_CMD=cold\n", "unexpected restore #2 log file: '$log2_txt'")
+        assert_msg(read_text_or_empty(log1) == "HOOK_OPENED\nMAIN_CMD=status\n", "restore #2 must not modify restore #1 log")
+        assert_msg(read_text_or_empty(init_marker) == "INIT\n", "init MUST still have run only once")
+
+        // 4. Cold feature via -e expression on restored snapshot + parity with plain launch.
+        let (ce, oe, ee) = run_captured(["--app-image", snap_path.clone(), "-e", "(:tag (snapapp.main/cold-feature \"direct\"))"], tmp.path(), base_cfg, "")
+        assert_msg(ce == 0 && oe == "\"DIRECT\"\n", "snapshot -e cold feature failed: c=$ce o='$oe' e='$ee'")
+
+        let (cp, op, ep) = run_captured(["run", "-m", "snapapp.main", "cold", "parity"], tmp.path(), base_cfg, "")
+        assert_msg(cp == 0 && op.contains(":tag \"PARITY\"") && op.contains(":sq7 49"), "plain launch failed: c=$cp o='$op' e='$ep'")
+        // Plain launch DID re-run top-level init, bumping init_marker to 2 lines (proving normal vs snapshot init difference!).
+        let init_txt_after_plain = read_text_or_empty(init_marker)
+        assert_msg(init_txt_after_plain == "INIT\nINIT\n", "expected plain launch to execute init once, got '$init_txt_after_plain'")
+
+        // 5. Script-initialized and --eval-initialized snapshots restore cleanly.
+        let eval_snap = std.path.join(tmp.path(), "eval_only.japp")
+        let (cev1, _, eev1) = run_captured(["snapshot", "-o", eval_snap.clone(), "--eval", "(def snap-magic 4242)"], tmp.path(), base_cfg, "")
+        assert_msg(cev1 == 0, "eval snapshot failed: e='$eev1'")
+        let (cev2, oev2, eev2) = run_captured(["--app-image", eval_snap, "-e", "snap-magic"], tmp.path(), base_cfg, "")
+        assert_msg(cev2 == 0 && oev2 == "4242\n", "eval snapshot restore failed: c=$cev2 o='$oev2' e='$eev2'")
+
+        let init_script = std.path.join(tmp.path(), "init_script.clj")
+        write_text_checked(init_script, "(def script-val (* 6 7))\n")
+        let script_snap = std.path.join(tmp.path(), "script_only.japp")
+        let (csc1, _, esc1) = run_captured(["snapshot", "-o", script_snap.clone(), init_script], tmp.path(), base_cfg, "")
+        assert_msg(csc1 == 0, "script snapshot failed: e='$esc1'")
+        let (csc2, osc2, esc2) = run_captured(["--app-image", script_snap, "-e", "script-val"], tmp.path(), base_cfg, "")
+        assert_msg(csc2 == 0 && osc2 == "42\n", "script snapshot restore failed: c=$csc2 o='$osc2' e='$esc2'")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_cli_e2e_training_isolation_pgo_cache_and_corrupt_snapshot" {
+    if !opt_host_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_pgo_snap_")?
+        let src_dir = std.path.join(tmp.path(), "src/pgoapp")
+        let _ = try std.sys.Fs.make_dir_all(src_dir)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+
+        let train_side_file = std.path.join(tmp.path(), "train_side_effect.txt")
+        write_text_checked(
+            std.path.join(src_dir, "core.clj"),
+            """
+            (ns pgoapp.core)
+
+            (def state-atom (atom :clean))
+
+            (defn hot-step [x]
+              (+ (* x x) 1))
+
+            (defn hot-loop [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (hot-step i)))
+                  acc)))
+
+            ;; Cold numeric function: NEVER called during training, must still execute accurately later.
+            (defn cold-numeric [n]
+              (loop [i 0 acc 0]
+                (if (< i n)
+                  (recur (+ i 1) (+ acc (* i 3)))
+                  acc)))
+
+            (defn -main [& args]
+              (let [mode (or (first args) "serve")]
+                (if (= mode "train")
+                  (do
+                    ;; Deliberate training side effects that MUST NOT leak into shipped .japp!
+                    (reset! state-atom :tainted-by-training)
+                    (spit "$train_side_file" "TRAINED\n")
+                    (println "TRAIN" (hot-loop 1500) (some-> (find-var 'jolt.snapshot/*training-active*) deref)))
+                  (prn [@state-atom (hot-loop 2200) (cold-numeric 40)]))))
+            """
+        )
+
+        let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache_base"), false, false, false)
+
+        // Plain launch ground truth (in-process fresh VM via run_captured).
+        let (c_plain, o_plain, e_plain) = run_captured(["run", "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
+        assert_msg(c_plain == 0, "plain serve failed: e='$e_plain'")
+        assert_msg(o_plain.starts_with("[:clean "), "expected :clean in plain serve: '$o_plain'")
+
+        // 1. Collect training profiles via JOLT_TRAIN_OUT (env) and --train-out (CLI).
+        let train1 = std.path.join(tmp.path(), "profiles/run1.jtr1")
+        let train2 = std.path.join(tmp.path(), "profiles/run2.jtr1")
+        let cfg_train = mk_env_cfg(std.path.join(tmp.path(), "cache_tr"), false, false, false)
+        cfg_train.train_out_path = .Some(train1.clone())
+
+        let (ct1, ot1, et1) = run_captured(["run", "--stats", "-m", "pgoapp.core", "train"], tmp.path(), cfg_train, "")
+        assert_msg(ct1 == 0, "training run #1 failed: c=$ct1 o='$ot1' e='$et1'")
+        assert_msg(ot1.contains("TRAIN ") && ot1.contains(" true"), "expected *training-active*=true during training: '$ot1'")
+        assert_msg(et1.contains("JTR1 training profile:"), "expected training summary in --stats: '$et1'")
+
+        let (ct2, ot2, et2) = run_captured(["run", "--train-out", train2.clone(), "-m", "pgoapp.core", "train"], tmp.path(), base_cfg, "")
+        assert_msg(ct2 == 0 && ot2 == ot1, "training run #2 failed: c=$ct2 o='$ot2' e='$et2'")
+
+        // Validate collected JTR1 profile: hot functions present, cold-numeric absent!
+        let .Ok(prof1) = jolt.opt.training.read_training_profile_file(train1) else {
+            tmp.close_quiet()
+            assert_msg(false, "failed to read train1.jtr1")
+            return
+        }
+        assert_msg(!prof1.records.is_empty(), "expected non-empty training profile")
+        let saw_hot = false
+        let saw_cold = false
+        for r in prof1.records {
+            if r.proto_name == "hot-loop" || r.proto_name == "hot-step" {
+                saw_hot = true
+            }
+            if r.proto_name == "cold-numeric" {
+                saw_cold = true
+            }
+        }
+        assert_msg(saw_hot, "training profile must include hot-loop/hot-step")
+        assert_msg(!saw_cold, "training profile must NOT include cold-numeric")
+
+        // 2. Trained-code-only standalone mode: `jolt compile --training ... --native-cache ... --compile-only`
+        //    followed by warm `JOLT_NATIVE_CACHE=... jolt run`.
+        let ncache_only = std.path.join(tmp.path(), "ncache_trained_only")
+        let (cc_only, _, ec_only) = run_captured(
+            ["compile", "--stats", "--compile-only", "--require-native", "--training", train1.clone(), "--training", train2.clone(), "--native-cache", ncache_only.clone(), "-m", "pgoapp.core"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cc_only == 0, "trained-code-only compile failed: c=$cc_only e='$ec_only'")
+        assert_msg(ec_only.contains("JTR1 training profile: runs=2"), "expected merged runs=2 summary: '$ec_only'")
+        assert_msg(count_jnc1_in_dir(ncache_only) >= 1u64, "trained-code-only compile must write .jnc1 files")
+
+        let cfg_nc_only = mk_env_cfg(std.path.join(tmp.path(), "cache_nco"), false, false, false)
+        cfg_nc_only.native_cache_dir = .Some(ncache_only.clone())
+        let (cw_only, ow_only, ew_only) = run_captured(["run", "--stats", "-m", "pgoapp.core", "serve"], tmp.path(), cfg_nc_only, "")
+        assert_msg(cw_only == 0 && ow_only == o_plain, "trained-code-only warm launch mismatch: c=$cw_only o='$ow_only' ref='$o_plain' e='$ew_only'")
+        assert_msg((extract_ncache_u64(ew_only, "hits") ?? 0u64) >= 1u64, "trained-code-only warm launch expected hits>=1: '$ew_only'")
+        assert_msg((extract_ncache_u64(ew_only, "writes") ?? 1u64) == 0u64, "trained-code-only warm launch expected writes=0: '$ew_only'")
+        assert_msg(ew_only.contains("ssa_lifts=0"), "trained-code-only warm launch expected ssa_lifts=0: '$ew_only'")
+
+        // 3. Snapshot + trained code (`jolt snapshot --training ... --native-cache ... -o app.japp -m pgoapp.core`):
+        //    Training side effects MUST NOT leak into .japp, AND warm restore hits the JNC1 cache!
+        let snap_path = std.path.join(tmp.path(), "pgoapp.japp")
+        let ncache_snap = std.path.join(tmp.path(), "ncache_snap")
+        let (cs, _, es) = run_captured(
+            ["snapshot", "--stats", "-o", snap_path.clone(), "--training", train1, "--training", train2, "--native-cache", ncache_snap.clone(), "-m", "pgoapp.core"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cs == 0, "snapshot + training build failed: c=$cs e='$es'")
+        assert_msg(es.contains("snapshot training:") && es.contains("JTR1 training profile: runs=2"), "missing snapshot training stats: '$es'")
+        assert_msg(count_jnc1_in_dir(ncache_snap) >= 1u64, "snapshot + training must populate .jnc1 cache")
+
+        let cfg_both = mk_env_cfg(std.path.join(tmp.path(), "cache_both"), false, false, false)
+        cfg_both.app_image_path = .Some(snap_path.clone())
+        cfg_both.native_cache_dir = .Some(ncache_snap.clone())
+        let (cw_both, ow_both, ew_both) = run_captured(["run", "--stats", "-m", "pgoapp.core", "serve"], tmp.path(), cfg_both, "")
+        assert_msg(cw_both == 0 && ow_both == o_plain, "snapshot+trained warm launch mismatch: c=$cw_both o='$ow_both' ref='$o_plain' e='$ew_both'")
+        assert_msg(ow_both.starts_with("[:clean ") && !ow_both.contains("tainted"), "training side effect leaked into .japp state: '$ow_both'")
+        assert_msg((extract_ncache_u64(ew_both, "hits") ?? 0u64) >= 1u64, "snapshot+trained warm launch expected hits>=1: '$ew_both'")
+        assert_msg((extract_ncache_u64(ew_both, "writes") ?? 1u64) == 0u64, "snapshot+trained warm launch expected writes=0: '$ew_both'")
+        assert_msg(ew_both.contains("ssa_lifts=0"), "snapshot+trained warm launch expected ssa_lifts=0: '$ew_both'")
+
+        // 4. `jolt compile --app-image` works cleanly on a thawed application snapshot.
+        let (cca, oca, eca) = run_captured(["compile", "--app-image", snap_path.clone(), "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
+        assert_msg(cca == 0 && oca == o_plain, "compile --app-image failed: c=$cca o='$oca' e='$eca'")
+
+        // 5. Corrupt, truncated, non-JAPP, stale-fingerprint, and missing `.japp` fail cleanly WITHOUT clobbering.
+        let raw_snap = (try std.sys.Fs.read(snap_path)).unwrap_or(Vec.new())
+        assert_msg(raw_snap.len() > 96u64, "expected valid snapshot bytes")
+
+        // 5a. Corrupt payload byte
+        let corrupt_path = std.path.join(tmp.path(), "corrupt.japp")
+        let corrupt_bytes = raw_snap.clone()
+        let flip_idx = corrupt_bytes.len() - 5u64
+        corrupt_bytes[flip_idx] = corrupt_bytes[flip_idx] ^ 0xFFu8
+        try { std.sys.Fs.write_atomic(corrupt_path, corrupt_bytes.view_of())? } catch { std.sys.IoError { .. } => assert false }
+        let (ccor, _, ecor) = run_captured(["run", "--app-image", corrupt_path.clone(), "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
+        assert_msg(ccor == 1, "corrupt .japp must exit 1, got $ccor")
+        assert_msg(ecor.contains("failed to load application snapshot") && ecor.contains("checksum mismatch"), "expected corrupt checksum diagnostic: '$ecor'")
+        let corrupt_after = (try std.sys.Fs.read(corrupt_path)).unwrap_or(Vec.new())
+        assert_msg(corrupt_after == corrupt_bytes, "corrupt .japp must NOT be clobbered")
+
+        // 5b. Truncated header
+        let trunc_path = std.path.join(tmp.path(), "trunc.japp")
+        let trunc_bytes = raw_snap.slice(0u64, 32u64)
+        try { std.sys.Fs.write_atomic(trunc_path, trunc_bytes.view_of())? } catch { std.sys.IoError { .. } => assert false }
+        let (ctr, _, etr) = run_captured(["run", "--app-image", trunc_path.clone(), "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
+        assert_msg(ctr == 1 && etr.contains("truncated JAPP header"), "expected truncated diagnostic: c=$ctr e='$etr'")
+        assert_msg(((try std.sys.Fs.read(trunc_path)).unwrap_or(Vec.new())) == trunc_bytes, "truncated .japp must NOT be clobbered")
+
+        // 5c. Non-JAPP unrelated file (>= 96 bytes so magic check triggers)
+        let notes_path = std.path.join(tmp.path(), "notes.txt")
+        let notes_body = "do not clobber me - unrelated non-JAPP text payload padded well past the 96-byte JAPP header minimum!\n"
+        write_text_checked(notes_path, notes_body)
+        let (cnj, _, enj) = run_captured(["run", "--app-image", notes_path.clone(), "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
+        assert_msg(cnj == 1 && enj.contains("invalid JAPP magic"), "expected invalid magic diagnostic: c=$cnj e='$enj'")
+        assert_msg(read_text_or_empty(notes_path) == notes_body, "non-JAPP file must NOT be clobbered")
+
+        // 5d. Stale build_fingerprint (valid container checksums!) -> clear stale diagnostic, file untouched!
+        let stale_path = std.path.join(tmp.path(), "stale.japp")
+        let stale_bytes = raw_snap.clone()
+        stale_bytes[32u64] = stale_bytes[32u64] ^ 0x01u8
+        let new_hdr_csum = jolt.vm.image.fnv1a_64(stale_bytes.view_of()[0u64..88u64])
+        patch_u64_le_e2e(mut stale_bytes, 88u64, new_hdr_csum)
+        try { std.sys.Fs.write_atomic(stale_path, stale_bytes.view_of())? } catch { std.sys.IoError { .. } => assert false }
+        let (cst, _, est) = run_captured(["run", "--app-image", stale_path.clone(), "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
+        assert_msg(cst == 1, "stale .japp must exit 1, got $cst")
+        assert_msg(est.contains("stale/incompatible application snapshot") && est.contains("build_fingerprint mismatch"), "expected stale fingerprint diagnostic: '$est'")
+        assert_msg(((try std.sys.Fs.read(stale_path)).unwrap_or(Vec.new())) == stale_bytes, "stale .japp must NOT be clobbered")
+
+        // 5e. Missing snapshot file
+        let (cmiss, _, emiss) = run_captured(["run", "--app-image", std.path.join(tmp.path(), "missing.japp"), "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
+        assert_msg(cmiss == 1 && emiss.contains("NotFound"), "expected NotFound diagnostic: c=$cmiss e='$emiss'")
+
+        tmp.close()?
+    }
+    } }
+}

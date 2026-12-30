@@ -1,67 +1,24 @@
 namespace jolt.opt.training
 
-// Staged `#21b` public entrypoints and comprehensive test suite for the
+// Comprehensive test suite and test-only byte codec wrappers for the
 // standalone bounded "JTR1" v1 PGO training profile codec & hot-region selector
-// (Epic #11, workstream #21-train).
+// (Epic #11, workstreams #21-train / #21b).
 //
-// Blood 0.0.26 `unwired_export` discipline:
-//   `training.blood` defines 0 `pub fn` items. All 9 `#21b` public entrypoints
-//   below are staged in this test file (same namespace `jolt.opt.training`) so
-//   Wave 11 (`#21b`) can move them verbatim into `training.blood` once
-//   `jolt_cli.blood` calls them.
+// Production entrypoints live in `training.blood` and are wired into
+// `src/jolt_cli.blood`. Raw byte codec wrappers (`encode_training_profile`,
+// `decode_training_profile`) remain private test wrappers below so
+// `blood lint` remains at 0 `unwired_export` findings.
 
 // ============================================================================
-// Staged #21b Public Entrypoints (move verbatim to training.blood in #21b)
+// Test-Only Codec Wrappers (same namespace `jolt.opt.training`)
 // ============================================================================
 
-pub fn encode_training_profile(profile: TrainingProfile) -> Result<Vec<u8>, TrainingError> {
+priv fn encode_training_profile(profile: TrainingProfile) -> Result<Vec<u8>, TrainingError> {
     encode_training_profile_impl(profile)
 }
 
-pub fn decode_training_profile(bytes: [u8]) -> Result<TrainingProfile, TrainingError> {
+priv fn decode_training_profile(bytes: [u8]) -> Result<TrainingProfile, TrainingError> {
     decode_training_profile_impl(bytes)
-}
-
-pub fn write_training_profile_file(
-    path: str,
-    profile: TrainingProfile
-) -> Result<u64, TrainingError> needs { std.sys.Fs } {
-    write_training_profile_file_impl(path, profile)
-}
-
-pub fn read_training_profile_file(
-    path: str
-) -> Result<TrainingProfile, TrainingError> needs { std.sys.Fs } {
-    read_training_profile_file_impl(path)
-}
-
-pub fn collect_training_profile_from_vm(
-    vm: jolt.vm.eval.Vm,
-    first_user_proto_id: u32,
-    min_calls: u64,
-    min_backedges: u64
-) -> TrainingProfile {
-    collect_training_profile_from_vm_impl(vm, first_user_proto_id, min_calls, min_backedges)
-}
-
-pub fn merge_training_profiles(profiles: [TrainingProfile]) -> TrainingProfile {
-    merge_training_profiles_impl(profiles)
-}
-
-pub fn select_precompile_targets(
-    profile: TrainingProfile,
-    max_regions: u64,
-    min_weight: u64
-) -> Vec<HotRegionRecord> {
-    select_precompile_targets_impl(profile, max_regions, min_weight)
-}
-
-pub fn format_training_error(err: TrainingError) -> str {
-    format_training_error_impl(err)
-}
-
-pub fn format_training_summary(profile: TrainingProfile) -> str {
-    format_training_summary_impl(profile)
 }
 
 // ============================================================================
@@ -1332,4 +1289,110 @@ test "jtr1_payload_semantic_rejections_and_encoder_bounds" {
     assert m_dup.starts_with("JTR1 ") && m_dup.contains("app.ns") && m_dup.contains("fn-a") && m_dup.contains("8")
     let m_io = format_training_error(.IoError { path: "/tmp/x.jtr1", kind_label: "NotFound", detail: "missing" })
     assert m_io.starts_with("JTR1 ") && m_io.contains("/tmp/x.jtr1") && m_io.contains("NotFound")
+}
+
+// ============================================================================
+// 8. Live-VM Symbolic Matching (`match_training_targets_to_vm`)
+// ============================================================================
+
+test "jtr1_match_training_targets_to_live_vm_and_reject_mismatches" {
+    // VM1 trains on the app and collects a JTR1 profile.
+    let (vm1, rt1) = boot_training_vm()
+    let base1 = vm1.protos.len().to_u32()
+    let app_src = """
+    (defn hot-fn
+      ([x] (+ x 1))
+      ([x y] (+ x y)))
+    (defn hot-loop [n]
+      (loop [i 0 acc 0]
+        (if (< i n)
+          (recur (inc i) (+ acc i))
+          acc)))
+    (defn cold-fn [x] (* x 3))
+    """
+    let train_src = """
+    (dotimes [k 30] (hot-fn k 2))
+    (hot-loop 150)
+    """
+    assert eval_forms_in_ns(mut vm1, mut rt1, "app.match", app_src).is_ok()
+    assert eval_forms_in_ns(mut vm1, mut rt1, "app.match", train_src).is_ok()
+
+    let prof = collect_training_profile_from_vm(vm1, base1, 15u64, 100u64)
+    let targets = select_precompile_targets(prof, 64u64, 1u64)
+    assert targets.len() >= 2u64
+
+    // VM2 loads unrelated filler namespaces first so every raw proto_id differs,
+    // then loads ONLY the clean app (without running train_src!).
+    let (vm2, rt2) = boot_training_vm()
+    let base2 = vm2.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vm2, mut rt2, "app.filler", "(defn f0 [a] (+ a 1)) (defn f1 [a] (+ a 2)) (defn f2 [a] (+ a 3))").is_ok()
+    assert eval_forms_in_ns(mut vm2, mut rt2, "app.match", app_src).is_ok()
+
+    let matched = match_training_targets_to_vm(vm2, base2, targets.view_of())
+    assert matched.len() >= 2u64
+
+    let var_names2 = build_proto_var_names(vm2)
+    let saw_fn = false
+    let saw_loop = false
+    for m in matched {
+        let p = vm2.protos[m.proto_id.to_u64()]
+        assert p.ns_name == "app.match"
+        let resolved_name = if !p.name.is_empty() && p.name != "fn" {
+            p.name.clone()
+        } else if var_names2.get_cloned(m.proto_id) is .Some(pair) {
+            pair.1
+        } else {
+            p.name.clone()
+        }
+        assert resolved_name != "cold-fn"
+        if resolved_name == "hot-fn" && (m.kind is .Function) && m.arity_idx == 1u16 && m.param_count == 2u16 {
+            saw_fn = true
+        }
+        if resolved_name == "hot-loop" && (m.kind is .NaturalLoop) {
+            saw_loop = true
+        }
+    }
+    assert saw_fn
+    assert saw_loop
+
+    // Verify strict rejection on each identity field mismatch:
+    // ns_name, proto_bytecode_hash, proto_index, entry_pc, kind, arity_idx.
+    let fn_rec_opt: Option<HotRegionRecord> = for t in targets {
+        if t.proto_name == "hot-fn" && (t.kind is .Function) && t.arity_idx == 1u16 {
+            break .Some(t.clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(fn_rec) = move fn_rec_opt else {
+        assert false
+        return
+    }
+    assert match_training_targets_to_vm(vm2, base2, [fn_rec.clone()]).len() == 1u64
+
+    let bad_ns = fn_rec.clone()
+    bad_ns.ns_name = "app.wrong"
+    assert match_training_targets_to_vm(vm2, base2, [bad_ns]).is_empty()
+
+    let bad_hash = fn_rec.clone()
+    bad_hash.proto_bytecode_hash = bad_hash.proto_bytecode_hash ^ 1u64
+    assert match_training_targets_to_vm(vm2, base2, [bad_hash]).is_empty()
+
+    let bad_idx = fn_rec.clone()
+    bad_idx.proto_index = bad_idx.proto_index + 99u32
+    assert match_training_targets_to_vm(vm2, base2, [bad_idx]).is_empty()
+
+    let bad_pc = fn_rec.clone()
+    bad_pc.entry_pc = bad_pc.entry_pc + 1u32
+    assert match_training_targets_to_vm(vm2, base2, [bad_pc]).is_empty()
+
+    let bad_kind = fn_rec.clone()
+    bad_kind.kind = .NaturalLoop
+    bad_kind.arity_idx = 0u16
+    bad_kind.param_count = 0u16
+    assert match_training_targets_to_vm(vm2, base2, [bad_kind]).is_empty()
+
+    let bad_arity = fn_rec.clone()
+    bad_arity.arity_idx = 0u16
+    assert match_training_targets_to_vm(vm2, base2, [bad_arity]).is_empty()
 }

@@ -5,6 +5,11 @@ namespace jolt.jolt_cli
 
 pub const JOLT_VERSION: str = "jolt 0.9.0-blood"
 
+priv const DEFAULT_TRAIN_MIN_CALLS: u64 = 16u64
+priv const DEFAULT_TRAIN_MIN_BACKEDGES: u64 = 64u64
+priv const DEFAULT_TRAIN_MAX_REGIONS: u64 = 1024u64
+priv const DEFAULT_TRAIN_MIN_WEIGHT: u64 = 1u64
+
 pub struct CliEnvConfig {
     pub cache_dir: str
     pub aot_cache_enabled: bool
@@ -19,6 +24,8 @@ pub struct CliEnvConfig {
     pub tier2_threshold: u64 = jolt.opt.promotion.DEFAULT_TIER2_THRESHOLD
     pub tier2_threshold_err: Option<str> = .None
     pub native_cache_dir: Option<str> = .None
+    pub app_image_path: Option<str> = .None
+    pub train_out_path: Option<str> = .None
 }
 
 priv fn env_is_falsy(val: str) -> bool {
@@ -87,6 +94,20 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         }
         .None => .None
     }
+    let app_image_path: Option<str> = match std.sys.Env.var("JOLT_APP_IMAGE") {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() { .Some(move trimmed) } else { .None }
+        }
+        .None => .None
+    }
+    let train_out_path: Option<str> = match std.sys.Env.var("JOLT_TRAIN_OUT") {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() { .Some(move trimmed) } else { .None }
+        }
+        .None => .None
+    }
     CliEnvConfig {
         aot_cache_enabled: cache.enabled
         cache_dir: move cache.dir
@@ -101,6 +122,8 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         tier2_threshold
         tier2_threshold_err: move tier2_threshold_err
         native_cache_dir: move native_cache_dir
+        app_image_path: move app_image_path
+        train_out_path: move train_out_path
     }
 }
 
@@ -126,8 +149,32 @@ pub enum CliMode {
     RunFile { path: str, script_args: Vec<str> }
     RunMain { ns_name: str, script_args: Vec<str> }
     RunStdin { script_args: Vec<str> }
-    Compile { is_main: bool, target: str, compile_only: bool, stats: bool, require_native: bool, dump_ir: str, script_args: Vec<str> }
+    Compile {
+        is_main: bool
+        target: str
+        compile_only: bool
+        stats: bool
+        require_native: bool
+        dump_ir: str
+        training_paths: Vec<str>
+        max_regions: u64
+        min_weight: u64
+        script_args: Vec<str>
+    }
     Bundle { stdlib: bool, out_path: str, main_ns: Option<str>, includes: Vec<str>, stats: bool }
+    Snapshot {
+        out_path: str
+        app_name: str
+        main_ns: Option<str>
+        script_path: Option<str>
+        eval_expr: Option<str>
+        includes: Vec<str>
+        restore_hooks: Vec<jolt.comp.snapshot.RestoreHookSpec>
+        training_paths: Vec<str>
+        max_regions: u64
+        min_weight: u64
+        stats: bool
+    }
     Error { message: str }
 }
 
@@ -144,6 +191,50 @@ pub struct ParsedCli {
     pub tier2: Option<bool> = .None
     pub stats: bool = false
     pub native_cache_dir: Option<str> = .None
+    pub app_image_path: Option<str> = .None
+    pub train_out_path: Option<str> = .None
+    pub train_min_calls: u64 = DEFAULT_TRAIN_MIN_CALLS
+    pub train_min_backedges: u64 = DEFAULT_TRAIN_MIN_BACKEDGES
+}
+
+priv fn parse_restore_hook_flag(raw: str) -> Result<jolt.comp.snapshot.RestoreHookSpec, str> {
+    let trimmed = raw.trim()
+    let slash_idx = trimmed.find("/") catch {
+        NotFound { .. } => return .Err("invalid --restore-hook '$raw': expected NS/VAR")
+    }
+    if slash_idx == 0u64 || slash_idx + 1u64 >= trimmed.len() {
+        return .Err("invalid --restore-hook '$raw': expected non-empty NS/VAR")
+    }
+    let ns_view: view str = trimmed[0u64..slash_idx]
+    let var_view: view str = trimmed[(slash_idx + 1u64)..trimmed.len()]
+    let ns_name = ns_view.to_owned().trim()
+    let var_name = var_view.to_owned().trim()
+    if ns_name.is_empty() || var_name.is_empty() || var_name.contains("/") {
+        return .Err("invalid --restore-hook '$raw': expected NS/VAR")
+    }
+    .Ok(jolt.comp.snapshot.RestoreHookSpec {
+        ns_name: move ns_name
+        var_name: move var_name
+        order: 0i64
+        description: "cli --restore-hook"
+    })
+}
+
+priv fn parse_u64_flag(flag: str, raw: str, min_val: u64) -> Result<u64, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("missing integer value for '$flag'")
+    }
+    let parsed_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    match parsed_opt {
+        .Some(v) if v >= min_val => .Ok(v)
+        _ => .Err("invalid $flag '$raw': expected integer >= $min_val")
+    }
 }
 
 priv fn path_list_sep() -> str {
@@ -412,11 +503,396 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                 }
                 return move parsed
             }
+            if !in_subcmd && tok == "snapshot" {
+                let s_out = ""
+                let s_app_name = ""
+                let s_main: Option<str> = .None
+                let s_script: Option<str> = .None
+                let s_eval: Option<str> = .None
+                let s_includes: Vec<str> = []
+                let s_hooks: Vec<jolt.comp.snapshot.RestoreHookSpec> = []
+                let s_training: Vec<str> = []
+                let s_max_regions = DEFAULT_TRAIN_MAX_REGIONS
+                let s_min_weight = DEFAULT_TRAIN_MIN_WEIGHT
+                let s_stats = false
+                let s_stop_flags = false
+                let j = i + 1
+                while j < args.len() {
+                    let st = args[j]
+                    if !s_stop_flags {
+                        if st == "--" {
+                            s_stop_flags = true
+                            j += 1
+                            continue
+                        }
+                        if st == "--stats" {
+                            s_stats = true
+                            j += 1
+                            continue
+                        }
+                        if st == "-o" || st == "--out" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing output path after '$st'" }
+                                return move parsed
+                            }
+                            s_out = args[j + 1].clone()
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("-o=") {
+                            let tail: view str = st[3..st.len()]
+                            s_out = tail.to_owned()
+                            j += 1
+                            continue
+                        }
+                        if st.starts_with("--out=") {
+                            let tail: view str = st[6..st.len()]
+                            s_out = tail.to_owned()
+                            j += 1
+                            continue
+                        }
+                        if st == "--app-name" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing name after '--app-name'" }
+                                return move parsed
+                            }
+                            s_app_name = args[j + 1].clone()
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--app-name=") {
+                            let tail: view str = st[11..st.len()]
+                            s_app_name = tail.to_owned()
+                            j += 1
+                            continue
+                        }
+                        if st == "-m" || st == "--main" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing namespace after '$st'" }
+                                return move parsed
+                            }
+                            s_main = .Some(args[j + 1].clone())
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("-m=") {
+                            let tail: view str = st[3..st.len()]
+                            s_main = .Some(tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st.starts_with("--main=") {
+                            let tail: view str = st[7..st.len()]
+                            s_main = .Some(tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st == "--eval" || st == "-e" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing expression after '$st'" }
+                                return move parsed
+                            }
+                            s_eval = .Some(args[j + 1].clone())
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--eval=") {
+                            let tail: view str = st[7..st.len()]
+                            s_eval = .Some(tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st == "--include" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing namespace after '--include'" }
+                                return move parsed
+                            }
+                            s_includes.push(args[j + 1].clone())
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--include=") {
+                            let tail: view str = st[10..st.len()]
+                            s_includes.push(tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st == "--restore-hook" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing NS/VAR after '--restore-hook'" }
+                                return move parsed
+                            }
+                            match parse_restore_hook_flag(args[j + 1]) {
+                                .Ok(hk) => s_hooks.push(move hk)
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--restore-hook=") {
+                            let tail: view str = st[15..st.len()]
+                            match parse_restore_hook_flag(tail.to_owned()) {
+                                .Ok(hk) => s_hooks.push(move hk)
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 1
+                            continue
+                        }
+                        if st == "--training" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing profile path after '--training'" }
+                                return move parsed
+                            }
+                            let tp = args[j + 1].trim()
+                            if tp.is_empty() {
+                                parsed.mode = .Error { message: "missing profile path after '--training'" }
+                                return move parsed
+                            }
+                            s_training.push(move tp)
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--training=") {
+                            let tail: view str = st[11..st.len()]
+                            let tp = tail.to_owned().trim()
+                            if tp.is_empty() {
+                                parsed.mode = .Error { message: "missing profile path after '--training='" }
+                                return move parsed
+                            }
+                            s_training.push(move tp)
+                            j += 1
+                            continue
+                        }
+                        if st == "--native-cache" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing directory path after '--native-cache'" }
+                                return move parsed
+                            }
+                            let dir_v = args[j + 1].trim()
+                            if dir_v.is_empty() {
+                                parsed.mode = .Error { message: "missing directory path after '--native-cache'" }
+                                return move parsed
+                            }
+                            parsed.native_cache_dir = .Some(move dir_v)
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--native-cache=") {
+                            let tail: view str = st[15..st.len()]
+                            let dir_v = tail.to_owned().trim()
+                            if dir_v.is_empty() {
+                                parsed.mode = .Error { message: "missing directory path after '--native-cache='" }
+                                return move parsed
+                            }
+                            parsed.native_cache_dir = .Some(move dir_v)
+                            j += 1
+                            continue
+                        }
+                        if st == "--max-regions" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing integer after '--max-regions'" }
+                                return move parsed
+                            }
+                            match parse_u64_flag("--max-regions", args[j + 1], 1u64) {
+                                .Ok(v) => s_max_regions = v
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--max-regions=") {
+                            let tail: view str = st[14..st.len()]
+                            match parse_u64_flag("--max-regions", tail.to_owned(), 1u64) {
+                                .Ok(v) => s_max_regions = v
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 1
+                            continue
+                        }
+                        if st == "--min-weight" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing integer after '--min-weight'" }
+                                return move parsed
+                            }
+                            match parse_u64_flag("--min-weight", args[j + 1], 0u64) {
+                                .Ok(v) => s_min_weight = v
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--min-weight=") {
+                            let tail: view str = st[13..st.len()]
+                            match parse_u64_flag("--min-weight", tail.to_owned(), 0u64) {
+                                .Ok(v) => s_min_weight = v
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 1
+                            continue
+                        }
+                        if st == "--no-deps" {
+                            parsed.no_deps = true
+                            j += 1
+                            continue
+                        }
+                        if st == "--summary" {
+                            parsed.opt_summaries = .Some(true)
+                            j += 1
+                            continue
+                        }
+                        if st == "--no-summary" {
+                            parsed.opt_summaries = .Some(false)
+                            j += 1
+                            continue
+                        }
+                        if st == "--bundle" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing bundle path after '--bundle'" }
+                                return move parsed
+                            }
+                            parsed.bundle_paths.push(args[j + 1].clone())
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--bundle=") {
+                            let tail: view str = st[9..st.len()]
+                            if tail.is_empty() {
+                                parsed.mode = .Error { message: "missing bundle path after '--bundle='" }
+                                return move parsed
+                            }
+                            parsed.bundle_paths.push(tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st == "-A" || st == "--deps-alias" || st == "-M" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing alias argument after '$st'" }
+                                return move parsed
+                            }
+                            push_aliases(mut parsed.aliases, args[j + 1])
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("-A:") || st.starts_with("-M:") {
+                            let tail: view str = st[3..st.len()]
+                            push_aliases(mut parsed.aliases, tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st.starts_with("--deps-alias=") {
+                            let tail: view str = st[13..st.len()]
+                            push_aliases(mut parsed.aliases, tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st == "-Sdeps" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing EDN map after '-Sdeps'" }
+                                return move parsed
+                            }
+                            parsed.sdeps = .Some(args[j + 1].clone())
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("-Sdeps=") {
+                            let tail: view str = st[7..st.len()]
+                            parsed.sdeps = .Some(tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st == "--source-paths" || st == "-Scp" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing paths after '$st'" }
+                                return move parsed
+                            }
+                            parsed.has_source_paths_flag = true
+                            push_colon_items(mut parsed.source_paths, args[j + 1])
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--source-paths=") {
+                            let tail: view str = st[15..st.len()]
+                            parsed.has_source_paths_flag = true
+                            push_colon_items(mut parsed.source_paths, tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st == "--deps" || st == "--deps-file" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing path after '$st'" }
+                                return move parsed
+                            }
+                            parsed.deps_file = .Some(args[j + 1].clone())
+                            j += 2
+                            continue
+                        }
+                        if st.starts_with("--deps-file=") {
+                            let tail: view str = st[12..st.len()]
+                            parsed.deps_file = .Some(tail.to_owned())
+                            j += 1
+                            continue
+                        }
+                        if st.starts_with("-") {
+                            parsed.mode = .Error { message: "unknown snapshot option: $st" }
+                            return move parsed
+                        }
+                    }
+                    if s_script.is_some() {
+                        parsed.mode = .Error { message: "snapshot accepts at most one script file (unexpected '$st')" }
+                        return move parsed
+                    }
+                    s_script = .Some(st.clone())
+                    j += 1
+                }
+                if s_out.is_empty() {
+                    parsed.mode = .Error { message: "missing required -o FILE for 'snapshot'" }
+                    return move parsed
+                }
+                if s_main.is_none() && s_script.is_none() && s_eval.is_none() && s_includes.is_empty() {
+                    parsed.mode = .Error { message: "snapshot requires -m NS, FILE, --eval EXPR, or --include NS" }
+                    return move parsed
+                }
+                parsed.mode = .Snapshot {
+                    out_path: move s_out
+                    app_name: move s_app_name
+                    main_ns: move s_main
+                    script_path: move s_script
+                    eval_expr: move s_eval
+                    includes: move s_includes
+                    restore_hooks: move s_hooks
+                    training_paths: move s_training
+                    max_regions: s_max_regions
+                    min_weight: s_min_weight
+                    stats: s_stats
+                }
+                return move parsed
+            }
             if !in_subcmd && tok == "compile" {
                 let c_stats = false
                 let c_compile_only = false
                 let c_require_native = false
                 let c_dump_ir = ""
+                let c_training: Vec<str> = []
+                let c_max_regions = DEFAULT_TRAIN_MAX_REGIONS
+                let c_min_weight = DEFAULT_TRAIN_MIN_WEIGHT
                 let j = i + 1
                 let c_stop_flags = false
                 while j < args.len() {
@@ -494,6 +970,110 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                                 return move parsed
                             }
                             parsed.native_cache_dir = .Some(move dir_v)
+                            j += 1
+                            continue
+                        }
+                        if ct == "--app-image" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing snapshot path after '--app-image'" }
+                                return move parsed
+                            }
+                            let img_v = args[j + 1].trim()
+                            if img_v.is_empty() {
+                                parsed.mode = .Error { message: "missing snapshot path after '--app-image'" }
+                                return move parsed
+                            }
+                            parsed.app_image_path = .Some(move img_v)
+                            j += 2
+                            continue
+                        }
+                        if ct.starts_with("--app-image=") {
+                            let tail: view str = ct[12..ct.len()]
+                            let img_v = tail.to_owned().trim()
+                            if img_v.is_empty() {
+                                parsed.mode = .Error { message: "missing snapshot path after '--app-image='" }
+                                return move parsed
+                            }
+                            parsed.app_image_path = .Some(move img_v)
+                            j += 1
+                            continue
+                        }
+                        if ct == "--training" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing profile path after '--training'" }
+                                return move parsed
+                            }
+                            let tp = args[j + 1].trim()
+                            if tp.is_empty() {
+                                parsed.mode = .Error { message: "missing profile path after '--training'" }
+                                return move parsed
+                            }
+                            c_training.push(move tp)
+                            j += 2
+                            continue
+                        }
+                        if ct.starts_with("--training=") {
+                            let tail: view str = ct[11..ct.len()]
+                            let tp = tail.to_owned().trim()
+                            if tp.is_empty() {
+                                parsed.mode = .Error { message: "missing profile path after '--training='" }
+                                return move parsed
+                            }
+                            c_training.push(move tp)
+                            j += 1
+                            continue
+                        }
+                        if ct == "--max-regions" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing integer after '--max-regions'" }
+                                return move parsed
+                            }
+                            match parse_u64_flag("--max-regions", args[j + 1], 1u64) {
+                                .Ok(v) => c_max_regions = v
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 2
+                            continue
+                        }
+                        if ct.starts_with("--max-regions=") {
+                            let tail: view str = ct[14..ct.len()]
+                            match parse_u64_flag("--max-regions", tail.to_owned(), 1u64) {
+                                .Ok(v) => c_max_regions = v
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 1
+                            continue
+                        }
+                        if ct == "--min-weight" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing integer after '--min-weight'" }
+                                return move parsed
+                            }
+                            match parse_u64_flag("--min-weight", args[j + 1], 0u64) {
+                                .Ok(v) => c_min_weight = v
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
+                            j += 2
+                            continue
+                        }
+                        if ct.starts_with("--min-weight=") {
+                            let tail: view str = ct[13..ct.len()]
+                            match parse_u64_flag("--min-weight", tail.to_owned(), 0u64) {
+                                .Ok(v) => c_min_weight = v
+                                .Err(msg) => {
+                                    parsed.mode = .Error { message: move msg }
+                                    return move parsed
+                                }
+                            }
                             j += 1
                             continue
                         }
@@ -598,6 +1178,9 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                                 stats: c_stats
                                 require_native: c_require_native
                                 dump_ir: move c_dump_ir
+                                training_paths: move c_training
+                                max_regions: c_max_regions
+                                min_weight: c_min_weight
                                 script_args: move tail
                             }
                             return move parsed
@@ -620,6 +1203,9 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                         stats: c_stats
                         require_native: c_require_native
                         dump_ir: move c_dump_ir
+                        training_paths: move c_training
+                        max_regions: c_max_regions
+                        min_weight: c_min_weight
                         script_args: move tail
                     }
                     return move parsed
@@ -693,6 +1279,110 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                     return move parsed
                 }
                 parsed.native_cache_dir = .Some(move dir_v)
+                i += 1
+                continue
+            }
+            if tok == "--app-image" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing snapshot path after '--app-image'" }
+                    return move parsed
+                }
+                let img_v = args[i + 1].trim()
+                if img_v.is_empty() {
+                    parsed.mode = .Error { message: "missing snapshot path after '--app-image'" }
+                    return move parsed
+                }
+                parsed.app_image_path = .Some(move img_v)
+                i += 2
+                continue
+            }
+            if tok.starts_with("--app-image=") {
+                let tail: view str = tok[12..tok.len()]
+                let img_v = tail.to_owned().trim()
+                if img_v.is_empty() {
+                    parsed.mode = .Error { message: "missing snapshot path after '--app-image='" }
+                    return move parsed
+                }
+                parsed.app_image_path = .Some(move img_v)
+                i += 1
+                continue
+            }
+            if tok == "--train-out" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing profile path after '--train-out'" }
+                    return move parsed
+                }
+                let tout_v = args[i + 1].trim()
+                if tout_v.is_empty() {
+                    parsed.mode = .Error { message: "missing profile path after '--train-out'" }
+                    return move parsed
+                }
+                parsed.train_out_path = .Some(move tout_v)
+                i += 2
+                continue
+            }
+            if tok.starts_with("--train-out=") {
+                let tail: view str = tok[12..tok.len()]
+                let tout_v = tail.to_owned().trim()
+                if tout_v.is_empty() {
+                    parsed.mode = .Error { message: "missing profile path after '--train-out='" }
+                    return move parsed
+                }
+                parsed.train_out_path = .Some(move tout_v)
+                i += 1
+                continue
+            }
+            if tok == "--train-min-calls" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing integer after '--train-min-calls'" }
+                    return move parsed
+                }
+                match parse_u64_flag("--train-min-calls", args[i + 1], 1u64) {
+                    .Ok(v) => parsed.train_min_calls = v
+                    .Err(msg) => {
+                        parsed.mode = .Error { message: move msg }
+                        return move parsed
+                    }
+                }
+                i += 2
+                continue
+            }
+            if tok.starts_with("--train-min-calls=") {
+                let tail: view str = tok[18..tok.len()]
+                match parse_u64_flag("--train-min-calls", tail.to_owned(), 1u64) {
+                    .Ok(v) => parsed.train_min_calls = v
+                    .Err(msg) => {
+                        parsed.mode = .Error { message: move msg }
+                        return move parsed
+                    }
+                }
+                i += 1
+                continue
+            }
+            if tok == "--train-min-backedges" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing integer after '--train-min-backedges'" }
+                    return move parsed
+                }
+                match parse_u64_flag("--train-min-backedges", args[i + 1], 1u64) {
+                    .Ok(v) => parsed.train_min_backedges = v
+                    .Err(msg) => {
+                        parsed.mode = .Error { message: move msg }
+                        return move parsed
+                    }
+                }
+                i += 2
+                continue
+            }
+            if tok.starts_with("--train-min-backedges=") {
+                let tail: view str = tok[22..tok.len()]
+                match parse_u64_flag("--train-min-backedges", tail.to_owned(), 1u64) {
+                    .Ok(v) => parsed.train_min_backedges = v
+                    .Err(msg) => {
+                        parsed.mode = .Error { message: move msg }
+                        return move parsed
+                    }
+                }
                 i += 1
                 continue
             }
@@ -797,13 +1487,24 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                 i += if i + 1 < args.len() { 2 } else { 1 }
                 continue
             }
-            if tok == "-e" {
+            if tok == "-e" || tok == "--eval" {
                 if i + 1 >= args.len() {
-                    parsed.mode = .Error { message: "missing expression after '-e'" }
+                    parsed.mode = .Error { message: "missing expression after '$tok'" }
                     return move parsed
                 }
                 let expr = args[i + 1].clone()
                 let tail = rest_args(args, i + 2)
+                if expr == "-" {
+                    parsed.mode = .RunStdin { script_args: move tail }
+                } else {
+                    parsed.mode = .EvalExpr { expr: move expr, script_args: move tail }
+                }
+                return move parsed
+            }
+            if tok.starts_with("--eval=") {
+                let tail_expr: view str = tok[7..tok.len()]
+                let expr = tail_expr.to_owned()
+                let tail = rest_args(args, i + 1)
                 if expr == "-" {
                     parsed.mode = .RunStdin { script_args: move tail }
                 } else {
@@ -864,9 +1565,10 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  compile [opts] FILE [args...]  Compile numeric regions and run a source file\n")
     text.push("  compile [opts] -m NS [args...] Compile numeric regions and invoke -main\n")
     text.push("  bundle [opts] -o FILE   Package compiled JBC1 namespaces into a JBL1 bundle\n")
+    text.push("  snapshot [opts] -o FILE Freeze initialized app state into a JAPP v1 snapshot\n")
     text.push("  repl                    Start an interactive line-oriented REPL\n")
     text.push("  path                    Print resolved source roots from deps.edn\n")
-    text.push("  -e EXPR [args...]       Evaluate an expression and print result\n")
+    text.push("  -e, --eval EXPR [args...] Evaluate an expression and print result\n")
     text.push("  -m NS [args...]         Load NS and invoke -main with args\n")
     text.push("  - [args...]             Read and evaluate Clojure code from stdin\n")
     text.push("  --version, -V           Print version information\n")
@@ -878,6 +1580,10 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  --deps, --deps-file F   Specify an explicit deps.edn file\n")
     text.push("  --no-deps               Skip reading deps.edn\n")
     text.push("  --bundle FILE           Load namespaces on demand from a JBL1 bundle\n")
+    text.push("  --app-image FILE        Restore VM state from a JAPP v1 application snapshot\n")
+    text.push("  --train-out FILE        Collect hot-region counters and write a JTR1 v1 profile\n")
+    text.push("  --train-min-calls N     Minimum calls for JTR1 training collection (default 16)\n")
+    text.push("  --train-min-backedges N Minimum backedges for JTR1 collection (default 64)\n")
     text.push("  --summary               Enable persisted per-arity optimizer summaries (default)\n")
     text.push("  --no-summary            Disable persisted per-arity optimizer summaries\n")
     text.push("  --tier2                 Enable lazy Tier 2 optimizing promotion for run (default)\n")
@@ -890,10 +1596,26 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  -m NS                   Include NS and its transitive dependencies (without -main)\n")
     text.push("  --include NS            Include an additional namespace and its dependencies\n")
     text.push("  --stats                 Print bundle packaging summary to stderr\n\n")
+    text.push("Snapshot options:\n")
+    text.push("  -o, --out FILE          Output JAPP v1 application snapshot path\n")
+    text.push("  -m, --main NS           Load NS and its transitive dependencies (without -main)\n")
+    text.push("  --include NS            Preload an additional namespace into the snapshot\n")
+    text.push("  --eval, -e EXPR         Evaluate an initialization expression before freeze\n")
+    text.push("  --app-name NAME         Application name recorded in snapshot metadata\n")
+    text.push("  --restore-hook NS/VAR   Register a 0-arg restore hook var (repeatable)\n")
+    text.push("  --training FILE         Merge JTR1 profile(s) to precompile hot regions (repeatable)\n")
+    text.push("  --native-cache DIR      Directory for precompiling profile-selected JNC1 code\n")
+    text.push("  --max-regions N         Maximum hot regions selected from training (default 1024)\n")
+    text.push("  --min-weight N          Minimum total weight for training selection (default 1)\n")
+    text.push("  --stats                 Print snapshot and training precompile stats to stderr\n\n")
     text.push("Compile options:\n")
     text.push("  --stats                 Print optimizing compiler stats to stderr\n")
     text.push("  --compile-only          Compile -m NS without invoking -main\n")
     text.push("  --require-native        Fail if no regions compiled or entered\n")
+    text.push("  --app-image FILE        Restore VM state from a JAPP v1 snapshot before compiling\n")
+    text.push("  --training FILE         Precompile only hot regions selected from JTR1 profile(s)\n")
+    text.push("  --max-regions N         Maximum hot regions selected from training (default 1024)\n")
+    text.push("  --min-weight N          Minimum total weight for training selection (default 1)\n")
     text.push("  --native-cache DIR      Directory for persistent relocatable JNC1 native code cache\n")
     text.push("  --dump-ir=hir,lir,asm   Dump optimizing compiler IR/asm to stderr\n\n")
     text.push("Environment:\n")
@@ -901,6 +1623,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  JOLT_AOT_CACHE=0        Disable JBC1 namespace cache\n")
     text.push("  JOLT_CORE_IMAGE=0       Disable JIMG v1 core boot image cache\n")
     text.push("  JOLT_MAPPED_IMAGE=FILE  Use experimental JIMG v2 mmap core boot image\n")
+    text.push("  JOLT_APP_IMAGE=FILE     Restore VM state from a JAPP v1 application snapshot\n")
+    text.push("  JOLT_TRAIN_OUT=FILE     Collect hot-region counters and write a JTR1 v1 profile\n")
     text.push("  JOLT_BUNDLE=FILE        Select a JBL1 bundle file explicitly\n")
     text.push("  JOLT_TRACE_INIT=1       Emit deterministic namespace init trace events to stderr\n")
     text.push("  JOLT_NO_JIT=1           Disable JIT engine flag\n")
@@ -2510,7 +3234,7 @@ priv fn exec_proto_leaf(
     proto_id: u32,
     args: [jolt.vm.value.JVal],
     ns_id: u32
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let saved_cur = vm.cur_fiber_slot
     let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
         && saved_cur.to_u64() < vm.fibers.len()
@@ -2621,7 +3345,7 @@ priv fn exec_proto_leaf(
             let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
             .Return(jolt.vm.value.JVal.nil())
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
-            dispatch_cli_host_leaf_resumable(cfg, mut vm2, mut rt, hid, hargs)
+            dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
             jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
@@ -3289,6 +4013,7 @@ priv fn eval_top_form_cli_with_opt(
     mut opt: jolt.opt.runtime.OptEngine,
     mut promo: jolt.opt.promotion.PromotionManager,
     eager_opt: bool,
+    training_targets: [jolt.opt.training.HotRegionRecord],
     mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
     task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     mut cur_ns: str,
@@ -3327,7 +4052,7 @@ priv fn eval_top_form_cli_with_opt(
         if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
-                match eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, mut pool_h, task_ch, mut cur_ns, items[i], file) {
+                match eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, training_targets, mut pool_h, task_ch, mut cur_ns, items[i], file) {
                     .Ok(v) => last_v = v
                     .Err(d) => {
                         jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3356,6 +4081,10 @@ priv fn eval_top_form_cli_with_opt(
                         return .Err(move d)
                     }
                 }
+            } else if opt.enabled && !training_targets.is_empty() && vm.protos.len() > opt.compiled_proto_watermark.to_u64() {
+                let _ = precompile_training_targets(mut opt, mut vm, opt.opts.first_user_proto_id, training_targets)
+                opt.compiled_proto_watermark = vm.protos.len().to_u32()
+                jit_engine.opt_owned_protos = opt.owned_protos.clone()
             }
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             return .Ok(v)
@@ -3398,7 +4127,7 @@ priv fn eval_top_form_cli_with_opt(
             if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
                 let last_v = jolt.vm.value.JVal.nil()
                 for i in 1..items.len() {
-                    match eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, mut pool_h, task_ch, mut cur_ns, items[i], file) {
+                    match eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, training_targets, mut pool_h, task_ch, mut cur_ns, items[i], file) {
                         .Ok(v) => last_v = v
                         .Err(d) => {
                             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -3427,6 +4156,10 @@ priv fn eval_top_form_cli_with_opt(
                             return .Err(move d)
                         }
                     }
+                } else if opt.enabled && !training_targets.is_empty() && vm.protos.len() > opt.compiled_proto_watermark.to_u64() {
+                    let _ = precompile_training_targets(mut opt, mut vm, opt.opts.first_user_proto_id, training_targets)
+                    opt.compiled_proto_watermark = vm.protos.len().to_u32()
+                    jit_engine.opt_owned_protos = opt.owned_protos.clone()
                 }
                 jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
                 return .Ok(v)
@@ -3486,6 +4219,10 @@ priv fn eval_top_form_cli_with_opt(
                         return .Err(move d)
                     }
                 }
+            } else if opt.enabled && !training_targets.is_empty() && vm.protos.len() > opt.compiled_proto_watermark.to_u64() {
+                let _ = precompile_training_targets(mut opt, mut vm, opt.opts.first_user_proto_id, training_targets)
+                opt.compiled_proto_watermark = vm.protos.len().to_u32()
+                jit_engine.opt_owned_protos = opt.owned_protos.clone()
             }
             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
             cur_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
@@ -3513,6 +4250,7 @@ priv fn eval_source_cli_with_opt(
     mut opt: jolt.opt.runtime.OptEngine,
     mut promo: jolt.opt.promotion.PromotionManager,
     eager_opt: bool,
+    training_targets: [jolt.opt.training.HotRegionRecord],
     mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
     task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     mut cur_ns: str,
@@ -3571,7 +4309,7 @@ priv fn eval_source_cli_with_opt(
                 rctx_dirty = true
             }
         }
-        last_v = eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, mut pool_h, task_ch, mut cur_ns, rr.forms[0], file)?
+        last_v = eval_top_form_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_opt, training_targets, mut pool_h, task_ch, mut cur_ns, rr.forms[0], file)?
         loader.stats.form_count += 1
         if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
             let lv_rm = jolt.vm.heap.root_mark(vm.heap)
@@ -4143,6 +4881,438 @@ priv fn run_bundle_cmd(
     }
 }
 
+priv fn ensure_parent_dir_for_file(path: str) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "." }
+    if !parent.is_empty() && parent != "." {
+        let has_parent = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+        if !has_parent {
+            let _mk: bool = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+priv fn load_and_select_training_targets(
+    project_dir: str,
+    training_paths: [str],
+    max_regions: u64,
+    min_weight: u64
+) -> Result<(jolt.opt.training.TrainingProfile, Vec<jolt.opt.training.HotRegionRecord>), str> needs { std.sys.Fs } {
+    let loaded: Vec<jolt.opt.training.TrainingProfile> = Vec.with_capacity(training_paths.len())
+    for i in 0u64..training_paths.len() {
+        let resolved = resolve_cli_path(project_dir, training_paths[i])
+        match jolt.opt.training.read_training_profile_file(resolved) {
+            .Ok(prof) => loaded.push(move prof)
+            .Err(err) => return .Err(jolt.opt.training.format_training_error(err))
+        }
+    }
+    let merged = jolt.opt.training.merge_training_profiles(loaded.view_of())
+    let selected = jolt.opt.training.select_precompile_targets(merged, max_regions, min_weight)
+    .Ok((move merged, move selected))
+}
+
+priv fn find_enclosing_fixed_arity_for_pc(
+    proto: jolt.vm.bytecode.FnProto,
+    pc: u32
+) -> Option<(u16, u32, u16)> {
+    let best: Option<(u16, u32, u16)> = .None
+    let best_pc: u32 = 0u32
+    let has_best = false
+    for ai in 0u64..proto.arities.len() {
+        let ar = proto.arities[ai]
+        if ar.entry_pc <= pc && (!has_best || ar.entry_pc >= best_pc) {
+            has_best = true
+            best_pc = ar.entry_pc
+            if !ar.is_variadic {
+                best = .Some((ai.to_u16(), ar.entry_pc, ar.param_count))
+            } else {
+                best = .None
+            }
+        }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct TrainingPrecompileStats {
+    matched: u64
+    compiled: u64
+    already_compiled: u64
+    rejected: u64
+    enclosing_fn_compiled: u64
+}
+
+priv fn compile_one_region_for_training(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    req: jolt.opt.runtime.RegionRequest
+) -> jolt.opt.runtime.RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if opt.opts.native_cache_dir.is_some() {
+        jolt.opt.runtime.compile_region_cached(mut opt, mut vm, req, false)
+    } else {
+        jolt.opt.runtime.compile_region(mut opt, vm, req, false)
+    }
+}
+
+priv fn precompile_training_targets(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    first_user_proto_id: u32,
+    selected: [jolt.opt.training.HotRegionRecord]
+) -> TrainingPrecompileStats needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let matched = jolt.opt.training.match_training_targets_to_vm(vm, first_user_proto_id, selected)
+    let st = TrainingPrecompileStats {
+        matched: matched.len()
+        compiled: 0u64
+        already_compiled: 0u64
+        rejected: 0u64
+        enclosing_fn_compiled: 0u64
+    }
+    for i in 0u64..matched.len() {
+        let m = matched[i]
+        match m.kind {
+            .Function => {
+                let req = jolt.opt.runtime.RegionRequest {
+                    proto_id: m.proto_id
+                    entry_pc: m.entry_pc
+                    arity_idx: m.arity_idx
+                    param_count: m.param_count
+                    kind: .Function
+                }
+                match compile_one_region_for_training(mut opt, mut vm, req) {
+                    .Compiled { .. } => st.compiled += 1u64
+                    .AlreadyCompiled { .. } => st.already_compiled += 1u64
+                    .Rejected { .. } => st.rejected += 1u64
+                }
+            }
+            .NaturalLoop => {
+                // Lazy promotion probes the enclosing fixed-arity function before OSR loop
+                // entry, so precompiling both guarantees warm-launch JNC1 hits with ssa_lifts=0.
+                let covered_at_same_pc = false
+                let pu = m.proto_id.to_u64()
+                if pu < vm.protos.len() {
+                    if find_enclosing_fixed_arity_for_pc(vm.protos[pu], m.entry_pc) is .Some((ai, ar_epc, ar_pcnt)) {
+                        let fn_req = jolt.opt.runtime.RegionRequest {
+                            proto_id: m.proto_id
+                            entry_pc: ar_epc
+                            arity_idx: ai
+                            param_count: ar_pcnt
+                            kind: .Function
+                        }
+                        match compile_one_region_for_training(mut opt, mut vm, fn_req) {
+                            .Compiled { .. } => {
+                                st.enclosing_fn_compiled += 1u64
+                                if ar_epc == m.entry_pc {
+                                    st.compiled += 1u64
+                                    covered_at_same_pc = true
+                                }
+                            }
+                            .AlreadyCompiled { .. } => {
+                                if ar_epc == m.entry_pc {
+                                    st.already_compiled += 1u64
+                                    covered_at_same_pc = true
+                                }
+                            }
+                            .Rejected { .. } => ()
+                        }
+                    }
+                }
+                if !covered_at_same_pc {
+                    let loop_req = jolt.opt.runtime.RegionRequest {
+                        proto_id: m.proto_id
+                        entry_pc: m.entry_pc
+                        arity_idx: 0u16
+                        param_count: 0u16
+                        kind: .NaturalLoop
+                    }
+                    match compile_one_region_for_training(mut opt, mut vm, loop_req) {
+                        .Compiled { .. } => st.compiled += 1u64
+                        .AlreadyCompiled { .. } => st.already_compiled += 1u64
+                        .Rejected { .. } => st.rejected += 1u64
+                    }
+                }
+            }
+        }
+    }
+    st
+}
+
+priv fn run_snapshot_cmd(
+    project_dir: str,
+    parsed: ParsedCli,
+    env_cfg: CliEnvConfig,
+    out_path: str,
+    app_name: str,
+    main_ns: Option<str>,
+    script_path: Option<str>,
+    eval_expr: Option<str>,
+    includes: [str],
+    restore_hooks: [jolt.comp.snapshot.RestoreHookSpec],
+    training_paths: [str],
+    max_regions: u64,
+    min_weight: u64,
+    stats: bool,
+    effective_opt_summaries: bool,
+    effective_native_cache_dir: Option<str>,
+    cli_start_ns: u64
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
+    let resolved_out = resolve_cli_path(project_dir, out_path)
+    if !training_paths.is_empty() && effective_native_cache_dir.is_none() {
+        std.sys.Stdio.eprintln("error: --training on 'snapshot' requires --native-cache DIR or JOLT_NATIVE_CACHE")
+        return 2
+    }
+
+    let merged_profile_opt: Option<jolt.opt.training.TrainingProfile> = .None
+    let selected_targets: Vec<jolt.opt.training.HotRegionRecord> = []
+    if !training_paths.is_empty() {
+        match load_and_select_training_targets(project_dir, training_paths, max_regions, min_weight) {
+            .Ok((merged, sel)) => {
+                merged_profile_opt = .Some(move merged)
+                selected_targets = move sel
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1
+            }
+        }
+    }
+
+    let roots = resolve_roots_for_cli(project_dir, parsed)
+    let cache_cfg = make_cache_cfg(env_cfg)
+    let env_map = std.sys.Env.snapshot()
+    let opened_bundles: Vec<jolt.comp.bundle.BundleIndex> = []
+    if !parsed.bundle_paths.is_empty() {
+        for i in 0..parsed.bundle_paths.len() {
+            let bpath = resolve_cli_path(project_dir, parsed.bundle_paths[i])
+            match jolt.comp.bundle.BundleIndex.open(bpath) {
+                .Ok(b) => opened_bundles.push(move b)
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1
+                }
+            }
+        }
+    } else if env_cfg.bundle_path is .Some(raw_bp) {
+        let bpath = resolve_cli_path(project_dir, raw_bp)
+        match jolt.comp.bundle.BundleIndex.open(bpath) {
+            .Ok(b) => opened_bundles.push(move b)
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1
+            }
+        }
+    }
+    let loader_opt_summaries = match parsed.opt_summaries {
+        .Some(v) => v
+        .None => false
+    }
+    let cfg = CliLoaderConfig {
+        roots: move roots
+        cache: move cache_cfg
+        env_map: move env_map
+        bundles: move opened_bundles
+        trace_init: env_cfg.trace_init
+        opt_summaries_enabled: loader_opt_summaries
+        write_opt_summaries: effective_opt_summaries
+    }
+
+    // Snapshot always boots from a clean core image (never nested from JOLT_APP_IMAGE).
+    let boot = boot_vm(env_cfg)
+    let vm = move boot.vm
+    let rt = move boot.rt
+    let first_user_proto_id = vm.protos.len().to_u32()
+    let opt = jolt.opt.runtime.OptEngine.disabled()
+    defer {
+        opt.destroy()
+        jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+    }
+
+    vm.min_gc_threshold = 0u64
+    vm.heap.gc_adaptive = true
+    vm.heap.gc_headroom_min = 96u64 * 1024u64
+    vm.heap.gc_burst_limit = 192u64 * 1024u64
+    let init_live = jolt.vm.heap.total_live_count(vm.heap)
+    vm.heap.next_gc_threshold = init_live + vm.heap.gc_burst_limit
+    vm.heap.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
+
+    let loader = make_cli_loader(cfg)
+    let cur_ns = "user"
+    jolt.rt.core_natives.set_command_line_args(mut vm, [])
+
+    if main_ns is .Some(mns) {
+        if load_ns_cli(cfg, mut loader, mut vm, mut rt, mns, false, false) is .Err(d) {
+            if rt.exit_code is .Some(code) {
+                return if code == 0u8 { 1u8 } else { code }
+            }
+            std.sys.Stdio.eprintln(format_diag(d))
+            return 1
+        }
+    }
+    for i in 0u64..includes.len() {
+        if load_ns_cli(cfg, mut loader, mut vm, mut rt, includes[i], false, false) is .Err(d) {
+            if rt.exit_code is .Some(code) {
+                return if code == 0u8 { 1u8 } else { code }
+            }
+            std.sys.Stdio.eprintln(format_diag(d))
+            return 1
+        }
+    }
+    if script_path is .Some(raw_sp) {
+        let sp = resolve_cli_path(project_dir, raw_sp)
+        set_file_var(mut vm, sp)
+        let raw_bytes = std.sys.Fs.read(sp) catch {
+            err => {
+                std.sys.Stdio.eprintln("$sp: failed to read ${err.path}")
+                return 1
+            }
+        }
+        let src = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("$sp:1:1: invalid UTF-8 source file")
+                return 1
+            }
+        }
+        if eval_source_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, src, sp) is .Err(d) {
+            if rt.exit_code is .Some(code) {
+                return if code == 0u8 { 1u8 } else { code }
+            }
+            std.sys.Stdio.eprintln(format_diag(d))
+            return 1
+        }
+    }
+    if eval_expr is .Some(expr) {
+        set_file_var(mut vm, "NO_SOURCE_PATH")
+        if eval_source_leaf(cfg, mut loader, mut vm, mut rt, mut cur_ns, expr, "<snapshot-eval>") is .Err(d) {
+            if rt.exit_code is .Some(code) {
+                return if code == 0u8 { 1u8 } else { code }
+            }
+            std.sys.Stdio.eprintln(format_diag(d))
+            return 1
+        }
+    }
+    if rt.exit_code is .Some(code) && code != 0u8 {
+        return code
+    }
+    flush_init_trace(mut vm, env_cfg.trace_init)
+
+    // Reclaim ephemeral init garbage, drain closed OS fds, and explicitly validate
+    // saveable state before touching the native cache or output snapshot file.
+    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+    if jolt.comp.snapshot.check_snapshot_saveable(vm, rt) is .Err(reasons) {
+        std.sys.Stdio.eprintln("error: snapshot rejected (${reasons.len()} unsupported live resource(s)):")
+        for ri in 0u64..reasons.len() {
+            std.sys.Stdio.eprintln("  - ${jolt.comp.snapshot.format_reject_reason(reasons[ri])}")
+        }
+        return 1
+    }
+
+    // Precompile ONLY profile-selected hot regions into the persistent JNC1 native
+    // cache without executing any training workload inside the snapshot VM.
+    let native_manifest: Option<jolt.comp.snapshot.NativeManifestRef> = .None
+    let precomp_stats_opt: Option<TrainingPrecompileStats> = .None
+    if !training_paths.is_empty() {
+        if effective_native_cache_dir is .Some(ncache_dir) {
+            let opt_opts = parse_opt_compile_opts(first_user_proto_id, "", loader_opt_summaries, .Some(ncache_dir.clone()))
+            match jolt.opt.runtime.OptEngine.new(opt_opts) {
+                .Ok(e) => opt = move e
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: failed to initialize optimizing compiler for --training: $msg")
+                    return 1
+                }
+            }
+            let pst = precompile_training_targets(mut opt, mut vm, first_user_proto_id, selected_targets.view_of())
+            precomp_stats_opt = .Some(pst)
+            let cache_fp = compute_core_fingerprint(vm.host_fns.view_of())
+            let manifest_csum = jolt.vm.image.fnv1a_64(std.bytes.of_str(ncache_dir))
+            native_manifest = .Some(jolt.comp.snapshot.NativeManifestRef {
+                manifest_version: 1u32
+                cache_fingerprint: cache_fp
+                manifest_checksum: manifest_csum
+                entry_count: opt.stats.compiled_regions
+                manifest_path: ncache_dir.clone()
+            })
+        }
+    }
+
+    let eff_app_name = if !app_name.is_empty() {
+        app_name.clone()
+    } else if main_ns is .Some(mns) {
+        mns.clone()
+    } else if script_path is .Some(sp) {
+        sp.clone()
+    } else {
+        "app"
+    }
+    let eff_main_ns = match main_ns {
+        .Some(mns) => mns.clone()
+        .None => ""
+    }
+    let wall_ns = std.sys.Clock.wall().ns
+    let created_unix_ms = if wall_ns > 0i64 { (wall_ns / 1_000_000i64).to_u64() } else { 0u64 }
+    let fp = compute_core_fingerprint(vm.host_fns.view_of())
+    let hooks_owned: Vec<jolt.comp.snapshot.RestoreHookSpec> = Vec.with_capacity(restore_hooks.len())
+    for i in 0u64..restore_hooks.len() {
+        let h = restore_hooks[i]
+        hooks_owned.push(jolt.comp.snapshot.RestoreHookSpec {
+            ns_name: h.ns_name.clone()
+            var_name: h.var_name.clone()
+            order: h.order
+            description: h.description.clone()
+        })
+    }
+    let training_runs = match merged_profile_opt {
+        .Some(mp) => mp.run_count.to_u64()
+        .None => 0u64
+    }
+    let freeze_opts = jolt.comp.snapshot.SnapshotFreezeOptions {
+        app_name: move eff_app_name
+        main_ns: move eff_main_ns
+        created_unix_ms
+        build_fingerprint: fp
+        restore_hooks: move hooks_owned
+        discover_restore_hooks: true
+        exclude_training_side_effects: true
+        training_side_effects_present: false
+        training_trace_count: training_runs
+        gc_before_freeze: true
+        native_manifest: move native_manifest
+        include_empty_native_manifest_section: false
+        first_user_proto_id
+    }
+
+    ensure_parent_dir_for_file(resolved_out)
+    match jolt.comp.snapshot.write_app_snapshot_file(resolved_out, mut vm, mut rt, freeze_opts) {
+        .Ok(total_bytes) => {
+            if stats || env_cfg.profile_boot {
+                let first_result_ns = std.perf.now_ns() - cli_start_ns
+                std.sys.Stdio.eprintln(
+                    "snapshot: out=$resolved_out bytes=$total_bytes loaded_ns=${vm.load_state.identities.len()} protos=${vm.protos.len()} first_user_proto_id=$first_user_proto_id build_ms=${first_result_ns / 1_000_000u64}"
+                )
+                if merged_profile_opt is .Some(mp) {
+                    std.sys.Stdio.eprintln(jolt.opt.training.format_training_summary(mp))
+                }
+                if precomp_stats_opt is .Some(pst) {
+                    std.sys.Stdio.eprintln(
+                        "snapshot training: selected=${selected_targets.len()} matched=${pst.matched} compiled=${pst.compiled} enclosing_fn=${pst.enclosing_fn_compiled} already=${pst.already_compiled} rejected=${pst.rejected}"
+                    )
+                    std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
+                    if effective_native_cache_dir.is_some() {
+                        std.sys.Stdio.eprintln(format_ncache_cli_stats(first_result_ns, opt.stats))
+                    }
+                }
+            }
+            0
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${jolt.comp.snapshot.format_snapshot_error(err)}")
+            1
+        }
+    }
+}
+
 pub fn run_jolt_cli_in_dir(
     args: Vec<str>,
     project_dir: str,
@@ -4158,6 +5328,20 @@ pub fn run_jolt_cli_in_dir(
         .Some(raw_d) => .Some(resolve_cli_path(project_dir, raw_d))
         .None => match env_cfg.native_cache_dir {
             .Some(raw_d) => .Some(resolve_cli_path(project_dir, raw_d))
+            .None => .None
+        }
+    }
+    let effective_app_image_path: Option<str> = match parsed.app_image_path {
+        .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
+        .None => match env_cfg.app_image_path {
+            .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
+            .None => .None
+        }
+    }
+    let effective_train_out_path: Option<str> = match parsed.train_out_path {
+        .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
+        .None => match env_cfg.train_out_path {
+            .Some(raw_p) => .Some(resolve_cli_path(project_dir, raw_p))
             .None => .None
         }
     }
@@ -4182,11 +5366,63 @@ pub fn run_jolt_cli_in_dir(
         .Bundle { stdlib, out_path, main_ns, includes, stats } => {
             return run_bundle_cmd(project_dir, parsed, env_cfg, stdlib, out_path, main_ns, includes.view_of(), stats, effective_opt_summaries)
         }
+        .Snapshot {
+            out_path,
+            app_name,
+            main_ns,
+            script_path,
+            eval_expr,
+            includes,
+            restore_hooks,
+            training_paths,
+            max_regions,
+            min_weight,
+            stats
+        } => {
+            return run_snapshot_cmd(
+                project_dir,
+                parsed,
+                env_cfg,
+                out_path,
+                app_name,
+                main_ns,
+                script_path,
+                eval_expr,
+                includes.view_of(),
+                restore_hooks.view_of(),
+                training_paths.view_of(),
+                max_regions,
+                min_weight,
+                stats,
+                effective_opt_summaries,
+                effective_native_cache_dir,
+                cli_start_ns
+            )
+        }
         _ => ()
     }
     if env_cfg.tier2_threshold_err is .Some(msg) {
         std.sys.Stdio.eprintln("error: $msg")
         return 2
+    }
+
+    let compile_training_profile_opt: Option<jolt.opt.training.TrainingProfile> = .None
+    let compile_training_targets: Vec<jolt.opt.training.HotRegionRecord> = []
+    let has_compile_training = false
+    if parsed.mode is .Compile { training_paths, max_regions, min_weight, .. } {
+        if !training_paths.is_empty() {
+            has_compile_training = true
+            match load_and_select_training_targets(project_dir, training_paths.view_of(), max_regions, min_weight) {
+                .Ok((merged, sel)) => {
+                    compile_training_profile_opt = .Some(move merged)
+                    compile_training_targets = move sel
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1
+                }
+            }
+        }
     }
 
     let roots = resolve_roots_for_cli(project_dir, parsed)
@@ -4215,7 +5451,10 @@ pub fn run_jolt_cli_in_dir(
         }
     }
     let loader_opt_summaries = match parsed.mode {
-        .Compile { .. } => effective_opt_summaries
+        .Compile { .. } => match parsed.opt_summaries {
+            .Some(v) => v
+            .None => if has_compile_training { false } else { effective_opt_summaries }
+        }
         _ => match parsed.opt_summaries {
             .Some(v) => v
             .None => false
@@ -4230,10 +5469,49 @@ pub fn run_jolt_cli_in_dir(
         opt_summaries_enabled: loader_opt_summaries
         write_opt_summaries: effective_opt_summaries
     }
-    let boot = boot_vm(env_cfg)
-    let vm = move boot.vm
-    let rt = move boot.rt
-    let first_user_proto_id = vm.protos.len().to_u32()
+    let (vm, rt, boot_ms, core_img_status, mapped_thaw_stats, first_user_proto_id, app_hooks_executed, app_loaded_ns) = match effective_app_image_path {
+        .Some(app_path) => {
+            let t_thaw = std.time.Timer.start()
+            let (fp, lookup) = init_core_host_meta()
+            let thaw_opts = jolt.comp.snapshot.SnapshotThawOptions {
+                expected_fingerprint: fp
+                host_lookup: move lookup
+                run_restore_hooks: true
+            }
+            match jolt.comp.snapshot.read_app_snapshot_file_io(app_path, thaw_opts) {
+                .Ok(thawed) => {
+                    let fup = if thawed.meta.first_user_proto_id > 0u32 && thawed.meta.first_user_proto_id.to_u64() <= thawed.vm.protos.len() {
+                        thawed.meta.first_user_proto_id
+                    } else {
+                        thawed.vm.protos.len().to_u32()
+                    }
+                    let hooks_n = thawed.executed_hooks.len()
+                    let loaded_n = thawed.meta.loaded_ns_count
+                    let no_mapped: Option<jolt.vm.mapped_image.MappedThawStats> = .None
+                    (move thawed.vm, move thawed.rt, t_thaw.elapsed_ms(), "app_snapshot", move no_mapped, fup, hooks_n, loaded_n)
+                }
+                .Err(err) => {
+                    let detail = jolt.comp.snapshot.format_snapshot_error(err)
+                    if jolt.comp.snapshot.is_stale_or_version_error(err) {
+                        std.sys.Stdio.eprintln("error: stale/incompatible application snapshot '$app_path': $detail (rebuild with 'jolt snapshot')")
+                    } else {
+                        std.sys.Stdio.eprintln("error: failed to load application snapshot '$app_path': $detail")
+                    }
+                    return 1
+                }
+            }
+        }
+        .None => {
+            let boot = boot_vm(env_cfg)
+            let fup = boot.vm.protos.len().to_u32()
+            (move boot.vm, move boot.rt, boot.boot_ms, boot.core_img_status, move boot.mapped_thaw_stats, fup, 0u64, 0u64)
+        }
+    }
+    if effective_train_out_path.is_some() {
+        let _ = jolt.vm.var_ns.intern_ns(mut vm.env, jolt.comp.snapshot.RESTORE_HOOKS_NS)
+        let tvid = jolt.vm.var_ns.intern_var(mut vm.env, jolt.comp.snapshot.RESTORE_HOOKS_NS, jolt.comp.snapshot.TRAINING_ACTIVE_VAR)
+        jolt.vm.var_ns.set_var_root(mut vm.env, tvid, jolt.vm.value.JVal.bool_val(true))
+    }
     vm.gc_profile_enabled = env_cfg.profile_boot
     vm.min_gc_threshold = 0u64
     vm.heap.gc_adaptive = true
@@ -4293,7 +5571,7 @@ pub fn run_jolt_cli_in_dir(
         jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
     }
     if parsed.mode is .Compile { dump_ir, .. } {
-        let opts = parse_opt_compile_opts(first_user_proto_id, dump_ir, effective_opt_summaries, effective_native_cache_dir)
+        let opts = parse_opt_compile_opts(first_user_proto_id, dump_ir, loader_opt_summaries, effective_native_cache_dir)
         match jolt.opt.runtime.OptEngine.new(opts) {
             .Ok(e) => opt = move e
             .Err(msg) => {
@@ -4391,7 +5669,7 @@ pub fn run_jolt_cli_in_dir(
             jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
             set_file_var(mut vm, "NO_SOURCE_PATH")
             let eval_res = if lazy_tier2_active {
-                eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, expr, "<expr>")
+                eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, [], mut pool_h, mc_task_ch, mut cur_ns, expr, "<expr>")
             } else {
                 eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, expr, "<expr>")
             }
@@ -4457,7 +5735,7 @@ pub fn run_jolt_cli_in_dir(
                         }
                         .Ok(src) => {
                             let file_res = if lazy_tier2_active {
-                                eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, src, path)
+                                eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, [], mut pool_h, mc_task_ch, mut cur_ns, src, path)
                             } else {
                                 eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, path)
                             }
@@ -4507,7 +5785,13 @@ pub fn run_jolt_cli_in_dir(
             if is_main {
                 match load_ns_cli(cfg, mut loader, mut vm, mut rt, target, false, false) {
                     .Ok(()) => {
-                        let comp_all_res = if opt.opts.native_cache_dir.is_some() {
+                        let train_precomp_opt: Option<TrainingPrecompileStats> = .None
+                        let comp_all_res: Result<u64, str> = if has_compile_training {
+                            let pst = precompile_training_targets(mut opt, mut vm, first_user_proto_id, compile_training_targets.view_of())
+                            let ccnt = pst.compiled
+                            train_precomp_opt = .Some(pst)
+                            .Ok(ccnt)
+                        } else if opt.opts.native_cache_dir.is_some() {
                             jolt.opt.runtime.compile_all_reachable_cached(mut opt, mut vm)
                         } else {
                             jolt.opt.runtime.compile_all_reachable(mut opt, vm)
@@ -4518,6 +5802,14 @@ pub fn run_jolt_cli_in_dir(
                                 if compile_only {
                                     let first_result_ns = std.perf.now_ns() - cli_start_ns
                                     if stats {
+                                        if compile_training_profile_opt is .Some(mp) {
+                                            std.sys.Stdio.eprintln(jolt.opt.training.format_training_summary(mp))
+                                        }
+                                        if train_precomp_opt is .Some(pst) {
+                                            std.sys.Stdio.eprintln(
+                                                "compile training: selected=${compile_training_targets.len()} matched=${pst.matched} compiled=${pst.compiled} enclosing_fn=${pst.enclosing_fn_compiled} already=${pst.already_compiled} rejected=${pst.rejected}"
+                                            )
+                                        }
                                         std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
                                         if effective_native_cache_dir.is_some() {
                                             std.sys.Stdio.eprintln(format_ncache_cli_stats(first_result_ns, opt.stats))
@@ -4529,7 +5821,8 @@ pub fn run_jolt_cli_in_dir(
                                         exit_code = 1
                                     }
                                 } else {
-                                    if call_main_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut promo, true, mut pool_h, mc_task_ch, target, script_args.view_of()) is .Err(d) {
+                                    let eager_main = !has_compile_training
+                                    if call_main_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_main, mut pool_h, mc_task_ch, target, script_args.view_of()) is .Err(d) {
                                         if rt.exit_code is .Some(code) {
                                             exit_code = code
                                         } else {
@@ -4539,6 +5832,14 @@ pub fn run_jolt_cli_in_dir(
                                     }
                                     let first_result_ns = std.perf.now_ns() - cli_start_ns
                                     if stats {
+                                        if compile_training_profile_opt is .Some(mp) {
+                                            std.sys.Stdio.eprintln(jolt.opt.training.format_training_summary(mp))
+                                        }
+                                        if train_precomp_opt is .Some(pst) {
+                                            std.sys.Stdio.eprintln(
+                                                "compile training: selected=${compile_training_targets.len()} matched=${pst.matched} compiled=${pst.compiled} enclosing_fn=${pst.enclosing_fn_compiled} already=${pst.already_compiled} rejected=${pst.rejected}"
+                                            )
+                                        }
                                         std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
                                         if effective_native_cache_dir.is_some() {
                                             std.sys.Stdio.eprintln(format_ncache_cli_stats(first_result_ns, opt.stats))
@@ -4604,7 +5905,13 @@ pub fn run_jolt_cli_in_dir(
                                 exit_code = 1
                             }
                             .Ok(src) => {
-                                if eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, true, mut pool_h, mc_task_ch, mut cur_ns, src, target) is .Err(d) {
+                                if has_compile_training && vm.protos.len() > first_user_proto_id.to_u64() {
+                                    let _ = precompile_training_targets(mut opt, mut vm, first_user_proto_id, compile_training_targets.view_of())
+                                    opt.compiled_proto_watermark = vm.protos.len().to_u32()
+                                    jit_engine.opt_owned_protos = opt.owned_protos.clone()
+                                }
+                                let eager_script = !has_compile_training
+                                if eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, eager_script, compile_training_targets.view_of(), mut pool_h, mc_task_ch, mut cur_ns, src, target) is .Err(d) {
                                     if rt.exit_code is .Some(code) {
                                         exit_code = code
                                     } else {
@@ -4614,6 +5921,9 @@ pub fn run_jolt_cli_in_dir(
                                 }
                                 let first_result_ns = std.perf.now_ns() - cli_start_ns
                                 if stats {
+                                    if compile_training_profile_opt is .Some(mp) {
+                                        std.sys.Stdio.eprintln(jolt.opt.training.format_training_summary(mp))
+                                    }
                                     std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
                                     if effective_native_cache_dir.is_some() {
                                         std.sys.Stdio.eprintln(format_ncache_cli_stats(first_result_ns, opt.stats))
@@ -4646,7 +5956,7 @@ pub fn run_jolt_cli_in_dir(
                 .Ok(bytes) => {
                     let src = std.bytes.Bytes.into_str_lossy(move bytes)
                     let stdin_res = if lazy_tier2_active {
-                        eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>")
+                        eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, [], mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>")
                     } else {
                         eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>")
                     }
@@ -4671,7 +5981,7 @@ pub fn run_jolt_cli_in_dir(
                 let .Some(line) = jolt.rt.core_natives.read_stdin_line(mut rt) else {
                     if !pending.trim().is_empty() {
                         let repl_tail_res = if lazy_tier2_active {
-                            eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, pending, "<repl>")
+                            eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, [], mut pool_h, mc_task_ch, mut cur_ns, pending, "<repl>")
                         } else {
                             eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, pending, "<repl>")
                         }
@@ -4707,7 +6017,7 @@ pub fn run_jolt_cli_in_dir(
                 }
                 let form_src = std.mem.take(mut pending)
                 let repl_res = if lazy_tier2_active {
-                    eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, mut pool_h, mc_task_ch, mut cur_ns, form_src, "<repl>")
+                    eval_source_cli_with_opt(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut opt, mut promo, false, [], mut pool_h, mc_task_ch, mut cur_ns, form_src, "<repl>")
                 } else {
                     eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, form_src, "<repl>")
                 }
@@ -4762,8 +6072,41 @@ pub fn run_jolt_cli_in_dir(
     jolt.vm.shared_world.SharedWorld.release(move mc_world)
 
     flush_init_trace(mut vm, env_cfg.trace_init)
+    let final_code = match rt.exit_code {
+        .Some(code) => code
+        .None => exit_code
+    }
+    if final_code == 0u8 {
+        if effective_train_out_path is .Some(tout_path) {
+            let profile = jolt.opt.training.collect_training_profile_from_vm(
+                vm,
+                first_user_proto_id,
+                parsed.train_min_calls,
+                parsed.train_min_backedges
+            )
+            ensure_parent_dir_for_file(tout_path)
+            match jolt.opt.training.write_training_profile_file(tout_path, profile) {
+                .Ok(bytes_written) => {
+                    if parsed.stats || env_cfg.profile_boot {
+                        std.sys.Stdio.eprintln(
+                            "${jolt.opt.training.format_training_summary(profile)} out=$tout_path bytes=$bytes_written"
+                        )
+                    }
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: failed to write training profile '$tout_path': ${jolt.opt.training.format_training_error(err)}")
+                    return 1
+                }
+            }
+        }
+    }
     if parsed.stats && !is_compile_mode {
         let first_result_ns = std.perf.now_ns() - cli_start_ns
+        if effective_app_image_path is .Some(app_p) {
+            std.sys.Stdio.eprintln(
+                "app snapshot: path=$app_p boot_ms=$boot_ms loaded_ns=$app_loaded_ns hooks_run=$app_hooks_executed"
+            )
+        }
         std.sys.Stdio.eprintln(jolt.opt.promotion.format_promotion_stats(promo.stats))
         std.sys.Stdio.eprintln(jolt.opt.runtime.format_stats(opt.stats))
         if effective_native_cache_dir.is_some() {
@@ -4772,10 +6115,9 @@ pub fn run_jolt_cli_in_dir(
         std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
     }
     if env_cfg.profile_boot {
-        print_profile_boot(boot.boot_ms, loader.stats, vm.load_state, opt.stats, promo.stats, effective_opt_summaries, boot.core_img_status, boot.mapped_thaw_stats, vm.heap, jit_engine.stats, vm.gc_profile)
+        print_profile_boot(boot_ms, loader.stats, vm.load_state, opt.stats, promo.stats, effective_opt_summaries, core_img_status, mapped_thaw_stats, vm.heap, jit_engine.stats, vm.gc_profile)
     }
-    if rt.exit_code is .Some(code) { return code }
-    exit_code
+    final_code
 }
 
 pub fn run_jolt_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
