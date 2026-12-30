@@ -385,6 +385,7 @@ pub struct Vm {
     pub multicore_active: bool
     pub active_txn_count: u32
     pub opt_sync_entries: Vec<(u64, u32, u8)>
+    pub load_state: jolt.vm.load_state.VmLoadState = jolt.vm.load_state.VmLoadState.new()
 }
 
 pub fn restore_fiber_slot(mut vm: Vm, slot: u32) {
@@ -709,6 +710,7 @@ pub fn Vm.invalidate_proto_caches(mut vm: Vm) {
     vm.proto_roots.invalidate()
     vm.numeric_reducer = jolt.vm.chunk_math.Program.new()
     vm.macro_call_protos.clear()
+    vm.load_state.prune_proto_provenance(vm.protos.len())
     vm.proto_cache_epoch += 1u64
 }
 
@@ -772,6 +774,7 @@ pub fn Vm.new() -> Vm {
         multicore_active: false
         active_txn_count: 0u32
         opt_sync_entries: []
+        load_state: jolt.vm.load_state.VmLoadState.new()
     }
     vm.protos.push(build_boot_thunk_proto(0u32))
     vm.protos.push(build_boot_call1_proto(1u32))
@@ -11462,25 +11465,267 @@ pub fn run_scheduler_with(
     vm.external_gc_driver = prev_ext
 }
 
-pub fn run_scheduler_with_gc(
-    mut vm: Vm,
-    handler: (mut Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) {
-    run_scheduler_resumable(mut vm) { mut vm2, ev, hid, args, _ri =>
-        if ev == DRIVER_EVENT_GC {
-            let _ = handler(mut vm2, true, 0u32, [])
-            .Return(jolt.vm.value.JVal.nil())
-        } else if ev == DRIVER_EVENT_WAIT_EVENTS || ev == DRIVER_EVENT_POLL_NOW {
-            .Return(jolt.vm.value.JVal.nil())
-        } else if ev == DRIVER_EVENT_HOST_CALL {
-            match handler(mut vm2, false, hid, args) {
-                .Ok(v) => .Return(v)
-                .Err(e) => .Throw(e)
+pub struct SchedGcState {
+    prev_ext: bool
+    saved_cur_slot: u32
+    saved_host_ret_reg: u16
+    saved_host_is_tail: bool
+    next_gc_poll_step: u64
+    slot: u32
+    slice_budget: u64
+    in_fiber: bool
+    pending_res: Option<DispatchResult>
+    host_arg_mark: u64
+    host_ret_reg: u16
+    host_is_tail: bool
+    gc_resume: u8
+    gc_restore_running: bool
+}
+
+pub enum SchedGcPause {
+    Done
+    Gc
+    HostCall { host_fn_id: u32, args: Vec<jolt.vm.value.JVal> }
+}
+
+pub fn sched_gc_begin(mut vm: Vm) -> SchedGcState {
+    let prev_ext = vm.external_gc_driver
+    let saved_cur_slot = vm.cur_fiber_slot
+    let saved_host_ret_reg = vm.cur_host_ret_reg
+    let saved_host_is_tail = vm.cur_host_is_tail
+    vm.external_gc_driver = true
+    vm.scheduler_depth += 1u32
+    SchedGcState {
+        prev_ext
+        saved_cur_slot
+        saved_host_ret_reg
+        saved_host_is_tail
+        next_gc_poll_step: next_vm_gc_poll_target(vm.step_count)
+        slot: jolt.vm.value.NO_ID
+        slice_budget: 0u64
+        in_fiber: false
+        pending_res: .None
+        host_arg_mark: 0u64
+        host_ret_reg: 0u16
+        host_is_tail: false
+        gc_resume: 0u8
+        gc_restore_running: false
+    }
+}
+
+pub fn sched_gc_next(mut vm: Vm, mut st: SchedGcState) -> SchedGcPause {
+    if st.gc_resume != 0u8 {
+        let rkind = st.gc_resume
+        let restore_running = st.gc_restore_running
+        st.gc_resume = 0u8
+        st.gc_restore_running = false
+        let slot = st.slot
+        let su = slot.to_u64()
+        if rkind == 1u8 {
+            if restore_running && jolt.vm.fiber.can_resume_fiber(vm, slot) {
+                vm.fibers[su].mutator_state = .Running
             }
-        } else {
-            .Throw(make_throwable(mut vm2, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled host resume in run_scheduler_with_gc", jolt.vm.value.JVal.nil()))
+            if vm.step_count >= st.next_gc_poll_step {
+                st.next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+            }
+            if !jolt.vm.fiber.can_resume_fiber(vm, slot) {
+                st.in_fiber = false
+            } else if st.slice_budget == 0u64 {
+                jolt.vm.fiber.enqueue_preempted(mut vm, slot)
+                st.in_fiber = false
+            }
+        } else if rkind == 2u8 {
+            st.next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+            if !jolt.vm.fiber.can_resume_fiber(vm, slot) {
+                st.in_fiber = false
+            } else {
+                vm.fibers[su].mutator_state = .Running
+                if st.slice_budget == 0u64 {
+                    jolt.vm.fiber.enqueue_preempted(mut vm, slot)
+                    st.in_fiber = false
+                }
+            }
+        } else if rkind == 3u8 {
+            st.in_fiber = false
+        } else if rkind == 4u8 {
+            st.next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+            st.in_fiber = false
+        }
+        if !st.in_fiber {
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
         }
     }
+
+    loop {
+        if !st.in_fiber {
+            let .Some(slot) = jolt.vm.fiber.pop_ready(mut vm) else {
+                return .Done
+            }
+            restore_fiber_slot(mut vm, slot)
+            let su = slot.to_u64()
+            vm.fibers[su].state = .Running
+            vm.fibers[su].mutator_state = .Running
+            st.slot = slot
+            st.slice_budget = if vm.preempt_quantum > 0 { vm.preempt_quantum } else { jolt.vm.fiber.DEFAULT_PREEMPT_TICKS }
+            st.in_fiber = true
+            st.pending_res = .None
+        }
+        let slot = st.slot
+        let su = slot.to_u64()
+        let pending_res = match std.mem.take(mut st.pending_res) {
+            .Some(r) => move r
+            .None => {
+                let (res, ticks) = run_current_fiber_until_pause_with_ticks(mut vm, st.slice_budget)
+                st.slice_budget = if ticks >= st.slice_budget { 0u64 } else { st.slice_budget - ticks }
+                move res
+            }
+        }
+        let keep_fiber = true
+        loop {
+            match move pending_res {
+                .Continue => {
+                    if vm.step_count >= st.next_gc_poll_step || st.slice_budget == 0u64 {
+                        if vm.step_count >= st.next_gc_poll_step {
+                            st.next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+                        }
+                        if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+                            let restore_running = jolt.vm.fiber.can_resume_fiber(vm, slot)
+                            if restore_running { vm.fibers[su].mutator_state = .AtSafepoint }
+                            st.gc_resume = 1u8
+                            st.gc_restore_running = restore_running
+                            return .Gc
+                        }
+                    }
+                    if !jolt.vm.fiber.can_resume_fiber(vm, slot) {
+                        keep_fiber = false
+                    } else if st.slice_budget == 0u64 {
+                        jolt.vm.fiber.enqueue_preempted(mut vm, slot)
+                        keep_fiber = false
+                    }
+                    break
+                }
+                .GcSafepoint => {
+                    st.gc_resume = 2u8
+                    st.gc_restore_running = false
+                    return .Gc
+                }
+                .ExternalHost { host_fn_id, argc, a0, a1, a2, a3, extra, ret_reg, is_tail } => {
+                    let arg_mark = jolt.vm.heap.root_mark(vm.heap)
+                    let args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(argc.to_u64())
+                    if argc <= 4u16 {
+                        if argc >= 1u16 { jolt.vm.heap.push_root(mut vm.heap, a0); args.push(a0) }
+                        if argc >= 2u16 { jolt.vm.heap.push_root(mut vm.heap, a1); args.push(a1) }
+                        if argc >= 3u16 { jolt.vm.heap.push_root(mut vm.heap, a2); args.push(a2) }
+                        if argc >= 4u16 { jolt.vm.heap.push_root(mut vm.heap, a3); args.push(a3) }
+                    } else {
+                        for a in extra {
+                            jolt.vm.heap.push_root(mut vm.heap, a)
+                            args.push(a)
+                        }
+                    }
+                    vm.cur_host_ret_reg = ret_reg
+                    vm.cur_host_is_tail = is_tail
+                    st.host_arg_mark = arg_mark
+                    st.host_ret_reg = ret_reg
+                    st.host_is_tail = is_tail
+                    return .HostCall { host_fn_id, args: move args }
+                }
+                .ResumeHostCont => {
+                    if st.slice_budget == 0u64 {
+                        jolt.vm.fiber.enqueue_preempted(mut vm, slot)
+                        keep_fiber = false
+                        break
+                    }
+                    let .Some((ri, state_vec)) = prepare_host_resume_args(vm, slot) else {
+                        let exc = make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "invalid host continuation resume", jolt.vm.value.JVal.nil())
+                        pending_res = raise_exc(mut vm, slot, exc)
+                        continue
+                    }
+                    let rm = jolt.vm.heap.root_mark(vm.heap)
+                    jolt.vm.heap.push_root(mut vm.heap, ri.val)
+                    for sv in state_vec { jolt.vm.heap.push_root(mut vm.heap, sv) }
+                    vm.cur_host_ret_reg = 0u16
+                    vm.cur_host_is_tail = false
+                    let hstep: HostStepResult = if ri.cont_kind >= VM_CONT_MIN {
+                        resume_vm_internal_cont(mut vm, slot, ri, state_vec)
+                    } else {
+                        .Throw(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled host resume in run_scheduler_with_gc", jolt.vm.value.JVal.nil()))
+                    }
+                    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+                    vm.step_count += 1u64
+                    if st.slice_budget > 0u64 { st.slice_budget -= 1u64 }
+                    pending_res = apply_host_resume_result(mut vm, slot, ri.mode, move hstep, 0u64)
+                }
+                .Yield | .Park => {
+                    if vm.step_count >= st.next_gc_poll_step {
+                        st.next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+                    }
+                    if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+                        st.gc_resume = 3u8
+                        st.gc_restore_running = false
+                        return .Gc
+                    }
+                    keep_fiber = false
+                    break
+                }
+                .JitRequest { .. } => {
+                    break
+                }
+                .FinishDone(v) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, slot, false, v)
+                    if vm.step_count >= st.next_gc_poll_step || st.slice_budget == 0u64 {
+                        if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+                            st.gc_resume = 4u8
+                            st.gc_restore_running = false
+                            return .Gc
+                        }
+                        st.next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+                    }
+                    keep_fiber = false
+                    break
+                }
+                .FinishDead(e) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, slot, true, e)
+                    if vm.step_count >= st.next_gc_poll_step || st.slice_budget == 0u64 {
+                        if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+                            st.gc_resume = 4u8
+                            st.gc_restore_running = false
+                            return .Gc
+                        }
+                        st.next_gc_poll_step = next_vm_gc_poll_target(vm.step_count)
+                    }
+                    keep_fiber = false
+                    break
+                }
+            }
+        }
+        if !keep_fiber {
+            st.in_fiber = false
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+        }
+    }
+}
+
+pub fn sched_gc_deliver(
+    mut vm: Vm,
+    mut st: SchedGcState,
+    res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) {
+    vm.cur_fiber_slot = st.slot
+    jolt.vm.heap.pop_roots(mut vm.heap, st.host_arg_mark)
+    let hstep: HostStepResult = match res {
+        .Ok(v) => .Return(v)
+        .Err(e) => .Throw(e)
+    }
+    st.pending_res = .Some(apply_host_call_result(mut vm, st.slot, st.host_ret_reg, st.host_is_tail, move hstep, 0u64))
+}
+
+pub fn sched_gc_end(mut vm: Vm, move st: SchedGcState) {
+    if vm.scheduler_depth > 0u32 { vm.scheduler_depth -= 1u32 }
+    vm.external_gc_driver = st.prev_ext
+    vm.cur_fiber_slot = st.saved_cur_slot
+    vm.cur_host_ret_reg = st.saved_host_ret_reg
+    vm.cur_host_is_tail = st.saved_host_is_tail
 }
 
 pub fn call_value(mut vm: Vm, callee: jolt.vm.value.JVal, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {

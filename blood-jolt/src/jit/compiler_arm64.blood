@@ -1705,7 +1705,7 @@ priv fn emit_sp_take_successor(mut a: jolt.jit.arm64_asm.AsmBuf, hit_lbl: u64, m
 // instruction branches on this register and neither successor reads it.
 // No child protos are available here, so closure creation is conservative.
 priv fn sp_seq_presence_only(plan: jolt.jit.plan.JitPlan, i: u64, dst: u16) -> bool {
-    if dst >= 64u16 || i + 2u64 >= plan.insns.len() { return false }
+    if !plan.opt_loop_headers.is_empty() || dst >= 64u16 || i + 2u64 >= plan.insns.len() { return false }
     let (condition, target) = match plan.insns[i + 1u64].op {
         .JumpIfNil { cond, target_pc, .. } | .JumpIfNotNil { cond, target_pc, .. }
         | .JumpIfFalsy { cond, target_pc, .. } | .JumpIfTruthy { cond, target_pc, .. } => (cond, target_pc)
@@ -1724,6 +1724,7 @@ priv fn emit_sp_lazy_head(
     mut a: jolt.jit.arm64_asm.AsmBuf, plan: jolt.jit.plan.JitPlan,
     labels: [u64], i: u64, base: u16
 ) {
+    if !plan.opt_loop_headers.is_empty() { return }
     if i + 5 >= plan.insns.len() || plan.block_offset[i + 5] != 0 { return }
     let .Move { dst: src, src: from } = plan.insns[i + 1].op else { return }
     if src == base || from != base { return }
@@ -5307,7 +5308,7 @@ priv fn emit_numeric_leaf(
     known_vars_len: u64
 ) -> u32 {
     let n = plan.insns.len()
-    if (n != 2 && n != 3) || plan.arities.len() != 1 || !plan.handler_pcs.is_empty() { return 0 }
+    if !plan.opt_loop_headers.is_empty() || (n != 2 && n != 3) || plan.arities.len() != 1 || !plan.handler_pcs.is_empty() { return 0 }
     let ar = plan.arities[0]
     if ar.is_variadic || ar.entry_pc != 0 { return 0 }
     if (n == 2 && ar.param_count != 2) || (n == 3 && ar.param_count != 1) { return 0 }
@@ -5422,6 +5423,14 @@ pub fn compile_sparkplug_arm64_full(
     }
     for i in 0..plan.handler_pcs.len() {
         let hpc = plan.handler_pcs[i]
+        let _ = resume_pc_set.insert(hpc)
+        if hpc.to_u64() < plan.pc_to_insn.len() {
+            let idx = plan.pc_to_insn[hpc.to_u64()]
+            if idx >= 0 { is_jump_target[idx.to_u64()] = true }
+        }
+    }
+    for i in 0..plan.opt_loop_headers.len() {
+        let hpc = plan.opt_loop_headers[i]
         let _ = resume_pc_set.insert(hpc)
         if hpc.to_u64() < plan.pc_to_insn.len() {
             let idx = plan.pc_to_insn[hpc.to_u64()]
@@ -5574,6 +5583,18 @@ pub fn compile_sparkplug_arm64_full(
         a.bind_label(insn_labels[i])
         if resume_pc_set.contains(pc) {
             resume_entries.push((pc, a.len().to_u32()))
+        }
+        if plan.opt_header_flags[i] {
+            let bail_opt = get_bail_label(
+                mut a,
+                mut stubs,
+                pc,
+                jolt.jit.host.BAIL_OPT_HEADER,
+                jolt.jit.host.BAIL_PHASE_BEFORE_INSN,
+                0u64
+            )
+            let _ = a.b_label(bail_opt)
+            continue
         }
 
         // Strict block-start quantum check so straight-line blocks never overshoot REG_STEPS (H-02).

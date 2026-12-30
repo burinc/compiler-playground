@@ -69,6 +69,7 @@ pub struct ModuleIndex {
     pub core_hids: Map<u32, CoreOp>
     pub core_var_ids: Map<u32, CoreOp>
     pub proto_wrappers: Map<u32, ProtocolMethodInfo>
+    pub proto_wrappers_by_sub_pid: Map<u32, ProtocolMethodInfo>
     pub proto_param_hints: Map<u64, Vec<jolt.opt.ir.TypeTag>>
     pub type_fields: Vec<Vec<u32>>
     pub type_mutables: Vec<Vec<bool>>
@@ -286,12 +287,16 @@ priv fn tag_val_to_array_hint(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) ->
         if s == "floats" || s == "[F" { return .ArrayFloat }
         if s == "longs" || s == "[J" { return .ArrayLong }
         if s == "ints" || s == "[I" { return .ArrayInt }
+        if s == "shorts" || s == "[S" { return .ArrayShort }
+        if s == "bytes" || s == "[B" { return .ArrayByte }
     } else if v.is_string() {
         let s: view str = jolt.vm.intern.get_str_view(heap.intern.strings, v.as_string_id())
         if s == "doubles" || s == "[D" { return .ArrayDouble }
         if s == "floats" || s == "[F" { return .ArrayFloat }
         if s == "longs" || s == "[J" { return .ArrayLong }
         if s == "ints" || s == "[I" { return .ArrayInt }
+        if s == "shorts" || s == "[S" { return .ArrayShort }
+        if s == "bytes" || s == "[B" { return .ArrayByte }
     }
     .Any
 }
@@ -433,11 +438,13 @@ pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
     }
 
     let proto_wrappers: Map<u32, ProtocolMethodInfo> = Map.new()
+    let proto_wrappers_by_sub_pid: Map<u32, ProtocolMethodInfo> = Map.new()
     let user_proto_ids: Vec<u32> = []
     for pi in 0..vm.protos.len() {
         let proto = vm.protos[pi]
         if inspect_proto_wrapper(vm, proto) is .Some(info) {
             proto_wrappers.insert(proto.id, info)
+            proto_wrappers_by_sub_pid.insert(info.proto_id_obj, info)
         } else if proto.id > jolt.vm.eval.SHARED_THUNK_PROTO_ID {
             user_proto_ids.push(proto.id)
         }
@@ -466,6 +473,7 @@ pub fn ModuleIndex.build(vm: jolt.vm.eval.Vm) -> ModuleIndex {
         core_hids: move core_hids
         core_var_ids: move core_var_ids
         proto_wrappers: move proto_wrappers
+        proto_wrappers_by_sub_pid: move proto_wrappers_by_sub_pid
         proto_param_hints: move proto_param_hints
         type_fields: move type_fields
         type_mutables: move type_mutables
@@ -486,20 +494,30 @@ pub fn lookup_param_hints(m: ModuleIndex, proto_id: u32, param_count: u16) -> Op
     .None
 }
 
-pub fn lookup_var(m: ModuleIndex, vid: u32) -> Option<VarInfo> {
-    let u = vid.to_u64()
-    if m.vars.get_view(u) is .Some(v) {
-        return .Some(VarInfo {
-            var_id: v.var_id
-            ns_name: v.ns_name.clone()
-            sym_name: v.sym_name.clone()
-            root: v.root
-            root_version: v.root_version
-            is_dynamic: v.is_dynamic
-            is_redef: v.is_redef
-            ever_bound: v.ever_bound
-            direct_linkable: v.direct_linkable
-        })
+pub fn lookup_var(m: ModuleIndex, vid: u32) -> Option<view VarInfo> {
+    m.vars.get_view(vid.to_u64())
+}
+
+pub fn lookup_var_by_name(vm: jolt.vm.eval.Vm, ns_name: str, sym_name: str) -> Option<u32> {
+    jolt.vm.var_ns.find_var(vm.env, ns_name, sym_name)
+}
+
+pub fn lookup_host_id_by_name(vm: jolt.vm.eval.Vm, host_name: str) -> Option<u32> {
+    if vm.host_fn_by_name.get_view(host_name) is .Some(hid) {
+        .Some(hid)
+    } else {
+        .None
+    }
+}
+
+pub fn closure_proto_if_no_upvals(vm: jolt.vm.eval.Vm, val: jolt.vm.value.JVal) -> Option<u32> {
+    if !val.is_obj() { return .None }
+    let u = val.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    if vm.heap.objs[u].obj is .Closure { proto_id, upvalues, .. } {
+        if upvalues.is_empty() {
+            return .Some(proto_id)
+        }
     }
     .None
 }
@@ -509,6 +527,16 @@ pub fn lookup_math_member(_vm: jolt.vm.eval.Vm, cls_str: str, mem_str: str, arit
         return jolt.opt.math.lookup_math_slot(mem_str, arity)
     }
     .None
+}
+
+pub fn is_inline_math_member(cls_str: str, mem_str: str, arity: u16) -> bool {
+    if arity != 1u16 || (cls_str != "java.lang.Math" && cls_str != "Math") {
+        return false
+    }
+    match mem_str {
+        "sqrt" | "abs" | "floor" | "ceil" | "rint" => true
+        _ => false
+    }
 }
 
 pub fn recognize_core_op(m: ModuleIndex, vid: u32) -> CoreOp {
@@ -521,6 +549,42 @@ pub fn recognize_core_hid(m: ModuleIndex, hid: u32) -> CoreOp {
 
 pub fn lookup_proto_wrapper(m: ModuleIndex, pid: u32) -> Option<ProtocolMethodInfo> {
     if m.proto_wrappers.get_view(pid) is .Some(info) { .Some(info) } else { .None }
+}
+
+pub fn lookup_proto_wrapper_by_sub_pid(m: ModuleIndex, sub_pid: u32) -> Option<ProtocolMethodInfo> {
+    if m.proto_wrappers_by_sub_pid.get_view(sub_pid) is .Some(info) { .Some(info) } else { .None }
+}
+
+pub fn proto_has_any_capture_free_impl_for_arity(vm: jolt.vm.eval.Vm, sub_pid: u32, argc: u16) -> bool {
+    if sub_pid.to_u64() >= vm.env.protocols.len() { return false }
+    let proto_oid = vm.env.protocols[sub_pid.to_u64()]
+    let pu = proto_oid.to_u64()
+    if pu >= vm.heap.objs.len() || !vm.heap.objs[pu].alive { return false }
+    match vm.heap.objs[pu].obj {
+        .Protocol(pb) => {
+            let pdata = pb.view()
+            for tid in pdata.impls.keys_view() {
+                if pdata.impls.get_view(tid) is .Some(fns) {
+                    if !fns.is_empty() {
+                        if closure_proto_if_no_upvals(vm, fns[0]) is .Some(impl_pid) {
+                            let ipu = impl_pid.to_u64()
+                            if ipu < vm.protos.len() && !vm.protos[ipu].jit_disabled {
+                                let ip = vm.protos[ipu]
+                                for ai in 0u64..ip.arities.len() {
+                                    let ar = ip.arities[ai]
+                                    if !ar.is_variadic && ar.param_count == argc {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
 }
 
 // Returns (impl_proto_id, proto_obj_oid, proto_version) when wrapper_pid dispatches

@@ -12,6 +12,7 @@ on:
       - 'benchmarks/blood-gate/**'
       - 'ci/blood-lint.sh'
       - 'ci/install-blood.sh'
+      - 'ci/opt-debian.sh'
       - 'Makefile'
       - '.github/workflows/blood-jolt.yml'
   push:
@@ -59,6 +60,8 @@ jobs:
         run: |
           make katamari-smoke
           test "$(./target/blood-jolt/jolt -e '(+ 1 (* 2 3))')" = "7"
+      - name: Native x86-64 opt smoke
+        run: ci/opt-debian.sh --skip-lint-build
       - name: Test light-cljs namespace compilation and the JS runtime
         working-directory: light-cljs
         run: |

@@ -903,18 +903,67 @@ pub fn ns_to_rel_paths(ns_name: str) -> Vec<str> {
 }
 
 /// Locate the first existing source file for `ns_name` across `roots` in exact
-/// root order and Jolt extension precedence (`.jolt`, `.clj`, `.cljc`).
-pub fn find_ns_file(roots: [str], ns_name: str) -> Option<str> needs { std.sys.Fs } {
+/// root order and Jolt extension precedence (`.jolt`, `.clj`, `.cljc`), returning
+/// both the resolved filesystem path and the portable root-relative path.
+pub fn find_ns_file_with_rel(roots: [str], ns_name: str) -> Option<(str, str)> needs { std.sys.Fs } {
     let rels = ns_to_rel_paths(ns_name)
     for r in 0..roots.len() {
         for e in 0..rels.len() {
             let candidate = resolve_against(roots[r], rels[e])
             if fs_exists(candidate) {
-                return .Some(move candidate)
+                return .Some((move candidate, rels[e].clone()))
             }
         }
     }
     .None
+}
+
+/// Locate the first existing source file for `ns_name` across `roots` in exact
+/// root order and Jolt extension precedence (`.jolt`, `.clj`, `.cljc`).
+pub fn find_ns_file(roots: [str], ns_name: str) -> Option<str> needs { std.sys.Fs } {
+    match find_ns_file_with_rel(roots, ns_name) {
+        .Some((path, _)) => .Some(move path)
+        .None => .None
+    }
+}
+
+/// Convert a root-relative Clojure source path (e.g. `clojure/core/rrb_vector.clj`)
+/// back to its canonical namespace name (`clojure.core.rrb-vector`).
+pub fn rel_path_to_ns_name(rel: str) -> Option<str> {
+    let clean = if rel.starts_with("/") {
+        let tail: view str = rel[1..rel.len()]
+        tail.to_owned()
+    } else {
+        rel.clone()
+    }
+    let stem = if clean.ends_with(".jolt") {
+        let s: view str = clean[0..(clean.len() - 5)]
+        s.to_owned()
+    } else if clean.ends_with(".cljc") {
+        let s: view str = clean[0..(clean.len() - 5)]
+        s.to_owned()
+    } else if clean.ends_with(".clj") {
+        let s: view str = clean[0..(clean.len() - 4)]
+        s.to_owned()
+    } else {
+        return .None
+    }
+    if stem.is_empty() {
+        return .None
+    }
+    let sb: [u8] = stem
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    for b in sb {
+        if b == '/' || b == '\\' {
+            out.push_byte('.')
+        } else if b == '_' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let res = try out.to_str()
+    res.ok()
 }
 
 // ---------------------------------------------------------------------------

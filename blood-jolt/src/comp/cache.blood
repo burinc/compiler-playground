@@ -369,9 +369,22 @@ pub enum CachedConstObj {
     GuardedFn { var_idx: u32 }
 }
 
+pub struct InstalledNsResult {
+    pub entry_proto_ids: Vec<u32>
+    pub base_proto_id: u32
+    pub proto_count: u32
+    pub local_to_live_protos: Vec<u32>
+}
+
+pub struct EncodedNsWithSummary {
+    pub artifact_bytes: Vec<u8>
+    pub summary_bytes: Vec<u8>
+}
+
 pub struct CachedNsEntry {
     pub source_hash: u64
     pub dep_macro_hash: u64
+    pub payload_checksum: u64 = 0u64
     pub ns_spec: CachedNsSpec
     pub def_vars: Vec<CachedVarDecl>
     pub var_refs: Vec<(str, str)>
@@ -1530,11 +1543,16 @@ priv fn encode_const_objs(objs: [CachedConstObj]) -> std.bytes.Bytes {
     move out
 }
 
-priv fn encode_protos(entry_indices: [u32], protos: [jolt.vm.bytecode.FnProto]) -> std.bytes.Bytes {
+priv fn encode_protos(
+    entry_indices: [u32],
+    protos: [jolt.vm.bytecode.FnProto]
+) -> (std.bytes.Bytes, Vec<jolt.comp.summary.ProtoBodySpan>) {
     let out = std.bytes.Bytes.with_capacity(protos.len() * 128 + 16)
     push_u32_slice(mut out, entry_indices)
     out.push_u32_le(protos.len().to_u32())
+    let body_spans: Vec<jolt.comp.summary.ProtoBodySpan> = Vec.with_capacity(protos.len())
     for i in 0..protos.len() {
+        let start_off = out.len()
         let p = protos[i]
         push_str(mut out, p.name)
         push_str(mut out, p.ns_name)
@@ -1581,22 +1599,29 @@ priv fn encode_protos(entry_indices: [u32], protos: [jolt.vm.bytecode.FnProto]) 
         }
 
         push_u32_slice(mut out, p.line_table)
+        let end_off = out.len()
+        body_spans.push(jolt.comp.summary.ProtoBodySpan {
+            local_proto_idx: i.to_u32()
+            body_offset: start_off
+            body_len: end_off - start_off
+        })
     }
-    move out
+    (move out, move body_spans)
 }
 
 // ============================================================================
 // Public encode API
 // ============================================================================
 
-pub fn encode_cached_ns(
+priv fn encode_cached_ns_core(
     vm: jolt.vm.eval.Vm,
     ns_spec: CachedNsSpec,
     entry_proto_ids: [u32],
     def_var_ids: [u32],
     source_hash: u64,
-    dep_macro_hash: u64
-) -> Result<Vec<u8>, str> {
+    dep_macro_hash: u64,
+    build_summary: bool
+) -> Result<EncodedNsWithSummary, str> {
     let (captured_pids, proto_map, entry_indices) = collect_reachable_protos(vm, entry_proto_ids)?
     let tab = EncodeSymTab.new()
 
@@ -1699,7 +1724,7 @@ pub fn encode_cached_ns(
     let sec_vars = encode_def_vars(def_vars)
     let sec_sym = encode_symtab(tab)
     let sec_objs = encode_const_objs(tab.const_objs)
-    let sec_protos = encode_protos(entry_indices, rel_protos)
+    let (sec_protos, body_spans) = encode_protos(entry_indices, rel_protos)
 
     let payload = std.bytes.Bytes.with_capacity(
         sec_ns.len() + sec_vars.len() + sec_sym.len() + sec_objs.len() + sec_protos.len() + 64
@@ -1728,7 +1753,56 @@ pub fn encode_cached_ns(
     out.push_u64_le(payload_bytes.len())
     out.push_u64_le(checksum)
     out.push_bytes(payload_bytes)
-    .Ok(std.bytes.Bytes.into_vec(move out))
+    let artifact_bytes = std.bytes.Bytes.into_vec(move out)
+
+    let summary_bytes: Vec<u8> = if build_summary {
+        match jolt.comp.summary.build_namespace_summary(
+            vm,
+            ns_spec.name,
+            source_hash,
+            dep_macro_hash,
+            checksum,
+            captured_pids.view_of(),
+            proto_map,
+            body_spans.view_of()
+        ) {
+            .Ok(ns_summary) => match jolt.comp.summary.encode_namespace_summary(ns_summary) {
+                .Ok(sb) => move sb
+                .Err(_) => []
+            }
+            .Err(_) => []
+        }
+    } else {
+        []
+    }
+
+    .Ok(EncodedNsWithSummary {
+        artifact_bytes: move artifact_bytes
+        summary_bytes: move summary_bytes
+    })
+}
+
+pub fn encode_cached_ns(
+    vm: jolt.vm.eval.Vm,
+    ns_spec: CachedNsSpec,
+    entry_proto_ids: [u32],
+    def_var_ids: [u32],
+    source_hash: u64,
+    dep_macro_hash: u64
+) -> Result<Vec<u8>, str> {
+    let res = encode_cached_ns_core(vm, ns_spec, entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, false)?
+    .Ok(move res.artifact_bytes)
+}
+
+pub fn encode_cached_ns_with_summary(
+    vm: jolt.vm.eval.Vm,
+    ns_spec: CachedNsSpec,
+    entry_proto_ids: [u32],
+    def_var_ids: [u32],
+    source_hash: u64,
+    dep_macro_hash: u64
+) -> Result<EncodedNsWithSummary, str> {
+    encode_cached_ns_core(vm, ns_spec, entry_proto_ids, def_var_ids, source_hash, dep_macro_hash, true)
 }
 
 // ============================================================================
@@ -2540,6 +2614,7 @@ pub fn decode_cached_ns(
     .Ok(CachedNsEntry {
         source_hash
         dep_macro_hash
+        payload_checksum: stored_checksum
         ns_spec: move ns_spec
         def_vars: move def_vars
         var_refs: move symtab.var_refs
@@ -3052,8 +3127,8 @@ pub fn commit_install_tx(mut vm: jolt.vm.eval.Vm, move _tx: EnvInstallTx) {
 }
 
 pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
-    vm.invalidate_proto_caches()
     vm.protos.truncate(tx.orig_protos_len)
+    vm.invalidate_proto_caches()
     vm.ics.get_var.truncate(tx.orig_get_var_ic_len)
     vm.ics.call_direct.truncate(tx.orig_call_direct_ic_len)
     vm.ics.get_keyword.truncate(tx.orig_get_keyword_ic_len)
@@ -3458,7 +3533,7 @@ priv fn install_cached_ns_body(
     planned_def_var_ids: [u32],
     resolved_var_ids: [u32],
     keywords: KeywordIcPlan
-) -> Result<Vec<u32>, str> {
+) -> Result<InstalledNsResult, str> {
     // 4. Intern declared vars (without overwriting existing root/is_bound!).
     let def_var_ids: Vec<u32> = Vec.with_capacity(entry.def_vars.len())
     for i in 0..entry.def_vars.len() {
@@ -3782,13 +3857,22 @@ priv fn install_cached_ns_body(
     for lidx in entry.entry_proto_indices {
         entry_pids.push(base_proto_id + lidx)
     }
-    .Ok(move entry_pids)
+    let local_to_live: Vec<u32> = Vec.with_capacity(entry.protos.len())
+    for i in 0..entry.protos.len() {
+        local_to_live.push(base_proto_id + i.to_u32())
+    }
+    .Ok(InstalledNsResult {
+        entry_proto_ids: move entry_pids
+        base_proto_id
+        proto_count: entry.protos.len().to_u32()
+        local_to_live_protos: move local_to_live
+    })
 }
 
 priv fn install_cached_ns_under_tx(
     mut vm: jolt.vm.eval.Vm,
     entry: CachedNsEntry
-) -> Result<Vec<u32>, str> {
+) -> Result<InstalledNsResult, str> {
     jolt.comp.compiler.ensure_compiler_runtime(mut vm)
 
     let host_ids: Vec<u32> = Vec.with_capacity(entry.host_fn_refs.len())
@@ -3883,7 +3967,7 @@ priv fn install_cached_ns_under_tx(
 pub fn install_cached_ns(
     mut vm: jolt.vm.eval.Vm,
     entry: CachedNsEntry
-) -> Result<Vec<u32>, str> {
+) -> Result<InstalledNsResult, str> {
     // Phase 1: Pure read-only validation BEFORE mutating vm or registering compiler runtime.
     validate_cached_entry_parts(
         entry.class_refs,
