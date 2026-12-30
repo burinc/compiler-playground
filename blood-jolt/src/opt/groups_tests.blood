@@ -183,6 +183,43 @@ test "opt_groups_sig_encoding_and_abi_bounds" {
     let s_fp9 = jolt.opt.ir.encode_sig_bits(fp9.view_of(), .F64)
     assert !jolt.opt.ir.sig_is_valid_for_abi(s_fp9)
 
+    // TargetAbi x86-64 vs ARM64 ABI bounds & register descriptors.
+    let arm_abi = jolt.opt.abi.TargetAbi.arm64()
+    let x64_abi = jolt.opt.abi.TargetAbi.x64()
+    assert jolt.opt.abi.TargetAbi.for_arch(.Arm64) == arm_abi
+    assert jolt.opt.abi.TargetAbi.for_arch(.X86_64) == x64_abi
+    assert x64_abi.max_gp_args == 6u32
+    assert x64_abi.max_fp_args == 8u32
+    assert x64_abi.callee_saved_fp_mask == 0u32
+    assert x64_abi.call_clobber_fp_mask == 0xFFFFu32
+    assert x64_abi.alloc_gp_mask == 0xC3C7u32
+    assert x64_abi.home_gp_mask == 0xC047u32
+    assert x64_abi.callee_saved_gp_mask == 0xC000u32
+    assert x64_abi.call_clobber_gp_mask == 0x0FC7u32
+    assert x64_abi.gp_arg_reg(0u32) == 7u8
+    assert x64_abi.gp_arg_reg(1u32) == 6u8
+    assert x64_abi.gp_arg_reg(2u32) == 2u8
+    assert x64_abi.gp_arg_reg(3u32) == 1u8
+    assert x64_abi.gp_arg_reg(4u32) == 8u8
+    assert x64_abi.gp_arg_reg(5u32) == 9u8
+
+    // 6 GP + 8 FP (= 14 args) fits BOTH x86-64 and ARM64.
+    let x64_max: Vec<jolt.opt.ir.Rep> = [
+        .I64, .I64, .Bool, .JVal, .I64, .I64,
+        .F64, .F32, .F64, .F32, .F64, .F32, .F64, .F32
+    ]
+    let s_x64_max = jolt.opt.ir.encode_sig_bits(x64_max.view_of(), .F64)
+    assert x64_abi.sig_fits_abi(s_x64_max)
+    assert arm_abi.sig_fits_abi(s_x64_max)
+
+    // 7 GP args fits ARM64 (max 8) but MUST be rejected on x86-64 (max 6).
+    let gp7: Vec<jolt.opt.ir.Rep> = [.I64, .I64, .I64, .I64, .I64, .I64, .I64]
+    let s_gp7 = jolt.opt.ir.encode_sig_bits(gp7.view_of(), .I64)
+    assert arm_abi.sig_fits_abi(s_gp7)
+    assert !x64_abi.sig_fits_abi(s_gp7)
+    assert !x64_abi.sig_fits_abi(s16)
+    assert !x64_abi.sig_fits_abi(s_fp9)
+
     // Code budget check (64 KiB = 65_536 bytes exact boundary + overflow safety).
     let cfg = jolt.opt.groups.GroupConfig.default_cfg()
     assert cfg.max_group_members == 8u64

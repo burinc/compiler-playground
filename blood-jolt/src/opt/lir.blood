@@ -292,6 +292,7 @@ pub struct LirExit {
 }
 
 pub struct LirGraph {
+    pub target_arch: jolt.jit.host.JitArch = .Arm64
     pub kind: jolt.opt.ir.OptRegionKind
     pub proto_id: u32
     pub unit_id: u32
@@ -334,6 +335,7 @@ pub fn LirGraph.empty(
     return_rep: jolt.opt.ir.Rep
 ) -> LirGraph {
     LirGraph {
+        target_arch: .Arm64
         kind
         proto_id
         unit_id: 0u32
@@ -371,6 +373,7 @@ pub fn LirGraph.empty(
 
 pub fn LirGraph.duplicate(lir: LirGraph) -> LirGraph {
     LirGraph {
+        target_arch: lir.target_arch
         kind: lir.kind
         proto_id: lir.proto_id
         unit_id: lir.unit_id
@@ -1113,13 +1116,14 @@ priv fn emit_unary(
     .Ok(())
 }
 
-priv fn emit_binary(
+priv fn emit_binary_clobber(
     mut lir: LirGraph,
     node_to_vreg: [u32],
     op: LirOp,
     nid: u32,
     lhs_nid: u32,
     rhs_nid: u32,
+    clobber_gp: u32,
     exit_id: u32,
     imm: u32
 ) -> Result<(), str> {
@@ -1133,8 +1137,21 @@ priv fn emit_binary(
     push_op(mut lir, dst, dst_c, .Def, .Late, .AnyReg)
     push_op(mut lir, lhs, lhs_c, .Use, .Early, .AnyReg)
     push_op(mut lir, rhs, rhs_c, .Use, .Early, .AnyReg)
-    let _ = emit_inst(mut lir, op, start, 3u16, 0u32, 0u32, exit_id, 0u64, imm, NO_ID, NO_ID)
+    let _ = emit_inst(mut lir, op, start, 3u16, clobber_gp, 0u32, exit_id, 0u64, imm, NO_ID, NO_ID)
     .Ok(())
+}
+
+priv fn emit_binary(
+    mut lir: LirGraph,
+    node_to_vreg: [u32],
+    op: LirOp,
+    nid: u32,
+    lhs_nid: u32,
+    rhs_nid: u32,
+    exit_id: u32,
+    imm: u32
+) -> Result<(), str> {
+    emit_binary_clobber(mut lir, node_to_vreg, op, nid, lhs_nid, rhs_nid, 0u32, exit_id, imm)
 }
 
 priv fn emit_load_scaled(
@@ -1212,7 +1229,16 @@ priv fn emit_guard(
 }
 
 pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
+    lower_to_lir_for_arch(g, jolt.opt.abi.TargetAbi.arm64())
+}
+
+pub fn lower_to_lir_x64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
+    lower_to_lir_for_arch(g, jolt.opt.abi.TargetAbi.x64())
+}
+
+priv fn lower_to_lir_for_arch(g: jolt.opt.ir.Graph, abi: jolt.opt.abi.TargetAbi) -> Result<LirGraph, str> {
     let lir = LirGraph.empty(g.kind, g.proto_id, g.entry_pc, g.exit_pc, g.return_rep)
+    lir.target_arch = abi.arch
     lir.param_count = if g.kind is .Function { g.param_reps.len().to_u16() } else { 0u16 }
     lir.param_reps = g.param_reps.clone()
     lir.has_entry_binds = !g.entry_binds.is_empty()
@@ -1243,8 +1269,8 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
         && g.param_count > 0u16
         && g.blocks[0].param_count == 0u16
         && g.param_reps.len() == g.param_count.to_u64()
-        && gp_param_cnt <= jolt.opt.abi.MAX_GP_ARGS
-        && fp_param_cnt <= jolt.opt.abi.MAX_FP_ARGS
+        && gp_param_cnt <= abi.max_gp_args
+        && fp_param_cnt <= abi.max_fp_args
 
     // Pass 1: allocate vregs for all block parameters and record entry param_vregs.
     for bi in 0..num_blocks {
@@ -1260,6 +1286,8 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
             }
             continue
         }
+        let b0_gp_cnt: u32 = 0u32
+        let b0_fp_cnt: u32 = 0u32
         for pi in 0..blk.param_count.to_u64() {
             let pidx = blk.first_param.to_u64() + pi
             if pidx >= g.params.len() {
@@ -1274,7 +1302,13 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
             node_to_vreg[nid.to_u64()] = vr
             lir.block_params.push(vr)
             if bi == 0u64 {
+                if rep.is_fp() { b0_fp_cnt += 1u32 } else if !(rep is .Void) { b0_gp_cnt += 1u32 }
                 lir.param_vregs.push(vr)
+            }
+        }
+        if bi == 0u64 && (g.kind is .Function) && blk.param_count > 0u16 {
+            if b0_gp_cnt > abi.max_gp_args || b0_fp_cnt > abi.max_fp_args {
+                return .Err("lir: function entry params exceed target ABI register limit")
             }
         }
     }
@@ -1363,6 +1397,8 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
     }
 
     // Pass 3: lower blocks and instructions.
+    let div_clobber_gp: u32 = if abi.arch is .X86_64 { (1u32 << 0u32) | (1u32 << 2u32) } else { 0u32 }
+    let shift_clobber_gp: u32 = if abi.arch is .X86_64 { 1u32 << 1u32 } else { 0u32 }
     for bi in 0..num_blocks {
         let blk = g.blocks[bi]
         let inst_start = lir.insts.len().to_u32()
@@ -1498,15 +1534,15 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                 }
                 .I64Quot => {
                     let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
-                    emit_binary(mut lir, node_to_vreg, .I64Quot, nid, n.a, n.b, ex, 0u32)?
+                    emit_binary_clobber(mut lir, node_to_vreg, .I64Quot, nid, n.a, n.b, div_clobber_gp, ex, 0u32)?
                 }
                 .I64Rem => {
                     let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
-                    emit_binary(mut lir, node_to_vreg, .I64Rem, nid, n.a, n.b, ex, 0u32)?
+                    emit_binary_clobber(mut lir, node_to_vreg, .I64Rem, nid, n.a, n.b, div_clobber_gp, ex, 0u32)?
                 }
                 .I64Mod => {
                     let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
-                    emit_binary(mut lir, node_to_vreg, .I64Mod, nid, n.a, n.b, ex, 0u32)?
+                    emit_binary_clobber(mut lir, node_to_vreg, .I64Mod, nid, n.a, n.b, div_clobber_gp, ex, 0u32)?
                 }
                 .I64Inc => {
                     let one = lir.new_vreg(.I64)
@@ -1551,9 +1587,9 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                 .I64Or => emit_binary(mut lir, node_to_vreg, .I64Or, nid, n.a, n.b, NO_ID, 0u32)?
                 .I64Xor => emit_binary(mut lir, node_to_vreg, .I64Xor, nid, n.a, n.b, NO_ID, 0u32)?
                 .I64Not => emit_unary(mut lir, node_to_vreg, .I64Not, nid, n.a, NO_ID, 0u32)?
-                .I64Shl => emit_binary(mut lir, node_to_vreg, .I64Shl, nid, n.a, n.b, NO_ID, 0u32)?
-                .I64Shr => emit_binary(mut lir, node_to_vreg, .I64Shr, nid, n.a, n.b, NO_ID, 0u32)?
-                .I64UShr => emit_binary(mut lir, node_to_vreg, .I64UShr, nid, n.a, n.b, NO_ID, 0u32)?
+                .I64Shl => emit_binary_clobber(mut lir, node_to_vreg, .I64Shl, nid, n.a, n.b, shift_clobber_gp, NO_ID, 0u32)?
+                .I64Shr => emit_binary_clobber(mut lir, node_to_vreg, .I64Shr, nid, n.a, n.b, shift_clobber_gp, NO_ID, 0u32)?
+                .I64UShr => emit_binary_clobber(mut lir, node_to_vreg, .I64UShr, nid, n.a, n.b, shift_clobber_gp, NO_ID, 0u32)?
                 .I64Eq => emit_binary(mut lir, node_to_vreg, .I64SetCond, nid, n.a, n.b, NO_ID, COND_EQ)?
                 .I64Lt => emit_binary(mut lir, node_to_vreg, .I64SetCond, nid, n.a, n.b, NO_ID, COND_LT)?
                 .I64Le => emit_binary(mut lir, node_to_vreg, .I64SetCond, nid, n.a, n.b, NO_ID, COND_LE)?
@@ -1588,21 +1624,21 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                 .F32Abs => emit_unary(mut lir, node_to_vreg, .F32Abs, nid, n.a, NO_ID, 0u32)?
                 .F32Sqrt => emit_unary(mut lir, node_to_vreg, .F32Sqrt, nid, n.a, NO_ID, 0u32)?
 
-                // Native math calls (fixed d0 / d1, caller-saved clobbers)
+                // Native math calls (fixed d0/xmm0, d1/xmm1, caller-saved clobbers)
                 .MathCall1 => {
                     let dst = node_vreg(node_to_vreg, nid)?
                     let arg0 = node_vreg(node_to_vreg, n.a)?
                     let start = lir.operands.len().to_u32()
-                    push_op(mut lir, dst, .Fp, .Def, .Late, .Fixed(0u8))
-                    push_op(mut lir, arg0, .Fp, .Use, .Early, .Fixed(0u8))
+                    push_op(mut lir, dst, .Fp, .Def, .Late, .Fixed(abi.ret_fp_reg))
+                    push_op(mut lir, arg0, .Fp, .Use, .Early, .Fixed(abi.fp_arg_reg(0u32)))
                     lir.call_args.push(arg0)
                     let _ = emit_inst(
                         mut lir
                         .MathCall1
                         start
                         2u16
-                        jolt.opt.abi.CALL_CLOBBER_GP_MASK
-                        jolt.opt.abi.CALL_CLOBBER_FP_MASK
+                        abi.call_clobber_gp_mask
+                        abi.call_clobber_fp_mask
                         NO_ID
                         0u64
                         n.aux
@@ -1615,9 +1651,9 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                     let arg0 = node_vreg(node_to_vreg, n.a)?
                     let arg1 = node_vreg(node_to_vreg, n.b)?
                     let start = lir.operands.len().to_u32()
-                    push_op(mut lir, dst, .Fp, .Def, .Late, .Fixed(0u8))
-                    push_op(mut lir, arg0, .Fp, .Use, .Early, .Fixed(0u8))
-                    push_op(mut lir, arg1, .Fp, .Use, .Early, .Fixed(1u8))
+                    push_op(mut lir, dst, .Fp, .Def, .Late, .Fixed(abi.ret_fp_reg))
+                    push_op(mut lir, arg0, .Fp, .Use, .Early, .Fixed(abi.fp_arg_reg(0u32)))
+                    push_op(mut lir, arg1, .Fp, .Use, .Early, .Fixed(abi.fp_arg_reg(1u32)))
                     lir.call_args.push(arg0)
                     lir.call_args.push(arg1)
                     let _ = emit_inst(
@@ -1625,8 +1661,8 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                         .MathCall2
                         start
                         3u16
-                        jolt.opt.abi.CALL_CLOBBER_GP_MASK
-                        jolt.opt.abi.CALL_CLOBBER_FP_MASK
+                        abi.call_clobber_gp_mask
+                        abi.call_clobber_fp_mask
                         NO_ID
                         0u64
                         n.aux
@@ -1635,7 +1671,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                     )
                 }
 
-                // Direct native calls (AAPCS64-inspired internal regs, checks x8 != 0)
+                // Direct native calls (target ABI internal arg/ret regs, checks status != 0)
                 .CallDirectNative => {
                     let orig_idx = if nid.to_u64() < g.node_origin.len() { g.node_origin[nid.to_u64()] } else { NO_ID }
                     if orig_idx != NO_ID && orig_idx.to_u64() < g.origins.len()
@@ -1648,7 +1684,8 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                     if !(n.rep is .Void) {
                         let dst = node_vreg(node_to_vreg, nid)?
                         let dst_c = lir.vreg_class[dst.to_u64()]
-                        push_op(mut lir, dst, dst_c, .Def, .Late, .Fixed(0u8))
+                        let ret_r: u8 = if dst_c is .Fp { abi.ret_fp_reg } else { abi.ret_gp_reg }
+                        push_op(mut lir, dst, dst_c, .Def, .Late, .Fixed(ret_r))
                         op_count = op_count + 1u16
                     }
                     let gp_idx: u32 = 0u32
@@ -1668,17 +1705,17 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                             let ac = lir.vreg_class[av.to_u64()]
                             call_arg_reps.push(lir.vreg_rep[av.to_u64()])
                             let r: u8 = if ac is .Gp {
-                                if gp_idx >= jolt.opt.abi.MAX_GP_ARGS {
+                                if gp_idx >= abi.max_gp_args {
                                     return .Err("lir: CallDirectNative exceeds MAX_GP_ARGS")
                                 }
-                                let rr = gp_idx.to_u8()
+                                let rr = abi.gp_arg_reg(gp_idx)
                                 gp_idx = gp_idx + 1u32
                                 rr
                             } else {
-                                if fp_idx >= jolt.opt.abi.MAX_FP_ARGS {
+                                if fp_idx >= abi.max_fp_args {
                                     return .Err("lir: CallDirectNative exceeds MAX_FP_ARGS")
                                 }
-                                let rr = fp_idx.to_u8()
+                                let rr = abi.fp_arg_reg(fp_idx)
                                 fp_idx = fp_idx + 1u32
                                 rr
                             }
@@ -1693,11 +1730,14 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                             let av = node_vreg(node_to_vreg, n.a)?
                             let ac = lir.vreg_class[av.to_u64()]
                             call_arg_reps.push(lir.vreg_rep[av.to_u64()])
-                            let r: u8 = 0u8
-                            if ac is .Gp {
-                                gp_idx = 1u32
+                            let r: u8 = if ac is .Gp {
+                                let rr = abi.gp_arg_reg(gp_idx)
+                                gp_idx = gp_idx + 1u32
+                                rr
                             } else {
-                                fp_idx = 1u32
+                                let rr = abi.fp_arg_reg(fp_idx)
+                                fp_idx = fp_idx + 1u32
+                                rr
                             }
                             push_op(mut lir, av, ac, .Use, .Early, .Fixed(r))
                             lir.call_args.push(av)
@@ -1710,11 +1750,11 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                             let ac = lir.vreg_class[av.to_u64()]
                             call_arg_reps.push(lir.vreg_rep[av.to_u64()])
                             let r: u8 = if ac is .Gp {
-                                let rr = gp_idx.to_u8()
+                                let rr = abi.gp_arg_reg(gp_idx)
                                 gp_idx = gp_idx + 1u32
                                 rr
                             } else {
-                                let rr = fp_idx.to_u8()
+                                let rr = abi.fp_arg_reg(fp_idx)
                                 fp_idx = fp_idx + 1u32
                                 rr
                             }
@@ -1760,8 +1800,8 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                         .CallDirectNative
                         start
                         op_count
-                        jolt.opt.abi.CALL_CLOBBER_GP_MASK
-                        jolt.opt.abi.CALL_CLOBBER_FP_MASK
+                        abi.call_clobber_gp_mask
+                        abi.call_clobber_fp_mask
                         ex
                         packed_aux
                         target_proto
@@ -1956,7 +1996,8 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                     if n.a != NO_ID {
                         let rv = node_vreg(node_to_vreg, n.a)?
                         let rc = lir.vreg_class[rv.to_u64()]
-                        push_op(mut lir, rv, rc, .Use, .Early, .Fixed(0u8))
+                        let ret_r: u8 = if rc is .Fp { abi.ret_fp_reg } else { abi.ret_gp_reg }
+                        push_op(mut lir, rv, rc, .Use, .Early, .Fixed(ret_r))
                         op_count = 1u16
                     }
                     let _ = emit_inst(mut lir, .Return, start, op_count, 0u32, 0u32, NO_ID, 0u64, ret_tag, NO_ID, NO_ID)

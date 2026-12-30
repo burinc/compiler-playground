@@ -411,10 +411,14 @@ priv struct OptRuntimeResources {
     unit_descs: jolt.jit.host.RawU64Buf
 }
 
+priv fn host_opt_target_supported(target: jolt.jit.host.JitTarget) -> bool {
+    ((target.arch is .Arm64) || (target.arch is .X86_64)) && target.is_supported()
+}
+
 priv fn alloc_opt_runtime_resources() -> Result<OptRuntimeResources, str> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let target = jolt.jit.host.detect_target()
-    if !(target.arch is .Arm64) || !target.is_supported() {
-        return .Err("opt runtime: optimizing compiler requires supported ARM64 host")
+    if !host_opt_target_supported(target) {
+        return .Err("opt runtime: optimizing compiler requires supported ARM64 or x86-64 host")
     }
     let pool = jolt.jit.host.CodePool.new()
     let stub = pool.ensure_ptr_stub()
@@ -1356,8 +1360,13 @@ priv fn compile_graph_to_emitted_with_group(
     }
     let unboxed_calls = jolt.opt.groups.count_unboxed_internal_calls(g_opt)
 
+    let target_arch = jolt.jit.host.detect_target().arch
     let t_lir0 = std.perf.now_ns()
-    let lir_res = jolt.opt.lir.lower_to_lir_arm64(g_opt)
+    let lir_res = if target_arch is .X86_64 {
+        jolt.opt.lir.lower_to_lir_x64(g_opt)
+    } else {
+        jolt.opt.lir.lower_to_lir_arm64(g_opt)
+    }
     opt.stats.lir_ns += (std.perf.now_ns() - t_lir0)
     let lir = lir_res?
     let has_non_self_calls = compute_has_non_self_calls(
@@ -1374,7 +1383,7 @@ priv fn compile_graph_to_emitted_with_group(
     jolt.opt.alloc_check.verify_allocation(alloc)?
     opt.stats.regalloc_ns += (std.perf.now_ns() - t_ra0)
 
-    // Assign stable unit_id and global call_table slots BEFORE ARM64 emission so every
+    // Assign stable unit_id and global call_table slots BEFORE native emission so every
     // unit's emitted machine code directly indexes global `call_table` and `unit_descs`.
     let unit_id = opt.next_unit_id
     opt.next_unit_id += 1u32
@@ -1395,7 +1404,11 @@ priv fn compile_graph_to_emitted_with_group(
     }
 
     let t_emit0 = std.perf.now_ns()
-    let emitted = jolt.opt.arm64_emit.emit_arm64(alloc)?
+    let emitted = if target_arch is .X86_64 {
+        jolt.opt.x64_emit.emit_x64(alloc)?
+    } else {
+        jolt.opt.arm64_emit.emit_arm64(alloc)?
+    }
     if opt.opts.dump_asm {
         std.sys.Stdio.eprintln(emitted.asm_text)
     }
@@ -2485,8 +2498,12 @@ priv fn stage_candidate_group(
     let planned_shared_count: u64 = 0u64
     let reused_shared_count: u64 = 0u64
 
+    let target_abi = jolt.opt.abi.TargetAbi.for_arch(jolt.jit.host.detect_target().arch)
     for pi in 0u64..plan.specs.len() {
         let ps = plan.specs[pi]
+        if !target_abi.sig_fits_abi(ps.key.sig_bits) {
+            continue
+        }
         let asig = jolt.opt.ir.encode_sig_bits(ps.arg_reps.view_of(), .JVal)
         let q = jolt.opt.optimize.CallSigQuery { proto_id: ps.key.proto_id, arg_sig_bits: asig }
         if lookup_live_fn_unit_by_sig(opt, ps.key.proto_id, ps.param_count, ps.key.sig_bits) is .Some(existing_u) {
@@ -3177,7 +3194,7 @@ pub fn compile_region(
     }
     if !opt.enabled {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() {
+        if !host_opt_target_supported(target) {
             return .Rejected { code: .UnsupportedHost }
         }
     }
@@ -6135,7 +6152,7 @@ test "opt_runtime_gc_mid_recovery_boxed_captures" {
     provide { std.Unsafe } {
     provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !host_opt_target_supported(target) { return }
         let vm = jolt.vm.eval.Vm.new()
         let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
         jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
@@ -6274,7 +6291,7 @@ test "opt_runtime_gc_mid_nested_recovery_effectful_frames" {
     provide { std.Unsafe } {
     provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !host_opt_target_supported(target) { return }
         let vm = jolt.vm.eval.Vm.new()
         let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
         jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
@@ -6437,7 +6454,7 @@ test "opt_groups_s3_rollback_restores_slots_and_region_stats" {
     provide { std.Unsafe } {
     provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        if !host_opt_target_supported(target) { return }
         let opts = OptCompileOpts.default_opts(100u32)
         let .Ok(opt) = OptEngine.new(opts) else { assert false; return }
         defer opt.destroy()

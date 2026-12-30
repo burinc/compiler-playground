@@ -6,6 +6,7 @@ on:
       - 'blood-jolt/**'
       - 'ci/blood-lint.sh'
       - 'ci/install-blood.sh'
+      - 'ci/opt-debian.sh'
       - 'Makefile'
       - '.github/workflows/blood-jolt.yml'
   push:
@@ -35,3 +36,5 @@ jobs:
         run: make bloodbuild
       - name: Smoke test
         run: test "$(./target/blood-jolt/jolt -e '(+ 1 (* 2 3))')" = "7"
+      - name: Native x86-64 opt smoke
+        run: ci/opt-debian.sh --skip-lint-build
