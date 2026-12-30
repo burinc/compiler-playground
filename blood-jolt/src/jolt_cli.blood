@@ -5497,13 +5497,13 @@ pub fn run_jolt_cli_in_dir(
     let compile_training_targets: Vec<jolt.opt.training.HotRegionRecord> = []
     let has_compile_training = false
     if parsed.mode is .Compile { training_paths, max_regions, min_weight, .. } {
-        if effective_native_cache_dir is .Some(ncache_dir) {
-            if validate_writable_native_cache_dir(ncache_dir) is .Err(msg) {
-                std.sys.Stdio.eprintln("error: $msg")
-                return 1
-            }
-        }
         if !training_paths.is_empty() {
+            if effective_native_cache_dir is .Some(ncache_dir) {
+                if validate_writable_native_cache_dir(ncache_dir) is .Err(msg) {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1
+                }
+            }
             has_compile_training = true
             match load_and_select_training_targets(project_dir, training_paths.view_of(), max_regions, min_weight) {
                 .Ok((merged, sel)) => {
@@ -5924,6 +5924,7 @@ pub fn run_jolt_cli_in_dir(
                                         std.sys.Stdio.eprintln("error: --require-native: no regions compiled")
                                         exit_code = 1
                                     } else if require_native
+                                        && has_compile_training
                                         && effective_native_cache_dir.is_some()
                                         && (opt.stats.ncache_writes + opt.stats.ncache_hits) == 0u64
                                     {

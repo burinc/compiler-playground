@@ -1435,7 +1435,7 @@ test "jtr1_const_hash_proto_name_and_load_order_independence" {
     vm_f2.protos.push(jolt.vm.bytecode.FnProto {
         id: bf2, name: "scale", ns_name: "app.fp",
         arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
-        max_regs: 1u16, code: load0, consts: [c_2_5], upvalues: [],
+        max_regs: 1u16, code: load0.clone(), consts: [c_2_5], upvalues: [],
         switches: [], handlers: [], line_table: [],
         call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
@@ -1450,12 +1450,65 @@ test "jtr1_const_hash_proto_name_and_load_order_independence" {
     let fp_prof = collect_training_profile_from_vm(vm_f1, bf1, 10u64, 100u64)
     assert fp_prof.records.len() == 1u64
     // Changed float constant at the same const-pool index MUST produce a different hash and block matching.
-    assert hash_canonical_proto_bytecode(vm_f1, bf1, 0u32) != hash_canonical_proto_bytecode(vm_f2, bf2, 0u32)
+    let .Some(hf1) = hash_canonical_proto_bytecode(vm_f1, bf1, 0u32) else { assert false; return }
+    let .Some(hf2) = hash_canonical_proto_bytecode(vm_f2, bf2, 0u32) else { assert false; return }
+    let .Some(hfs) = hash_canonical_proto_bytecode(vm_f1_shifted, bfs, 0u32) else { assert false; return }
+    assert hf1 != hf2
     assert match_training_targets_to_vm(vm_f2, bf2, fp_prof.records.view_of()).is_empty()
     // Same float constant moved to consts[1] MUST produce the exact same hash and match!
-    assert hash_canonical_proto_bytecode(vm_f1, bf1, 0u32) == hash_canonical_proto_bytecode(vm_f1_shifted, bfs, 0u32)
+    assert hf1 == hfs
     let m_shifted = match_training_targets_to_vm(vm_f1_shifted, bfs, fp_prof.records.view_of())
     assert m_shifted.len() == 1u64 && m_shifted[0u64].proto_id == bfs
+
+    // BigInt, Ratio, and BigDecimal literal changes MUST produce distinct hashes and block stale matching.
+    let (vbi1, rbi1) = boot_training_vm()
+    let bbi1 = vbi1.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vbi1, mut rbi1, "app.num", "(defn big-fn [] 1000000000000000000000000N) (dotimes [i 20] (big-fn))").is_ok()
+    let pbi1 = collect_training_profile_from_vm(vbi1, bbi1, 10u64, 100u64)
+    assert pbi1.records.len() == 1u64
+    let (vbi2, rbi2) = boot_training_vm()
+    let bbi2 = vbi2.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vbi2, mut rbi2, "app.num", "(defn big-fn [] 1000000000000000000000001N)").is_ok()
+    assert match_training_targets_to_vm(vbi2, bbi2, pbi1.records.view_of()).is_empty()
+
+    let (vrat1, rrat1) = boot_training_vm()
+    let brat1 = vrat1.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vrat1, mut rrat1, "app.num", "(defn rat-fn [] 1/3) (dotimes [i 20] (rat-fn))").is_ok()
+    let prat1 = collect_training_profile_from_vm(vrat1, brat1, 10u64, 100u64)
+    assert prat1.records.len() == 1u64
+    let (vrat2, rrat2) = boot_training_vm()
+    let brat2 = vrat2.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vrat2, mut rrat2, "app.num", "(defn rat-fn [] 2/3)").is_ok()
+    assert match_training_targets_to_vm(vrat2, brat2, prat1.records.view_of()).is_empty()
+
+    let (vbd1, rbd1) = boot_training_vm()
+    let bbd1 = vbd1.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vbd1, mut rbd1, "app.num", "(defn dec-fn [] 1.25M) (dotimes [i 20] (dec-fn))").is_ok()
+    let pbd1 = collect_training_profile_from_vm(vbd1, bbd1, 10u64, 100u64)
+    assert pbd1.records.len() == 1u64
+    let (vbd2, rbd2) = boot_training_vm()
+    let bbd2 = vbd2.protos.len().to_u32()
+    assert eval_forms_in_ns(mut vbd2, mut rbd2, "app.num", "(defn dec-fn [] 1.50M)").is_ok()
+    assert match_training_targets_to_vm(vbd2, bbd2, pbd1.records.view_of()).is_empty()
+
+    // Unsupported heap constant (e.g. Atom in proto.consts) MUST be rejected conservatively (.None).
+    let vm_unsup = jolt.vm.eval.Vm.new()
+    let buns = vm_unsup.protos.len().to_u32()
+    let atom_val = jolt.vm.heap.alloc_obj(mut vm_unsup.heap, .Atom {
+        val: jolt.vm.value.JVal.fixnum(1i64)
+        meta: jolt.vm.value.JVal.nil()
+        validator: jolt.vm.value.JVal.nil()
+        watches: jolt.vm.value.JVal.nil()
+    })
+    vm_unsup.protos.push(jolt.vm.bytecode.FnProto {
+        id: buns, name: "atom-const", ns_name: "app.unsup",
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
+        max_regs: 1u16, code: load0, consts: [atom_val], upvalues: [],
+        switches: [], handlers: [], line_table: [],
+        call_count: 50u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+    })
+    assert hash_canonical_proto_bytecode(vm_unsup, buns, 0u32).is_none()
+    assert collect_training_profile_from_vm(vm_unsup, buns, 10u64, 100u64).records.is_empty()
 
     // End-to-end Clojure float constant change also blocks stale matching.
     let (vma, rta) = boot_training_vm()
