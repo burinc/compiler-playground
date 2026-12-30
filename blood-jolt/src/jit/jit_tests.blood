@@ -11745,3 +11745,69 @@ test "jolt_jit_a1_tier2_promote_delta_sync_and_nit_s6" {
         }
     }
 }
+
+test "jit_a1_proto_cache_epoch_invalidates_sparkplug_and_discards_deltas" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let p_old = make_proto("a1_epoch_old", 0u16, 2u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 11i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            p_old.call_count = 1u64
+            let pid = jolt.vm.eval.register_proto(mut vm, move p_old).ok() ?? 0u32
+            let pu = pid.to_u64()
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer engine.destroy()
+            engine.sparkplug_enabled = true
+            engine.immutable_protos = true
+            engine.hot_threshold = 1u64
+
+            // Run once to compile and execute the old Sparkplug entry returning 11.
+            let s1 = setup_manual_frame(mut vm, pid, [])
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[s1.to_u64()].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, s1)
+            jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+                mut engine, mut vm, [], [], [], [], false
+            ) { _vm2, _ev, _hid, _hargs, _ri =>
+                .Return(jolt.vm.value.JVal.nil())
+            }
+            assert vm.fibers[s1.to_u64()].state is .Done
+            assert vm.fibers[s1.to_u64()].result.as_fixnum() == 11i64
+            assert pu < engine.sparkplug_proto_idx.len() && engine.sparkplug_proto_idx[pu] != jolt.vm.value.NO_ID
+
+            // Inject stale pending PT_DELTAS and replace proto body at the SAME proto_id with epoch bump.
+            let off = pu * jolt.jit.runtime.PT_WORDS
+            engine.proto_tbl[off + jolt.jit.runtime.PT_DELTAS] = (77u64 << 32u64) | 55u64
+            let p_new = make_proto("a1_epoch_new", 0u16, 2u16, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 99i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [])
+            p_new.id = pid
+            p_new.call_count = 1u64
+            p_new.backedge_count = 0u64
+            vm.protos[pu] = move p_new
+            vm.proto_cache_epoch += 1u64
+
+            // Next scheduler invocation MUST invalidate old Sparkplug code (returning 99, not 11)
+            // and discard the stale PT_DELTAS (never adding 55/77 to the replacement proto).
+            let s2 = setup_manual_frame(mut vm, pid, [])
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[s2.to_u64()].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, s2)
+            jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
+                mut engine, mut vm, [], [], [], [], false
+            ) { _vm2, _ev, _hid, _hargs, _ri =>
+                .Return(jolt.vm.value.JVal.nil())
+            }
+            assert vm.fibers[s2.to_u64()].state is .Done
+            assert vm.fibers[s2.to_u64()].result.as_fixnum() == 99i64
+            assert vm.protos[pu].call_count < 55u64
+            assert vm.protos[pu].backedge_count < 77u64
+        }
+    }
+}

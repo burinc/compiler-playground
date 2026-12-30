@@ -1577,31 +1577,139 @@ priv fn find_target_natural_loop(loops: [jolt.opt.decode.NaturalLoop], target_pc
     best
 }
 
-priv fn parts_has_uncompilable_call_target(
-    opt: OptEngine,
+priv fn prepare_required_internal_callees_for_parts(
+    mut opt: OptEngine,
+    m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm,
-    parts: EmittedUnitParts
-) -> bool needs { std.Unsafe } {
+    parts: EmittedUnitParts,
+    mut screen_callee_cache: Map<u64, bool>,
+    mut screen_counters: jolt.opt.decode.SummaryScreenCounters
+) -> Option<Vec<EmittedUnitParts>> needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
+    let pending: Vec<EmittedUnitParts> = []
     if !parts.has_non_self_calls {
-        return false
+        if !parts.call_target_protos.is_empty() && parts.has_side_effects {
+            return .None
+        }
+        return .Some(move pending)
     }
     if parts.has_side_effects {
-        return true
+        return .None
     }
+    let pending_keys: Set<u64> = Set.new()
+    let max_regions = opt.opts.max_regions.to_u64()
     for k in 0u64..parts.call_target_protos.len() {
         let tp = parts.call_target_protos[k]
         let targc = parts.call_target_argcs[k]
         if (parts.kind is .Function) && tp == parts.proto_id && targc == parts.param_count {
             continue
         }
-        if find_live_fn_unit_by_key(opt, tp, targc).is_some() {
+        if tp < opt.opts.first_user_proto_id || tp.to_u64() >= vm.protos.len() || vm.protos[tp.to_u64()].jit_disabled {
+            return .None
+        }
+        if find_live_fn_unit_by_key(opt, tp, targc) is .Some(t_uidx) {
+            if opt.units[t_uidx].has_non_self_calls
+                || opt.units[t_uidx].has_side_effects
+                || !opt.units[t_uidx].entry_binds.is_empty()
+                || !validate_unit_deps(mut opt, t_uidx, vm)
+            {
+                return .None
+            }
             continue
         }
-        if tp < opt.opts.first_user_proto_id || tp.to_u64() >= vm.protos.len() || vm.protos[tp.to_u64()].jit_disabled {
-            return true
+        let tkey = call_target_key(tp, targc)
+        if pending_keys.contains(tkey) {
+            continue
+        }
+        if opt.stats.compiled_regions + pending.len() + 1u64 > max_regions {
+            return .None
+        }
+        let cproto = vm.protos[tp.to_u64()]
+        if cproto.code.is_empty() {
+            return .None
+        }
+        let found_ai: Option<u64> = .None
+        for ai in 0u64..cproto.arities.len() {
+            let ar = cproto.arities[ai]
+            if !ar.is_variadic && ar.param_count == targc {
+                found_ai = .Some(ai)
+                break
+            }
+        }
+        let .Some(cai) = found_ai else {
+            return .None
+        }
+        let cparts = match compile_fn_arity_to_emitted(
+            mut opt,
+            m,
+            vm,
+            cproto,
+            cai,
+            false,
+            false,
+            mut screen_callee_cache,
+            mut screen_counters
+        ) {
+            .Ok(cp) => move cp
+            .Err(_) => return .None
+        }
+        if cparts.has_non_self_calls || cparts.has_side_effects || !cparts.entry_binds.is_empty() {
+            return .None
+        }
+        let _ = pending_keys.insert(tkey)
+        pending.push(move cparts)
+    }
+    .Some(move pending)
+}
+
+priv fn publish_region_with_callees(
+    mut opt: OptEngine,
+    vm: jolt.vm.eval.Vm,
+    move parts: EmittedUnitParts,
+    move pending_callees: Vec<EmittedUnitParts>,
+    entry_pc: u32,
+    kind: jolt.opt.ir.OptRegionKind,
+    lazy_materialize: bool
+) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
+    if opt.pool is .None {
+        if !lazy_materialize {
+            return .Rejected { code: .EngineDisabled }
+        }
+        let opts_copy = opt.opts
+        if OptEngine.materialize_runtime(mut opt, opts_copy) is .Err(_) {
+            return .Rejected { code: .PublishFailed }
         }
     }
-    false
+    let internal_n: u64 = 0u64
+    for cparts in move pending_callees {
+        let cunit = match finalize_emitted_unit(mut opt, move cparts) {
+            .Ok(u) => move u
+            .Err(_) => {
+                opt.stats.skipped_regions += 1u64
+                if internal_n > 0u64 {
+                    finalize_published_batch(mut opt)
+                    opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
+                }
+                return .Rejected { code: .PublishFailed }
+            }
+        }
+        let _ = publish_unit(mut opt, move cunit)
+        internal_n += 1u64
+    }
+    let unit = match finalize_emitted_unit(mut opt, move parts) {
+        .Ok(u) => move u
+        .Err(_) => {
+            opt.stats.skipped_regions += 1u64
+            if internal_n > 0u64 {
+                finalize_published_batch(mut opt)
+                opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
+            }
+            return .Rejected { code: .PublishFailed }
+        }
+    }
+    let uidx = publish_unit(mut opt, move unit)
+    finalize_published_batch(mut opt)
+    opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
+    .Compiled { uidx, entry_pc, kind, internal_callees_compiled: internal_n }
 }
 
 priv fn compile_fn_region_with_module(
@@ -1636,32 +1744,13 @@ priv fn compile_fn_region_with_module(
         .Ok(p) => move p
         .Err(code) => return .Rejected { code }
     }
-    if parts_has_uncompilable_call_target(opt, vm, parts) {
+    let .Some(pending_callees) = prepare_required_internal_callees_for_parts(
+        mut opt, m, vm, parts, mut screen_callee_cache, mut screen_counters
+    ) else {
         opt.stats.skipped_regions += 1u64
         return .Rejected { code: .OptimizeOrCodegenFailed }
     }
-    if opt.pool is .None {
-        if !lazy_materialize {
-            return .Rejected { code: .EngineDisabled }
-        }
-        let opts_copy = opt.opts
-        if OptEngine.materialize_runtime(mut opt, opts_copy) is .Err(_) {
-            return .Rejected { code: .PublishFailed }
-        }
-    }
-    let unit = match finalize_emitted_unit(mut opt, move parts) {
-        .Ok(u) => move u
-        .Err(_) => {
-            opt.stats.skipped_regions += 1u64
-            return .Rejected { code: .PublishFailed }
-        }
-    }
-    let units_before = opt.units.len()
-    let uidx = publish_unit(mut opt, move unit)
-    let internal_n = compile_missing_internal_callees(mut opt, m, vm, units_before, mut screen_callee_cache, mut screen_counters)
-    finalize_published_batch(mut opt)
-    opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
-    .Compiled { uidx, entry_pc: ar.entry_pc, kind: .Function, internal_callees_compiled: internal_n }
+    publish_region_with_callees(mut opt, vm, move parts, move pending_callees, ar.entry_pc, .Function, lazy_materialize)
 }
 
 priv fn compile_loop_region_with_module(
@@ -1676,36 +1765,24 @@ priv fn compile_loop_region_with_module(
     mut screen_counters: jolt.opt.decode.SummaryScreenCounters
 ) -> RegionCompileOutcome needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Stdio } {
     let header_pc = lp.header_pc
+    let ekey = entry_key(proto.id, header_pc)
+    if opt.entry_map.get_view(ekey) is .Some(existing_uidx) {
+        let eu = existing_uidx.to_u64()
+        if eu < opt.units.len() && !opt.units[eu].disabled {
+            return .AlreadyCompiled { uidx: existing_uidx, entry_pc: header_pc, kind: opt.units[eu].kind }
+        }
+    }
     let parts = match compile_loop_to_emitted(mut opt, m, vm, proto, insns, lp, true) {
         .Ok(p) => move p
         .Err(code) => return .Rejected { code }
     }
-    if parts_has_uncompilable_call_target(opt, vm, parts) {
+    let .Some(pending_callees) = prepare_required_internal_callees_for_parts(
+        mut opt, m, vm, parts, mut screen_callee_cache, mut screen_counters
+    ) else {
         opt.stats.skipped_regions += 1u64
         return .Rejected { code: .OptimizeOrCodegenFailed }
     }
-    if opt.pool is .None {
-        if !lazy_materialize {
-            return .Rejected { code: .EngineDisabled }
-        }
-        let opts_copy = opt.opts
-        if OptEngine.materialize_runtime(mut opt, opts_copy) is .Err(_) {
-            return .Rejected { code: .PublishFailed }
-        }
-    }
-    let unit = match finalize_emitted_unit(mut opt, move parts) {
-        .Ok(u) => move u
-        .Err(_) => {
-            opt.stats.skipped_regions += 1u64
-            return .Rejected { code: .PublishFailed }
-        }
-    }
-    let units_before = opt.units.len()
-    let uidx = publish_unit(mut opt, move unit)
-    let internal_n = compile_missing_internal_callees(mut opt, m, vm, units_before, mut screen_callee_cache, mut screen_counters)
-    finalize_published_batch(mut opt)
-    opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
-    .Compiled { uidx, entry_pc: header_pc, kind: .NaturalLoop, internal_callees_compiled: internal_n }
+    publish_region_with_callees(mut opt, vm, move parts, move pending_callees, header_pc, .NaturalLoop, lazy_materialize)
 }
 
 /// On-demand compilation of a single region (`.Function` arity or `.NaturalLoop`),

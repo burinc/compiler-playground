@@ -513,7 +513,6 @@ pub fn handle_promote_request(
 
     let published: Vec<(u64, u32, u8)> = []
     let fn_compiled = false
-    let fn_already_ready = false
     let fn_entry_pc = jolt.opt.ir.NO_ID
     let matched_arity = find_matching_fixed_arity(proto, cur_pc, argc)
 
@@ -531,7 +530,6 @@ pub fn handle_promote_request(
             fn_entry_pc = ar_entry_pc
         } else if state_of(mgr, RegionKey { proto_id, entry_pc: ar_entry_pc, kind: .Function }) is .Ready { .. } {
             fn_compiled = true
-            fn_already_ready = true
             fn_entry_pc = ar_entry_pc
         }
     }
@@ -552,35 +550,41 @@ pub fn handle_promote_request(
                     mgr.stats.promote_already_rejected_skips += 1u64
                 }
             } else if resolve_loop_header_pc(proto, cur_pc) is .Some(hdr_pc) {
-                let hdr_key = RegionKey { proto_id, entry_pc: hdr_pc, kind: .NaturalLoop }
-                let hdr_st = state_of(mgr, hdr_key)
-                if hdr_st is .Ready { .. } {
-                    if cur_pc != hdr_pc {
-                        mgr.states.insert(to_map_key(cur_lkey), hdr_st)
-                    }
+                let hdr_fn_ready = (fn_compiled && hdr_pc == fn_entry_pc)
+                    || (state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .Function }) is .Ready { .. })
+                if hdr_fn_ready {
                     loop_already_ready = true
-                } else if !can_consider(mgr, hdr_key, epochs) {
-                    if hdr_st is .Rejected { .. } {
-                        mgr.stats.promote_already_rejected_skips += 1u64
+                } else {
+                    let hdr_key = RegionKey { proto_id, entry_pc: hdr_pc, kind: .NaturalLoop }
+                    let hdr_st = state_of(mgr, hdr_key)
+                    if hdr_st is .Ready { .. } {
                         if cur_pc != hdr_pc {
                             mgr.states.insert(to_map_key(cur_lkey), hdr_st)
                         }
-                    }
-                } else {
-                    let lreq = jolt.opt.runtime.RegionRequest {
-                        proto_id
-                        entry_pc: hdr_pc
-                        arity_idx: 0u16
-                        param_count: 0u16
-                        kind: .NaturalLoop
-                    }
-                    if try_compile_one_region(mut mgr, mut opt, vm, lreq, epochs) is .Some(ent) {
-                        published.push(ent)
-                        loop_compiled = true
-                    }
-                    if cur_pc != hdr_pc {
-                        let new_hdr_st = state_of(mgr, hdr_key)
-                        mgr.states.insert(to_map_key(cur_lkey), new_hdr_st)
+                        loop_already_ready = true
+                    } else if !can_consider(mgr, hdr_key, epochs) {
+                        if hdr_st is .Rejected { .. } {
+                            mgr.stats.promote_already_rejected_skips += 1u64
+                            if cur_pc != hdr_pc {
+                                mgr.states.insert(to_map_key(cur_lkey), hdr_st)
+                            }
+                        }
+                    } else {
+                        let lreq = jolt.opt.runtime.RegionRequest {
+                            proto_id
+                            entry_pc: hdr_pc
+                            arity_idx: 0u16
+                            param_count: 0u16
+                            kind: .NaturalLoop
+                        }
+                        if try_compile_one_region(mut mgr, mut opt, vm, lreq, epochs) is .Some(ent) {
+                            published.push(ent)
+                            loop_compiled = true
+                        }
+                        if cur_pc != hdr_pc {
+                            let new_hdr_st = state_of(mgr, hdr_key)
+                            mgr.states.insert(to_map_key(cur_lkey), new_hdr_st)
+                        }
                     }
                 }
             } else {
@@ -595,9 +599,14 @@ pub fn handle_promote_request(
             if jolt.opt.decode.decode_proto(proto) is .Ok(insns) {
                 let loops = jolt.opt.decode.find_natural_loops(insns, proto)
                 for li in 0u64..loops.len() {
+                    let hdr_pc = loops[li].header_pc
+                    if state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .Function }) is .Ready { .. } {
+                        loop_already_ready = true
+                        continue
+                    }
                     let lreq = jolt.opt.runtime.RegionRequest {
                         proto_id
-                        entry_pc: loops[li].header_pc
+                        entry_pc: hdr_pc
                         arity_idx: 0u16
                         param_count: 0u16
                         kind: .NaturalLoop
@@ -605,7 +614,7 @@ pub fn handle_promote_request(
                     if try_compile_one_region(mut mgr, mut opt, vm, lreq, epochs) is .Some(ent) {
                         published.push(ent)
                         loop_compiled = true
-                    } else if state_of(mgr, RegionKey { proto_id, entry_pc: loops[li].header_pc, kind: .NaturalLoop }) is .Ready { .. } {
+                    } else if state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .NaturalLoop }) is .Ready { .. } {
                         loop_already_ready = true
                     }
                 }
@@ -634,8 +643,5 @@ pub fn handle_promote_request(
         return PROMOTE_RESULT_PROMOTED | settle_bits
     }
 
-    if (fn_already_ready || loop_already_ready) && settle_bits == 0u64 {
-        return PROMOTE_RESULT_NONE
-    }
     settle_bits
 }

@@ -267,6 +267,7 @@ pub struct JitEngine {
     pub projection_regex_cache: jolt.rt.regex.CountCache
     pub synced_heap_gen: u64
     pub synced_var_gen: u64
+    pub synced_proto_cache_epoch: u64
     pub sparkplug_protos: Vec<SparkplugProto>
     pub sparkplug_proto_idx: Vec<u32>
     pub sparkplug_disabled: Vec<u8>
@@ -617,6 +618,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         projection_regex_cache: jolt.rt.regex.CountCache.new()
         synced_heap_gen: 0u64
         synced_var_gen: 0u64
+        synced_proto_cache_epoch: 0u64
         sparkplug_protos: []
         sparkplug_proto_idx: []
         sparkplug_disabled: []
@@ -783,6 +785,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         projection_regex_cache: jolt.rt.regex.CountCache.new()
         synced_heap_gen: 0u64
         synced_var_gen: 0u64
+        synced_proto_cache_epoch: 0u64
         sparkplug_protos: []
         sparkplug_proto_idx: []
         sparkplug_disabled: []
@@ -810,6 +813,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
 }
 
 pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys } {
+    engine.synced_proto_cache_epoch = 0u64
     engine.compiled.clear()
     engine.sparkplug_protos.clear()
     engine.sparkplug_proto_idx.clear()
@@ -14712,14 +14716,9 @@ priv fn flush_sparkplug_proto_delta_one(mut engine: JitEngine, mut vm: jolt.vm.e
 }
 
 priv fn tier2_poll_budget(engine: JitEngine) -> u64 {
-    let cap = engine.tier2_threshold * 4u64
-    if cap < 128u64 {
-        128u64
-    } else if cap > 8192u64 {
-        8192u64
-    } else {
-        cap
-    }
+    let clamped = if engine.tier2_threshold > 2048u64 { 2048u64 } else { engine.tier2_threshold }
+    let cap = clamped * 4u64
+    if cap < 128u64 { 128u64 } else { cap }
 }
 
 priv fn tier2_note_sp_compiled(mut engine: JitEngine, pid: u32) {
@@ -14878,7 +14877,7 @@ priv fn tier2_scan_unsettled_sp_bits(
                 continue
             }
             let pid = pu.to_u32()
-            if vm.protos[pu].jit_disabled || opt_blocks_sparkplug(engine.opt_owned_protos.view_of(), pid) {
+            if vm.protos[pu].jit_disabled || vm.protos[pu].arities.len() != 1u64 || opt_blocks_sparkplug(engine.opt_owned_protos.view_of(), pid) {
                 continue
             }
             let (calls, backedges) = aggregated_proto_hotness(engine, vm, pu)
@@ -15487,6 +15486,64 @@ priv fn opt_live_retire(
     opt_live_retire_entry(mut idx, mut engine, mut vm, pid, pc, jolt.vm.value.NO_ID)
 }
 
+priv fn invalidate_all_sparkplug_for_proto_epoch(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut cache_epoch: u64
+) {
+    if vm.proto_cache_epoch == engine.synced_proto_cache_epoch {
+        return
+    }
+    if engine.synced_proto_cache_epoch == 0u64 {
+        engine.synced_proto_cache_epoch = vm.proto_cache_epoch
+        return
+    }
+    engine.synced_proto_cache_epoch = vm.proto_cache_epoch
+    if engine.sparkplug_protos.is_empty() && engine.compiled.is_empty() && engine.proto_tbl_len == 0u64 {
+        return
+    }
+    for pu in 0u64..engine.proto_tbl_len {
+        let off = pu * PT_WORDS
+        engine.proto_tbl[off + PT_ENTRY0] = 0u64
+        engine.proto_tbl[off + PT_ENTRY1] = 0u64
+        engine.proto_tbl[off + PT_ENTRY2] = 0u64
+        engine.proto_tbl[off + PT_ARITY2] = 0u64
+        engine.proto_tbl[off + PT_FLAGS] = 0u64
+        engine.proto_tbl[off + PT_DELTAS] = 0u64
+    }
+    let stride = jolt.jit.compiler_arm64.SP_PROTO_IC_WORDS
+    for s in 0u64..(engine.proto_ic.len() / stride) {
+        engine.proto_ic[s * stride + 3u64] = 0u64
+    }
+    for s in 0u64..(engine.proto_cache.len() / stride) {
+        engine.proto_cache[s * stride + 3u64] = 0u64
+    }
+    for i in 0u64..engine.sparkplug_protos.len() {
+        engine.sparkplug_protos[i].invalidated = true
+    }
+    for pu in 0u64..engine.sparkplug_proto_idx.len() {
+        engine.sparkplug_proto_idx[pu] = jolt.vm.value.NO_ID
+    }
+    for pu in 0u64..engine.sparkplug_disabled.len() {
+        engine.sparkplug_disabled[pu] = 0u8
+    }
+    for wi in 0u64..engine.sparkplug_compiled_bits.len() {
+        engine.sparkplug_compiled_bits[wi] = 0u64
+    }
+    engine.compiled.clear()
+    engine.pc_backoff.clear()
+    engine.disabled_pcs.clear()
+    for pu in 0u64..vm.protos.len() {
+        vm.protos[pu].jit_entry = 0u64
+    }
+    for wi in 0u64..engine.tier2_unsettled_sp_bits.len() {
+        engine.tier2_unsettled_sp_bits[wi] = 0u64
+    }
+    engine.tier2_unsettled_sp_count = 0u64
+    cache_epoch += 1u64
+    engine.opt_state_gen += 1u64
+}
+
 priv fn opt_live_clear_all(
     mut idx: OptLiveIndex,
     mut engine: JitEngine,
@@ -15520,6 +15577,7 @@ priv fn apply_opt_sync_entries(
     let synced = std.mem.take(mut vm.opt_sync_entries)
     for ae in synced {
         if ae.2 == OPT_SYNC_KIND_CLEAR_ALL {
+            invalidate_all_sparkplug_for_proto_epoch(mut engine, mut vm, mut cache_epoch)
             opt_live_clear_all(mut live, mut engine, mut vm, mut cache_epoch)
         } else if ae.2 == OPT_SYNC_KIND_RETIRE {
             let r_pid = (ae.0 >> 32u64).to_u32()
@@ -15602,6 +15660,7 @@ priv fn sync_opt_entries_if_needed(
         last_var_epoch = vm.env.var_epoch
         last_protocol_epoch = vm.env.protocol_epoch
         last_protos_len = vm.protos.len()
+        invalidate_all_sparkplug_for_proto_epoch(mut engine, mut vm, mut cache_epoch)
         if opt_active {
             opt_live_clear_all(mut live, mut engine, mut vm, mut cache_epoch)
             opt_active = false
@@ -15678,6 +15737,7 @@ pub fn jit_run_scheduler_with_opt_ex(
         pool_version: engine.pool.version
         cache_epoch: 1u64
     }
+    invalidate_all_sparkplug_for_proto_epoch(mut engine, mut vm, mut fast_cache.cache_epoch)
     sync_engine_sparkplug_for_opt_live(mut engine, mut vm, live, mut fast_cache.cache_epoch)
     let my_opt_gen = engine.opt_state_gen
     let seq_pids = detect_seq_prim_pids(vm)
