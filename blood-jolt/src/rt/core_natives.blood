@@ -7468,9 +7468,6 @@ priv fn dispatch_user_class_method(
     if method == "equals" && args.len() == 1 {
         return .Ok(jolt.vm.value.JVal.bool_val(args[0].is_class() && args[0].as_class_id() == cid))
     }
-    if method == "hashCode" && args.is_empty() {
-        return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.jvm_hash_code(vm.heap, rt.jvm, jolt.vm.value.JVal.class_id(cid)).to_i64()))
-    }
     if method == "getClass" && args.is_empty() {
         return .Ok(jolt.vm.value.JVal.class_id(jolt.rt.jvm_classes.CLS_CLASS))
     }

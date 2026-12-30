@@ -861,7 +861,7 @@ priv fn run_directives_and_builtins(base: str) -> Result<(), str> needs { std.sy
     let .Some(imp) = get_var_root(vm, "app.dir", "imp-cls") else {
         return .Err("missing imp-cls")
     }
-    if !imp.is_class() || imp.as_class_id() != jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT {
+    if !imp.is_class() || imp.as_class_id() != jolt.rt.jvm_classes.CLS_ILLEGAL_ARGUMENT_EXCEPTION {
         return .Err("expected IllegalArgumentException class id")
     }
 
