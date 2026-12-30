@@ -264,7 +264,7 @@ pub fn bigint_gcd(a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt) -> bbp.vm.
 
 pub fn bigint_pow10(exp: u64) -> bbp.vm.integer.BigInt {
     let ten = bigint_from_i64(10)
-    bbp.vm.bigint_core.big_power(ten, exp.to_i64())
+    bbp.vm.integer.pow(ten, exp.to_i64())
 }
 
 pub fn alloc_bigint(mut heap: jolt.vm.heap.Heap, move b: bbp.vm.integer.BigInt) -> jolt.vm.value.JVal {

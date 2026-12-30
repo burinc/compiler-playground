@@ -156,7 +156,7 @@ priv fn unescaped_owned(text: str) -> str {
     let tbytes: [u8] = text
     let bi: u64 = 0
     while bi < tbytes.len() {
-        let (cp, clen) = light_cljs.tokenizer.decode_utf8(tbytes, bi)
+        let (cp, clen) = katamari.tokenizer.decode_utf8(tbytes, bi)
         cps.push(cp)
         bi += clen
     }
@@ -953,7 +953,7 @@ priv fn check_segment_words(
     while i <= bytes.len() {
         let start = i
         while i < bytes.len() {
-            let (cp, len) = light_cljs.tokenizer.decode_utf8(bytes, i)
+            let (cp, len) = katamari.tokenizer.decode_utf8(bytes, i)
             if is_word_sep_cp(cp) { break }
             i += len
         }
@@ -964,7 +964,7 @@ priv fn check_segment_words(
         blocks_multi_names = bm2
         multi_direct_site = md2
         if i >= bytes.len() { break }
-        let (_sep, slen) = light_cljs.tokenizer.decode_utf8(bytes, i)
+        let (_sep, slen) = katamari.tokenizer.decode_utf8(bytes, i)
         i += slen
     }
     (basis, statics, blocks_multi_names, multi_direct_site)

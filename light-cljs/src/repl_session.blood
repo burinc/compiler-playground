@@ -383,12 +383,12 @@ priv fn fmt_diag(file_name: str, line_no: u64, col_no: u64, msg: str, start: u64
     "$file_name:$line_no:$col_no: $msg (bytes $start..$end)"
 }
 
-priv fn node_slice(src: str, span: light_cljs.tokenizer.Span) -> str {
+priv fn node_slice(src: str, span: katamari.tokenizer.Span) -> str {
     let bs: [u8] = src
     std.text.from_utf8_slice(bs[span.start..span.end]) catch { std.Malformed { .. } => { assert false; "" } }
 }
 
-priv fn unwrap_quoted_sym(tree: light_cljs.parser.SyntaxTree, id: light_cljs.parser.NodeId, src: str) -> Option<str> {
+priv fn unwrap_quoted_sym(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId, src: str) -> Option<str> {
     match tree.nodes[id.index].kind {
         .Prefix { kind: .Quote, form: inner } => {
             if tree.nodes[inner.index].kind is .Symbol {
@@ -406,7 +406,7 @@ priv fn unwrap_quoted_sym(tree: light_cljs.parser.SyntaxTree, id: light_cljs.par
     }
 }
 
-priv fn list_head_name(tree: light_cljs.parser.SyntaxTree, id: light_cljs.parser.NodeId, src: str) -> Option<str> {
+priv fn list_head_name(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId, src: str) -> Option<str> {
     match tree.nodes[id.index].kind {
         .Collection { kind: .List, children } => {
             if children.is_empty() { return .None }
@@ -425,8 +425,8 @@ priv struct ParsedReqSpec {
 }
 
 priv fn parse_req_spec_node(
-    tree: light_cljs.parser.SyntaxTree
-    id: light_cljs.parser.NodeId
+    tree: katamari.syntax.SyntaxTree
+    id: katamari.syntax.NodeId
     src: str
 ) -> Result<ParsedReqSpec, str> {
     match tree.nodes[id.index].kind {
@@ -530,9 +530,9 @@ priv fn ReplSession.ensure_ns_loaded(
     let file_src = inp.source
     let file_path = inp.file
     let bytes: [u8] = file_src
-    let parser = light_cljs.parser.Parser.new().retaining_discards()
-    let lines = light_cljs.parser.LineIndex.new(file_src)
-    let form_spans: Vec<light_cljs.tokenizer.Span> = []
+    let parser = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
+    let lines = katamari.syntax.LineIndex.new(file_src)
+    let form_spans: Vec<katamari.tokenizer.Span> = []
     let parse_err: Option<str> = .None
     loop {
         match try parser.read_form(bytes) {
@@ -853,7 +853,7 @@ priv fn ReplSession.eval_form_text_jit(
     form_src: str
     line_no: u64
     col_no: u64
-) -> ReplStepOutput needs { std.sys.Fs, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> ReplStepOutput needs { std.sys.Fs, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let out_bytes: Vec<u8> = []
     let err_bytes: Vec<u8> = []
     let tree = match try light_cljs.parser.parse_bytes(form_src) {
@@ -962,9 +962,9 @@ pub fn ReplSession.eval_script_source(
     src: str
 ) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Fs } {
     let bytes: [u8] = src
-    let parser = light_cljs.parser.Parser.new().retaining_discards()
-    let lines = light_cljs.parser.LineIndex.new(src)
-    let spans: Vec<light_cljs.tokenizer.Span> = []
+    let parser = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
+    let lines = katamari.syntax.LineIndex.new(src)
+    let spans: Vec<katamari.tokenizer.Span> = []
     loop {
         match try parser.read_form(bytes) {
             .Ok(.Some(id)) => spans.push(parser.nodes[id.index].span)
@@ -996,7 +996,7 @@ pub fn ReplSession.eval_script_source(
 test "stage8 ReplSession eval_form_text_jit executes recursive fn under MethodCache" {
     provide { std.sys.Host } {
         provide { std.Unsafe } {
-            provide { bbp.host.sys.BbpHostSys } {
+            provide { light_cljs.bbp.host.sys.BbpHostSys } {
                 let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
                 let .Ok(rs) = ReplSession.new_cached(opts, []) else { assert false; return }
                 let mc = bbp.vm.jit_method_rt.MethodCache.new()

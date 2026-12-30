@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$root/blood-jolt"
+cd "$root"
 
 # On GitHub Actions, reuse Blood on PATH when installed by the workflow job;
 # otherwise install the pinned toolchain locally for this gate. Developers
@@ -18,7 +18,9 @@ blood check --all-errors
 
 # Blood exits successfully on advice. Require zero findings in project sources,
 # including tests, without linting the fetched verify package.
-blood --frozen --json lint src/ | jq --unbuffered -ser '
+blood --frozen --json lint blood-jolt/src/ katamari/prims/src/ katamari/syntax/src/ \
+  light-cljs/src/ light-cljs/cli/src/ light-cljs/playground/wasm/src/ \
+  light-cljs/scripter/wasm/src/ | jq --unbuffered -ser '
   if length != 1 then error("expected one Blood lint report") else .[0] end |
   if .count == 0 and .errors == 0 and .warnings == 0 and .advice == 0 and .findings == []
   then "ok: 0 lint findings"

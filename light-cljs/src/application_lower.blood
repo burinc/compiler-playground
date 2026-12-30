@@ -96,7 +96,7 @@ pub fn VaryMetaManifestInfo.new(
 priv fn push_expr(
     mut prog: light_cljs.ir.Program
     move kind: light_cljs.ir.ExprKind
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     context: light_cljs.ir.ExprContext
     source_index: u64
     compile_half: bool
@@ -115,7 +115,7 @@ priv fn push_expr(
 priv fn push_local(
     mut prog: light_cljs.ir.Program
     name: str
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     source_index: u64
 ) -> light_cljs.ir.LocalId {
     let id = light_cljs.ir.LocalId { index: prog.locals.len() }

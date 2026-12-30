@@ -590,7 +590,7 @@ pub fn MacroHost.new() -> MacroHost {
     }
 }
 
-pub fn MacroHost.destroy_jit(mut mh: MacroHost) needs { bbp.host.sys.BbpHostSys } {
+pub fn MacroHost.destroy_jit(mut mh: MacroHost) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     mh.jit_cache.destroy()
     mh.jit_loops = bbp.vm.numeric_loop.LoopCache.new()
 }
@@ -841,7 +841,7 @@ pub fn MacroHost.compact_watch_scripts(mut mh: MacroHost) -> bool {
     true
 }
 
-pub fn MacroHost.collect_garbage_if_dirty(mut mh: MacroHost) needs { bbp.host.sys.BbpHostSys } {
+pub fn MacroHost.collect_garbage_if_dirty(mut mh: MacroHost) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if !mh.booted { return }
     if mh.watching && mh.vm.script_collection_due() {
         mh.collect_garbage()
@@ -7790,7 +7790,7 @@ pub fn MacroHost.call_fn_jit_io(
     callee: bbp.vm.value.Value,
     recv: bbp.vm.value.Value,
     args: [bbp.vm.value.Value]
-) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !mh.needs_bridge() {
         return provide { bbp.vm.eval_core.HostStringBridge.None } {
             bbp.vm.jit_method_rt.call_fn_method_jit_session_bridged(
@@ -9761,7 +9761,7 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
     line: u64
     col: u64
     flags: MacroEnvFlags
-) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     mh.ensure_booted()?
     mh.sync_definitions_io(prog)?
     mh.ensure_macro_installed_io(key)?
@@ -9922,7 +9922,7 @@ pub fn MacroHost.expand_macro_jit_io(
     form: light_cljs.compiler_data.Form
     env_arena: light_cljs.compiler_data.DatumArena
     env_id: light_cljs.compiler_data.DatumId
-) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     mh.ensure_booted()?
     mh.sync_definitions_io(prog)?
     mh.ensure_macro_installed_io(key)?
@@ -10550,7 +10550,7 @@ test "parse_data_readers_cljc selects lcljs reader conditionals" {
     assert light_cljs.compiler_data.utf16_to_utf8_lossy(entries[1].1.name.view_of()) == "l"
 }
 
-pub fn stage9_jit_smoke_test() -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn stage9_jit_smoke_test() -> bool needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let mh = MacroHost.new()
     if !mh.ensure_booted().is_ok() { return false }
     let r_setup = mh.vm.eval_script(
@@ -10604,7 +10604,7 @@ test "scoped gensym resets never append per-form VM bytecode" {
 
 test "watch compaction keeps stable method entries and drops moved constant offsets" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mh = MacroHost.new()
             assert mh.vm.eval_script("globalThis.keep = x => x + 1;", 100000).status == .Returned
             mh.vm.track_scripts()

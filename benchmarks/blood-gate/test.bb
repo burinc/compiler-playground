@@ -2,6 +2,7 @@
 ;; These tests use no clock, Blood compiler, network or installed Jolt binary.
 (ns blood-gate.test
   (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.edn :as edn]
             [clojure.test :refer [deftest is run-tests]]))
 
@@ -25,6 +26,20 @@
     (is (thrown? Exception (runtime/verify-pin! (assoc config :tree (:baseline config))))))
   (with-redefs [runtime/output (fn [& _] (throw (ex-info "missing" {})))]
     (is (thrown-with-msg? Exception #"checkout history" (runtime/verify-pin! config)))))
+
+(deftest candidate-workspace
+  (fs/with-temp-dir [dir]
+    (runtime/stage-candidate! dir)
+    (let [workspace (slurp (fs/file dir "workspace.blood"))
+          members (second (re-find #"members: (\[.*\])" workspace))]
+      (is (.contains workspace (pr-str (:compiler config))))
+      ;; Blood requires commas between member paths on the same line.
+      (is (= ["blood-jolt" "katamari/prims" "katamari/syntax"] (json/parse-string members)))
+      (doseq [pkg runtime/candidate-packages]
+        (is (fs/regular-file? (fs/path dir pkg "package.blood")))
+        (is (seq (fs/glob (fs/path dir pkg "src") "*.blood")))))
+    (is (fs/regular-file? (fs/path dir "package.lock")))
+    (is (not (fs/exists? (fs/path dir "light-cljs"))))))
 
 (deftest compiler-pins
   (let [calls (atom [])

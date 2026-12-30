@@ -5,7 +5,7 @@ namespace light_cljs.analyzer
 
 priv fn an_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if an_generated_nesting_exceeded(a) {
@@ -94,7 +94,7 @@ priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId)
 
 priv fn an_non_tail_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let prev = a.recur_target
@@ -106,7 +106,7 @@ priv fn an_non_tail_form(
 
 priv fn an_form_inner(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
@@ -146,7 +146,7 @@ priv fn an_form_inner(
 
 priv fn an_value_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
@@ -176,7 +176,7 @@ priv fn an_value_form(
         }
         .Character(ch) => {
             let units: Vec<u16> = []
-            light_cljs.literals.push_utf16(mut units, ch)
+            katamari.literals.push_utf16(mut units, ch)
             .String(an_own_string(mut a, move units))
         }
         .SymbolicValue(sv) => match sv {
@@ -275,7 +275,7 @@ priv fn an_reader_literal_fast(
     quoted: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let fspan = a.generated_forms[gref.form_idx].spans[gref.root.index]
-    let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
+    let sp = katamari.tokenizer.Span { start: fspan.start, end: fspan.end }
     let did = a.generated_forms[gref.form_idx].data[gref.root.index]
     let payload_id = match a.generated_forms[gref.form_idx].arena.compiler_literal_data(did) {
         .Some(p) => p
@@ -313,7 +313,7 @@ priv fn an_reader_literal_fast(
     }
     let items: Vec<light_cljs.ir.ExprId> = []
     if kind == .JsArray || kind == .JsObject || kind == .Queue {
-        let children: Vec<light_cljs.parser.NodeId> = match a.nodes[payload_nid.index].kind {
+        let children: Vec<katamari.syntax.NodeId> = match a.nodes[payload_nid.index].kind {
             .Collection { children: cs, .. } => clone_node_ids(cs)
             _ => []
         }
@@ -350,8 +350,8 @@ priv fn an_reader_literal_fast(
 
 priv fn an_list(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    children: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    children: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
@@ -359,7 +359,7 @@ priv fn an_list(
         return an_push(mut a, .List(light_cljs.ir.ExprSpan.empty()), sp, context)
     }
     let op_nid = children[0]
-    let args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len() - 1)
+    let args: Vec<katamari.syntax.NodeId> = Vec.with_capacity(children.len() - 1)
     for i in 1..children.len() { args.push(children[i]) }
     match a.nodes[op_nid.index].kind {
         .Nil => fail an_error(a, op_nid, .InvalidForm("cannot call nil"))
@@ -515,7 +515,7 @@ priv fn an_list(
 
 priv fn an_catalog_bundle(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     expr: light_cljs.ir.ExprId
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if !a.top_level || !an_defers(a) {
@@ -575,11 +575,11 @@ priv fn an_catalog_bundle(
 
 priv fn an_multimethod_declaration_stub(
     mut a: Analyzer,
-    expanded: light_cljs.parser.NodeId,
+    expanded: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext,
     definition: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
-    let children: Vec<light_cljs.parser.NodeId> = match a.nodes[expanded.index].kind {
+    let children: Vec<katamari.syntax.NodeId> = match a.nodes[expanded.index].kind {
         .Collection { children: cs, .. } => clone_node_ids(cs)
         _ => fail an_error(a, expanded, .InvalidForm("invalid multimethod expansion"))
     }
@@ -611,9 +611,9 @@ priv fn an_multimethod_declaration_stub(
 
 priv fn an_direct_defmethod(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    op_nid: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    op_nid: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 2 || an_needs_reader(a, id) || an_expansion_depth_exceeded(a, a.macro_depth) {
@@ -654,7 +654,7 @@ priv fn an_direct_defmethod(
     if args.len() < 3 {
         return .None
     }
-    let fn_args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 2)
+    let fn_args: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() - 2)
     for i in 2..args.len() { fn_args.push(args[i]) }
     if !an_is_plain_fn_args(a, fn_args) {
         return .None
@@ -689,9 +689,9 @@ priv fn an_direct_defmethod(
 
 priv fn an_direct_defmulti(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    op_nid: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    op_nid: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if (args.len() != 2 && args.len() != 3) || an_needs_reader(a, id) || an_has_node_meta(a, id) || an_expansion_depth_exceeded(a, a.macro_depth) {
@@ -701,7 +701,7 @@ priv fn an_direct_defmulti(
     if !an_is_plain_source_sym(a, name_nid) {
         return .None
     }
-    let doc_opt: Option<light_cljs.parser.NodeId> = if args.len() == 3 {
+    let doc_opt: Option<katamari.syntax.NodeId> = if args.len() == 3 {
         match a.nodes[args[1].index].kind {
             .String(_) => .Some(args[1])
             _ => return .None
@@ -817,9 +817,9 @@ priv fn an_direct_defmulti(
 
 priv fn an_intrinsic_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    op_nid: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    op_nid: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext,
     intrinsic: str,
     op_name: str
@@ -966,7 +966,7 @@ priv fn an_expand_namespace_reflection(
     op: str,
     name_obj: light_cljs.compiler_data.Name,
     parts: [light_cljs.compiler_data.DatumId],
-    sp: light_cljs.tokenizer.Span
+    sp: katamari.tokenizer.Span
 ) -> light_cljs.compiler_data.Form needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let quoted_opt: Option<Vec<light_cljs.compiler_data.DatumId>> = if parts.len() == 2 {
         form.arena.elements(parts[1])
@@ -1108,7 +1108,7 @@ priv fn an_expand_seed_macro(
     form: light_cljs.compiler_data.Form,
     core_name: str
 ) -> Option<light_cljs.compiler_data.Form> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
-    let sp = light_cljs.tokenizer.Span { start: form.spans[form.root.index].start, end: form.spans[form.root.index].end }
+    let sp = katamari.tokenizer.Span { start: form.spans[form.root.index].start, end: form.spans[form.root.index].end }
     let name_obj = light_cljs.compiler_data.Name.new(.Some("cljs.core"), core_name)
     if core_name == "ns-publics" || core_name == "ns-interns" || core_name == "ns-imports" || core_name == "ns-refers" {
         let root_d = form.data[form.root.index]
@@ -1524,7 +1524,7 @@ priv fn an_build_macro_meta_form(
 
 priv fn an_defmacro_form(
     mut a: Analyzer
-    id: light_cljs.parser.NodeId
+    id: katamari.syntax.NodeId
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if a.base_active {
@@ -1636,7 +1636,7 @@ priv fn an_compile_deferred_bundle_form_io(
     mut a: Analyzer
     ei: u64
     move form: light_cljs.compiler_data.Form
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> Result<(), str> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     let cp = an_save_checkpoint(a)
     let prev_def = std.mem.replace(mut a.definition_name, .None)
@@ -1678,7 +1678,7 @@ priv fn an_compile_deferred_bundle_form_io(
 priv fn an_compile_deferred_key_io(
     mut a: Analyzer
     initial_key: str
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> Result<(), str> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     let stack: Vec<str> = [initial_key.clone()]
     let active: Set<str> = Set.new()
@@ -1950,7 +1950,7 @@ priv fn an_compile_deferred_key_io(
 priv fn an_compile_deferred_side_effects_io(
     mut a: Analyzer
     ns: str
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> Result<(), str> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     let ses = a.macro_host.deferred_side_effect_forms_for(ns)
     for si in 0..ses.len() {
@@ -1985,9 +1985,9 @@ priv fn an_compile_deferred_side_effects_io(
 
 priv fn an_expand_quoted_source(
     mut a: Analyzer,
-    call: light_cljs.parser.NodeId,
+    call: katamari.syntax.NodeId,
     op: str
-) -> Option<light_cljs.parser.NodeId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+) -> Option<katamari.syntax.NodeId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let orig = match try an_compiler_read_form(mut a, call) {
         .Ok(f) => f
         .Err(e) => fail an_error(a, call, .MacroExpansion("while expanding $op: ${e.message}"))
@@ -2175,10 +2175,10 @@ priv fn an_format_macro_err(
 
 priv fn an_expand_macro(
     mut a: Analyzer,
-    call: light_cljs.parser.NodeId,
-    op_nid: light_cljs.parser.NodeId,
+    call: katamari.syntax.NodeId,
+    op_nid: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext
-) -> Option<light_cljs.parser.NodeId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+) -> Option<katamari.syntax.NodeId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     match a.nodes[op_nid.index].kind {
         .Symbol => ()
         _ => return .None
@@ -2430,7 +2430,7 @@ priv fn an_expand_macro(
 
 priv fn an_resolve_direct_core_name(
     a: Analyzer,
-    op_nid: light_cljs.parser.NodeId
+    op_nid: katamari.syntax.NodeId
 ) -> Option<str> needs { ResolutionBase } {
     match a.nodes[op_nid.index].kind {
         .Symbol => ()
@@ -2464,7 +2464,7 @@ priv fn an_resolve_direct_core_name(
     an_core_macro_name(a, target, shadow_core)
 }
 
-priv fn an_is_plain_source_sym(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+priv fn an_is_plain_source_sym(a: Analyzer, nid: katamari.syntax.NodeId) -> bool {
     if an_has_node_meta(a, nid) || an_needs_reader(a, nid) { return false }
     match a.nodes[nid.index].kind {
         .Symbol => {
@@ -2475,7 +2475,7 @@ priv fn an_is_plain_source_sym(a: Analyzer, nid: light_cljs.parser.NodeId) -> bo
     }
 }
 
-priv fn an_is_plain_param_vec(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+priv fn an_is_plain_param_vec(a: Analyzer, nid: katamari.syntax.NodeId) -> bool {
     if an_has_node_meta(a, nid) || an_needs_reader(a, nid) { return false }
     match a.nodes[nid.index].kind {
         .Collection { kind: .Vector, children } => {
@@ -2501,7 +2501,7 @@ priv fn an_is_plain_param_vec(a: Analyzer, nid: light_cljs.parser.NodeId) -> boo
     }
 }
 
-priv fn an_has_pre_post_map(a: Analyzer, method_nodes: [light_cljs.parser.NodeId], body_start: u64) -> bool {
+priv fn an_has_pre_post_map(a: Analyzer, method_nodes: [katamari.syntax.NodeId], body_start: u64) -> bool {
     if method_nodes.len() > body_start + 1 {
         match a.nodes[method_nodes[body_start].index].kind {
             .Collection { kind: .Map, .. } => true
@@ -2512,7 +2512,7 @@ priv fn an_has_pre_post_map(a: Analyzer, method_nodes: [light_cljs.parser.NodeId
     }
 }
 
-priv fn an_is_plain_fn_args(a: Analyzer, args: [light_cljs.parser.NodeId]) -> bool {
+priv fn an_is_plain_fn_args(a: Analyzer, args: [katamari.syntax.NodeId]) -> bool {
     if args.len() == 0 { return false }
     let start: u64 = 0
     match a.nodes[args[0].index].kind {
@@ -2550,7 +2550,7 @@ priv fn an_is_plain_fn_args(a: Analyzer, args: [light_cljs.parser.NodeId]) -> bo
     }
 }
 
-priv fn an_push_temp_local(mut a: Analyzer, name: str, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.LocalId {
+priv fn an_push_temp_local(mut a: Analyzer, name: str, sp: katamari.tokenizer.Span) -> light_cljs.ir.LocalId {
     let lid = light_cljs.ir.LocalId { index: a.base_locals + a.program.locals.len() }
     a.program.locals.push(light_cljs.ir.LocalBinding {
         name: name.clone(),
@@ -2564,8 +2564,8 @@ priv fn an_push_temp_local(mut a: Analyzer, name: str, sp: light_cljs.tokenizer.
 
 priv fn an_direct_cond(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     idx: u64,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -2580,8 +2580,8 @@ priv fn an_direct_cond(
 
 priv fn an_direct_short_circuit(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     names: [str],
     idx: u64,
     is_or: bool,
@@ -2620,10 +2620,10 @@ priv fn an_direct_short_circuit(
 
 priv fn an_direct_cond_binding_yes(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
+    sp: katamari.tokenizer.Span,
     temp_lid: light_cljs.ir.LocalId,
-    sym_nid: light_cljs.parser.NodeId,
-    then_nodes: [light_cljs.parser.NodeId],
+    sym_nid: katamari.syntax.NodeId,
+    then_nodes: [katamari.syntax.NodeId],
     body_ctx: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     a.scopes.push([])
@@ -2641,11 +2641,11 @@ priv fn an_direct_cond_binding_yes(
 
 priv fn an_direct_cond_binding(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    sym_nid: light_cljs.parser.NodeId,
-    val_nid: light_cljs.parser.NodeId,
-    then_nodes: [light_cljs.parser.NodeId],
-    else_opt: Option<light_cljs.parser.NodeId>,
+    sp: katamari.tokenizer.Span,
+    sym_nid: katamari.syntax.NodeId,
+    val_nid: katamari.syntax.NodeId,
+    then_nodes: [katamari.syntax.NodeId],
+    else_opt: Option<katamari.syntax.NodeId>,
     is_some: bool,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -2699,7 +2699,7 @@ priv fn an_is_blocked_some_thread_sym(sp: str) -> bool {
         || sp.ends_with("/macroexpand-1")
 }
 
-priv fn an_is_plain_some_thread_step(a: Analyzer, step: light_cljs.parser.NodeId) -> bool needs { ResolutionBase } {
+priv fn an_is_plain_some_thread_step(a: Analyzer, step: katamari.syntax.NodeId) -> bool needs { ResolutionBase } {
     if an_has_node_meta(a, step) || an_needs_reader(a, step) { return false }
     match a.nodes[step.index].kind {
         .Keyword { .. } => true
@@ -2749,9 +2749,9 @@ priv fn an_is_special_head(sp: str) -> bool {
 
 priv fn an_direct_cond_thread(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     last: bool,
     some: bool,
     context: light_cljs.ir.ExprContext
@@ -2848,8 +2848,8 @@ priv fn an_direct_cond_thread(
 
 priv fn an_build_deferred_fn_form(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    fn_args: [light_cljs.parser.NodeId]
+    sp: katamari.tokenizer.Span,
+    fn_args: [katamari.syntax.NodeId]
 ) -> light_cljs.compiler_data.Form needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.compiler_data.ReadError } {
     let fspan = light_cljs.compiler_data.SpanRef { source_id: a.source_id, start: sp.start, end: sp.end }
     let sub_forms: Vec<light_cljs.compiler_data.Form> = Vec.with_capacity(fn_args.len())
@@ -2870,7 +2870,7 @@ priv fn an_build_deferred_fn_form(
         let src = an_take_source_obj(mut a)
         let view = an_ensure_reader_view(mut a)
         let nodes = std.mem.replace(mut a.nodes, [])
-        let tree = light_cljs.parser.SyntaxTree { nodes, roots: [] }
+        let tree = katamari.syntax.SyntaxTree { nodes, roots: [] }
         let read_res: Result<(), light_cljs.compiler_data.ReadError> = .Ok(())
         for i in 0..fn_args.len() {
             match try light_cljs.compiler_reader.lower_form(src, tree, fn_args[i], view, a.core_bindings, a.discards, mut a.reader_gen) {
@@ -2996,8 +2996,8 @@ priv fn an_build_deferred_fn_form(
 
 priv fn an_direct_defn(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext,
     is_private: bool
 ) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -3005,7 +3005,7 @@ priv fn an_direct_defn(
     let name_nid = args[0]
     if !an_is_plain_source_sym(a, name_nid) { return .None }
     let start: u64 = 1
-    let doc_opt: Option<light_cljs.parser.NodeId> = .None
+    let doc_opt: Option<katamari.syntax.NodeId> = .None
     if start < args.len() {
         match a.nodes[args[start].index].kind {
             .String(_) => {
@@ -3021,7 +3021,7 @@ priv fn an_direct_defn(
         .Collection { kind: .Map, .. } => return .None
         _ => ()
     }
-    let fn_args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - start)
+    let fn_args: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() - start)
     for i in start..args.len() { fn_args.push(args[i]) }
     // Fall back on trailing attr-map in multi-arity defn.
     let first_is_vec = match a.nodes[fn_args[0].index].kind {
@@ -3062,7 +3062,7 @@ priv fn an_direct_defn(
         al_items.push(an_datum(mut a, fn_args[0], .Value)?)
     } else {
         for fi in 0..fn_args.len() {
-            let p_nid_opt: Option<light_cljs.parser.NodeId> = match a.nodes[fn_args[fi].index].kind {
+            let p_nid_opt: Option<katamari.syntax.NodeId> = match a.nodes[fn_args[fi].index].kind {
                 .Collection { kind: .List, children } => {
                     if children.len() > 0 { .Some(children[0]) } else { .None }
                 }
@@ -3164,7 +3164,7 @@ priv fn an_direct_defn(
 
 priv fn an_prealloc_flat_pattern_temps(
     mut a: Analyzer,
-    pat_nid: light_cljs.parser.NodeId,
+    pat_nid: katamari.syntax.NodeId,
     mut names: Vec<str>
 ) {
     match a.nodes[pat_nid.index].kind {
@@ -3202,7 +3202,7 @@ priv fn an_prealloc_flat_pattern_temps(
     }
 }
 
-priv fn an_is_unns_kw(a: Analyzer, nid: light_cljs.parser.NodeId, target: str) -> bool {
+priv fn an_is_unns_kw(a: Analyzer, nid: katamari.syntax.NodeId, target: str) -> bool {
     if an_has_node_meta(a, nid) || an_needs_reader(a, nid) { return false }
     match a.nodes[nid.index].kind {
         .Keyword { auto_resolve } => !auto_resolve && an_spelling(a, nid) == target
@@ -3210,7 +3210,7 @@ priv fn an_is_unns_kw(a: Analyzer, nid: light_cljs.parser.NodeId, target: str) -
     }
 }
 
-priv fn an_is_flat_pattern(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+priv fn an_is_flat_pattern(a: Analyzer, nid: katamari.syntax.NodeId) -> bool {
     if an_has_node_meta(a, nid) || an_needs_reader(a, nid) { return false }
     match a.nodes[nid.index].kind {
         .Symbol => an_is_plain_source_sym(a, nid)
@@ -3295,8 +3295,8 @@ priv fn an_is_flat_pattern(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
 
 priv fn an_emit_flat_destructure_bindings(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    pat_nid: light_cljs.parser.NodeId,
+    sp: katamari.tokenizer.Span,
+    pat_nid: katamari.syntax.NodeId,
     init_e: light_cljs.ir.ExprId,
     temp_names: [str],
     mut temp_pos: u64,
@@ -3377,9 +3377,9 @@ priv fn an_emit_flat_destructure_bindings(
         .Collection { kind: .Map, children } => {
             let entries = clone_node_ids(children)
             let pc = entries.len() / 2
-            let keys_nodes: Vec<light_cljs.parser.NodeId> = []
-            let or_pairs: Vec<(light_cljs.parser.NodeId, light_cljs.parser.NodeId)> = []
-            let as_opt: Option<light_cljs.parser.NodeId> = .None
+            let keys_nodes: Vec<katamari.syntax.NodeId> = []
+            let or_pairs: Vec<(katamari.syntax.NodeId, katamari.syntax.NodeId)> = []
+            let as_opt: Option<katamari.syntax.NodeId> = .None
             for pi in 0..pc {
                 let k = entries[pi * 2]
                 let v = entries[pi * 2 + 1]
@@ -3421,7 +3421,7 @@ priv fn an_emit_flat_destructure_bindings(
             for ki in 0..keys_nodes.len() {
                 let knid = keys_nodes[ki]
                 let kname = an_spelling(a, knid)
-                let def_opt: Option<light_cljs.parser.NodeId> = for oi in 0..or_pairs.len() {
+                let def_opt: Option<katamari.syntax.NodeId> = for oi in 0..or_pairs.len() {
                     if an_spelling(a, or_pairs[oi].0) == kname { break .Some(or_pairs[oi].1) }
                 } else { .None }
                 let get_c = an_push(mut a, .CoreFn(.Get), sp, .Value)
@@ -3445,12 +3445,12 @@ priv fn an_emit_flat_destructure_bindings(
 
 priv fn an_direct_let_destructured(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let pairs = an_vector(a, args[0], "let* requires a binding vector")?
-    let body_nodes: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
+    let body_nodes: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() - 1)
     for i in 1..args.len() { body_nodes.push(args[i]) }
     let sp = a.nodes[id.index].span
     let body_ctx: light_cljs.ir.ExprContext = if context == .Value { .Return } else { context }
@@ -3478,8 +3478,8 @@ priv fn an_direct_let_destructured(
 
 priv fn an_direct_as_thread(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let n = args.len()
@@ -3508,9 +3508,9 @@ priv fn an_direct_as_thread(
 
 priv fn an_direct_doto(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let target_name = a.native_gs.alloc("target")
@@ -3558,10 +3558,10 @@ priv fn an_direct_doto(
 
 priv fn an_direct_dotimes(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    name_nid: light_cljs.parser.NodeId,
-    limit_nid: light_cljs.parser.NodeId,
-    body_nodes: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    name_nid: katamari.syntax.NodeId,
+    limit_nid: katamari.syntax.NodeId,
+    body_nodes: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let bound_name = a.native_gs.alloc("limit")
@@ -3617,8 +3617,8 @@ priv fn an_direct_dotimes(
 
 priv fn an_direct_while(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let body_ctx: light_cljs.ir.ExprContext = if context == .Value { .Return } else { context }
@@ -3649,8 +3649,8 @@ priv fn an_direct_while(
 
 priv fn an_direct_condp(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let n = args.len()
@@ -3694,8 +3694,8 @@ priv fn an_direct_condp(
 
 priv fn an_direct_condp_chain(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     starts: [u64],
     arrows: [bool],
     matched_names: [str],
@@ -3751,8 +3751,8 @@ priv fn an_direct_condp_chain(
 
 priv fn an_direct_js_obj(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    args: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let n = args.len()
@@ -3893,7 +3893,7 @@ priv fn an_collect_method_captures(
     captures
 }
 
-priv fn an_node_has_free_recur(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+priv fn an_node_has_free_recur(a: Analyzer, nid: katamari.syntax.NodeId) -> bool {
     match a.nodes[nid.index].kind {
         .Collection { kind: .AnonymousFn, .. } => false
         .Collection { kind: .List, children } => {
@@ -3941,10 +3941,10 @@ priv fn an_node_has_free_recur(a: Analyzer, nid: light_cljs.parser.NodeId) -> bo
 
 priv fn an_direct_for(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    bind_nid: light_cljs.parser.NodeId,
-    coll_nid: light_cljs.parser.NodeId,
-    body_nid: light_cljs.parser.NodeId,
+    sp: katamari.tokenizer.Span,
+    bind_nid: katamari.syntax.NodeId,
+    coll_nid: katamari.syntax.NodeId,
+    body_nid: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     // Plain single-binding `(for [x coll] body)` with no modifiers lowers to
@@ -3988,10 +3988,10 @@ priv fn an_direct_for(
 
 priv fn an_direct_doseq(
     mut a: Analyzer,
-    sp: light_cljs.tokenizer.Span,
-    bind_nid: light_cljs.parser.NodeId,
-    coll_nid: light_cljs.parser.NodeId,
-    body_nodes: [light_cljs.parser.NodeId],
+    sp: katamari.tokenizer.Span,
+    bind_nid: katamari.syntax.NodeId,
+    coll_nid: katamari.syntax.NodeId,
+    body_nodes: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     // Match `sequence_doseq` / `doseq_step` + `when-let` gensym prefix/order in `native_core_macros.blood`.
@@ -4184,9 +4184,9 @@ priv fn an_direct_doseq(
 
 priv fn an_try_direct_core_macro(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    op_nid: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    op_nid: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if an_needs_reader(a, id) || an_expansion_depth_exceeded(a, a.macro_depth) {
@@ -4225,9 +4225,9 @@ priv fn an_try_direct_core_macro(
 
 priv fn an_try_direct_core_macro_inner(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    op_nid: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    op_nid: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext,
     core_name: str
 ) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -4241,7 +4241,7 @@ priv fn an_try_direct_core_macro_inner(
         "when" => {
             if n == 0 { return .None }
             let test_e = an_non_tail_form(mut a, args[0], .Value)?
-            let body: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(n - 1)
+            let body: Vec<katamari.syntax.NodeId> = Vec.with_capacity(n - 1)
             for i in 1..n { body.push(args[i]) }
             let yes_ctx: light_cljs.ir.ExprContext = if context == .Value && body.len() > 1 { .Return } else { context }
             let yes_e = an_body(mut a, body, sp, yes_ctx)?
@@ -4252,7 +4252,7 @@ priv fn an_try_direct_core_macro_inner(
             if n == 0 { return .None }
             let test_e = an_non_tail_form(mut a, args[0], .Value)?
             let yes_e = an_push(mut a, .Nil, sp, context)
-            let body: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(n - 1)
+            let body: Vec<katamari.syntax.NodeId> = Vec.with_capacity(n - 1)
             for i in 1..n { body.push(args[i]) }
             let no_ctx: light_cljs.ir.ExprContext = if context == .Value && body.len() > 1 { .Return } else { context }
             let no_e = an_body(mut a, body, sp, no_ctx)?
@@ -4301,7 +4301,7 @@ priv fn an_try_direct_core_macro_inner(
             } else if n != 2 && n != 3 {
                 return .None
             }
-            let (sym_nid, val_nid): (light_cljs.parser.NodeId, light_cljs.parser.NodeId) = match a.nodes[args[0].index].kind {
+            let (sym_nid, val_nid): (katamari.syntax.NodeId, katamari.syntax.NodeId) = match a.nodes[args[0].index].kind {
                 .Collection { kind: .Vector, children } => {
                     if children.len() != 2 || !an_is_plain_source_sym(a, children[0]) {
                         return .None
@@ -4310,14 +4310,14 @@ priv fn an_try_direct_core_macro_inner(
                 }
                 _ => return .None
             }
-            let then_nodes: Vec<light_cljs.parser.NodeId> = if when_form {
-                let bs: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(n - 1)
+            let then_nodes: Vec<katamari.syntax.NodeId> = if when_form {
+                let bs: Vec<katamari.syntax.NodeId> = Vec.with_capacity(n - 1)
                 for i in 1..n { bs.push(args[i]) }
                 bs
             } else {
                 [args[1]]
             }
-            let else_opt: Option<light_cljs.parser.NodeId> = if !when_form && n == 3 {
+            let else_opt: Option<katamari.syntax.NodeId> = if !when_form && n == 3 {
                 .Some(args[2])
             } else {
                 .None
@@ -4350,12 +4350,12 @@ priv fn an_try_direct_core_macro_inner(
             for si in 1..n {
                 let step = args[si]
                 let step_sp = a.nodes[step.index].span
-                let new_kids: Vec<light_cljs.parser.NodeId> = match a.nodes[step.index].kind {
+                let new_kids: Vec<katamari.syntax.NodeId> = match a.nodes[step.index].kind {
                     .Collection { kind: .List, children } => {
-                        let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len() + 1)
+                        let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(children.len() + 1)
                         if children.len() == 0 {
-                            let nil_id = light_cljs.parser.NodeId { index: a.nodes.len() }
-                            a.nodes.push(light_cljs.parser.Node { kind: .Nil, span: step_sp })
+                            let nil_id = katamari.syntax.NodeId { index: a.nodes.len() }
+                            a.nodes.push(katamari.syntax.Node { kind: .Nil, span: step_sp })
                             out.push(nil_id)
                             out.push(acc)
                         } else if last {
@@ -4370,8 +4370,8 @@ priv fn an_try_direct_core_macro_inner(
                     }
                     _ => [step, acc]
                 }
-                let next_id = light_cljs.parser.NodeId { index: a.nodes.len() }
-                a.nodes.push(light_cljs.parser.Node {
+                let next_id = katamari.syntax.NodeId { index: a.nodes.len() }
+                a.nodes.push(katamari.syntax.Node {
                     kind: .Collection { kind: .List, children: move new_kids },
                     span: sp
                 })
@@ -4401,8 +4401,8 @@ priv fn an_try_direct_core_macro_inner(
         "case" => {
             if n == 0 { return .None }
             let pair_count = (n - 1) / 2
-            let pair_tests: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(pair_count)
-            let pair_thens: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(pair_count)
+            let pair_tests: Vec<katamari.syntax.NodeId> = Vec.with_capacity(pair_count)
+            let pair_thens: Vec<katamari.syntax.NodeId> = Vec.with_capacity(pair_count)
             for pi in 0..pair_count {
                 let test_nid = args[1 + pi * 2]
                 let then_nid = args[2 + pi * 2]
@@ -4419,7 +4419,7 @@ priv fn an_try_direct_core_macro_inner(
                     }
                 }
             }
-            let default_nid_opt: Option<light_cljs.parser.NodeId> = if ((n - 1) % 2) != 0 {
+            let default_nid_opt: Option<katamari.syntax.NodeId> = if ((n - 1) % 2) != 0 {
                 .Some(args[n - 1])
             } else {
                 .None
@@ -4459,14 +4459,14 @@ priv fn an_try_direct_core_macro_inner(
         }
         "dotimes" => {
             if n == 0 || an_has_node_meta(a, args[0]) { return .None }
-            let (name_nid, limit_nid): (light_cljs.parser.NodeId, light_cljs.parser.NodeId) = match a.nodes[args[0].index].kind {
+            let (name_nid, limit_nid): (katamari.syntax.NodeId, katamari.syntax.NodeId) = match a.nodes[args[0].index].kind {
                 .Collection { kind: .Vector, children } => {
                     if children.len() != 2 || !an_is_plain_source_sym(a, children[0]) { return .None }
                     (children[0], children[1])
                 }
                 _ => return .None
             }
-            let body_nodes: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(n - 1)
+            let body_nodes: Vec<katamari.syntax.NodeId> = Vec.with_capacity(n - 1)
             for i in 1..n { body_nodes.push(args[i]) }
             .Some(an_direct_dotimes(mut a, sp, name_nid, limit_nid, body_nodes, context)?)
         }
@@ -4490,7 +4490,7 @@ priv fn an_try_direct_core_macro_inner(
             if map_shadowed || an_node_has_free_recur(a, args[1]) {
                 return .None
             }
-            let (bind_nid, coll_nid): (light_cljs.parser.NodeId, light_cljs.parser.NodeId) = match a.nodes[args[0].index].kind {
+            let (bind_nid, coll_nid): (katamari.syntax.NodeId, katamari.syntax.NodeId) = match a.nodes[args[0].index].kind {
                 .Collection { kind: .Vector, children } => {
                     if children.len() != 2 || !an_is_plain_source_sym(a, children[0]) { return .None }
                     (children[0], children[1])
@@ -4501,14 +4501,14 @@ priv fn an_try_direct_core_macro_inner(
         }
         "doseq" => {
             if n < 2 || an_has_node_meta(a, args[0]) { return .None }
-            let (bind_nid, coll_nid): (light_cljs.parser.NodeId, light_cljs.parser.NodeId) = match a.nodes[args[0].index].kind {
+            let (bind_nid, coll_nid): (katamari.syntax.NodeId, katamari.syntax.NodeId) = match a.nodes[args[0].index].kind {
                 .Collection { kind: .Vector, children } => {
                     if children.len() != 2 || !an_is_plain_source_sym(a, children[0]) { return .None }
                     (children[0], children[1])
                 }
                 _ => return .None
             }
-            let body_nodes: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(n - 1)
+            let body_nodes: Vec<katamari.syntax.NodeId> = Vec.with_capacity(n - 1)
             for i in 1..n { body_nodes.push(args[i]) }
             .Some(an_direct_doseq(mut a, sp, bind_nid, coll_nid, body_nodes, context)?)
         }
@@ -4560,7 +4560,7 @@ priv fn an_try_direct_core_macro_inner(
 
 priv fn an_check_direct_arity(
     a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     callee_idx: u64,
     is_op_sym: bool,
     argc: u64
@@ -4580,8 +4580,8 @@ priv fn an_check_direct_arity(
 
 priv fn an_finish_evaluated_call(
     mut a: Analyzer,
-    op_nid: light_cljs.parser.NodeId,
-    sp: light_cljs.tokenizer.Span,
+    op_nid: katamari.syntax.NodeId,
+    sp: katamari.tokenizer.Span,
     callee: light_cljs.ir.ExprId,
     move eval_args: Vec<light_cljs.ir.ExprId>,
     first_arg_is_sym: bool,
@@ -4644,9 +4644,9 @@ priv fn an_finish_evaluated_call(
 
 priv fn an_call_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    op_nid: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    op_nid: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if a.trace_rec.is_none() {
@@ -4701,7 +4701,7 @@ priv fn an_call_form(
 
 priv fn an_resolve(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     name: str
 ) -> light_cljs.ir.ExprKind needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if name == "js/-Infinity" {
@@ -4909,8 +4909,8 @@ priv fn an_resolve(
 
 priv fn an_body_wrap(
     mut a: Analyzer,
-    forms: [light_cljs.parser.NodeId],
-    span: light_cljs.tokenizer.Span,
+    forms: [katamari.syntax.NodeId],
+    span: katamari.tokenizer.Span,
     context: light_cljs.ir.ExprContext,
     wrap_first_do: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -4940,8 +4940,8 @@ priv fn an_body_wrap(
 
 priv fn an_body(
     mut a: Analyzer,
-    forms: [light_cljs.parser.NodeId],
-    span: light_cljs.tokenizer.Span,
+    forms: [katamari.syntax.NodeId],
+    span: katamari.tokenizer.Span,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     an_body_wrap(mut a, forms, span, context, false)?
@@ -4949,8 +4949,8 @@ priv fn an_body(
 
 priv fn an_if_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 2 || args.len() > 3 {
@@ -4969,8 +4969,8 @@ priv fn an_if_form(
 
 priv fn an_let_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext,
     is_loop: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -4981,7 +4981,7 @@ priv fn an_let_form(
     if (pairs.len() % 2) != 0 {
         fail an_error(a, args[0], .InvalidForm("let* requires an even number of binding forms"))
     }
-    let body_nodes: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
+    let body_nodes: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() - 1)
     for i in 1..args.len() { body_nodes.push(args[i]) }
     a.scopes.push([])
     let prev_target = a.recur_target
@@ -5020,8 +5020,8 @@ priv fn an_let_form(
 
 priv fn an_letfn_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
@@ -5031,12 +5031,12 @@ priv fn an_letfn_form(
     if (pairs.len() % 2) != 0 {
         fail an_error(a, args[0], .InvalidForm("letfn* requires an even number of binding forms"))
     }
-    let body_nodes: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
+    let body_nodes: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() - 1)
     for i in 1..args.len() { body_nodes.push(args[i]) }
     a.scopes.push([])
     let res = try {
         let decl_locals: Vec<light_cljs.ir.LocalId> = []
-        let decl_inits: Vec<light_cljs.parser.NodeId> = []
+        let decl_inits: Vec<katamari.syntax.NodeId> = []
         let pc = pairs.len() / 2
         for i in 0..pc {
             let nm = an_binding_name(a, pairs[i * 2])?
@@ -5084,8 +5084,8 @@ priv fn an_letfn_form(
 
 priv fn an_recur_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let .Some(target) = a.recur_target else {
@@ -5113,8 +5113,8 @@ priv fn an_recur_form(
 
 priv fn an_throw_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 1 {
@@ -5126,22 +5126,22 @@ priv fn an_throw_form(
 
 priv fn an_try_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let prev = a.recur_target
     a.recur_target = .None
     let res = try {
         let sp = a.nodes[id.index].span
-        let body_forms: Vec<light_cljs.parser.NodeId> = []
+        let body_forms: Vec<katamari.syntax.NodeId> = []
         let parsed_body: Option<light_cljs.ir.ExprId> = .None
         let catches: Vec<light_cljs.ir.CatchClause> = []
         let finally_e: Option<light_cljs.ir.ExprId> = .None
         let body_ctx: light_cljs.ir.ExprContext = if context == .Value { .Return } else { context }
         for ai in 0..args.len() {
             let arg = args[ai]
-            let cl_items: Option<Vec<light_cljs.parser.NodeId>> = match a.nodes[arg.index].kind {
+            let cl_items: Option<Vec<katamari.syntax.NodeId>> = match a.nodes[arg.index].kind {
                 .Collection { kind: .List, children } => {
                     if children.len() > 0 { .Some(clone_node_ids(children)) } else { .None }
                 }
@@ -5180,7 +5180,7 @@ priv fn an_try_form(
                 a.scopes.push([])
                 let c_res = try {
                     let binding = an_bind(mut a, items[2])?
-                    let c_body: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(items.len() - 3)
+                    let c_body: Vec<katamari.syntax.NodeId> = Vec.with_capacity(items.len() - 3)
                     for k in 3..items.len() { c_body.push(items[k]) }
                     let cb = an_body(mut a, c_body, a.nodes[arg.index].span, body_ctx)?
                     light_cljs.ir.CatchClause { class: cls_opt, binding, body: cb }
@@ -5192,7 +5192,7 @@ priv fn an_try_form(
                     fail an_error(a, arg, .InvalidForm("duplicate finally clause"))
                 }
                 let .Some(items) = cl_items else { fail an_error(a, arg, .InvalidForm("invalid finally clause")) }
-                let f_body: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(items.len() - 1)
+                let f_body: Vec<katamari.syntax.NodeId> = Vec.with_capacity(items.len() - 1)
                 for k in 1..items.len() { f_body.push(items[k]) }
                 finally_e = .Some(an_body(mut a, f_body, a.nodes[arg.index].span, .Discard)?)
             } else if catches.len() == 0 && finally_e.is_none() {
@@ -5222,8 +5222,8 @@ priv fn an_case_constant(a: Analyzer, value: light_cljs.ir.ExprId) -> bool needs
 
 priv fn an_case_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext,
     compiler_macro: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -5244,7 +5244,7 @@ priv fn an_case_form(
                 }
                 _ => []
             }
-            let groups: Vec<light_cljs.parser.NodeId> = []
+            let groups: Vec<katamari.syntax.NodeId> = []
             let pc = clauses.len() / 2
             for pi in 0..pc {
                 let test_fid = clauses[pi * 2]
@@ -5256,15 +5256,15 @@ priv fn an_case_form(
                     }
                     _ => [test_fid]
                 }
-                let kids: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(test_fids.len())
+                let kids: Vec<katamari.syntax.NodeId> = Vec.with_capacity(test_fids.len())
                 for j in 0..test_fids.len() {
                     kids.push(an_import_form_at(mut a, src_idx, test_fids[j])?)
                 }
                 let gsp = a.generated_forms[src_idx].spans[test_fid.index]
-                let gid = light_cljs.parser.NodeId { index: a.nodes.len() }
-                a.nodes.push(light_cljs.parser.Node {
+                let gid = katamari.syntax.NodeId { index: a.nodes.len() }
+                a.nodes.push(katamari.syntax.Node {
                     kind: .Collection { kind: .Vector, children: move kids },
-                    span: light_cljs.tokenizer.Span { start: gsp.start, end: gsp.end }
+                    span: katamari.tokenizer.Span { start: gsp.start, end: gsp.end }
                 })
                 let need = gid.index + 1
                 if a.generated.len() < need {
@@ -5294,8 +5294,8 @@ priv fn an_case_form(
     if raw.len() != thens.len() {
         fail an_error(a, id, .InvalidForm("case* test and branch counts differ"))
     }
-    let pair_tests: Vec<light_cljs.parser.NodeId> = []
-    let pair_thens: Vec<light_cljs.parser.NodeId> = []
+    let pair_tests: Vec<katamari.syntax.NodeId> = []
+    let pair_thens: Vec<katamari.syntax.NodeId> = []
     for gi in 0..raw.len() {
         let gtests = an_vector(a, raw[gi], "case* requires constant groups")?
         for ti in 0..gtests.len() {
@@ -5303,18 +5303,18 @@ priv fn an_case_form(
             pair_thens.push(thens[gi])
         }
     }
-    let default_nid_opt: Option<light_cljs.parser.NodeId> = if args.len() == 4 { .Some(args[3]) } else { .None }
+    let default_nid_opt: Option<katamari.syntax.NodeId> = if args.len() == 4 { .Some(args[3]) } else { .None }
     an_case_build(mut a, id, sp, args[0], pair_tests, pair_thens, default_nid_opt, context, compiler_macro)?
 }
 
 priv fn an_case_build(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    sp: light_cljs.tokenizer.Span,
-    selector_nid: light_cljs.parser.NodeId,
-    pair_tests: [light_cljs.parser.NodeId],
-    pair_thens: [light_cljs.parser.NodeId],
-    default_nid_opt: Option<light_cljs.parser.NodeId>,
+    id: katamari.syntax.NodeId,
+    sp: katamari.tokenizer.Span,
+    selector_nid: katamari.syntax.NodeId,
+    pair_tests: [katamari.syntax.NodeId],
+    pair_thens: [katamari.syntax.NodeId],
+    default_nid_opt: Option<katamari.syntax.NodeId>,
     context: light_cljs.ir.ExprContext,
     compiler_macro: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -5325,7 +5325,7 @@ priv fn an_case_build(
             _ => break false
         }
     } else { true }
-    let constants: Map<light_cljs.parser.NodeId, light_cljs.ir.ExprId> = Map.new()
+    let constants: Map<katamari.syntax.NodeId, light_cljs.ir.ExprId> = Map.new()
     let primitive_tests = true
     for i in 0..pair_tests.len() {
         let tnid = pair_tests[i]
@@ -5350,7 +5350,7 @@ priv fn an_case_build(
     }
     let branches: Vec<light_cljs.ir.ExprPair> = Vec.with_capacity(pair_tests.len())
     let seen = reader_set_with_capacity(pair_tests.len())
-    let analyzed_branches: Map<light_cljs.parser.NodeId, light_cljs.ir.ExprId> = Map.new()
+    let analyzed_branches: Map<katamari.syntax.NodeId, light_cljs.ir.ExprId> = Map.new()
     for i in 0..pair_tests.len() {
         let tnid = pair_tests[i]
         let br_nid = pair_thens[i]
@@ -5403,15 +5403,15 @@ priv fn an_case_build(
 
 priv fn an_deferred_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext,
     delay: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
-    let params_nid = light_cljs.parser.NodeId { index: a.nodes.len() }
-    a.nodes.push(light_cljs.parser.Node { kind: .Collection { kind: .Vector, children: [] }, span: sp })
-    let body: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() + 1)
+    let params_nid = katamari.syntax.NodeId { index: a.nodes.len() }
+    a.nodes.push(katamari.syntax.Node { kind: .Collection { kind: .Vector, children: [] }, span: sp })
+    let body: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() + 1)
     body.push(params_nid)
     for i in 0..args.len() { body.push(args[i]) }
     let thunk = an_fn_form(mut a, id, body, .Value)?
@@ -5425,11 +5425,11 @@ priv fn an_deferred_form(
 
 priv fn an_fn_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
-    let name_opt: Option<light_cljs.parser.NodeId> = .None
+    let name_opt: Option<katamari.syntax.NodeId> = .None
     let start: u64 = 0
     if args.len() > 0 {
         match a.nodes[args[0].index].kind {
@@ -5440,7 +5440,7 @@ priv fn an_fn_form(
             _ => ()
         }
     }
-    let op_nid: Option<light_cljs.parser.NodeId> = match a.nodes[id.index].kind {
+    let op_nid: Option<katamari.syntax.NodeId> = match a.nodes[id.index].kind {
         .Collection { kind: .List, children } => {
             if children.len() > 0 && an_spelling(a, children[0]) == "fn*" {
                 .Some(children[0])
@@ -5472,10 +5472,10 @@ priv fn an_fn_form(
     if start >= args.len() {
         fail an_error(a, id, .InvalidForm("fn* requires a parameter vector"))
     }
-    let methods_nodes: Vec<Vec<light_cljs.parser.NodeId>> = []
+    let methods_nodes: Vec<Vec<katamari.syntax.NodeId>> = []
     let first_is_vec = match a.nodes[args[start].index].kind { .Collection { kind: .Vector, .. } => true, _ => false }
     if first_is_vec {
-        let single: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - start)
+        let single: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() - start)
         for i in start..args.len() { single.push(args[i]) }
         methods_nodes.push(move single)
     } else {
@@ -5516,7 +5516,7 @@ priv fn an_fn_form(
 
 priv fn an_check_fn_overloads(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     name: Option<light_cljs.ir.LocalId>,
     methods: [light_cljs.ir.FnMethod]
 ) fails { light_cljs.ir.AnalysisError } {
@@ -5565,8 +5565,8 @@ priv fn an_check_fn_overloads(
 
 priv fn an_fn_method_with_fields(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    method: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    method: [katamari.syntax.NodeId],
     method_kind: MethodKind,
     fields: [TypeField],
     asynchronous: bool
@@ -5576,8 +5576,8 @@ priv fn an_fn_method_with_fields(
 
 priv fn an_fn_method_with_fields_wrap(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    method: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    method: [katamari.syntax.NodeId],
     method_kind: MethodKind,
     fields: [TypeField],
     asynchronous: bool,
@@ -5587,7 +5587,7 @@ priv fn an_fn_method_with_fields_wrap(
         fail an_error(a, id, .InvalidForm("fn* requires a parameter vector"))
     }
     let param_nodes = an_vector(a, method[0], "fn* requires a parameter vector")?
-    let body_nodes: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(method.len() - 1)
+    let body_nodes: Vec<katamari.syntax.NodeId> = Vec.with_capacity(method.len() - 1)
     for i in 1..method.len() { body_nodes.push(method[i]) }
     let outer: Set<light_cljs.ir.LocalId> = Set.new()
     for si in 0..a.scopes.len() {
@@ -5705,8 +5705,8 @@ priv fn an_fn_method_with_fields_wrap(
 
 priv fn an_goog_define(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 2 {
@@ -5734,8 +5734,8 @@ priv fn an_goog_define(
 
 priv fn an_definition(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext,
     once: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -5744,8 +5744,8 @@ priv fn an_definition(
 
 priv fn an_definition_inner(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext,
     once: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
@@ -5864,7 +5864,7 @@ priv fn an_definition_inner(
     }
     an_set_global_metadata(mut a, global.index, .Some(metadata))
     let prev_def = std.mem.replace(mut a.definition_name, .Some(gname.clone()))
-    let init_opt: Option<light_cljs.parser.NodeId> = if args.len() == 3 {
+    let init_opt: Option<katamari.syntax.NodeId> = if args.len() == 3 {
         .Some(args[2])
     } else if args.len() == 2 {
         .Some(args[1])
@@ -5977,8 +5977,8 @@ priv fn an_definition_inner(
 
 priv fn an_declare_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let last: Option<light_cljs.ir.GlobalId> = .None
@@ -6068,8 +6068,8 @@ priv fn an_reflected_macro(a: Analyzer, requested: str) -> Option<(str, str)> ne
 
 priv fn an_var_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 1 {
@@ -6086,7 +6086,7 @@ priv fn an_var_form(
         let mk = an_ir_kw(mut a, .None, "macro")
         let mb = an_ir_bool(mut a, true)
         let me_sp = an_push_expr2(mut a, mk, mb)
-        let meta_expr = an_push(mut a, .Map(me_sp), light_cljs.tokenizer.Span { start: 0, end: 0 }, .Value)
+        let meta_expr = an_push(mut a, .Map(me_sp), katamari.tokenizer.Span { start: 0, end: 0 }, .Value)
         let callee = an_push(mut a, .CoreFn(.CompilerMacroVar), sp, .Value)
         let c_sp = an_push_expr2(mut a, sym_expr, meta_expr)
         return an_push(mut a, .Call { callee, args: c_sp }, sp, context)
@@ -6160,11 +6160,11 @@ priv fn an_var_form(
 
 priv fn an_resolve_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
-    let sym_opt: Option<light_cljs.parser.NodeId> = if args.len() == 1 {
+    let sym_opt: Option<katamari.syntax.NodeId> = if args.len() == 1 {
         match a.nodes[args[0].index].kind {
             .Prefix { kind: .Quote, form } => .Some(form)
             .Collection { kind: .List, children } => {
@@ -6222,7 +6222,7 @@ priv fn an_resolve_form(
 
 priv fn an_existence_target(
     mut a: Analyzer,
-    node: light_cljs.parser.NodeId
+    node: katamari.syntax.NodeId
 ) -> light_cljs.ir.ExprKind needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let name = an_spelling(a, node)
     let warn_len = a.warnings.len()
@@ -6253,8 +6253,8 @@ priv fn an_existence_target(
 
 priv fn an_exists_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 1 {
@@ -6276,8 +6276,8 @@ priv fn an_exists_form(
 
 priv fn an_loadable_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 1 {
@@ -6336,7 +6336,7 @@ priv fn an_loadable_form(
 
 priv fn an_assignment_target(
     mut a: Analyzer,
-    node: light_cljs.parser.NodeId
+    node: katamari.syntax.NodeId
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let raw = an_non_tail_form(mut a, node, .Value)?
     let target = match a.program.exprs[an_expr_idx(a, raw)].kind {
@@ -6366,8 +6366,8 @@ priv fn an_assignment_target(
 
 priv fn an_set_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 2 || args.len() > 3 {
@@ -6405,8 +6405,8 @@ priv fn an_set_form(
 
 priv fn an_binding_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
@@ -6416,7 +6416,7 @@ priv fn an_binding_form(
     if (pairs.len() % 2) != 0 {
         fail an_error(a, args[0], .InvalidForm("binding requires an even number of forms"))
     }
-    let body_nodes: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
+    let body_nodes: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() - 1)
     for i in 1..args.len() { body_nodes.push(args[i]) }
     let prev = a.recur_target
     a.recur_target = .None
@@ -6443,8 +6443,8 @@ priv fn an_binding_form(
 
 priv fn an_await_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if !a.asynchronous {
@@ -6459,15 +6459,15 @@ priv fn an_await_form(
 
 priv fn an_this_as(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("this-as requires a binding"))
     }
     let sp = a.nodes[id.index].span
-    let body_nodes: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
+    let body_nodes: Vec<katamari.syntax.NodeId> = Vec.with_capacity(args.len() - 1)
     for i in 1..args.len() { body_nodes.push(args[i]) }
     a.scopes.push([])
     let res = try {
@@ -6482,7 +6482,7 @@ priv fn an_this_as(
 
 priv fn an_record_constructor_args(
     mut a: Analyzer,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     callee: light_cljs.ir.ExprId,
     move args: Vec<light_cljs.ir.ExprId>
 ) -> Vec<light_cljs.ir.ExprId> needs { ResolutionBase } {
@@ -6507,8 +6507,8 @@ priv fn an_record_constructor_args(
 
 priv fn an_new_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
@@ -6524,15 +6524,15 @@ priv fn an_new_form(
 
 priv fn an_dot_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 2 {
         fail an_error(a, id, .InvalidForm("dot requires a receiver and member"))
     }
-    let operands: Vec<light_cljs.parser.NodeId> = [args[0]]
-    let member_nid: light_cljs.parser.NodeId = match a.nodes[args[1].index].kind {
+    let operands: Vec<katamari.syntax.NodeId> = [args[0]]
+    let member_nid: katamari.syntax.NodeId = match a.nodes[args[1].index].kind {
         .Symbol => {
             for i in 2..args.len() { operands.push(args[i]) }
             args[1]
@@ -6557,8 +6557,8 @@ priv fn an_dot_form(
 
 priv fn an_js_template(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
@@ -6689,9 +6689,9 @@ priv fn an_js_template(
 
 priv fn an_interop(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     op: str,
-    args: [light_cljs.parser.NodeId],
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let field = op.starts_with(".-") && !op.contains("/")
@@ -6734,8 +6734,8 @@ priv fn an_interop(
 
 priv fn an_assert_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    args: [light_cljs.parser.NodeId],
+    id: katamari.syntax.NodeId,
+    args: [katamari.syntax.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 1 || args.len() > 2 {

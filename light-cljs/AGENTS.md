@@ -16,12 +16,12 @@ Some of our non-goals:
 
 ## Blood Workspace & Repository Layout
 
-The compiler is implemented in **Blood `0.0.26`** at the repository root:
+This subtree uses the parent **Blood `0.0.26`** workspace.
 
-- `workspace.blood` / `package.blood` (`name: "light_cljs"`, `entry: "light_cljs.cli.main"`): root workspace containing `.`, `playground/wasm`, and `scripter/wasm`.
-- `blood-lint.json`: lint configuration (allows `unwired_export` for hybrid library + CLI binary exports exercised by tests and workspace WASM members).
-- `src/`: Blood compiler sources (`tokenizer.blood`, `parser.blood`, `compiler_reader.blood`, `analyzer.blood`, `native_core_macros.blood`, `macro_host.blood`, `host_evaluator.blood`, `jsc_host.blood`, `application.blood`, `emitter.blood`, `dev_session.blood`, `cli.blood`, etc.) and embedded generated data modules (`*_data.blood`, `core_fn_id.blood`, `core_tables.blood`).
-- `src/bbp/`: pure-Blood embedded big-boy-pants-js (BBP) JavaScript VM (`rt_*` runtime primitives, `tables_*` Unicode 17.0.0 and RegExp tables, `vm_*` bytecode compiler/interpreter/ARM64 & x64 JIT/snapshot engine, `host_*` arena/JIT/OS shims).
+- `../workspace.blood` includes the compiler library in `package.blood`, the native entry point in `cli/`, and both Wasm packages. Run `make bloodlint` in the parent directory for the workspace lint gate.
+- `../katamari/` owns tokenization, syntax, literal decoding, number formatting, integer arithmetic and regex matching.
+- `src/` contains the compiler library, dialect-specific reader, analyzer, macro hosts, emitter, dev session and generated data modules.
+- `src/bbp/` contains the embedded big-boy-pants-js (BBP) JavaScript VM, bytecode compiler/interpreter, ARM64 and x64 JIT, snapshots, and host shims.
 - `c/`: minimal per-OS FFI shims (`host_macos.c`, `host_linux.c`, `host_windows.c`, `jsc_shim.c`).
 - `runtime/`: canonical non-Blood runtime assets (`js_runtime.js`, `dev_client.js`, `libraries/`, `tables/`, `licenses/`).
 - `scripts/`: Babashka generators (`gen_runtime_assets.bb`, `gen_compiler_libraries.bb`, `gen_core_fn_id.bb`, `gen_core_tables.bb`, `gen_core_ops_table.bb`, `gen_dev_client.bb`), PGO build (`build_pgo.bb`), and conformance runner (`conformance.bb`).
@@ -31,10 +31,11 @@ The compiler is implemented in **Blood `0.0.26`** at the repository root:
 
 ```sh
 blood pkg fetch
-blood check
-blood test --all-reaching
-blood lint
-blood build -o target/light-cljs
+blood check src/ cli/src/
+blood test src/ cli/src/ --all-reaching
+blood lint src/ cli/src/
+mkdir -p target
+blood build light_cljs.cli.main -o target/light-cljs
 bb scripts/build_pgo.bb                    # optional LLVM PGO build
 ```
 

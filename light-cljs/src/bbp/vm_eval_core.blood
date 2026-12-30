@@ -306,9 +306,9 @@ priv fn prop_key_bit31(key: str) -> u32 {
 }
 
 pub struct CompiledRegExp {
-    pub pat: bbp.vm.program.Pattern
-    pub ops: Vec<bbp.vm.program.PatternOp>
-    pub fast_plan: bbp.vm.regexp_match.FastRegexPlan
+    pub pat: katamari.regex.Pattern
+    pub ops: Vec<katamari.regex.PatternOp>
+    pub fast_plan: katamari.regex.matcher.FastRegexPlan
 }
 
 @derive(Copy)
@@ -1616,8 +1616,8 @@ pub fn to_number(h: VmHeap, v: bbp.vm.value.Value) -> f64 {
         let e = h.strings[bbp.vm.value.sid(v).to_u64()]
         let s = e.start
         let end = e.start + e.len
-        while s < end && bbp.vm.date_strings.str_white_space(h.units[s]) { s += 1 }
-        while end > s && bbp.vm.date_strings.str_white_space(h.units[end - 1]) { end -= 1 }
+        while s < end && katamari.ecma.str_white_space(h.units[s]) { s += 1 }
+        while end > s && katamari.ecma.str_white_space(h.units[end - 1]) { end -= 1 }
         if s == end { return 0.0f64 }
         let ascii: Vec<u8> = Vec.with_capacity(end - s)
         for i in s..end {
@@ -1681,7 +1681,7 @@ pub fn to_str_utf8(h: VmHeap, v: bbp.vm.value.Value) -> str {
     if bbp.vm.value.is_bool(v) { return if bbp.vm.value.flag(v) { "true" } else { "false" } }
     if bbp.vm.value.is_number(v) { return fmt_js_number(bbp.vm.value.num(v)) }
     if bbp.vm.value.is_string(v) { return h.str_as_utf8(v) }
-    if bbp.vm.value.is_bigint(v) { return bbp.vm.bigint_core.format_bigint(h.read_bigint(v), 10) }
+    if bbp.vm.value.is_bigint(v) { return bbp.vm.integer.format(h.read_bigint(v), 10) }
     if bbp.vm.value.is_symbol(v) {
         let desc = h.symbol_desc(v)
         return "Symbol($desc)"
@@ -2015,7 +2015,7 @@ priv fn bigint_cmp_val(h: VmHeap, a: bbp.vm.integer.BigInt, v: bbp.vm.value.Valu
     }
     if bbp.vm.value.is_string(v) {
         let units = h.str_u16_vec(v)
-        match bbp.vm.bigint_core.parse_bigint_u16(units) {
+        match bbp.vm.integer.parse_ecma_utf16(units) {
             .Some(b) => return (bbp.vm.integer.compare(a, b), true)
             .None => return (0, false)
         }

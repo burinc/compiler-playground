@@ -44,7 +44,7 @@ pub enum SourceHalf {
 @derive(Copy, Eq, Show)
 pub struct ReferOrigin {
     pub half: SourceHalf
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
 }
 
 @derive(Eq, Show)
@@ -57,14 +57,14 @@ pub struct LocatedAnalysisError {
 @derive(Eq, Show)
 pub struct LazySiteRef {
     pub ns_name: str
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
     pub half: SourceHalf
 }
 
 pub struct CompileHalfInput {
     pub path: str
     pub source: str
-    pub syntax: light_cljs.parser.SyntaxTree
+    pub syntax: katamari.syntax.SyntaxTree
 }
 
 @derive(Eq, Show)
@@ -143,7 +143,7 @@ pub fn NamespaceResolution.duplicate(r: NamespaceResolution) -> NamespaceResolut
 pub struct NamespaceInput {
     pub name: str
     pub source: str
-    pub syntax: light_cljs.parser.SyntaxTree
+    pub syntax: katamari.syntax.SyntaxTree
     pub compile_half: Option<CompileHalfInput>
     pub aliases: Vec<AliasPair>
     pub r#requires: Vec<str>
@@ -243,7 +243,7 @@ pub fn empty_global_flags() -> GlobalFlags {
 pub struct CompactGlobal {
     pub ns: str
     pub name: str
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
     pub source_index: u64
     pub metadata: Option<light_cljs.ir.ExprId>
     pub flags: GlobalFlags
@@ -1107,7 +1107,7 @@ priv struct DeferredUnit {
 priv struct Analyzer {
     source: str
     source_id: light_cljs.compiler_data.SourceId
-    nodes: Vec<light_cljs.parser.Node>
+    nodes: Vec<katamari.syntax.Node>
     generated: Vec<Option<GeneratedRef>>
     generated_forms: Vec<light_cljs.compiler_data.Form>
     reader_view: Option<light_cljs.compiler_reader.NamespaceView>
@@ -1116,7 +1116,7 @@ priv struct Analyzer {
     deferred: Vec<DeferredUnit>
     deferred_unit: bool
     in_namespace_analysis: bool
-    discards: Vec<light_cljs.parser.NodeId>
+    discards: Vec<katamari.syntax.NodeId>
     next_discard: u64
     spellings: Vec<Option<str>>
     numbers: Vec<Option<Option<f64>>>
@@ -1158,7 +1158,7 @@ priv struct Analyzer {
     loaded_namespaces_indexed: u64
     js_globals_index: Map<str, u64>
     js_globals_indexed: u64
-    source_lines: Option<light_cljs.parser.LineIndex>
+    source_lines: Option<katamari.syntax.LineIndex>
     source_obj: Option<light_cljs.compiler_data.Source>
     reader_gen: light_cljs.compiler_reader.NameGen
     core_bindings: light_cljs.compiler_reader.CoreBindings
@@ -1175,7 +1175,7 @@ priv struct Analyzer {
     two_file_compile_path: str
     two_file_compile_source: str
     two_file_runtime_path: str
-    two_file_bindings: Map<str, (u8, light_cljs.tokenizer.Span)>
+    two_file_bindings: Map<str, (u8, katamari.tokenizer.Span)>
     base_active: bool
     base_exprs: u64
     base_globals: u64
@@ -1287,24 +1287,24 @@ priv fn an_assign_deferred_trace_id(
 }
 
 priv struct CompilerSyntaxOut {
-    nodes: Vec<light_cljs.parser.Node>
-    roots: Vec<light_cljs.parser.NodeId>
-    discards: Vec<light_cljs.parser.NodeId>
+    nodes: Vec<katamari.syntax.Node>
+    roots: Vec<katamari.syntax.NodeId>
+    discards: Vec<katamari.syntax.NodeId>
 }
 
-priv fn clone_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
-    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
+priv fn clone_nodes(src: [katamari.syntax.Node]) -> Vec<katamari.syntax.Node> {
+    let out: Vec<katamari.syntax.Node> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i].clone()) }
     out
 }
 
-priv fn clone_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(src.len())
+priv fn clone_node_ids(src: [katamari.syntax.NodeId]) -> Vec<katamari.syntax.NodeId> {
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i]) }
     out
 }
 
-priv fn compiler_syntax(source: str, syntax: light_cljs.parser.SyntaxTree) -> CompilerSyntaxOut {
+priv fn compiler_syntax(source: str, syntax: katamari.syntax.SyntaxTree) -> CompilerSyntaxOut {
     if !source.contains("#_") {
         return CompilerSyntaxOut {
             nodes: clone_nodes(syntax.nodes),
@@ -1313,7 +1313,7 @@ priv fn compiler_syntax(source: str, syntax: light_cljs.parser.SyntaxTree) -> Co
         }
     }
     let bytes: [u8] = source
-    let tok = light_cljs.tokenizer.Tokenizer.new()
+    let tok = katamari.tokenizer.Tokenizer.new()
     let has_discard = false
     while tok.next(bytes) is .Some(t) {
         if t.kind == .Discard {
@@ -1328,8 +1328,8 @@ priv fn compiler_syntax(source: str, syntax: light_cljs.parser.SyntaxTree) -> Co
             discards: []
         }
     }
-    let p = light_cljs.parser.Parser.new().retaining_discards()
-    let roots: Vec<light_cljs.parser.NodeId> = []
+    let p = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
+    let roots: Vec<katamari.syntax.NodeId> = []
     loop {
         match try p.read_form(bytes) {
             .Ok(.Some(id)) => roots.push(id)
@@ -1343,7 +1343,7 @@ priv fn compiler_syntax(source: str, syntax: light_cljs.parser.SyntaxTree) -> Co
         let sb = nodes[b.index].span.start
         if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
     }
-    let nil_spans: Set<light_cljs.tokenizer.Span> = Set.new()
+    let nil_spans: Set<katamari.tokenizer.Span> = Set.new()
     for i in 0..syntax.nodes.len() {
         match syntax.nodes[i].kind {
             .Nil => { let _ = nil_spans.insert(syntax.nodes[i].span) }
@@ -1358,7 +1358,7 @@ priv fn compiler_syntax(source: str, syntax: light_cljs.parser.SyntaxTree) -> Co
     CompilerSyntaxOut { nodes, roots, discards }
 }
 
-priv fn compiler_syntax_owned(source: str, move syntax: light_cljs.parser.SyntaxTree) -> CompilerSyntaxOut {
+priv fn compiler_syntax_owned(source: str, move syntax: katamari.syntax.SyntaxTree) -> CompilerSyntaxOut {
     if !source.contains("#_") {
         return CompilerSyntaxOut {
             nodes: move syntax.nodes,
@@ -1367,7 +1367,7 @@ priv fn compiler_syntax_owned(source: str, move syntax: light_cljs.parser.Syntax
         }
     }
     let bytes: [u8] = source
-    let tok = light_cljs.tokenizer.Tokenizer.new()
+    let tok = katamari.tokenizer.Tokenizer.new()
     let has_discard = false
     while tok.next(bytes) is .Some(t) {
         if t.kind == .Discard {
@@ -1387,8 +1387,8 @@ priv fn compiler_syntax_owned(source: str, move syntax: light_cljs.parser.Syntax
 
 priv fn new_analyzer(
     source: str,
-    move syntax_nodes: Vec<light_cljs.parser.Node>,
-    move discards: Vec<light_cljs.parser.NodeId>,
+    move syntax_nodes: Vec<katamari.syntax.Node>,
+    move discards: Vec<katamari.syntax.NodeId>,
     ns: str,
     move aliases: Vec<AliasPair>,
     move r#requires: Vec<str>,
@@ -1515,7 +1515,7 @@ priv fn new_analyzer(
     }
 }
 
-priv fn node_kind_needs_reader(k: light_cljs.parser.NodeKind) -> bool {
+priv fn node_kind_needs_reader(k: katamari.syntax.NodeKind) -> bool {
     match k {
         .Regex | .Tagged { .. } | .Metadata { .. } | .NamespacedMap { .. } | .ReadEval { .. } => true
         .Collection { kind: .AnonymousFn, .. } => true
@@ -1524,7 +1524,7 @@ priv fn node_kind_needs_reader(k: light_cljs.parser.NodeKind) -> bool {
     }
 }
 
-priv fn nodes_have_reader_syntax(nodes: [light_cljs.parser.Node]) -> bool {
+priv fn nodes_have_reader_syntax(nodes: [katamari.syntax.Node]) -> bool {
     for i in 0..nodes.len() {
         if node_kind_needs_reader(nodes[i].kind) {
             return true
@@ -1589,13 +1589,13 @@ priv fn empty_placeholder_form() -> light_cljs.compiler_data.Form {
 
 priv fn an_error(
     a: Analyzer,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     move kind: light_cljs.ir.AnalysisErrorKind
 ) -> light_cljs.ir.AnalysisError {
     light_cljs.ir.AnalysisError { kind: move kind, span: a.nodes[node.index].span }
 }
 
-priv fn an_spelling(a: Analyzer, node: light_cljs.parser.NodeId) -> str {
+priv fn an_spelling(a: Analyzer, node: katamari.syntax.NodeId) -> str {
     if node.index < a.spellings.len() {
         if a.spellings[node.index] is .Some(s) {
             return s.clone()
@@ -1605,7 +1605,7 @@ priv fn an_spelling(a: Analyzer, node: light_cljs.parser.NodeId) -> str {
     a.source[sp.start..sp.end].clone()
 }
 
-priv fn an_warn(mut a: Analyzer, node: light_cljs.parser.NodeId, kind: str, message: str) {
+priv fn an_warn(mut a: Analyzer, node: katamari.syntax.NodeId, kind: str, message: str) {
     a.warnings.push(light_cljs.ir.AnalysisWarning {
         kind: kind.clone(),
         message: message.clone(),
@@ -1692,7 +1692,7 @@ priv fn an_unwrap_do(a: Analyzer, id_in: light_cljs.ir.ExprId) -> light_cljs.ir.
 priv fn an_push(
     mut a: Analyzer,
     move kind: light_cljs.ir.ExprKind,
-    span: light_cljs.tokenizer.Span,
+    span: katamari.tokenizer.Span,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId {
     let id = light_cljs.ir.ExprId { index: a.base_exprs + a.program.exprs.len() }
@@ -1717,7 +1717,7 @@ priv fn an_push(
 
 priv fn an_record_or_check_two_file_binding(
     mut a: Analyzer,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     name: str,
     kind: u8
 ) fails { light_cljs.ir.AnalysisError } {
@@ -1740,9 +1740,9 @@ priv fn an_record_or_check_two_file_binding(
     }
     let prev_kind = prev.0
     let prev_span = prev.1
-    let c_lines = light_cljs.parser.LineIndex.new(a.two_file_compile_source)
+    let c_lines = katamari.syntax.LineIndex.new(a.two_file_compile_source)
     let (l1, c1) = c_lines.line_column(prev_span.start) ?? (1, 1)
-    let r_lines = light_cljs.parser.LineIndex.new(a.source)
+    let r_lines = katamari.syntax.LineIndex.new(a.source)
     let (l2, c2) = r_lines.line_column(span.start) ?? (1, 1)
     if prev_kind == kind {
         fail light_cljs.ir.AnalysisError {
@@ -1781,7 +1781,7 @@ priv fn an_lookup(a: Analyzer, name: str) -> Option<light_cljs.ir.LocalId> {
     .None
 }
 
-priv fn an_binding_name(a: Analyzer, node: light_cljs.parser.NodeId) -> str fails { light_cljs.ir.AnalysisError } {
+priv fn an_binding_name(a: Analyzer, node: katamari.syntax.NodeId) -> str fails { light_cljs.ir.AnalysisError } {
     match a.nodes[node.index].kind {
         .Symbol => ()
         _ => fail an_error(a, node, .InvalidBinding)
@@ -1793,7 +1793,7 @@ priv fn an_binding_name(a: Analyzer, node: light_cljs.parser.NodeId) -> str fail
     name
 }
 
-priv fn an_bind(mut a: Analyzer, node: light_cljs.parser.NodeId) -> light_cljs.ir.LocalId fails { light_cljs.ir.AnalysisError } {
+priv fn an_bind(mut a: Analyzer, node: katamari.syntax.NodeId) -> light_cljs.ir.LocalId fails { light_cljs.ir.AnalysisError } {
     let name = an_binding_name(a, node)?
     let id = light_cljs.ir.LocalId { index: a.base_locals + a.program.locals.len() }
     a.program.locals.push(light_cljs.ir.LocalBinding {
@@ -1808,9 +1808,9 @@ priv fn an_bind(mut a: Analyzer, node: light_cljs.parser.NodeId) -> light_cljs.i
 
 priv fn an_vector(
     a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     message: str
-) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+) -> Vec<katamari.syntax.NodeId> fails { light_cljs.ir.AnalysisError } {
     match a.nodes[id.index].kind {
         .Collection { kind: .Vector, children } => clone_node_ids(children)
         _ => fail an_error(a, id, .InvalidForm(message.clone()))
@@ -2108,7 +2108,7 @@ priv fn an_reserve_global(
     mut a: Analyzer,
     ns: str,
     name: str,
-    node: light_cljs.parser.NodeId
+    node: katamari.syntax.NodeId
 ) -> light_cljs.ir.GlobalId needs { ResolutionBase } {
     if an_globals_get(a, ns, name) is .Some(g) {
         return g
@@ -2464,7 +2464,7 @@ priv fn an_restore_globals_after_unit(
 priv fn an_bind_declared_global(
     mut a: Analyzer,
     name: str,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     reject_constant: bool
 ) -> light_cljs.ir.GlobalId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if an_globals_get(a, a.ns, name) is .Some(g) {
@@ -2495,7 +2495,7 @@ priv fn an_bind_declared_global(
 
 priv fn an_declare_global(
     mut a: Analyzer,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     _function: bool
 ) -> light_cljs.ir.GlobalId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let name = an_binding_name(a, node)?
@@ -2605,7 +2605,7 @@ priv fn an_rsplit_once_byte(s: str, ch: u8) -> Option<(str, str)> {
 
 priv fn an_source_line_column(mut a: Analyzer, offset: u64) -> Option<(u64, u64)> {
     if a.source_lines.is_none() {
-        a.source_lines = .Some(light_cljs.parser.LineIndex.new(a.source))
+        a.source_lines = .Some(katamari.syntax.LineIndex.new(a.source))
     }
     match a.source_lines {
         .Some(li) => li.line_column(offset)
@@ -2621,7 +2621,7 @@ priv fn an_datum_text(a: Analyzer, value: light_cljs.ir.ExprId) -> str {
     datum_text_in(a.program, a.base_exprs, a.base_named, value)
 }
 
-priv fn an_check_private_var(mut a: Analyzer, node: light_cljs.parser.NodeId, global: light_cljs.ir.GlobalId) needs { ResolutionBase } {
+priv fn an_check_private_var(mut a: Analyzer, node: katamari.syntax.NodeId, global: light_cljs.ir.GlobalId) needs { ResolutionBase } {
     if a.resolving_var { return }
     let (b_ns, b_name) = an_global_ns_name(a, global.index)
     if b_ns == a.ns { return }
@@ -2634,11 +2634,11 @@ priv fn an_defers(a: Analyzer) -> bool {
     !a.bootstrap_seed && !a.deferred_unit
 }
 
-priv fn an_has_generated(a: Analyzer, node: light_cljs.parser.NodeId) -> bool {
+priv fn an_has_generated(a: Analyzer, node: katamari.syntax.NodeId) -> bool {
     node.index < a.generated.len() && a.generated[node.index].is_some()
 }
 
-priv fn an_generated_ref(a: Analyzer, node: light_cljs.parser.NodeId) -> Option<GeneratedRef> {
+priv fn an_generated_ref(a: Analyzer, node: katamari.syntax.NodeId) -> Option<GeneratedRef> {
     if node.index < a.generated.len() {
         a.generated[node.index]
     } else {
@@ -2646,7 +2646,7 @@ priv fn an_generated_ref(a: Analyzer, node: light_cljs.parser.NodeId) -> Option<
     }
 }
 
-priv fn an_has_node_meta(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+priv fn an_has_node_meta(a: Analyzer, nid: katamari.syntax.NodeId) -> bool {
     if an_generated_ref(a, nid) is .Some(gref) {
         a.generated_forms[gref.form_idx].nodes[gref.root.index].metadata.is_some()
     } else {
@@ -2670,7 +2670,7 @@ priv fn has_defmacro_origin(form: light_cljs.compiler_data.Form) -> bool {
     false
 }
 
-priv fn an_generated_form_at(mut a: Analyzer, node: light_cljs.parser.NodeId) -> Option<light_cljs.compiler_data.Form> {
+priv fn an_generated_form_at(mut a: Analyzer, node: katamari.syntax.NodeId) -> Option<light_cljs.compiler_data.Form> {
     let .Some(gref) = an_generated_ref(a, node) else { return .None }
     let rgen = std.mem.take(mut a.remap_gen)
     let rval = std.mem.take(mut a.remap_val)
@@ -2688,7 +2688,7 @@ priv fn an_generated_form_at(mut a: Analyzer, node: light_cljs.parser.NodeId) ->
     .Some(move out)
 }
 
-priv fn an_metadata_ref(a: Analyzer, node: light_cljs.parser.NodeId, key: str) -> Option<GeneratedRef> {
+priv fn an_metadata_ref(a: Analyzer, node: katamari.syntax.NodeId, key: str) -> Option<GeneratedRef> {
     let .Some(gref) = an_generated_ref(a, node) else { return .None }
     let form = a.generated_forms[gref.form_idx]
     let .Some(meta_id) = form.nodes[gref.root.index].metadata else { return .None }
@@ -3023,7 +3023,7 @@ priv fn clone_datum_ids(src: [light_cljs.compiler_data.DatumId]) -> Vec<light_cl
     out
 }
 
-priv fn an_metadata_is(a: Analyzer, node: light_cljs.parser.NodeId, key: str, expected: str) -> bool {
+priv fn an_metadata_is(a: Analyzer, node: katamari.syntax.NodeId, key: str, expected: str) -> bool {
     let .Some(gref) = an_metadata_ref(a, node, key) else { return false }
     let val_form = a.generated_forms[gref.form_idx]
     let d = val_form.data[gref.root.index]
@@ -3043,7 +3043,7 @@ priv fn an_metadata_is(a: Analyzer, node: light_cljs.parser.NodeId, key: str, ex
 
 priv fn an_definition_provenance(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     mut entries: Vec<light_cljs.ir.ExprId>
 ) {
     let start_off: u64 = match an_generated_ref(a, id) {
@@ -3069,13 +3069,13 @@ priv fn an_push_kw_direct(mut a: Analyzer, name: str, raw_len: u64) -> light_clj
         ns: .None,
         name: light_cljs.compiler_data.utf8_to_utf16(name)
     })
-    an_push(mut a, .Keyword(nid), light_cljs.tokenizer.Span { start: 0, end: raw_len }, .Value)
+    an_push(mut a, .Keyword(nid), katamari.tokenizer.Span { start: 0, end: raw_len }, .Value)
 }
 
 priv fn an_push_u64_direct(mut a: Analyzer, val: u64) -> light_cljs.ir.ExprId {
     let s: str = ""
     std.text.push_u64(mut s, val)
-    an_push(mut a, .Number(val.to_f64()), light_cljs.tokenizer.Span { start: 0, end: s.len() }, .Value)
+    an_push(mut a, .Number(val.to_f64()), katamari.tokenizer.Span { start: 0, end: s.len() }, .Value)
 }
 
 // =============================================================================
@@ -3100,8 +3100,8 @@ priv fn an_ensure_source_obj(mut a: Analyzer) -> light_cljs.compiler_data.Source
     s
 }
 
-priv fn an_subtree_has_syntax_quote(a: Analyzer, root: light_cljs.parser.NodeId) -> bool {
-    let pending: Vec<light_cljs.parser.NodeId> = [root]
+priv fn an_subtree_has_syntax_quote(a: Analyzer, root: katamari.syntax.NodeId) -> bool {
+    let pending: Vec<katamari.syntax.NodeId> = [root]
     let rspan = a.nodes[root.index].span
     for i in 0..a.discards.len() {
         let did = a.discards[i]
@@ -3228,7 +3228,7 @@ priv fn an_ensure_reader_view_for(mut a: Analyzer, has_sq: bool) -> light_cljs.c
 
 priv fn an_compiler_read_form(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId
+    id: katamari.syntax.NodeId
 ) -> light_cljs.compiler_data.Form needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.compiler_data.ReadError } {
     if an_generated_form_at(mut a, id) is .Some(f) {
         return f
@@ -3237,7 +3237,7 @@ priv fn an_compiler_read_form(
     let src = an_take_source_obj(mut a)
     let view = an_ensure_reader_view_for(mut a, has_sq)
     let nodes = std.mem.replace(mut a.nodes, [])
-    let tree = light_cljs.parser.SyntaxTree { nodes, roots: [] }
+    let tree = katamari.syntax.SyntaxTree { nodes, roots: [] }
     let res = if a.macro_host.data_reader_count() > 0 {
         let mh = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
         let mh_shared = std.sync.Shared.new_mutex(move mh)
@@ -3258,7 +3258,7 @@ priv fn an_compiler_read_form(
     res?
 }
 
-priv fn an_needs_reader(a: Analyzer, root: light_cljs.parser.NodeId) -> bool {
+priv fn an_needs_reader(a: Analyzer, root: katamari.syntax.NodeId) -> bool {
     if !a.has_reader_syntax {
         return false
     }
@@ -3281,7 +3281,7 @@ priv fn an_needs_reader(a: Analyzer, root: light_cljs.parser.NodeId) -> bool {
         .Prefix { kind: .SyntaxQuote | .Deref | .VarQuote | .Unquote | .UnquoteSplicing, .. } => return true
         _ => ()
     }
-    let pending: Vec<light_cljs.parser.NodeId> = [root]
+    let pending: Vec<katamari.syntax.NodeId> = [root]
     while pending.len() > 0 {
         let .Ok(id) = try pending.pop() else { break }
         if an_has_generated(a, id) { continue }
@@ -3310,7 +3310,7 @@ priv fn an_read_discards_before(mut a: Analyzer, end: u64) needs { ResolutionBas
     }
 }
 
-priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+priv fn an_read_discard(mut a: Analyzer, id: katamari.syntax.NodeId) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if a.resolution.reader_conditionals {
         let inner = match a.nodes[id.index].kind {
             .Discard { form } => form
@@ -3321,7 +3321,7 @@ priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) needs { R
     match try an_compiler_read_form(mut a, id) {
         .Ok(_) => ()
         .Err(e) => fail light_cljs.ir.AnalysisError {
-            span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end },
+            span: katamari.tokenizer.Span { start: e.span.start, end: e.span.end },
             kind: .MacroExpansion("reader: ${e.message}")
         }
     }
@@ -3342,12 +3342,12 @@ priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) needs { R
     }
 }
 
-priv fn an_expand_reader(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+priv fn an_expand_reader(mut a: Analyzer, id: katamari.syntax.NodeId) -> katamari.syntax.NodeId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     an_check_compiler_sets(mut a, id)?
     let form = match try an_compiler_read_form(mut a, id) {
         .Ok(f) => f
         .Err(e) => fail light_cljs.ir.AnalysisError {
-            span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end },
+            span: katamari.tokenizer.Span { start: e.span.start, end: e.span.end },
             kind: .MacroExpansion("reader: ${e.message}")
         }
     }
@@ -3417,7 +3417,7 @@ priv fn an_import_form_inner(
     mut a: Analyzer,
     move form: light_cljs.compiler_data.Form,
     count_macro: bool
-) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+) -> katamari.syntax.NodeId fails { light_cljs.ir.AnalysisError } {
     let root = form.root
     let count = form.nodes.len()
     if count_macro && is_counted_macro_expansion(form) {
@@ -3443,14 +3443,14 @@ priv fn an_import_form_inner(
 priv fn an_import_form(
     mut a: Analyzer,
     move form: light_cljs.compiler_data.Form
-) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+) -> katamari.syntax.NodeId fails { light_cljs.ir.AnalysisError } {
     an_import_form_inner(mut a, move form, true)?
 }
 
 priv fn an_import_unit_form(
     mut a: Analyzer,
     move form: light_cljs.compiler_data.Form
-) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+) -> katamari.syntax.NodeId fails { light_cljs.ir.AnalysisError } {
     an_import_form_inner(mut a, move form, false)?
 }
 
@@ -3458,7 +3458,7 @@ priv fn an_import_form_at(
     mut a: Analyzer,
     form_idx: u64,
     fid: light_cljs.compiler_data.FormId
-) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+) -> katamari.syntax.NodeId fails { light_cljs.ir.AnalysisError } {
     an_pad_import_tables(mut a)
     let scratch = std.mem.take(mut a.import_scratch)
     scratch.clear()
@@ -3472,9 +3472,9 @@ priv fn an_import_form_at_scratch(
     form_idx: u64,
     fid: light_cljs.compiler_data.FormId,
     mut scratch: Vec<light_cljs.compiler_data.FormId>
-) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+) -> katamari.syntax.NodeId fails { light_cljs.ir.AnalysisError } {
     let fspan = a.generated_forms[form_idx].spans[fid.index]
-    let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
+    let sp = katamari.tokenizer.Span { start: fspan.start, end: fspan.end }
     let spelling: Option<str> = .None
     let numeric: Option<Option<f64>> = .None
     let list_tag: u8 = 0
@@ -3502,9 +3502,9 @@ priv fn an_import_form_at_scratch(
         }
         .Scalar => ()
     }
-    let kind: light_cljs.parser.NodeKind = if list_tag != 0 {
+    let kind: katamari.syntax.NodeKind = if list_tag != 0 {
         let end = scratch.len()
-        let kids: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(end - base)
+        let kids: Vec<katamari.syntax.NodeId> = Vec.with_capacity(end - base)
         for i in base..end {
             let cfid = scratch[i]
             kids.push(an_import_form_at_scratch(mut a, form_idx, cfid, mut scratch)?)
@@ -3555,15 +3555,15 @@ priv fn an_import_form_at_scratch(
             }
         }
     }
-    let id = light_cljs.parser.NodeId { index: a.nodes.len() }
-    a.nodes.push(light_cljs.parser.Node { kind: move kind, span: sp })
+    let id = katamari.syntax.NodeId { index: a.nodes.len() }
+    a.nodes.push(katamari.syntax.Node { kind: move kind, span: sp })
     a.generated.push(.Some(GeneratedRef { form_idx, root: fid }))
     a.spellings.push(spelling)
     a.numbers.push(numeric)
     id
 }
 
-priv fn an_ir_kw_at(mut a: Analyzer, ns: Option<str>, name: str, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
+priv fn an_ir_kw_at(mut a: Analyzer, ns: Option<str>, name: str, sp: katamari.tokenizer.Span) -> light_cljs.ir.ExprId {
     let ns_u16: Option<Vec<u16>> = match ns {
         .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
         .None => .None
@@ -3578,10 +3578,10 @@ priv fn an_ir_kw_at(mut a: Analyzer, ns: Option<str>, name: str, sp: light_cljs.
 
 priv fn an_ir_kw(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
     let raw_len = 1 + name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
-    an_ir_kw_at(mut a, ns, name, light_cljs.tokenizer.Span { start: 0, end: raw_len })
+    an_ir_kw_at(mut a, ns, name, katamari.tokenizer.Span { start: 0, end: raw_len })
 }
 
-priv fn an_ir_sym_at(mut a: Analyzer, ns: Option<str>, name: str, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
+priv fn an_ir_sym_at(mut a: Analyzer, ns: Option<str>, name: str, sp: katamari.tokenizer.Span) -> light_cljs.ir.ExprId {
     let ns_u16: Option<Vec<u16>> = match ns {
         .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
         .None => .None
@@ -3596,39 +3596,39 @@ priv fn an_ir_sym_at(mut a: Analyzer, ns: Option<str>, name: str, sp: light_cljs
 
 priv fn an_ir_sym(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
     let raw_len = name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
-    an_ir_sym_at(mut a, ns, name, light_cljs.tokenizer.Span { start: 0, end: raw_len })
+    an_ir_sym_at(mut a, ns, name, katamari.tokenizer.Span { start: 0, end: raw_len })
 }
 
-priv fn an_ir_bool_at(mut a: Analyzer, v: bool, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
+priv fn an_ir_bool_at(mut a: Analyzer, v: bool, sp: katamari.tokenizer.Span) -> light_cljs.ir.ExprId {
     an_push(mut a, .Bool(v), sp, .Value)
 }
 
 priv fn an_ir_bool(mut a: Analyzer, v: bool) -> light_cljs.ir.ExprId {
     let slen: u64 = if v { 4 } else { 5 }
-    an_ir_bool_at(mut a, v, light_cljs.tokenizer.Span { start: 0, end: slen })
+    an_ir_bool_at(mut a, v, katamari.tokenizer.Span { start: 0, end: slen })
 }
 
 priv fn an_ir_nil(mut a: Analyzer) -> light_cljs.ir.ExprId {
-    an_push(mut a, .Nil, light_cljs.tokenizer.Span { start: 0, end: 3 }, .Value)
+    an_push(mut a, .Nil, katamari.tokenizer.Span { start: 0, end: 3 }, .Value)
 }
 
 priv fn an_ir_str(mut a: Analyzer, s: str) -> light_cljs.ir.ExprId {
     let slen = s.len() + 2
     let sid = an_own_string(mut a, light_cljs.compiler_data.utf8_to_utf16(s))
-    an_push(mut a, .String(sid), light_cljs.tokenizer.Span { start: 0, end: slen }, .Value)
+    an_push(mut a, .String(sid), katamari.tokenizer.Span { start: 0, end: slen }, .Value)
 }
 
 priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let bytes: [u8] = text
-    let p = light_cljs.parser.Parser.new()
+    let p = katamari.syntax.Parser.new(light_cljs.parser.features())
     let parsed = try p.read_form(bytes)
     let .Ok(.Some(root)) = parsed else {
         fail light_cljs.ir.AnalysisError {
             kind: .InvalidForm("invalid internal data source"),
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+            span: katamari.tokenizer.Span { start: 0, end: 0 }
         }
     }
-    let tree = light_cljs.parser.SyntaxTree { nodes: p.into_nodes(), roots: [root] }
+    let tree = katamari.syntax.SyntaxTree { nodes: p.into_nodes(), roots: [root] }
     let src = light_cljs.compiler_data.Source.new(a.source_id.id, a.ns, text)
     let view = light_cljs.compiler_reader.NamespaceView.new(a.ns, src.id)
     let gen = light_cljs.compiler_reader.NameGen.new()
@@ -3636,7 +3636,7 @@ priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId needs
     let .Ok(form) = lowered else {
         fail light_cljs.ir.AnalysisError {
             kind: .InvalidForm("invalid internal data source"),
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+            span: katamari.tokenizer.Span { start: 0, end: 0 }
         }
     }
     let nid = an_import_form(mut a, form)?
@@ -3649,7 +3649,7 @@ priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId needs
 
 priv fn an_keyword_name(
     a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     auto_resolve: bool
 ) -> (Option<Vec<u16>>, Vec<u16>) fails { light_cljs.ir.AnalysisError } {
     if an_generated_ref(a, id) is .Some(gref) {
@@ -3714,7 +3714,7 @@ priv fn an_keyword_name(
 
 priv fn an_keyword(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     auto_resolve: bool
 ) -> light_cljs.ir.ExprKind fails { light_cljs.ir.AnalysisError } {
     let (ns, name) = an_keyword_name(a, id, auto_resolve)?
@@ -3723,7 +3723,7 @@ priv fn an_keyword(
     .Keyword(nid)
 }
 
-priv fn an_validate_symbol(a: Analyzer, id: light_cljs.parser.NodeId) fails { light_cljs.ir.AnalysisError } {
+priv fn an_validate_symbol(a: Analyzer, id: katamari.syntax.NodeId) fails { light_cljs.ir.AnalysisError } {
     if an_generated_ref(a, id) is .Some(gref) {
         let form = a.generated_forms[gref.form_idx]
         let d = form.data[gref.root.index]
@@ -3743,7 +3743,7 @@ priv fn an_validate_symbol(a: Analyzer, id: light_cljs.parser.NodeId) fails { li
     }
 }
 
-priv fn an_symbol_name(a: Analyzer, id: light_cljs.parser.NodeId) -> (Option<Vec<u16>>, Vec<u16>) {
+priv fn an_symbol_name(a: Analyzer, id: katamari.syntax.NodeId) -> (Option<Vec<u16>>, Vec<u16>) {
     if an_generated_ref(a, id) is .Some(gref) {
         let form = a.generated_forms[gref.form_idx]
         let d = form.data[gref.root.index]
@@ -3772,7 +3772,7 @@ priv fn an_symbol_name(a: Analyzer, id: light_cljs.parser.NodeId) -> (Option<Vec
     }
 }
 
-priv fn an_symbol_literal(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.ir.ExprKind {
+priv fn an_symbol_literal(mut a: Analyzer, id: katamari.syntax.NodeId) -> light_cljs.ir.ExprKind {
     let (ns, name) = an_symbol_name(a, id)
     let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
     a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: move ns, name: move name })
@@ -3812,7 +3812,7 @@ priv fn an_split_dots(s: str) -> Vec<str> {
 
 priv fn an_dotted_fields(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     move root: light_cljs.ir.ExprKind,
     fields: str
 ) -> light_cljs.ir.ExprKind needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
@@ -3869,7 +3869,7 @@ priv fn an_dotted_fields(
 // ReaderDatum validation & hash-trie ordering
 // =============================================================================
 
-priv fn an_check_map_keys(mut a: Analyzer, children: [light_cljs.parser.NodeId]) fails { light_cljs.ir.AnalysisError } {
+priv fn an_check_map_keys(mut a: Analyzer, children: [katamari.syntax.NodeId]) fails { light_cljs.ir.AnalysisError } {
     let pc = children.len() / 2
     let seen = reader_set_with_capacity(pc)
     for i in 0..pc {
@@ -3884,9 +3884,9 @@ priv fn an_check_map_keys(mut a: Analyzer, children: [light_cljs.parser.NodeId])
 
 priv fn an_check_and_order_map_keys(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    children: [light_cljs.parser.NodeId]
-) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+    id: katamari.syntax.NodeId,
+    children: [katamari.syntax.NodeId]
+) -> Vec<katamari.syntax.NodeId> fails { light_cljs.ir.AnalysisError } {
     let pc = children.len() / 2
     let can_order = children.len() > 16
     if can_order {
@@ -3921,7 +3921,7 @@ priv fn an_check_and_order_map_keys(
         return clone_node_ids(children)
     }
     entries.sort_by { x, y => cmp_hash_trie(x.is_nil, x.hash, y.is_nil, y.hash) }
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(children.len())
     for i in 0..entries.len() {
         out.push(entries[i].first)
         out.push(entries[i].second)
@@ -3931,17 +3931,17 @@ priv fn an_check_and_order_map_keys(
 
 @derive(Copy)
 priv struct HashOrderEntry {
-    first: light_cljs.parser.NodeId
-    second: light_cljs.parser.NodeId
+    first: katamari.syntax.NodeId
+    second: katamari.syntax.NodeId
     is_nil: bool
     hash: u32
 }
 
 priv fn an_source_map_order(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    children: [light_cljs.parser.NodeId]
-) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+    id: katamari.syntax.NodeId,
+    children: [katamari.syntax.NodeId]
+) -> Vec<katamari.syntax.NodeId> fails { light_cljs.ir.AnalysisError } {
     if children.len() <= 16 {
         return clone_node_ids(children)
     }
@@ -3965,7 +3965,7 @@ priv fn an_source_map_order(
         entries.push(HashOrderEntry { first: children[i * 2], second: children[i * 2 + 1], is_nil, hash: h })
     }
     entries.sort_by { x, y => cmp_hash_trie(x.is_nil, x.hash, y.is_nil, y.hash) }
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(children.len())
     for i in 0..entries.len() {
         out.push(entries[i].first)
         out.push(entries[i].second)
@@ -3975,16 +3975,16 @@ priv fn an_source_map_order(
 
 @derive(Copy)
 priv struct HashSetEntry {
-    id: light_cljs.parser.NodeId
+    id: katamari.syntax.NodeId
     is_nil: bool
     hash: u32
 }
 
 priv fn an_source_set_order(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
-    children: [light_cljs.parser.NodeId]
-) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+    id: katamari.syntax.NodeId,
+    children: [katamari.syntax.NodeId]
+) -> Vec<katamari.syntax.NodeId> fails { light_cljs.ir.AnalysisError } {
     if an_generated_ref(a, id) is .Some(gref) {
         let form = a.generated_forms[gref.form_idx]
         match form.nodes[gref.root.index].origin {
@@ -4004,14 +4004,14 @@ priv fn an_source_set_order(
         entries.push(HashSetEntry { id: children[i], is_nil, hash: h })
     }
     entries.sort_by { x, y => cmp_hash_trie(x.is_nil, x.hash, y.is_nil, y.hash) }
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(children.len())
     for i in 0..entries.len() { out.push(entries[i].id) }
     out
 }
 
 priv fn an_source_constant_collision(
     mut a: Analyzer,
-    nodes: [light_cljs.parser.NodeId],
+    nodes: [katamari.syntax.NodeId],
     stride: u64,
     quoted_collection: bool
 ) -> bool fails { light_cljs.ir.AnalysisError } {
@@ -4077,7 +4077,7 @@ priv fn an_source_constant_collision(
     collision
 }
 
-priv fn an_check_set_members(mut a: Analyzer, children: [light_cljs.parser.NodeId]) fails { light_cljs.ir.AnalysisError } {
+priv fn an_check_set_members(mut a: Analyzer, children: [katamari.syntax.NodeId]) fails { light_cljs.ir.AnalysisError } {
     let seen = reader_set_with_capacity(children.len())
     for i in 0..children.len() {
         let member = children[i]
@@ -4089,13 +4089,13 @@ priv fn an_check_set_members(mut a: Analyzer, children: [light_cljs.parser.NodeI
     }
 }
 
-priv fn an_check_compiler_sets(mut a: Analyzer, root: light_cljs.parser.NodeId) fails { light_cljs.ir.AnalysisError } {
+priv fn an_check_compiler_sets(mut a: Analyzer, root: katamari.syntax.NodeId) fails { light_cljs.ir.AnalysisError } {
     match a.nodes[root.index].kind {
         .Collection { .. } | .Prefix { .. } | .Metadata { .. } | .Tagged { .. }
         | .Conditional { .. } | .NamespacedMap { .. } => ()
         _ => return
     }
-    let pending: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(16)
+    let pending: Vec<katamari.syntax.NodeId> = Vec.with_capacity(16)
     pending.push(root)
     while pending.len() > 0 {
         let .Ok(id) = try pending.pop() else { break }
@@ -4129,7 +4129,7 @@ priv fn an_check_compiler_sets(mut a: Analyzer, root: light_cljs.parser.NodeId) 
 
 priv fn an_reader_identity(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     case_numbers: bool
 ) -> Option<ReaderDatum> fails { light_cljs.ir.AnalysisError } {
     if an_generated_nesting_exceeded(a) {
@@ -4143,7 +4143,7 @@ priv fn an_reader_identity(
 
 priv fn an_reader_datum_inner(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     case_numbers: bool
 ) -> Option<ReaderDatum> fails { light_cljs.ir.AnalysisError } {
     if an_generated_ref(a, id) is .Some(gref) {
@@ -4179,7 +4179,7 @@ priv fn an_reader_datum_inner(
                     .Source => {
                         let sp = a.generated_forms[gref.form_idx].spans[gref.root.index]
                         let text = a.source[sp.start..sp.end].clone()
-                        let ek: light_cljs.literals.NumberKind = if text.ends_with("M") {
+                        let ek: katamari.literals.NumberKind = if text.ends_with("M") {
                             .Decimal
                         } else if text.ends_with("N") && !text.starts_with("##") {
                             .BigInteger
@@ -4294,7 +4294,7 @@ priv fn an_reader_datum_inner(
 
 priv fn an_attach_metadata(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     value: light_cljs.ir.ExprId,
     context: light_cljs.ir.ExprContext,
     quoted: bool
@@ -4304,7 +4304,7 @@ priv fn an_attach_metadata(
     let meta_nid = an_import_form_at(mut a, gref.form_idx, meta_fid)?
     match a.nodes[meta_nid.index].kind {
         .Collection { kind: .Map, children } => {
-            let kept: Vec<light_cljs.parser.NodeId> = []
+            let kept: Vec<katamari.syntax.NodeId> = []
             let pc = children.len() / 2
             for i in 0..pc {
                 let k = children[i * 2]
@@ -4366,7 +4366,7 @@ priv fn an_reader_literal(
     quoted: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let fspan = a.generated_forms[gref.form_idx].spans[gref.root.index]
-    let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
+    let sp = katamari.tokenizer.Span { start: fspan.start, end: fspan.end }
     let did = a.generated_forms[gref.form_idx].data[gref.root.index]
     let payload_id = match a.generated_forms[gref.form_idx].arena.compiler_literal_data(did) {
         .Some(p) => p
@@ -4393,7 +4393,7 @@ priv fn an_reader_literal(
     }
     let items: Vec<light_cljs.ir.ExprId> = []
     if kind == .JsArray || kind == .JsObject || kind == .Queue {
-        let children: Vec<light_cljs.parser.NodeId> = match a.nodes[payload_nid.index].kind {
+        let children: Vec<katamari.syntax.NodeId> = match a.nodes[payload_nid.index].kind {
             .Collection { children: cs, .. } => clone_node_ids(cs)
             _ => []
         }
@@ -4431,7 +4431,7 @@ priv fn an_reader_literal(
 
 priv fn an_datum(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if an_generated_nesting_exceeded(a) {
@@ -4445,7 +4445,7 @@ priv fn an_datum(
 
 priv fn an_datum_inner(
     mut a: Analyzer,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     if an_needs_reader(a, id) {
@@ -4469,7 +4469,7 @@ priv fn an_datum_inner(
             match ck {
                 .List | .Vector | .Map | .Set => {
                     let cs = clone_node_ids(children)
-                    let ordered: Vec<light_cljs.parser.NodeId> = if ck == .Map {
+                    let ordered: Vec<katamari.syntax.NodeId> = if ck == .Map {
                         an_check_and_order_map_keys(mut a, id, cs)?
                     } else if ck == .Set {
                         an_check_set_members(mut a, cs)?
@@ -4678,7 +4678,7 @@ test "Analyzer defers syntax-quote reader view until needed and detects enclosed
         metadata: .None,
         ns: "demo.app",
         name: "own-g",
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         source_index: 0
     })
     let a = new_analyzer(

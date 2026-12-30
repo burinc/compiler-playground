@@ -78,21 +78,21 @@ test "jolt_comp_form_nil_booleans_and_integers" {
     // 2^63 overflows i64 -> promotes to exact BigInt without truncation
     assert jolt.vm.ops.is_bigint_obj(heap, res.forms[14])
     let .Some(bi_overflow) = jolt.vm.ops.as_bigint_copy(heap, res.forms[14]) else { assert false; return }
-    assert bbp.vm.bigint_core.format_bigint(bi_overflow, 10) == "9223372036854775808"
+    assert bbp.vm.integer.format(bi_overflow, 10) == "9223372036854775808"
 
     // N suffix always produces HeapObj.BigInt
     assert jolt.vm.ops.is_bigint_obj(heap, res.forms[15])
     let .Some(bi42) = jolt.vm.ops.as_bigint_copy(heap, res.forms[15]) else { assert false; return }
-    assert bbp.vm.bigint_core.format_bigint(bi42, 10) == "42"
+    assert bbp.vm.integer.format(bi42, 10) == "42"
     assert jolt.vm.ops.equiv(heap, res.forms[15], res.forms[4])
 
     assert jolt.vm.ops.is_bigint_obj(heap, res.forms[16])
     let .Some(bi0) = jolt.vm.ops.as_bigint_copy(heap, res.forms[16]) else { assert false; return }
-    assert bbp.vm.bigint_core.format_bigint(bi0, 10) == "0"
+    assert bbp.vm.integer.format(bi0, 10) == "0"
 
     assert jolt.vm.ops.is_bigint_obj(heap, res.forms[17])
     let .Some(bi_neg) = jolt.vm.ops.as_bigint_copy(heap, res.forms[17]) else { assert false; return }
-    assert bbp.vm.bigint_core.format_bigint(bi_neg, 10) == "-123456789012345678901234567890"
+    assert bbp.vm.integer.format(bi_neg, 10) == "-123456789012345678901234567890"
 }
 
 test "jolt_comp_form_floats_bigdec_ratio_and_symbolic" {
@@ -251,7 +251,7 @@ test "jolt_comp_form_discards_and_reader_conditionals" {
     #_ignored
     #_ #_ first-ignored second-ignored
     #?(:jolt :picked-jolt :clj :picked-clj :default :picked-default)
-    #?(:cljs :nope :clj :picked-clj :default :picked-default)
+    #?(:cljs #?(:else :nope) :clj :picked-clj :default :picked-default)
     #?(:cljs :nope :default :picked-default)
     #?(:cljs :omitted-top-level)
     [1 #?@(:jolt [2 3] :clj [9 9]) #?(:cljs 99) 4]

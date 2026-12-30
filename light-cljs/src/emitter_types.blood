@@ -119,7 +119,7 @@ pub fn empty_inference(_prog: light_cljs.ir.Program) -> light_cljs.inference.Inf
     let dummy = light_cljs.ir.Program.new()
     dummy.exprs.push(light_cljs.ir.Expr {
         kind: .Nil
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Return
         source_index: 0
         compile_half: false
@@ -1525,7 +1525,7 @@ pub fn str_to_utf16(s: str) -> Vec<u16> {
     let out: Vec<u16> = Vec.with_capacity(bs.len())
     let i: u64 = 0
     while i < bs.len() {
-        let (cp, ln) = light_cljs.tokenizer.decode_utf8(bs, i)
+        let (cp, ln) = katamari.tokenizer.decode_utf8(bs, i)
         if cp <= 0xFFFF {
             out.push(cp.to_u16())
         } else {
@@ -1583,7 +1583,7 @@ priv fn write_string_body(mut out: std.bytes.Bytes, text: str, start: u64, value
             push_hex4(mut out, b.to_u16())
             i += 1
         } else {
-            let (cp, step) = light_cljs.tokenizer.decode_utf8(bs, i)
+            let (cp, step) = katamari.tokenizer.decode_utf8(bs, i)
             if cp <= 0xFFFF {
                 push_hex4(mut out, cp.to_u16())
             } else {

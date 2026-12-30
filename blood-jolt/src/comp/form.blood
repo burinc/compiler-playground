@@ -2,7 +2,7 @@ namespace jolt.comp.form
 
 // Jolt syntax-tree -> JVal form reader/converter for Blood Jolt.
 //
-// Converts `jolt.parser.SyntaxTree` (and raw UTF-8 source text) into native
+// Converts `katamari.syntax.SyntaxTree` (and raw UTF-8 source text) into native
 // NaN-boxed `JVal` forms allocated on `jolt.vm.heap.Heap`, preserving exact
 // numeric types (Fixnum, Long64, BigInt, Ratio, BigDecimal, raw Double/NaN),
 // identity-bearing symbols with source metadata, reader conditionals,
@@ -18,7 +18,7 @@ pub struct ReadContext {
     pub refers: Map<str, str>
     pub class_imports: Map<str, str>
     pub excluded_core: Set<str>
-    pub features: Vec<str>
+    pub features: katamari.syntax.Features
     pub gensym_counter: u64
     pub data_readers: Map<str, str>
     pub file: str
@@ -41,7 +41,7 @@ pub fn ReadContext.new() -> ReadContext {
         refers: Map.new()
         class_imports: Map.new()
         excluded_core: Set.new()
-        features: ["jolt", "clj"]
+        features: jolt.parser.features()
         gensym_counter: 1
         data_readers: Map.new()
         file: ""
@@ -249,7 +249,7 @@ pub fn ReadContext.line_col_fast(mut ctx: ReadContext, offset: u64) -> (u32, u32
     ((line_idx + 1).to_u32(), col.to_u32())
 }
 
-pub fn tree_has_syntax_quote(tree: jolt.parser.SyntaxTree) -> bool {
+pub fn tree_has_syntax_quote(tree: katamari.syntax.SyntaxTree) -> bool {
     for i in 0..tree.nodes.len() {
         if tree.nodes[i].kind is .Prefix { kind: .SyntaxQuote, .. } {
             return true
@@ -300,7 +300,7 @@ priv fn clone_diag(d: ReadDiag) -> ReadDiag {
     }
 }
 
-priv fn make_diag(ctx: ReadContext, message: str, span: jolt.tokenizer.Span) -> ReadDiag {
+priv fn make_diag(ctx: ReadContext, message: str, span: katamari.tokenizer.Span) -> ReadDiag {
     let (line, col) = ctx.line_col(span.start)
     ReadDiag {
         message: message.clone()
@@ -315,7 +315,7 @@ priv fn make_diag(ctx: ReadContext, message: str, span: jolt.tokenizer.Span) -> 
 pub fn diag_from_parse_error_bytes(
     ctx: ReadContext,
     bytes: [u8],
-    err: jolt.parser.ParseError
+    err: katamari.syntax.ParseError
 ) -> ReadDiag {
     let msg = match err.kind {
         .InvalidNumber => {
@@ -904,7 +904,7 @@ pub fn make_symbol_with_meta(
 // Text / symbol / string / numeric decoding helpers
 // ============================================================================
 
-priv fn span_str(bytes: [u8], span: jolt.tokenizer.Span) -> Option<str> {
+priv fn span_str(bytes: [u8], span: katamari.tokenizer.Span) -> Option<str> {
     let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
     res.ok()
 }
@@ -947,7 +947,7 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
 }
 
 @overflow(wrap)
-priv fn decode_string_value(sv: jolt.literals.StringValue, bytes: [u8]) -> Result<str, str> {
+priv fn decode_string_value(sv: katamari.literals.StringValue, bytes: [u8]) -> Result<str, str> {
     match sv {
         .Source(span) => {
             let res = try std.text.from_utf8_slice(bytes[span.start..span.end])
@@ -1204,7 +1204,7 @@ priv fn make_source_meta(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
     bytes: [u8],
-    span: jolt.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> jolt.vm.value.JVal {
     let (line, col) = ctx.line_col_fast_bytes(bytes, span.start)
     if ctx.k_line.is_nil() {
@@ -1230,7 +1230,7 @@ priv fn check_dup_key(
     ctx: ReadContext,
     seen: jolt.vm.value.JVal,
     k: jolt.vm.value.JVal,
-    span: jolt.tokenizer.Span,
+    span: katamari.tokenizer.Span,
     mut diags: Vec<ReadDiag>
 ) -> bool {
     if jolt.vm.ops.map_contains(heap, seen, k) {
@@ -1282,28 +1282,14 @@ priv fn coerce_meta_form(
 // Reader conditional feature selection
 // ============================================================================
 
-priv fn feature_matches(ctx: ReadContext, raw_kw: str) -> bool {
-    let name: view str = if raw_kw.starts_with(":") { raw_kw[1..raw_kw.len()] } else { raw_kw }
-    if name == "default" {
-        return true
-    }
-    for f in ctx.features {
-        let fn_clean: view str = if f.starts_with(":") { f[1..f.len()] } else { f }
-        if fn_clean == name {
-            return true
-        }
-    }
-    false
-}
-
 priv fn select_conditional_branch(
     ctx: ReadContext,
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    branches_id: jolt.parser.NodeId,
-    cond_span: jolt.tokenizer.Span,
+    branches_id: katamari.syntax.NodeId,
+    cond_span: katamari.tokenizer.Span,
     mut diags: Vec<ReadDiag>
-) -> Option<jolt.parser.NodeId> {
+) -> Option<katamari.syntax.NodeId> {
     match tree.nodes[branches_id.index].kind {
         .Collection { kind: .List, children } => {
             if (children.len() & 1) != 0 {
@@ -1328,7 +1314,7 @@ priv fn select_conditional_branch(
                             ))
                             return .None
                         }
-                        if feature_matches(ctx, feat_txt) {
+                        if ctx.features.selects(feat_txt) {
                             return .Some(children[i + 1])
                         }
                     }
@@ -1700,8 +1686,8 @@ priv fn resolve_ns_map_namespace(
     ctx: ReadContext,
     bytes: [u8],
     auto_resolve: bool,
-    namespace_span: jolt.tokenizer.Span,
-    full_span: jolt.tokenizer.Span,
+    namespace_span: katamari.tokenizer.Span,
+    full_span: katamari.tokenizer.Span,
     mut diags: Vec<ReadDiag>
 ) -> Option<str> {
     let .Some(ns_raw) = span_str(bytes, namespace_span) else {
@@ -1734,9 +1720,9 @@ priv fn resolve_ns_map_namespace(
 priv fn convert_children_into(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    children: [jolt.parser.NodeId],
+    children: [katamari.syntax.NodeId],
     mut anon: AnonFnState,
     mut diags: Vec<ReadDiag>,
     mut out: Vec<jolt.vm.value.JVal>
@@ -1749,9 +1735,9 @@ priv fn convert_children_into(
 priv fn convert_one_required(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     mut anon: AnonFnState,
     mut diags: Vec<ReadDiag>
 ) -> Option<jolt.vm.value.JVal> {
@@ -1768,7 +1754,7 @@ priv fn convert_one_required(
 // evaluated maps. Only a duplicate needs a second pass in source order
 // to report the first offending key, after namespace qualification.
 priv fn emit_map_literal(
-    mut heap: jolt.vm.heap.Heap, ctx: ReadContext, span: jolt.tokenizer.Span,
+    mut heap: jolt.vm.heap.Heap, ctx: ReadContext, span: katamari.tokenizer.Span,
     elems: [jolt.vm.value.JVal], ns: Option<str>,
     mut diags: Vec<ReadDiag>, mut out: Vec<jolt.vm.value.JVal>
 ) {
@@ -1801,9 +1787,9 @@ priv fn emit_map_literal(
 priv fn convert_node_into(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     mut anon: AnonFnState,
     mut diags: Vec<ReadDiag>,
     mut out: Vec<jolt.vm.value.JVal>
@@ -1852,7 +1838,7 @@ priv fn convert_node_into(
                 diags.push(make_diag(ctx, "Invalid regex literal", span))
                 return
             }
-            let inner = jolt.tokenizer.Span { start: span.start + 2, end: span.end - 1 }
+            let inner = katamari.tokenizer.Span { start: span.start + 2, end: span.end - 1 }
             match span_str(bytes, inner) {
                 .Some(pat) => {
                     out.push(jolt.vm.heap.alloc_obj(mut heap, .RegexObj { pattern: move pat, compiled_id: 0 }))
@@ -1870,7 +1856,7 @@ priv fn convert_node_into(
         }
         .Keyword { auto_resolve } => {
             let prefix_len: u64 = if auto_resolve { 2 } else { 1 }
-            let body_span = jolt.tokenizer.Span { start: span.start + prefix_len, end: span.end }
+            let body_span = katamari.tokenizer.Span { start: span.start + prefix_len, end: span.end }
             let .Some(body) = span_str(bytes, body_span) else {
                 diags.push(make_diag(ctx, "Invalid UTF-8 in keyword", span))
                 return
@@ -2219,9 +2205,9 @@ priv fn convert_node_into(
 priv fn expand_sq_children_into(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    children: [jolt.parser.NodeId],
+    children: [katamari.syntax.NodeId],
     mut gensym_env: Map<str, jolt.vm.value.JVal>,
     mut anon: AnonFnState,
     mut diags: Vec<ReadDiag>,
@@ -2236,12 +2222,12 @@ priv fn expand_sq_children_into(
                     continue
                 }
                 if !splicing {
-                    let single: Vec<jolt.parser.NodeId> = [chosen]
+                    let single: Vec<katamari.syntax.NodeId> = [chosen]
                     expand_sq_children_into(mut heap, mut ctx, tree, bytes, single, mut gensym_env, mut anon, mut diags, mut parts)
                 } else {
                     match tree.nodes[chosen.index].kind {
                         .Collection { kind, children: sc } => {
-                            if kind == jolt.parser.CollectionKind.List || kind == jolt.parser.CollectionKind.Vector {
+                            if kind == katamari.syntax.CollectionKind.List || kind == katamari.syntax.CollectionKind.Vector {
                                 expand_sq_children_into(mut heap, mut ctx, tree, bytes, sc.view_of(), mut gensym_env, mut anon, mut diags, mut parts)
                             } else {
                                 diags.push(make_diag(ctx, "Spliced form in #?@ must be a list or vector", tree.nodes[chosen.index].span))
@@ -2278,9 +2264,9 @@ priv fn expand_sq_children_into(
 priv fn syntax_quote_node(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
-    tree: jolt.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     bytes: [u8],
-    id: jolt.parser.NodeId,
+    id: katamari.syntax.NodeId,
     mut gensym_env: Map<str, jolt.vm.value.JVal>,
     mut anon: AnonFnState,
     mut diags: Vec<ReadDiag>
@@ -2418,7 +2404,7 @@ priv fn syntax_quote_node(
                     .Some(jolt.vm.ops.list_from_slice(mut heap, [vec_s, seq_cat]))
                 }
                 .Map => {
-                    let eff: Vec<jolt.parser.NodeId> = []
+                    let eff: Vec<katamari.syntax.NodeId> = []
                     let has_dyn = false
                     for i in 0..children.len() {
                         let cid = children[i]
@@ -2462,7 +2448,7 @@ priv fn syntax_quote_node(
                     .Some(jolt.vm.ops.list_from_slice(mut heap, [apply_s, hm_s, seq_cat]))
                 }
                 .Set => {
-                    let eff: Vec<jolt.parser.NodeId> = []
+                    let eff: Vec<katamari.syntax.NodeId> = []
                     let has_dyn = false
                     for i in 0..children.len() {
                         let cid = children[i]
@@ -2541,7 +2527,7 @@ priv fn syntax_quote_node(
                                 _ => ()
                             }
                         }
-                        let single: Vec<jolt.parser.NodeId> = [cid]
+                        let single: Vec<katamari.syntax.NodeId> = [cid]
                         expand_sq_children_into(mut heap, mut ctx, tree, bytes, single, mut gensym_env, mut anon, mut diags, mut parts)
                         i += 1
                     }
@@ -2605,8 +2591,8 @@ priv fn syntax_quote_node(
 pub fn convert_root(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
-    tree: jolt.parser.SyntaxTree,
-    root_id: jolt.parser.NodeId,
+    tree: katamari.syntax.SyntaxTree,
+    root_id: katamari.syntax.NodeId,
     bytes: [u8]
 ) -> ReadResult {
     let forms: Vec<jolt.vm.value.JVal> = []
@@ -2623,7 +2609,7 @@ pub fn read_one_form(
 ) -> Result<Option<jolt.vm.value.JVal>, ReadDiag> {
     ctx.set_source(source)
     let bytes: [u8] = source
-    let parser = jolt.parser.Parser.new()
+    let parser = katamari.syntax.Parser.new(ctx.features.clone())
     let forms: Vec<jolt.vm.value.JVal> = []
     let diags: Vec<ReadDiag> = []
     let anon = AnonFnState.inactive()
@@ -2632,7 +2618,7 @@ pub fn read_one_form(
         match step {
             .Ok(.Some(id)) => {
                 let nodes_snap = std.mem.take(mut parser.nodes)
-                let tree = jolt.parser.SyntaxTree { nodes: move nodes_snap, roots: [id] }
+                let tree = katamari.syntax.SyntaxTree { nodes: move nodes_snap, roots: [id] }
                 convert_node_into(mut heap, mut ctx, tree, bytes, id, mut anon, mut diags, mut forms)
                 parser.nodes = move tree.nodes
                 if !diags.is_empty() {
@@ -2648,7 +2634,7 @@ pub fn read_one_form(
                     if normalize_source_digit_seps(bytes) is .Some(norm) {
                         ctx.set_source_bytes(norm.view_of())
                         let nbytes = norm.view_of()
-                        let parser2 = jolt.parser.Parser.new()
+                        let parser2 = katamari.syntax.Parser.new(ctx.features.clone())
                         let forms2: Vec<jolt.vm.value.JVal> = []
                         let diags2: Vec<ReadDiag> = []
                         let anon2 = AnonFnState.inactive()
@@ -2657,7 +2643,7 @@ pub fn read_one_form(
                             match step2 {
                                 .Ok(.Some(id2)) => {
                                     let nodes_snap2 = std.mem.take(mut parser2.nodes)
-                                    let tree2 = jolt.parser.SyntaxTree { nodes: move nodes_snap2, roots: [id2] }
+                                    let tree2 = katamari.syntax.SyntaxTree { nodes: move nodes_snap2, roots: [id2] }
                                     convert_node_into(mut heap, mut ctx, tree2, nbytes, id2, mut anon2, mut diags2, mut forms2)
                                     parser2.nodes = move tree2.nodes
                                     if !diags2.is_empty() {

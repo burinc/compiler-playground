@@ -1544,8 +1544,8 @@ priv fn append_cmd_result(
     }
 }
 
-priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
-    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
+priv fn clone_parser_nodes(src: [katamari.syntax.Node]) -> Vec<katamari.syntax.Node> {
+    let out: Vec<katamari.syntax.Node> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i].clone()) }
     out
 }
@@ -1572,7 +1572,7 @@ priv fn add_seeded_global(mut state: light_cljs.analyzer.InteractiveState, ns_na
         metadata: .None
         ns: ns_name.clone()
         name: var_name.clone()
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         source_index: 0
     })
     let ir = state.globals_store.insert(state.globals_index, ns_name, var_name, gid)
@@ -1635,7 +1635,7 @@ priv fn ns_context_from_index(
     (move aliases, move reqs, move res)
 }
 
-priv fn try_parse_in_ns(tree: light_cljs.parser.SyntaxTree, root_id: light_cljs.parser.NodeId, src: str) -> Option<str> {
+priv fn try_parse_in_ns(tree: katamari.syntax.SyntaxTree, root_id: katamari.syntax.NodeId, src: str) -> Option<str> {
     let .Collection { kind: .List, children } = tree.nodes[root_id.index].kind else { return .None }
     if children.len() != 2 { return .None }
     let hsp = tree.nodes[children[0].index].span
@@ -1643,7 +1643,7 @@ priv fn try_parse_in_ns(tree: light_cljs.parser.SyntaxTree, root_id: light_cljs.
         return .None
     }
     let arg = children[1]
-    let sym_id: light_cljs.parser.NodeId = match tree.nodes[arg.index].kind {
+    let sym_id: katamari.syntax.NodeId = match tree.nodes[arg.index].kind {
         .Prefix { kind: .Quote, form: inner } => inner
         .Collection { kind: .List, children: cl } => {
             if cl.len() == 2 && (tree.nodes[cl[0].index].kind is .Symbol) {
@@ -1743,7 +1743,7 @@ priv fn eval_code_on_runtime(
             return (move cur_ns, results.to_str() ?? "")
         }
     }
-    let lidx = light_cljs.parser.LineIndex.new(code_str)
+    let lidx = katamari.syntax.LineIndex.new(code_str)
     let aopts = light_cljs.ir.AnalysisOptions {
         warning_mode: false
         checked_arrays: false
@@ -1782,7 +1782,7 @@ priv fn eval_code_on_runtime(
             results.push_str("{\"warnings\":[],\"value\":\"nil\"}")
             continue
         }
-        let single = light_cljs.parser.SyntaxTree {
+        let single = katamari.syntax.SyntaxTree {
             nodes: clone_parser_nodes(tree.nodes.view_of())
             roots: [root_id]
         }
@@ -2644,7 +2644,7 @@ priv fn handle_repl_http_on(
         }
         let results = std.bytes.Bytes.new()
         let n_res: u64 = 0
-        let lidx = light_cljs.parser.LineIndex.new(code_str)
+        let lidx = katamari.syntax.LineIndex.new(code_str)
         let handled_all_cmds = true
         let rem_cmd = code_str.clone()
         let cmd_ns = shared.with_mutex { mut st =>

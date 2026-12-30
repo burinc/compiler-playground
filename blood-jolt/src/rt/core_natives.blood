@@ -8747,7 +8747,7 @@ priv fn dispatch_jolt_host(
 
 priv fn scan_one_form_end(src: str, start: u64) -> Option<u64> {
     let bytes: [u8] = src
-    let tok = jolt.tokenizer.Tokenizer.at(start)
+    let tok = katamari.tokenizer.Tokenizer.at(start)
     let depth: i64 = 0
     let need_next: i64 = 0
     let started = false
@@ -9306,7 +9306,7 @@ priv fn dispatch_clojure_core(
             let bs = std.bytes.of_str(s)
             let units: Vec<u16> = Vec.with_capacity(bs.len())
             for b in bs { units.push(b.to_u16()) }
-            let .Some(bi) = bbp.vm.bigint_core.parse_bigint_u16(units) else {
+            let .Some(bi) = bbp.vm.integer.parse_ecma_utf16(units) else {
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "Invalid number: $s"))
             }
             return .Ok(jolt.vm.ops.alloc_bigint(mut vm.heap, move bi))
@@ -9338,7 +9338,7 @@ priv fn dispatch_clojure_core(
             let bs = std.bytes.of_str(digits)
             let units: Vec<u16> = Vec.with_capacity(bs.len())
             for b in bs { units.push(b.to_u16()) }
-            let .Some(bi) = bbp.vm.bigint_core.parse_bigint_u16(units) else {
+            let .Some(bi) = bbp.vm.integer.parse_ecma_utf16(units) else {
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "Invalid decimal: $s"))
             }
             let uv = jolt.vm.ops.make_int_from_bigint(mut vm.heap, move bi)
@@ -9582,9 +9582,15 @@ priv fn dispatch_clojure_core(
             if !fset.is_nil() {
                 let feats: Vec<str> = []
                 for f in jolt.rt.seq_transduce.seq_items_pure(vm.heap, fset) {
-                    if get_name_str(vm.heap, f) is .Ok(fnm) { feats.push(fnm) }
+                    if get_name_str(vm.heap, f) is .Ok(fnm) {
+                        if get_namespace_str(vm.heap, f) is .Some(ns) {
+                            feats.push("$ns/$fnm")
+                        } else {
+                            feats.push(fnm)
+                        }
+                    }
                 }
-                ctx.features = move feats
+                ctx.features = .Custom(move feats)
             }
         }
         return match jolt.comp.form.read_one_form(mut vm.heap, mut ctx, src) {

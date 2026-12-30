@@ -11,7 +11,7 @@ pub struct NamespaceCompileError {
     pub message: str
     pub path: Option<str>
     pub has_span: bool
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
     pub has_line_col: bool
     pub line: u64
     pub col: u64
@@ -26,7 +26,7 @@ pub fn NamespaceCompileError.new(message: str) -> NamespaceCompileError {
         message: message.clone(),
         path: .None,
         has_span: false,
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         has_line_col: false,
         line: 0,
         col: 0,
@@ -38,9 +38,9 @@ pub fn NamespaceCompileError.at(
     err: NamespaceCompileError,
     path: str,
     source: str,
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> NamespaceCompileError {
-    let lines = light_cljs.parser.LineIndex.new(source)
+    let lines = katamari.syntax.LineIndex.new(source)
     let (has_lc, ln, col): (bool, u64, u64) = match lines.line_column(span.start) {
         .Some((l, c)) => (true, l, c)
         .None => (false, 0, 0)
@@ -107,8 +107,8 @@ priv struct RequireSpec {
     import: MacroImport
     renames: Vec<(str, str)>
     alias_only: bool
-    alias_node: Option<light_cljs.parser.NodeId>
-    span: light_cljs.tokenizer.Span
+    alias_node: Option<katamari.syntax.NodeId>
+    span: katamari.tokenizer.Span
     half: light_cljs.analyzer.SourceHalf
     package: bool
     default_export: Option<str>
@@ -117,20 +117,20 @@ priv struct RequireSpec {
 priv struct CompileTimeHalf {
     path: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
-    inert_packages: Vec<(str, light_cljs.tokenizer.Span)>
+    syntax: katamari.syntax.SyntaxTree
+    inert_packages: Vec<(str, katamari.tokenizer.Span)>
     reader_warnings: Vec<light_cljs.compiler_reader.ReaderWarning>
 }
 
 @derive(Copy)
 priv struct OriginSpan {
     half: light_cljs.analyzer.SourceHalf
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 }
 
 priv struct CoreReferOrigin {
     half: light_cljs.analyzer.SourceHalf
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     original: str
 }
 
@@ -151,30 +151,30 @@ priv fn HeaderOrigins.new() -> HeaderOrigins {
 }
 
 priv struct HeaderClause {
-    clause_node: light_cljs.parser.NodeId
+    clause_node: katamari.syntax.NodeId
     kind: str
-    args: Vec<light_cljs.parser.NodeId>
+    args: Vec<katamari.syntax.NodeId>
 }
 
 priv struct NamespaceSource {
     name: str
-    name_span: light_cljs.tokenizer.Span
+    name_span: katamari.tokenizer.Span
     path: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     compile_half: Option<CompileTimeHalf>
     aliases: Vec<light_cljs.analyzer.AliasPair>
     reqs: Vec<str>
-    require_spans: Vec<(light_cljs.analyzer.SourceHalf, light_cljs.tokenizer.Span)>
+    require_spans: Vec<(light_cljs.analyzer.SourceHalf, katamari.tokenizer.Span)>
     runtime_specs: Vec<RequireSpec>
     resolution: light_cljs.analyzer.NamespaceResolution
     warning_mode: bool
-    inert_packages: Vec<(str, light_cljs.tokenizer.Span)>
+    inert_packages: Vec<(str, katamari.tokenizer.Span)>
     reader_warnings: Vec<light_cljs.compiler_reader.ReaderWarning>
     two_file_origins: Option<HeaderOrigins>
     has_defmacro: bool
-    form_spans: Vec<light_cljs.tokenizer.Span>
-    signatures: Vec<light_cljs.tokenizer.Span>
+    form_spans: Vec<katamari.tokenizer.Span>
+    signatures: Vec<katamari.tokenizer.Span>
     mutated_syntax: bool
     tree_bytes: u64
     tree_released: bool
@@ -203,7 +203,7 @@ priv fn ParsedTrees.new() -> ParsedTrees {
     }
 }
 
-priv fn tree_bytes_one(source: str, syntax: light_cljs.parser.SyntaxTree) -> u64 {
+priv fn tree_bytes_one(source: str, syntax: katamari.syntax.SyntaxTree) -> u64 {
     let owned: u64 = 0
     for i in 0..syntax.nodes.len() {
         match syntax.nodes[i].kind {
@@ -248,9 +248,9 @@ priv fn ParsedTrees.released(mut p: ParsedTrees, index: u64) {
 priv fn release_namespace_tree(mut ordered: [NamespaceSource], index: u64, mut parsed_trees: ParsedTrees) {
     if index >= ordered.len() { return }
     if ordered[index].tree_released { return }
-    ordered[index].syntax = light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+    ordered[index].syntax = katamari.syntax.SyntaxTree { nodes: [], roots: [] }
     if std.mem.replace(mut ordered[index].compile_half, .None) is .Some(ch) {
-        ch.syntax = light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+        ch.syntax = katamari.syntax.SyntaxTree { nodes: [], roots: [] }
         ordered[index].compile_half = .Some(move ch)
     }
     ordered[index].tree_released = true
@@ -405,8 +405,8 @@ priv fn utf8_slice(s: str, start: u64, end: u64) -> str {
     std.text.from_utf8_slice(sb[start..end]) catch { std.Malformed { .. } => { assert false; "" } }
 }
 
-priv fn clone_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(src.len())
+priv fn clone_node_ids(src: [katamari.syntax.NodeId]) -> Vec<katamari.syntax.NodeId> {
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i]) }
     out
 }
@@ -499,7 +499,7 @@ priv fn has_ws_or_ctrl(s: str) -> bool {
     let sb: [u8] = s
     let i: u64 = 0
     while i < sb.len() {
-        let (cp, step) = light_cljs.tokenizer.decode_utf8(sb, i)
+        let (cp, step) = katamari.tokenizer.decode_utf8(sb, i)
         if is_ws_or_ctrl(cp) { return true }
         i += step
     }
@@ -520,21 +520,21 @@ priv fn NamespaceSource.half_source(f: NamespaceSource, half: light_cljs.analyze
     f.source.clone()
 }
 
-priv fn NamespaceSource.half_node_span(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> light_cljs.tokenizer.Span {
+priv fn NamespaceSource.half_node_span(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: katamari.syntax.NodeId) -> katamari.tokenizer.Span {
     if half == .CompileTime {
         if f.compile_half is .Some(ch) { return ch.syntax.nodes[node.index].span }
     }
     f.syntax.nodes[node.index].span
 }
 
-priv fn NamespaceSource.half_first_root(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf) -> light_cljs.parser.NodeId {
+priv fn NamespaceSource.half_first_root(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf) -> katamari.syntax.NodeId {
     if half == .CompileTime {
         if f.compile_half is .Some(ch) { return ch.syntax.roots[0] }
     }
     f.syntax.roots[0]
 }
 
-priv fn NamespaceSource.half_text_in(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> str {
+priv fn NamespaceSource.half_text_in(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: katamari.syntax.NodeId) -> str {
     if half == .CompileTime {
         if f.compile_half is .Some(ch) {
             let sp = ch.syntax.nodes[node.index].span
@@ -545,7 +545,7 @@ priv fn NamespaceSource.half_text_in(f: NamespaceSource, half: light_cljs.analyz
     utf8_slice(f.source, sp.start, sp.end)
 }
 
-priv fn NamespaceSource.half_is_symbol(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> bool {
+priv fn NamespaceSource.half_is_symbol(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: katamari.syntax.NodeId) -> bool {
     if half == .CompileTime {
         if f.compile_half is .Some(ch) {
             return ch.syntax.nodes[node.index].kind is .Symbol
@@ -554,7 +554,7 @@ priv fn NamespaceSource.half_is_symbol(f: NamespaceSource, half: light_cljs.anal
     f.syntax.nodes[node.index].kind is .Symbol
 }
 
-priv fn NamespaceSource.half_symbol_in(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> Option<str> {
+priv fn NamespaceSource.half_symbol_in(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: katamari.syntax.NodeId) -> Option<str> {
     if f.half_is_symbol(half, node) {
         .Some(f.half_text_in(half, node))
     } else {
@@ -562,7 +562,7 @@ priv fn NamespaceSource.half_symbol_in(f: NamespaceSource, half: light_cljs.anal
     }
 }
 
-priv fn NamespaceSource.half_is_keyword(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> bool {
+priv fn NamespaceSource.half_is_keyword(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: katamari.syntax.NodeId) -> bool {
     if half == .CompileTime {
         if f.compile_half is .Some(ch) {
             return ch.syntax.nodes[node.index].kind is .Keyword { .. }
@@ -571,7 +571,7 @@ priv fn NamespaceSource.half_is_keyword(f: NamespaceSource, half: light_cljs.ana
     f.syntax.nodes[node.index].kind is .Keyword { .. }
 }
 
-priv fn NamespaceSource.half_is_string(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> bool {
+priv fn NamespaceSource.half_is_string(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: katamari.syntax.NodeId) -> bool {
     if half == .CompileTime {
         if f.compile_half is .Some(ch) {
             return ch.syntax.nodes[node.index].kind is .String(_)
@@ -583,9 +583,9 @@ priv fn NamespaceSource.half_is_string(f: NamespaceSource, half: light_cljs.anal
 priv fn NamespaceSource.half_collection_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId,
-    expected: light_cljs.parser.CollectionKind
-) -> Option<Vec<light_cljs.parser.NodeId>> {
+    node: katamari.syntax.NodeId,
+    expected: katamari.syntax.CollectionKind
+) -> Option<Vec<katamari.syntax.NodeId>> {
     if half == .CompileTime {
         if f.compile_half is .Some(ch) {
             match ch.syntax.nodes[node.index].kind {
@@ -609,7 +609,7 @@ priv fn NamespaceSource.half_collection_in(
 priv fn NamespaceSource.error_at_half(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    span: light_cljs.tokenizer.Span,
+    span: katamari.tokenizer.Span,
     message: str
 ) -> NamespaceCompileError {
     NamespaceCompileError.new(message).at(f.half_path(half), f.half_source(half), span)
@@ -618,7 +618,7 @@ priv fn NamespaceSource.error_at_half(
 priv fn NamespaceSource.error_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     message: str
 ) -> NamespaceCompileError {
     let sp = f.half_node_span(half, node)
@@ -628,20 +628,20 @@ priv fn NamespaceSource.error_in(
 priv fn NamespaceSource.format_location(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> str {
     let path = f.half_path(half)
     let src = f.half_source(half)
-    let lines = light_cljs.parser.LineIndex.new(src)
+    let lines = katamari.syntax.LineIndex.new(src)
     let (ln, col) = lines.line_column(span.start) ?? (1, 1)
     "$path:$ln:$col"
 }
 
-priv fn spells_loadable_tree(tree: light_cljs.parser.SyntaxTree, source: str) -> Option<light_cljs.tokenizer.Span> {
+priv fn spells_loadable_tree(tree: katamari.syntax.SyntaxTree, source: str) -> Option<katamari.tokenizer.Span> {
     if !source.contains("light.lazy/loadable") {
         return .None
     }
-    let pending: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(tree.roots.len())
+    let pending: Vec<katamari.syntax.NodeId> = Vec.with_capacity(tree.roots.len())
     let ri = tree.roots.len()
     while ri > 0 {
         ri -= 1
@@ -689,7 +689,7 @@ priv fn spells_loadable_tree(tree: light_cljs.parser.SyntaxTree, source: str) ->
     .None
 }
 
-priv fn NamespaceSource.spells_loadable(f: NamespaceSource) -> Option<(light_cljs.analyzer.SourceHalf, light_cljs.tokenizer.Span)> {
+priv fn NamespaceSource.spells_loadable(f: NamespaceSource) -> Option<(light_cljs.analyzer.SourceHalf, katamari.tokenizer.Span)> {
     if f.compile_half is .Some(ch) {
         if spells_loadable_tree(ch.syntax, ch.source) is .Some(sp) {
             return .Some((.CompileTime, sp))
@@ -704,7 +704,7 @@ priv fn NamespaceSource.spells_loadable(f: NamespaceSource) -> Option<(light_clj
 priv fn NamespaceSource.simple_symbol_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId
+    node: katamari.syntax.NodeId
 ) -> str fails { NamespaceCompileError } {
     let .Some(s) = f.half_symbol_in(half, node) else {
         fail f.error_in(half, node, "expected a simple symbol")
@@ -718,9 +718,9 @@ priv fn NamespaceSource.simple_symbol_in(
 priv fn NamespaceSource.names_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId
+    node: katamari.syntax.NodeId
 ) -> Vec<str> fails { NamespaceCompileError } {
-    let xs_opt: Option<Vec<light_cljs.parser.NodeId>> = match f.half_collection_in(half, node, .Vector) {
+    let xs_opt: Option<Vec<katamari.syntax.NodeId>> = match f.half_collection_in(half, node, .Vector) {
         .Some(v) => .Some(v)
         .None => f.half_collection_in(half, node, .List)
     }
@@ -737,7 +737,7 @@ priv fn NamespaceSource.names_in(
 priv fn NamespaceSource.renames_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId
+    node: katamari.syntax.NodeId
 ) -> Vec<(str, str)> fails { NamespaceCompileError } {
     let .Some(xs) = f.half_collection_in(half, node, .Map) else {
         fail f.error_in(half, node, ":rename needs a map of simple symbols")
@@ -755,14 +755,14 @@ priv fn NamespaceSource.renames_in(
 priv fn decode_package_string(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId
+    node: katamari.syntax.NodeId
 ) -> Option<str> fails { NamespaceCompileError } {
     if !f.half_is_string(half, node) {
         return .None
     }
-    let (sv_opt, src): (Option<light_cljs.literals.StringValue>, str) = if half == .CompileTime {
+    let (sv_opt, src): (Option<katamari.literals.StringValue>, str) = if half == .CompileTime {
         if f.compile_half is .Some(ch) {
-            let k: Option<light_cljs.literals.StringValue> = match ch.syntax.nodes[node.index].kind {
+            let k: Option<katamari.literals.StringValue> = match ch.syntax.nodes[node.index].kind {
                 .String(sv) => .Some(sv.clone())
                 _ => .None
             }
@@ -771,7 +771,7 @@ priv fn decode_package_string(
             (.None, "")
         }
     } else {
-        let k: Option<light_cljs.literals.StringValue> = match f.syntax.nodes[node.index].kind {
+        let k: Option<katamari.literals.StringValue> = match f.syntax.nodes[node.index].kind {
             .String(sv) => .Some(sv.clone())
             _ => .None
         }
@@ -794,13 +794,13 @@ priv fn decode_package_string(
 priv fn NamespaceSource.read_spec_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    spec: light_cljs.parser.NodeId,
+    spec: katamari.syntax.NodeId,
     only: bool
 ) -> RequireSpec fails { NamespaceCompileError } {
-    let items: Vec<light_cljs.parser.NodeId> = if f.half_is_symbol(half, spec) || f.half_is_string(half, spec) {
+    let items: Vec<katamari.syntax.NodeId> = if f.half_is_symbol(half, spec) || f.half_is_string(half, spec) {
         [spec]
     } else {
-        let xs_opt: Option<Vec<light_cljs.parser.NodeId>> = match f.half_collection_in(half, spec, .Vector) {
+        let xs_opt: Option<Vec<katamari.syntax.NodeId>> = match f.half_collection_in(half, spec, .Vector) {
             .Some(v) => .Some(v)
             .None => f.half_collection_in(half, spec, .List)
         }
@@ -902,10 +902,10 @@ priv fn NamespaceSource.read_spec_in(
 priv fn NamespaceSource.quoted_argument_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     operator: str
-) -> light_cljs.parser.NodeId fails { NamespaceCompileError } {
-    let prefix_quote: Option<light_cljs.parser.NodeId> = if half == .CompileTime {
+) -> katamari.syntax.NodeId fails { NamespaceCompileError } {
+    let prefix_quote: Option<katamari.syntax.NodeId> = if half == .CompileTime {
         if f.compile_half is .Some(ch) {
             match ch.syntax.nodes[node.index].kind {
                 .Prefix { kind: .Quote, form } => .Some(form)
@@ -931,7 +931,7 @@ priv fn NamespaceSource.quoted_argument_in(
     fail f.error_in(half, node, "Arguments to $operator must be quoted")
 }
 
-priv fn NamespaceSource.set_node_nil(mut f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) {
+priv fn NamespaceSource.set_node_nil(mut f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: katamari.syntax.NodeId) {
     if half == .CompileTime {
         if f.compile_half.is_some() {
             let old = std.mem.replace(mut f.compile_half, .None)
@@ -960,7 +960,7 @@ priv fn is_directive_op(op: str) -> bool {
 priv fn NamespaceSource.top_level_clauses_in(
     mut f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     mut clauses: Vec<HeaderClause>
 ) fails { NamespaceCompileError } {
     let .Some(parts) = f.half_collection_in(half, node, .List) else {
@@ -995,7 +995,7 @@ priv fn NamespaceSource.top_level_clauses_in(
             fail f.error_in(half, parts[1], "unsupported ns* namespace directive")
         }
         let op_name = utf8_slice(kind, 1, kind.len())
-        let args: Vec<light_cljs.parser.NodeId> = []
+        let args: Vec<katamari.syntax.NodeId> = []
         for i in 1..dir.len() {
             let arg = dir[i]
             if f.half_is_keyword(half, arg) && (kind == ":refer-clojure" || kind == ":refer-global") {
@@ -1009,7 +1009,7 @@ priv fn NamespaceSource.top_level_clauses_in(
         return
     }
     if !is_directive_op(op) { return }
-    let args: Vec<light_cljs.parser.NodeId> = []
+    let args: Vec<katamari.syntax.NodeId> = []
     for i in 1..parts.len() {
         let arg = parts[i]
         if f.half_is_keyword(half, arg) && (op == "refer-clojure" || op == "refer-global") {
@@ -1025,7 +1025,7 @@ priv fn NamespaceSource.top_level_clauses_in(
 priv fn NamespaceSource.add_js_target_in(
     mut f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     local: str,
     move target: light_cljs.analyzer.JsRefer,
     mut origins: Option<HeaderOrigins>
@@ -1063,7 +1063,7 @@ priv fn NamespaceSource.add_js_target_in(
 priv fn NamespaceSource.add_js_refer_in(
     mut f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     local: str,
     path: str,
     mut origins: Option<HeaderOrigins>
@@ -1074,7 +1074,7 @@ priv fn NamespaceSource.add_js_refer_in(
 priv fn NamespaceSource.add_package_in(
     mut f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    node: light_cljs.parser.NodeId,
+    node: katamari.syntax.NodeId,
     spec: RequireSpec,
     mut origins: Option<HeaderOrigins>
 ) fails { NamespaceCompileError } {
@@ -1126,10 +1126,10 @@ priv fn NamespaceSource.add_package_in(
     }
 }
 
-priv fn NamespaceSource.unwrap_metadata_node(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId {
+priv fn NamespaceSource.unwrap_metadata_node(f: NamespaceSource, half: light_cljs.analyzer.SourceHalf, node: katamari.syntax.NodeId) -> katamari.syntax.NodeId {
     let cur = node
     loop {
-        let next: Option<light_cljs.parser.NodeId> = if half == .CompileTime {
+        let next: Option<katamari.syntax.NodeId> = if half == .CompileTime {
             if f.compile_half is .Some(ch) {
                 match ch.syntax.nodes[cur.index].kind {
                     .Metadata { target, .. } => .Some(target)
@@ -1152,14 +1152,14 @@ priv fn NamespaceSource.unwrap_metadata_node(f: NamespaceSource, half: light_clj
 priv fn NamespaceSource.validate_ns_header_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf
-) -> (light_cljs.parser.NodeId, Vec<light_cljs.parser.NodeId>, light_cljs.tokenizer.Span) fails { NamespaceCompileError } {
+) -> (katamari.syntax.NodeId, Vec<katamari.syntax.NodeId>, katamari.tokenizer.Span) fails { NamespaceCompileError } {
     let roots_len = if half == .CompileTime {
         if f.compile_half is .Some(ch) { ch.syntax.roots.len() } else { 0 }
     } else {
         f.syntax.roots.len()
     }
     if roots_len == 0 {
-        fail f.error_at_half(half, light_cljs.tokenizer.Span { start: 0, end: 0 }, "namespace source must begin with (ns NAME ...)")
+        fail f.error_at_half(half, katamari.tokenizer.Span { start: 0, end: 0 }, "namespace source must begin with (ns NAME ...)")
     }
     let root = f.half_first_root(half)
     let .Some(forms) = f.half_collection_in(half, root, .List) else {
@@ -1195,7 +1195,7 @@ priv fn NamespaceSource.validate_ns_header_in(
 priv fn NamespaceSource.header_clauses_in(
     f: NamespaceSource,
     half: light_cljs.analyzer.SourceHalf,
-    forms: [light_cljs.parser.NodeId]
+    forms: [katamari.syntax.NodeId]
 ) -> Vec<HeaderClause> fails { NamespaceCompileError } {
     let offset: u64 = 2
     if offset < forms.len() && f.half_is_string(half, forms[offset]) {
@@ -1208,7 +1208,7 @@ priv fn NamespaceSource.header_clauses_in(
     let clauses: Vec<HeaderClause> = []
     for ci in offset..forms.len() {
         let clause = f.unwrap_metadata_node(half, forms[ci])
-        let parts_opt: Option<Vec<light_cljs.parser.NodeId>> = match f.half_collection_in(half, clause, .List) {
+        let parts_opt: Option<Vec<katamari.syntax.NodeId>> = match f.half_collection_in(half, clause, .List) {
             .Some(v) => .Some(v)
             .None => f.half_collection_in(half, clause, .Vector)
         }
@@ -1219,7 +1219,7 @@ priv fn NamespaceSource.header_clauses_in(
         if !seen.insert(kind.clone()) {
             fail f.error_in(half, clause, "only one $kind clause is allowed per namespace")
         }
-        let args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(if parts.len() > 0 { parts.len() - 1 } else { 0 })
+        let args: Vec<katamari.syntax.NodeId> = Vec.with_capacity(if parts.len() > 0 { parts.len() - 1 } else { 0 })
         for ai in 1..parts.len() { args.push(parts[ai]) }
         clauses.push(HeaderClause { clause_node: clause, kind, args })
     }
@@ -1272,7 +1272,7 @@ priv fn NamespaceSource.read_clauses_in(
                 let imported: Vec<str> = match f.half_symbol_in(half, spec_node) {
                     .Some(name) => [name]
                     .None => {
-                        let names_opt: Option<Vec<light_cljs.parser.NodeId>> = match f.half_collection_in(half, spec_node, .Vector) {
+                        let names_opt: Option<Vec<katamari.syntax.NodeId>> = match f.half_collection_in(half, spec_node, .Vector) {
                             .Some(v) => .Some(v)
                             .None => f.half_collection_in(half, spec_node, .List)
                         }
@@ -1547,7 +1547,7 @@ priv fn NamespaceSource.read_clauses_in(
 priv fn NamespaceSource.check_alias_qualifier_conflicts(
     f: NamespaceSource,
     default_half: light_cljs.analyzer.SourceHalf,
-    root: light_cljs.parser.NodeId,
+    root: katamari.syntax.NodeId,
     origins: Option<HeaderOrigins>
 ) fails { NamespaceCompileError } {
     for ai in 0..f.aliases.len() {
@@ -1584,7 +1584,7 @@ priv fn NamespaceSource.check_alias_qualifier_conflicts(
             let ni = nodes_len
             while ni > 0 {
                 ni -= 1
-                let nid = light_cljs.parser.NodeId { index: ni }
+                let nid = katamari.syntax.NodeId { index: ni }
                 let sp = f.half_node_span(default_half, nid)
                 if sp.end <= root_end && f.half_is_symbol(default_half, nid) && utf8_slice(src_text, sp.start, sp.end) == alias {
                     found_node = nid
@@ -1600,9 +1600,9 @@ priv fn NamespaceSource.read_header(mut f: NamespaceSource) fails { NamespaceCom
     if f.compile_half.is_some() {
         let (cljc_root, cljc_forms, _) = f.validate_ns_header_in(.CompileTime)?
         let cljc_clauses = f.header_clauses_in(.CompileTime, cljc_forms.view_of())?
-        let cljc_rest: Vec<light_cljs.parser.NodeId> = match f.compile_half {
+        let cljc_rest: Vec<katamari.syntax.NodeId> = match f.compile_half {
             .Some(ch) => {
-                let out: Vec<light_cljs.parser.NodeId> = []
+                let out: Vec<katamari.syntax.NodeId> = []
                 for i in 1..ch.syntax.roots.len() { out.push(ch.syntax.roots[i]) }
                 out
             }
@@ -1614,7 +1614,7 @@ priv fn NamespaceSource.read_header(mut f: NamespaceSource) fails { NamespaceCom
         let (rt_root, rt_forms, rt_name_span) = f.validate_ns_header_in(.Runtime)?
         f.name_span = rt_name_span
         let rt_clauses = f.header_clauses_in(.Runtime, rt_forms.view_of())?
-        let rt_rest: Vec<light_cljs.parser.NodeId> = []
+        let rt_rest: Vec<katamari.syntax.NodeId> = []
         for i in 1..f.syntax.roots.len() { rt_rest.push(f.syntax.roots[i]) }
         for i in 0..rt_rest.len() {
             f.top_level_clauses_in(.Runtime, rt_rest[i], mut rt_clauses)?
@@ -1629,7 +1629,7 @@ priv fn NamespaceSource.read_header(mut f: NamespaceSource) fails { NamespaceCom
     let (root, forms, name_span) = f.validate_ns_header_in(.Runtime)?
     f.name_span = name_span
     let clauses = f.header_clauses_in(.Runtime, forms.view_of())?
-    let rest: Vec<light_cljs.parser.NodeId> = []
+    let rest: Vec<katamari.syntax.NodeId> = []
     for i in 1..f.syntax.roots.len() { rest.push(f.syntax.roots[i]) }
     for i in 0..rest.len() {
         f.top_level_clauses_in(.Runtime, rest[i], mut clauses)?
@@ -1693,7 +1693,7 @@ priv fn NamespaceSource.drop_host_namespaces(mut f: NamespaceSource, hosts: [str
     for i in 0..old_reqs.len() {
         let name = old_reqs[i]
         let has_sp = i >= unspanned && sp_idx < old_spans.len()
-        let sp_val: Option<(light_cljs.analyzer.SourceHalf, light_cljs.tokenizer.Span)> = if has_sp {
+        let sp_val: Option<(light_cljs.analyzer.SourceHalf, katamari.tokenizer.Span)> = if has_sp {
             let v = old_spans[sp_idx]
             sp_idx += 1
             .Some(v)
@@ -1744,7 +1744,7 @@ priv fn bundled_rewrite(written: str, rewritten: str) -> bool {
 
 priv struct SeenRefer {
     half: light_cljs.analyzer.SourceHalf
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     ns: str
     orig: str
 }
@@ -1793,7 +1793,7 @@ priv fn parse_file_syntax(
     source: str,
     reader_conditionals: bool,
     warning_mode: bool
-) -> (light_cljs.parser.SyntaxTree, Vec<light_cljs.compiler_reader.ReaderWarning>) fails { NamespaceCompileError } {
+) -> (katamari.syntax.SyntaxTree, Vec<light_cljs.compiler_reader.ReaderWarning>) fails { NamespaceCompileError } {
     let bytes: [u8] = source
     let parsed = light_cljs.compiler_reader.parse_retaining_discards(bytes) catch {
         e => {
@@ -2063,7 +2063,7 @@ priv fn make_discovery_source(
         .Some(ch) => .Some(CompileTimeHalf {
             path: ch.file.clone()
             source: ch.source.clone()
-            syntax: light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+            syntax: katamari.syntax.SyntaxTree { nodes: [], roots: [] }
             inert_packages: []
             reader_warnings: []
         })
@@ -2080,11 +2080,11 @@ priv fn make_discovery_source(
     }
     NamespaceSource {
         name: item.name.clone()
-        name_span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        name_span: katamari.tokenizer.Span { start: 0, end: 0 }
         path: item.path.clone()
         source: item.source.clone()
         signatures: []
-        syntax: light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+        syntax: katamari.syntax.SyntaxTree { nodes: [], roots: [] }
         compile_half: move compile_half
         aliases: []
         reqs: move meta.reqs
@@ -2161,10 +2161,10 @@ priv fn NamespaceSource.ensure_full_syntax(mut f: NamespaceSource) fails { Names
 // Unknown forms (including macro invocations) are retained in full. Only
 // plain defn bodies are opaque to downstream runtime analysis.
 priv fn defn_signature(
-    tree: light_cljs.parser.SyntaxTree
+    tree: katamari.syntax.SyntaxTree
     source: str
-    node: light_cljs.parser.Node
-    mut spans: Vec<light_cljs.tokenizer.Span>
+    node: katamari.syntax.Node
+    mut spans: Vec<katamari.tokenizer.Span>
 ) -> bool {
     let .Collection { kind: .List, children } = node.kind else { return false }
     if children.len() < 3 { return false }
@@ -2195,23 +2195,23 @@ priv fn defn_signature(
     true
 }
 
-priv fn signature_spans(tree: light_cljs.parser.SyntaxTree, source: str) -> Vec<light_cljs.tokenizer.Span> {
-    let out: Vec<light_cljs.tokenizer.Span> = []
+priv fn signature_spans(tree: katamari.syntax.SyntaxTree, source: str) -> Vec<katamari.tokenizer.Span> {
+    let out: Vec<katamari.tokenizer.Span> = []
     for root in tree.roots {
         let node = tree.nodes[root.index]
         if !defn_signature(tree, source, node, mut out) { out.push(node.span) }
-        out.push(light_cljs.tokenizer.Span { start: 0, end: 0 })
+        out.push(katamari.tokenizer.Span { start: 0, end: 0 })
     }
     move out
 }
 
 priv fn NamespaceSource.set_full_syntax(
     mut f: NamespaceSource
-    move full_syntax: light_cljs.parser.SyntaxTree
+    move full_syntax: katamari.syntax.SyntaxTree
     move reader_warnings: Vec<light_cljs.compiler_reader.ReaderWarning>
 ) {
     let has_dm = tree_has_defmacro(full_syntax, f.source)
-    let form_spans: Vec<light_cljs.tokenizer.Span> = Vec.with_capacity(full_syntax.roots.len())
+    let form_spans: Vec<katamari.tokenizer.Span> = Vec.with_capacity(full_syntax.roots.len())
     for ri in 0..full_syntax.roots.len() {
         form_spans.push(full_syntax.nodes[full_syntax.roots[ri].index].span)
     }
@@ -2279,10 +2279,10 @@ priv fn parse_loaded_source_opt(item: RawLoadedSource, try_header_only: bool) ->
         res.reader_conditionals = rc
         res.bundled = item.bundled
         let has_dm = if header_only { false } else { tree_has_defmacro(syntax, item.source) }
-        let form_spans: Vec<light_cljs.tokenizer.Span> = if header_only {
+        let form_spans: Vec<katamari.tokenizer.Span> = if header_only {
             []
         } else {
-            let out: Vec<light_cljs.tokenizer.Span> = Vec.with_capacity(syntax.roots.len())
+            let out: Vec<katamari.tokenizer.Span> = Vec.with_capacity(syntax.roots.len())
             for ri in 0..syntax.roots.len() {
                 out.push(syntax.nodes[syntax.roots[ri].index].span)
             }
@@ -2300,7 +2300,7 @@ priv fn parse_loaded_source_opt(item: RawLoadedSource, try_header_only: bool) ->
         }
         let file = NamespaceSource {
             name: item.name.clone(),
-            name_span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            name_span: katamari.tokenizer.Span { start: 0, end: 0 },
             path: item.path.clone(),
             source: item.source.clone(),
             signatures: signature_spans(syntax, item.source),
@@ -2383,7 +2383,7 @@ priv fn fetch_raw_source(
                         message: ce.message.clone(),
                         path: .None,
                         has_span: false,
-                        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+                        span: katamari.tokenizer.Span { start: 0, end: 0 },
                         has_line_col: false,
                         line: 0,
                         col: 0,
@@ -2462,7 +2462,7 @@ priv fn provider_exists_cached(
                 message: ce.message.clone(),
                 path: .None,
                 has_span: false,
-                span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+                span: katamari.tokenizer.Span { start: 0, end: 0 },
                 has_line_col: false,
                 line: 0,
                 col: 0,
@@ -3255,7 +3255,7 @@ priv fn Loader.visit(mut ld: Loader, name: str) needs { std.sys.Fs } fails { Nam
     ld.states.insert(name.clone(), 1u8)
     ld.stack.push(name.clone())
     let reqs_copy = clone_strs(file.reqs.view_of())
-    let spans_copy: Vec<(light_cljs.analyzer.SourceHalf, light_cljs.tokenizer.Span)> = Vec.with_capacity(file.require_spans.len())
+    let spans_copy: Vec<(light_cljs.analyzer.SourceHalf, katamari.tokenizer.Span)> = Vec.with_capacity(file.require_spans.len())
     for i in 0..file.require_spans.len() { spans_copy.push(file.require_spans[i]) }
     for i in 0..reqs_copy.len() {
         let dep = reqs_copy[i]
@@ -3439,7 +3439,7 @@ priv fn source_warnings(
 
 priv fn locate_warnings(files: [NamespaceSource], mut warnings: Vec<light_cljs.ir.AnalysisWarning>) {
     if warnings.is_empty() { return }
-    let cache: Map<(u64, bool), (str, light_cljs.parser.LineIndex)> = Map.new()
+    let cache: Map<(u64, bool), (str, katamari.syntax.LineIndex)> = Map.new()
     for w in mut warnings {
         if w.source_index >= files.len() { continue }
         let key = (w.source_index, w.compile_half)
@@ -3448,7 +3448,7 @@ priv fn locate_warnings(files: [NamespaceSource], mut warnings: Vec<light_cljs.i
             let f = files[w.source_index]
             let p = f.half_path(half)
             let s = f.half_source(half)
-            cache.insert(key, (p, light_cljs.parser.LineIndex.new(s)))
+            cache.insert(key, (p, katamari.syntax.LineIndex.new(s)))
         }
         if cache.get_view(key) is .Some(entry) {
             w.file = .Some(entry.0.clone())
@@ -3506,7 +3506,7 @@ priv fn format_located_err(files: [NamespaceSource], le: light_cljs.analyzer.Loc
 
 priv fn collect_file_symbols_in(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     mut out: Vec<str>
 ) {
     for ni in 0..syntax.nodes.len() {
@@ -3719,7 +3719,7 @@ priv fn build_top_level_file_desc(f: NamespaceSource) -> light_cljs.parallel_top
     describe_syntax(f, f.syntax)
 }
 
-priv fn describe_syntax(f: NamespaceSource, syntax: light_cljs.parser.SyntaxTree) -> light_cljs.parallel_top_level.TopLevelFileDesc {
+priv fn describe_syntax(f: NamespaceSource, syntax: katamari.syntax.SyntaxTree) -> light_cljs.parallel_top_level.TopLevelFileDesc {
     let aliases: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(f.aliases.len())
     for ai in 0..f.aliases.len() {
         aliases.push(light_cljs.analyzer.AliasPair {
@@ -3792,7 +3792,7 @@ priv fn build_namespace_input_for(
         .Some(ch) => .Some(light_cljs.analyzer.CompileHalfInput {
             path: ch.path.clone()
             source: ch.source.clone()
-            syntax: light_cljs.parser.SyntaxTree {
+            syntax: katamari.syntax.SyntaxTree {
                 nodes: clone_parser_nodes(ch.syntax.nodes.view_of())
                 roots: clone_node_ids(ch.syntax.roots.view_of())
             }
@@ -3809,7 +3809,7 @@ priv fn build_namespace_input_for(
     light_cljs.analyzer.NamespaceInput {
         name: f.name.clone()
         source: f.source.clone()
-        syntax: light_cljs.parser.SyntaxTree {
+        syntax: katamari.syntax.SyntaxTree {
             nodes: clone_parser_nodes(f.syntax.nodes.view_of())
             roots: clone_node_ids(f.syntax.roots.view_of())
         }
@@ -4456,11 +4456,11 @@ priv fn collect_independent_macro_indices(
     move eligible
 }
 
-priv fn clone_syntax_tree(syn: light_cljs.parser.SyntaxTree) -> light_cljs.parser.SyntaxTree {
-    let nodes: Vec<light_cljs.parser.Node> = Vec.with_capacity(syn.nodes.len())
+priv fn clone_syntax_tree(syn: katamari.syntax.SyntaxTree) -> katamari.syntax.SyntaxTree {
+    let nodes: Vec<katamari.syntax.Node> = Vec.with_capacity(syn.nodes.len())
     for i in 0..syn.nodes.len() {
         let nd = syn.nodes[i]
-        let kind: light_cljs.parser.NodeKind = match nd.kind {
+        let kind: katamari.syntax.NodeKind = match nd.kind {
             .Nil => .Nil
             .Boolean(b) => .Boolean(b)
             .Symbol => .Symbol
@@ -4480,9 +4480,9 @@ priv fn clone_syntax_tree(syn: light_cljs.parser.SyntaxTree) -> light_cljs.parse
             .NamespacedMap { auto_resolve, namespace_span, map } => .NamespacedMap { auto_resolve, namespace_span, map }
             .Argument { rest, index } => .Argument { rest, index }
         }
-        nodes.push(light_cljs.parser.Node { kind, span: nd.span })
+        nodes.push(katamari.syntax.Node { kind, span: nd.span })
     }
-    light_cljs.parser.SyntaxTree { nodes, roots: clone_node_ids(syn.roots.view_of()) }
+    katamari.syntax.SyntaxTree { nodes, roots: clone_node_ids(syn.roots.view_of()) }
 }
 
 priv fn build_namespace_input_cloned(
@@ -6130,7 +6130,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 f_cur.syntax,
                                 false,
                                 "",
-                                light_cljs.parser.SyntaxTree { nodes: [], roots: [] },
+                                katamari.syntax.SyntaxTree { nodes: [], roots: [] },
                                 f_cur.aliases.view_of(),
                                 f_cur.resolution.refers.view_of()
                             )
@@ -6788,8 +6788,8 @@ priv fn analyze_entry_with_backend_config_with_blockers_sh(
     }
 }
 
-priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
-    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
+priv fn clone_parser_nodes(src: [katamari.syntax.Node]) -> Vec<katamari.syntax.Node> {
+    let out: Vec<katamari.syntax.Node> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i].clone()) }
     out
 }
@@ -6898,7 +6898,7 @@ priv fn append_loader_source(
     })
 }
 
-priv fn node_has_defmacro(syntax: light_cljs.parser.SyntaxTree, source: str, nid: light_cljs.parser.NodeId) -> bool {
+priv fn node_has_defmacro(syntax: katamari.syntax.SyntaxTree, source: str, nid: katamari.syntax.NodeId) -> bool {
     if nid.index >= syntax.nodes.len() { return false }
     match syntax.nodes[nid.index].kind {
         .Metadata { target, .. } => node_has_defmacro(syntax, source, target)
@@ -6947,7 +6947,7 @@ priv fn node_has_defmacro(syntax: light_cljs.parser.SyntaxTree, source: str, nid
     }
 }
 
-priv fn tree_has_defmacro(syntax: light_cljs.parser.SyntaxTree, source: str) -> bool {
+priv fn tree_has_defmacro(syntax: katamari.syntax.SyntaxTree, source: str) -> bool {
     for ri in 0..syntax.roots.len() {
         if node_has_defmacro(syntax, source, syntax.roots[ri]) { return true }
     }
@@ -7041,7 +7041,7 @@ priv fn build_namespace_input_owned(
 ) -> light_cljs.analyzer.NamespaceInput {
     let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match std.mem.replace(mut f.compile_half, .None) {
         .Some(ch) => {
-            let ch_syn = std.mem.replace(mut ch.syntax, light_cljs.parser.SyntaxTree { nodes: [], roots: [] })
+            let ch_syn = std.mem.replace(mut ch.syntax, katamari.syntax.SyntaxTree { nodes: [], roots: [] })
             let out = light_cljs.analyzer.CompileHalfInput {
                 path: ch.path.clone()
                 source: ch.source.clone()
@@ -7059,7 +7059,7 @@ priv fn build_namespace_input_owned(
             target: f.aliases[ai].target.clone()
         })
     }
-    let rt_syntax = std.mem.replace(mut f.syntax, light_cljs.parser.SyntaxTree { nodes: [], roots: [] })
+    let rt_syntax = std.mem.replace(mut f.syntax, katamari.syntax.SyntaxTree { nodes: [], roots: [] })
     f.tree_released = true
     light_cljs.analyzer.NamespaceInput {
         name: f.name.clone()
@@ -7368,8 +7368,8 @@ priv struct PendingCachedCapture {
     compile_half_meta: Option<(str, u64)>
     source_text: str
     cht_pub: Option<str>
-    form_spans: Vec<light_cljs.tokenizer.Span>
-    signatures: Vec<light_cljs.tokenizer.Span>
+    form_spans: Vec<katamari.tokenizer.Span>
+    signatures: Vec<katamari.tokenizer.Span>
     top_exprs: u64
     top_end: u64
     start_globals: u64
@@ -7380,7 +7380,7 @@ priv struct PendingCachedCapture {
 }
 
 priv enum DirtyHeaderParsed {
-    Body(light_cljs.parser.SyntaxTree, Vec<light_cljs.compiler_reader.ReaderWarning>, light_cljs.parallel_top_level.TopLevelFileDesc)
+    Body(katamari.syntax.SyntaxTree, Vec<light_cljs.compiler_reader.ReaderWarning>, light_cljs.parallel_top_level.TopLevelFileDesc)
     Full(NamespaceSource)
 }
 
@@ -8982,7 +8982,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 f_cur.syntax,
                                 false,
                                 "",
-                                light_cljs.parser.SyntaxTree { nodes: [], roots: [] },
+                                katamari.syntax.SyntaxTree { nodes: [], roots: [] },
                                 f_cur.aliases.view_of(),
                                 f_cur.resolution.refers.view_of()
                             )

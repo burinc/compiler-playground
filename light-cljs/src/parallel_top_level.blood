@@ -471,7 +471,7 @@ priv fn add_dep_edge(
 
 priv fn collect_syntax_dep_prefixes(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     mut seen_prefixes: Set<str>
     mut out: Vec<str>
 ) {
@@ -654,7 +654,7 @@ priv fn ParallelTopLevel.index_edges(mut p: ParallelTopLevel, start: u64, files:
     }
 }
 
-priv fn unwrap_meta(syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId {
+priv fn unwrap_meta(syntax: katamari.syntax.SyntaxTree, node_in: katamari.syntax.NodeId) -> katamari.syntax.NodeId {
     let node = node_in
     while syntax.nodes[node.index].kind is .Metadata { target, .. } {
         node = target
@@ -662,7 +662,7 @@ priv fn unwrap_meta(syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.pa
     node
 }
 
-priv fn metadata_has_macro(source: str, syntax: light_cljs.parser.SyntaxTree, node: light_cljs.parser.NodeId) -> bool {
+priv fn metadata_has_macro(source: str, syntax: katamari.syntax.SyntaxTree, node: katamari.syntax.NodeId) -> bool {
     match syntax.nodes[node.index].kind {
         .Keyword { .. } => {
             let sp = syntax.nodes[node.index].span
@@ -714,7 +714,7 @@ priv fn is_deferred_def_op(op: str) -> bool {
         || op == "extend-type" || op == "extend-protocol" || op == "defmulti" || op == "defmethod"
 }
 
-priv fn is_fn_literal(source: str, syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.parser.NodeId) -> bool {
+priv fn is_fn_literal(source: str, syntax: katamari.syntax.SyntaxTree, node_in: katamari.syntax.NodeId) -> bool {
     let node = unwrap_meta(syntax, node_in)
     match syntax.nodes[node.index].kind {
         .Collection { kind: .List, children } => {
@@ -739,8 +739,8 @@ priv fn is_fn_literal(source: str, syntax: light_cljs.parser.SyntaxTree, node_in
 
 priv fn scan_form_summary(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
-    node_in: light_cljs.parser.NodeId
+    syntax: katamari.syntax.SyntaxTree
+    node_in: katamari.syntax.NodeId
     in_deferred: bool
     mut has_coord: bool
     mut has_def_coord: bool
@@ -884,7 +884,7 @@ priv fn scan_form_summary(
 
 priv fn scan_half_summary(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     mut seen_prefixes: Set<str>
     mut dep_prefixes: Vec<str>
     mut has_tagged: bool
@@ -914,7 +914,7 @@ priv fn scan_half_summary(
 pub fn TopLevelFileDesc.from_syntax(
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     move aliases: Vec<light_cljs.analyzer.AliasPair>
     move r#requires: Vec<str>
     move namespace_imports: Vec<(str, str)>
@@ -954,9 +954,9 @@ pub fn TopLevelFileDesc.from_syntax(
 pub fn TopLevelFileDesc.from_syntax_two_half(
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     ch_source: str
-    ch_syntax: light_cljs.parser.SyntaxTree
+    ch_syntax: katamari.syntax.SyntaxTree
     move aliases: Vec<light_cljs.analyzer.AliasPair>
     move r#requires: Vec<str>
     move namespace_imports: Vec<(str, str)>

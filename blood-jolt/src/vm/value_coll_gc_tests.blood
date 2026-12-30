@@ -10,7 +10,7 @@ priv fn test_bigint_from_str(s: str) -> bbp.vm.integer.BigInt {
     for b in bytes {
         units.push(b.to_u16())
     }
-    bbp.vm.bigint_core.parse_bigint_u16(units) ?? bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.parse_ecma_utf16(units) ?? bbp.vm.integer.BigInt.zero()
 }
 
 test "jolt_vm_nan_boxing_fixnum_and_validation" {

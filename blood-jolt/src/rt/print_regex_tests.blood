@@ -9,7 +9,7 @@ priv fn make_bigint_from_str(mut heap: jolt.vm.heap.Heap, s: str) -> jolt.vm.val
     for b in bytes {
         units.push(b.to_u16())
     }
-    let bi = bbp.vm.bigint_core.parse_bigint_u16(units) ?? bbp.vm.integer.BigInt.zero()
+    let bi = bbp.vm.integer.parse_ecma_utf16(units) ?? bbp.vm.integer.BigInt.zero()
     jolt.vm.ops.alloc_bigint(mut heap, move bi)
 }
 
@@ -654,6 +654,8 @@ test "jolt_rt_pr_regex_extra_types_and_edge_cases" {
     // Invalid regex syntax returns Err cleanly
     assert jolt.rt.regex.re_compile(mut cache, "(unclosed").is_err()
     assert jolt.rt.regex.re_compile(mut cache, "[unclosed").is_err()
+    let .Err(diagnostic) = jolt.rt.regex.re_compile(mut cache, "😀(") else { assert false; return }
+    assert diagnostic.contains("😀(")
 }
 
 test "jolt_rt_pr_regex_phase6b1_format_compat" {

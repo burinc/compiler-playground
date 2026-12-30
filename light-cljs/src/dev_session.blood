@@ -338,7 +338,7 @@ priv fn strip_source_url(js: str) -> str {
     js.trim_end()
 }
 
-priv fn is_directive_node(text: str, nodes: [light_cljs.parser.Node], root: light_cljs.parser.NodeId) -> bool {
+priv fn is_directive_node(text: str, nodes: [katamari.syntax.Node], root: katamari.syntax.NodeId) -> bool {
     if root.index >= nodes.len() { return false }
     match nodes[root.index].kind {
         .Conditional { splicing, branches } => {
@@ -398,7 +398,7 @@ priv fn form_head_is_any(form: light_cljs.compiler_data.Form, names: [str]) -> b
     false
 }
 
-priv fn node_is_top_level_do_with_nsstar(text: str, nodes: [light_cljs.parser.Node], id: light_cljs.parser.NodeId) -> bool {
+priv fn node_is_top_level_do_with_nsstar(text: str, nodes: [katamari.syntax.Node], id: katamari.syntax.NodeId) -> bool {
     if id.index >= nodes.len() { return false }
     let .Collection { kind: .List, children } = nodes[id.index].kind else { return false }
     if children.is_empty() { return false }
@@ -478,7 +478,7 @@ priv fn clone_read_form_with_sub_datum(
     let f = light_cljs.compiler_data.Form.from_data(move arena, child_did, sp, .Source)
     light_cljs.eval_compiler.ReadFormResult {
         form: move f
-        syntax: light_cljs.parser.SyntaxTree {
+        syntax: katamari.syntax.SyntaxTree {
             nodes: clone_parser_nodes(read.syntax.nodes.view_of())
             roots: [read.root]
         }
@@ -491,8 +491,8 @@ priv fn clone_read_form_with_sub_datum(
     }
 }
 
-priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
-    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
+priv fn clone_parser_nodes(src: [katamari.syntax.Node]) -> Vec<katamari.syntax.Node> {
+    let out: Vec<katamari.syntax.Node> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i].clone()) }
     out
 }
@@ -805,7 +805,7 @@ pub fn DevSession.install_compiled(
         let text_bytes: [u8] = text
         loop {
             if cursor >= text_bytes.len() { break }
-            let parser = light_cljs.parser.Parser.at_offset(cursor).retaining_discards()
+            let parser = katamari.syntax.Parser.at_offset(cursor, light_cljs.parser.features()).retaining_discards()
             let root = match try parser.read_form(text_bytes) {
                 .Ok(.Some(r)) => r
                 _ => break
@@ -859,7 +859,7 @@ pub fn DevSession.take_observation_log(mut s: DevSession) -> light_cljs.dependen
     s.compiler.take_observation_log()
 }
 
-pub fn DevSession.collect_garbage_if_dirty(mut s: DevSession) needs { bbp.host.sys.BbpHostSys } {
+pub fn DevSession.collect_garbage_if_dirty(mut s: DevSession) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     s.compiler.state.macro_host.collect_garbage_if_dirty()
 }
 
@@ -1326,8 +1326,8 @@ priv fn DevSession.run_two_file_into(
             }
         }
     }
-    let cljc_idx = light_cljs.parser.LineIndex.new(cljc_in.source)
-    let rt_idx = light_cljs.parser.LineIndex.new(rt_in.source)
+    let cljc_idx = katamari.syntax.LineIndex.new(cljc_in.source)
+    let rt_idx = katamari.syntax.LineIndex.new(rt_in.source)
     loop {
         let next = match s.next_form_sh(rt_in, mut rt_cursor) {
             .Ok(.Some(r)) => move r

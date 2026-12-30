@@ -1,25 +1,28 @@
 # Verifying Blood Jolt
 
-Run these commands in `blood-jolt` with Blood 0.0.26. The lockfile
+Run these commands in `blood-jolt` with Blood 0.0.26. The [workspace lockfile](../package.lock)
 pins Blood's `verify` package as a test-only dependency (`test_deps` in
 `package.blood`), so production binaries are unaffected.
 
-The manifest pins Blood 0.0.26. Use `blood toolchain install 0.0.26` if you
+The [workspace](../workspace.blood) pins Blood 0.0.26. Use `blood toolchain install 0.0.26` if you
 need that version. Blood now keeps the workspace store in the user cache.
 You can leave an existing 0.0.22 store in place.
 
 Run `make bloodlint` from the repository root to reproduce the
 [lint gate](../ci/blood-lint.sh). It uses `jq` to fail on advisories as
 well as warnings. The Blood Jolt workflow runs on pushes to main, merge groups,
-manual runs and PRs that change Blood Jolt or its CI setup. CI downloads Blood 0.0.26 via [install-blood.sh](../ci/install-blood.sh), checks the archive's SHA-256 digest, and runs `make bloodlint`, `make bloodtest`, `make bloodbuild`, and a release smoke test.
+manual runs and PRs that change the compilers, Katamari or their CI setup.
+CI downloads Blood 0.0.26 via [install-blood.sh](../ci/install-blood.sh),
+checks the archive's SHA-256 digest, and runs the
+[workspace tests and smoke checks](../README.md#blood-workspace).
 
 ```sh
 blood pkg fetch
-blood check --all-errors
+blood check --all-errors src/
 blood lint src/
 blood test src/vm/spine_property_tests.blood src/vm/value_hash_property_tests.blood src/vm/fiber_lifecycle_spec.blood src/rt/reentrant_map_spec.blood --engine native --timeout 30
 blood test src/vm/spine_property_tests.blood src/vm/value_hash_property_tests.blood src/vm/fiber_lifecycle_spec.blood src/rt/reentrant_map_spec.blood --release --timeout 30
-blood test --all-reaching --timeout 30
+blood test src/ --all-reaching --timeout 30
 blood test -k jolt_jit_ --release --timeout 30
 mkdir -p ../target/blood-jolt
 blood build jolt.cli.main --opt 3 --lto thin -o ../target/blood-jolt/jolt

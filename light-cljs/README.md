@@ -89,13 +89,15 @@ On a generated 200,000-line ClojureScript codebase (`:advanced` release, default
 
 ### Build
 
-light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) and embeds big-boy-pants-js directly. With Blood `0.0.26` and Clang 16+ installed:
+light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) and embeds big-boy-pants-js directly.
+This checkout uses [Katamari](../katamari/README.md) in the parent Blood workspace.
+With Blood `0.0.26` and Clang 16+ installed, start in `compiler-playground`.
 
 ```sh
-git clone https://github.com/isaksky/light-cljs.git
 cd light-cljs
 blood pkg fetch
-blood build -o target/light-cljs
+mkdir -p target
+blood build light_cljs.cli.main -o target/light-cljs
 ./target/light-cljs -e '(mapv inc [1 2 3])'
 # [2 3 4]
 ```
@@ -178,9 +180,9 @@ Dive deeper in [Compiler optimizations](https://isaksky.github.io/light-cljs/opt
 The test suite requires Node.js (optional upstream checkouts under `research/` are detected automatically and skip cleanly when absent):
 
 ```sh
-blood check
-blood test --all-reaching
-blood lint
+blood check src/ cli/src/
+blood test src/ cli/src/ --all-reaching
+blood lint src/ cli/src/
 node tests/support/js_runtime.test.js
 bb scripts/conformance.bb --suite namespaces,boundaries,sci
 ```
