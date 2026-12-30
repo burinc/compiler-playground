@@ -3573,7 +3573,73 @@ test "opt_a4_nested_recovery_conflicting_callee_bind_bails_before_effect" {
 
         let exp1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-bump-two", [a_exp, b_exp]).ok() ?? jolt.vm.value.JVal.nil()
         jolt.vm.heap.push_root(mut vm.heap, exp1)
+
+        // Direct try_enter_opt_hinted probe MUST return FallbackOne { steps_used: 0 } without entering
+        // native code, incrementing counters, retiring the unit, or executing the pre-call aset.
+        let p_two = vm.protos[pid_two.to_u64()]
+        let epc_two: u32 = 0u32
+        let found_ar = false
+        for ai in 0u64..p_two.arities.len() {
+            let ar = p_two.arities[ai]
+            if !ar.is_variadic && ar.param_count == 2u16 {
+                epc_two = ar.entry_pc
+                found_ar = true
+                break
+            }
+        }
+        assert found_ar
+        let hint_two: u32 = jolt.opt.ir.NO_ID
+        for ui in 0u64..opt.units.len() {
+            let u = opt.units[ui]
+            if u.is_external_entry && !u.disabled && u.proto_id == pid_two && u.entry_pc == epc_two {
+                hint_two = ui.to_u32()
+                break
+            }
+        }
+        assert hint_two != jolt.opt.ir.NO_ID
         let ent0 = opt.stats.entries
+        let steps0 = opt.stats.native_steps
+        let .Some(vid_two) = jolt.vm.var_ns.find_var(vm.env, "user", "a4-bump-two") else { assert false; return }
+        let fn_two = vm.env.vars[vid_two.to_u64()].root
+        let probe_saved = jolt.vm.heap.root_mark(vm.heap)
+        let (pslot, _pfid, phval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+        jolt.vm.heap.push_root(mut vm.heap, phval)
+        let psu = pslot.to_u64()
+        let pregs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(p_two.max_regs.to_u64() + 2u64)
+        pregs.push(a_got)
+        pregs.push(b_got)
+        while pregs.len() < p_two.max_regs.to_u64() {
+            pregs.push(jolt.vm.value.JVal.nil())
+        }
+        vm.fibers[psu].regs = move pregs
+        vm.fibers[psu].frames = [jolt.vm.stack.CallFrame {
+            proto_id: pid_two
+            closure_val: fn_two
+            pc: epc_two
+            base: 0u32
+            ret_reg: 0u16
+            argc: 2u16
+            extent_base: 0u32
+            flags: jolt.vm.stack.FRAME_NONE
+        }]
+        vm.fibers[psu].state = .Ready
+        let prev_cur = vm.cur_fiber_slot
+        vm.cur_fiber_slot = pslot
+        let probe_out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm, mut rt.jvm, pid_two, epc_two, 100_000u64, hint_two)
+        vm.cur_fiber_slot = prev_cur
+        vm.fibers[psu].state = .Done
+        jolt.vm.heap.pop_roots(mut vm.heap, probe_saved)
+        assert probe_out is .FallbackOne { steps_used: 0u64 }
+        assert !opt.last_enter_disabled
+        assert opt.stats.entries == ent0
+        assert opt.stats.native_steps == steps0
+        let _ = eval_clj(mut vm, mut rt, "(defn a4-dget0 [^doubles a] (aget a 0))")
+        let a0_probe = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-dget0", [a_got]).ok() ?? jolt.vm.value.JVal.nil()
+        let b0_probe = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-dget0", [b_got]).ok() ?? jolt.vm.value.JVal.nil()
+        assert jolt.vm.ops.equiv(vm.heap, a0_probe, jolt.vm.ops.make_double_raw(mut vm.heap, 1.0f64.to_bits(), false))
+        assert jolt.vm.ops.equiv(vm.heap, b0_probe, jolt.vm.ops.make_double_raw(mut vm.heap, 5.0f64.to_bits(), false))
+        assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_two)
+
         let (got1, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "a4-bump-two", [a_got, b_got], 100_000u64)
         jolt.vm.heap.push_root(mut vm.heap, got1)
         assert jolt.vm.ops.equiv(vm.heap, got1, exp1)
@@ -3593,6 +3659,107 @@ test "opt_a4_nested_recovery_conflicting_callee_bind_bails_before_effect" {
         assert opt.stats.exits_ok > ok1
         assert opt.stats.entries > ent0
         assert jolt.vm.ops.equiv(vm.heap, got2, exp2)
+
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    } } }
+}
+
+test "opt_a4_s1_preheader_bounds_guard_recovery" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a4-s1-outer [^doubles a n]
+          (aset a 0 (+ (aget a 0) 1.0))
+          (try
+            (loop [i 0 s 0.0]
+              (if (< i n)
+                (recur (+ i 1) (+ s (aget a i)))
+                s))
+            (catch Exception _ -1.0)))
+        (defn a4-s1-inner [^doubles a n]
+          (loop [i 0 s 0.0]
+            (if (< i n)
+              (recur (+ i 1) (+ s (aget a i)))
+              s)))
+        (defn a4-s1-caller [^doubles a n]
+          (aset a 0 (+ (aget a 0) 1.0))
+          (try
+            (a4-s1-inner a n)
+            (catch Exception _ -2.0)))
+        (defn a4-s1-dget0 [^doubles a] (aget a 0))
+        """)
+        let saved = jolt.vm.heap.root_mark(vm.heap)
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+        let n5 = jolt.vm.value.JVal.fixnum(5i64)
+        let a_exp = eval_clj(mut vm, mut rt, "(double-array [10.0 20.0])")
+        jolt.vm.heap.push_root(mut vm.heap, a_exp)
+        let a_got = eval_clj(mut vm, mut rt, "(double-array [10.0 20.0])")
+        jolt.vm.heap.push_root(mut vm.heap, a_got)
+        let exp1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-s1-outer", [a_exp, n5]).ok() ?? jolt.vm.value.JVal.nil()
+        let (got1, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "a4-s1-outer", [a_got, n5], 100_000u64)
+        assert jolt.vm.ops.equiv(vm.heap, got1, exp1)
+        let a0_1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-s1-dget0", [a_got]).ok() ?? jolt.vm.value.JVal.nil()
+        assert jolt.vm.ops.equiv(vm.heap, a0_1, jolt.vm.ops.make_double_raw(mut vm.heap, 11.0f64.to_bits(), false))
+
+        let b_exp = eval_clj(mut vm, mut rt, "(double-array [10.0 20.0])")
+        jolt.vm.heap.push_root(mut vm.heap, b_exp)
+        let b_got = eval_clj(mut vm, mut rt, "(double-array [10.0 20.0])")
+        jolt.vm.heap.push_root(mut vm.heap, b_got)
+        let exp2 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-s1-caller", [b_exp, n5]).ok() ?? jolt.vm.value.JVal.nil()
+        let (got2, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "a4-s1-caller", [b_got, n5], 100_000u64)
+        assert jolt.vm.ops.equiv(vm.heap, got2, exp2)
+        let b0_1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-s1-dget0", [b_got]).ok() ?? jolt.vm.value.JVal.nil()
+        assert jolt.vm.ops.equiv(vm.heap, b0_1, jolt.vm.ops.make_double_raw(mut vm.heap, 11.0f64.to_bits(), false))
+
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    } } }
+}
+
+test "opt_a4_s2_box_after_aset_no_replay" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a4-s2-box-after-aset [^longs a x y flag]
+          (let [big (* x y)]
+            (aset a 0 (+ (aget a 0) 1))
+            (let [r (if flag big "s")]
+              (if (string? r) 0 r))))
+        (defn a4-s2-lget0 [^longs a] (aget a 0))
+        """)
+        let saved = jolt.vm.heap.root_mark(vm.heap)
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+        let x = jolt.vm.value.JVal.fixnum(100_000_000i64)
+        let y = jolt.vm.value.JVal.fixnum(100_000_000i64)
+        for fi in 0u64..2u64 {
+            let flag = jolt.vm.value.JVal.bool_val(fi == 1u64)
+            let a_exp = eval_clj(mut vm, mut rt, "(long-array [0])")
+            jolt.vm.heap.push_root(mut vm.heap, a_exp)
+            let a_got = eval_clj(mut vm, mut rt, "(long-array [0])")
+            jolt.vm.heap.push_root(mut vm.heap, a_got)
+            let exp = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-s2-box-after-aset", [a_exp, x, y, flag]).ok() ?? jolt.vm.value.JVal.nil()
+            jolt.vm.heap.push_root(mut vm.heap, exp)
+            let (got, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "a4-s2-box-after-aset", [a_got, x, y, flag], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, got)
+            assert jolt.vm.ops.equiv(vm.heap, got, exp)
+            let a0 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a4-s2-lget0", [a_got]).ok() ?? jolt.vm.value.JVal.nil()
+            assert jolt.vm.ops.equiv(vm.heap, a0, jolt.vm.value.JVal.fixnum(1i64))
+        }
 
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
     } } }

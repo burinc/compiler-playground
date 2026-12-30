@@ -157,12 +157,39 @@ pub fn optimize_graph_with_inliner(
     }
     ensure_cfg(mut w, mut timings)
 
+    if !w.snapshots.is_empty() {
+        for bi in 0..w.blk_nodes.len() {
+            for ni in 0..w.blk_nodes[bi].len() {
+                let nid = w.blk_nodes[bi][ni]
+                let n = w.nodes[nid.to_u64()]
+                if is_dead(n) { continue }
+                let needs_snap = match n.op {
+                    .BoxI64Checked | .BoxF64Checked | .ToF64Checked | .ArrayBoundsCheck => true
+                    _ => false
+                }
+                if needs_snap {
+                    let sidx = w.node_snapshot[nid.to_u64()]
+                    if sidx == jolt.opt.ir.NO_ID || sidx.to_u64() >= w.snapshots.len() {
+                        return .Err("opt: fallible conversion or bounds check lacks recovery snapshot")
+                    }
+                }
+            }
+        }
+    }
+
     .Ok(work_to_graph(move w))
 }
 
 // ---------------------------------------------------------------------------
 // Working mutable IR representation (supports arbitrary block insertion/hoisting)
 // ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+struct FieldBindKey {
+    pub owner_bind: u32
+    pub type_id: u32
+    pub field_idx: u16
+}
 
 struct WorkEdge {
     pub target: u32
@@ -206,7 +233,7 @@ struct WorkIr {
     pub bind_of_node: Map<u32, u32>
     pub var_bind_cache: Map<u32, u32>
     pub var_entry_node: Map<u32, u32>
-    pub field_bind_cache: Map<u64, u32>
+    pub field_bind_cache: Map<FieldBindKey, u32>
     pub field_entry_node: Map<u32, u32>
     pub arr_bind_cache: Map<u64, u32>
     pub arr_ptr_node: Map<u32, u32>
@@ -1592,7 +1619,7 @@ priv fn ensure_record_field_entry(
     origin_idx: u32,
     snap_idx: u32
 ) -> (u32, u32) {
-    let key = pack_u32_pair(owner_bind, field_idx.to_u32())
+    let key = FieldBindKey { owner_bind, type_id, field_idx }
     if w.field_bind_cache.get_view(key) is .Some(bidx) {
         if w.field_entry_node.get_view(bidx) is .Some(nid) {
             return (nid, bidx)
@@ -4184,7 +4211,7 @@ priv fn is_f64_spec_binop(op: jolt.opt.ir.Opcode) -> bool {
         .DynAdd | .DynSub | .DynMul | .DynDiv
         | .DynAddPromote | .DynSubPromote | .DynMulPromote
         | .DynUncheckedAdd | .DynUncheckedSub | .DynUncheckedMul
-        | .DynLt | .DynLe | .DynGt | .DynGe | .DynNumEq | .DynEq => true
+        | .DynLt | .DynLe | .DynGt | .DynGe | .DynNumEq => true
         _ => false
     }
 }
@@ -4966,7 +4993,7 @@ priv fn pass_abs_interp(
 @derive(Copy, Eq, Hash)
 struct GvnKey {
     pub op_id: u16
-    pub epoch: u16
+    pub epoch: u32
     pub a: u32
     pub b: u32
     pub aux: u32
@@ -5183,14 +5210,21 @@ priv fn gvn_dfs_block(
     mut w: WorkIr,
     b: u32,
     dom_children: [Vec<u32>],
+    pred_count: [u32],
     in_recovery: [bool],
     mut table: Map<GvnKey, u32>,
     mut undo_keys: Vec<GvnKey>,
-    epoch_in: u16
+    epoch_in: u32,
+    mut next_epoch: u32
 ) {
-    let epoch = epoch_in
     let saved_undo = undo_keys.len()
     let bu = b.to_u64()
+    let epoch = if pred_count[bu] > 1u32 || (w.blk_flags[bu] & jolt.opt.ir.BLOCK_FLAG_LOOP_HEADER) != 0u16 {
+        next_epoch += 1u32
+        next_epoch
+    } else {
+        epoch_in
+    }
     for ni in 0..w.blk_nodes[bu].len() {
         let nid = w.blk_nodes[bu][ni]
         let n = w.nodes[nid.to_u64()]
@@ -5275,7 +5309,8 @@ priv fn gvn_dfs_block(
         }
 
         if bumps_mem_epoch(n.op) {
-            epoch = wrapping_add_u16(epoch, 1u16)
+            next_epoch += 1u32
+            epoch = next_epoch
             continue
         }
 
@@ -5286,7 +5321,7 @@ priv fn gvn_dfs_block(
         let opid = opcode_gvn_id(n.op)
         if opid == 0u16 { continue }
         let is_mem = opid >= 81u16 && opid <= 86u16
-        let key_epoch = if is_mem { epoch } else { 0u16 }
+        let key_epoch = if is_mem { epoch } else { 0u32 }
         let ka = if is_node_ref_a(n.op) { w_canon(w, n.a) } else { n.a }
         let kb = if is_node_ref_b(n.op) { w_canon(w, n.b) } else { n.b }
         let key = GvnKey { op_id: opid, epoch: key_epoch, a: ka, b: kb, aux: n.aux }
@@ -5301,7 +5336,7 @@ priv fn gvn_dfs_block(
     }
 
     for ci in 0..dom_children[bu].len() {
-        gvn_dfs_block(mut w, dom_children[bu][ci], dom_children, in_recovery, mut table, mut undo_keys, epoch)
+        gvn_dfs_block(mut w, dom_children[bu][ci], dom_children, pred_count, in_recovery, mut table, mut undo_keys, epoch, mut next_epoch)
     }
 
     if b != 0u32 {
@@ -5313,9 +5348,6 @@ priv fn gvn_dfs_block(
         }
     }
 }
-
-@overflow(wrap)
-priv fn wrapping_add_u16(a: u16, b: u16) -> u16 { a + b }
 
 priv fn is_dce_root(n: jolt.opt.ir.Node) -> bool {
     let op = n.op
@@ -5871,10 +5903,21 @@ priv fn pass_gvn_dce(vm: jolt.vm.eval.Vm, mut w: WorkIr) {
             dom_children[p.to_u64()].push(b)
         }
     }
+    let pred_count: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { pred_count.push(0u32) }
+    for bi in 0..n {
+        for ei in 0..w.blk_edges[bi].len() {
+            let t = w.blk_edges[bi][ei].target.to_u64()
+            if t < n {
+                pred_count[t] = pred_count[t] + 1u32
+            }
+        }
+    }
     let in_recovery = collect_recovery_nodes(w)
     let table: Map<GvnKey, u32> = Map.new()
     let undo_keys: Vec<GvnKey> = []
-    gvn_dfs_block(mut w, 0u32, dom_children, in_recovery.view_of(), mut table, mut undo_keys, 0u16)
+    let next_epoch: u32 = 0u32
+    gvn_dfs_block(mut w, 0u32, dom_children, pred_count.view_of(), in_recovery.view_of(), mut table, mut undo_keys, 0u32, mut next_epoch)
     ensure_apply_fwd(mut w)
     pass_dce(vm, mut w, true)
 }
@@ -6123,6 +6166,12 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
         let body_blk = if term.op is .Branch { w.blk_edges[hu][0].target } else { w.blk_edges[hu][1].target }
         if !in_loop[body_blk.to_u64()] { continue }
 
+        let phu = ph.to_u64()
+        let ph_len = w.blk_nodes[phu].len()
+        let ph_term = if ph_len > 0u64 { w.blk_nodes[phu][ph_len - 1u64] } else { jolt.opt.ir.NO_ID }
+        let ph_snap = if ph_term != jolt.opt.ir.NO_ID { w.node_snapshot[ph_term.to_u64()] } else { jolt.opt.ir.NO_ID }
+        let can_hoist_guard = ph_snap != jolt.opt.ir.NO_ID && ph_snap.to_u64() < w.snapshots.len()
+
         // Eliminate ArrayBoundsCheck(iv, len) dominated by body_blk.
         let need_guard_lens: Vec<u32> = []
         let eliminated: Vec<u32> = []
@@ -6136,8 +6185,10 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
                 let len_base = strip_idx_wrappers(w, n.b)
                 let len_blk = def_blk[len_base.to_u64()]
                 if idx_base == iv_cand && len_blk != jolt.opt.ir.NO_ID && !in_loop[len_blk.to_u64()] {
-                    eliminated.push(nid)
-                    if len_base != limit_raw {
+                    if len_base == limit_raw {
+                        eliminated.push(nid)
+                    } else if can_hoist_guard {
+                        eliminated.push(nid)
                         need_guard_lens.push(len_base)
                     }
                 }
@@ -6147,12 +6198,23 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
 
         // When limit != len, guard zero-trip safely in preheader: if init < limit { check limit - 1 < len }.
         if !need_guard_lens.is_empty() {
-            let phu = ph.to_u64()
             let orig_edge_opt: Option<u64> = .None
             for ei in 0..w.blk_edges[phu].len() {
                 if w.blk_edges[phu][ei].target == hdr { orig_edge_opt = .Some(ei) }
             }
             if orig_edge_opt is .Some(oei) {
+                let ph_s = w.snapshots[ph_snap.to_u64()]
+                let ph_orig = ph_s.origin_idx
+                let bounds_snap = w.snapshots.len().to_u32()
+                w.snapshots.push(jolt.opt.ir.Snapshot {
+                    origin_idx: ph_s.origin_idx
+                    entry_start: ph_s.entry_start
+                    entry_count: ph_s.entry_count
+                    exit_reason: jolt.opt.abi.EXIT_BOUNDS.to_u8()
+                    flags: ph_s.flags
+                    dst_reg: ph_s.dst_reg
+                    pad: 0u16
+                })
                 let args_copy1: Vec<u32> = Vec.with_capacity(w.blk_edges[phu][oei].args.len())
                 let args_copy2: Vec<u32> = Vec.with_capacity(w.blk_edges[phu][oei].args.len())
                 for ai in 0..w.blk_edges[phu][oei].args.len() {
@@ -6163,14 +6225,14 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
                 let init_i64 = if w.nodes[init_val.to_u64()].rep is .I64 {
                     init_val
                 } else {
-                    let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, init_val, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+                    let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, init_val, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), ph_orig, bounds_snap)
                     insert_before_terminator(mut w, phu, u)
                     u
                 }
                 let lim_i64 = if w.nodes[limit_raw.to_u64()].rep is .I64 {
                     limit_raw
                 } else {
-                    let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, limit_raw, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+                    let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, limit_raw, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), ph_orig, bounds_snap)
                     insert_before_terminator(mut w, phu, u)
                     u
                 }
@@ -6186,11 +6248,11 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
                     let len_i64 = if w.nodes[lb.to_u64()].rep is .I64 {
                         lb
                     } else {
-                        let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, lb, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+                        let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, lb, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), ph_orig, bounds_snap)
                         chk_nodes.push(u)
                         u
                     }
-                    let bc = w_new_node(mut w, jolt.opt.ir.Node.mk(.ArrayBoundsCheck, .Void, max_i, len_i64, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
+                    let bc = w_new_node(mut w, jolt.opt.ir.Node.mk(.ArrayBoundsCheck, .Void, max_i, len_i64, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top(), ph_orig, bounds_snap)
                     chk_nodes.push(bc)
                 }
                 let cj = w_new_node(mut w, jolt.opt.ir.Node.mk(.Jump, .Void, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), jolt.opt.ir.Fact.top(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
@@ -6204,8 +6266,6 @@ priv fn pass_loop_opt(mut w: WorkIr, mut timings: OptPassTimings) -> bool {
                 w.blk_bc_pc.push(w.blk_bc_pc[hu])
 
                 let trip = w_new_node(mut w, jolt.opt.ir.Node.mk(.I64Lt, .Bool, init_i64, lim_i64, jolt.opt.ir.NO_ID), fact_bool(), jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
-                let ph_len = w.blk_nodes[phu].len()
-                let ph_term = w.blk_nodes[phu][ph_len - 1u64]
                 w.nodes[ph_term.to_u64()] = jolt.opt.ir.Node.mk(.Branch, .Void, trip, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID)
                 insert_before_terminator(mut w, phu, trip)
                 w.blk_edges[phu] = [
@@ -6354,7 +6414,14 @@ priv fn specialize_dyn_op(
                 }
                 return .Some((op, .Bool, .I64))
             }
-            if is_f64_like(w, want_rep, n.a) && (is_f64_like(w, want_rep, n.b) || is_int_like(w, want_rep, n.b)) {
+            if n.op is .DynEq {
+                if is_f64_like(w, want_rep, n.a) && is_f64_like(w, want_rep, n.b) {
+                    return .Some((.F64Eq, .Bool, .F64))
+                }
+                return .None
+            }
+            if (is_f64_like(w, want_rep, n.a) && (is_f64_like(w, want_rep, n.b) || is_int_like(w, want_rep, n.b)))
+                || (is_f64_like(w, want_rep, n.b) && is_int_like(w, want_rep, n.a)) {
                 let op: jolt.opt.ir.Opcode = match n.op {
                     .DynLt => .F64Lt
                     .DynLe => .F64Le

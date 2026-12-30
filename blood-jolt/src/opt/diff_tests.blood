@@ -2886,3 +2886,169 @@ test "opt_a4_diff_nested_recovery_effectful_stores_recursion_tail_and_preempt" {
     }
     }
 }
+
+test "opt_a4_s3_diff_conditional_array_writes_gvn" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn s3-cond-byte [^bytes a i flag]
+  (let [old (aget a i)]
+    (when flag (aset a i 42))
+    (+ old (aget a i))))
+(defn s3-cond-short [^shorts a i flag]
+  (let [old (aget a i)]
+    (when flag (aset a i 42))
+    (+ old (aget a i))))
+(defn s3-cond-long [^longs a i flag]
+  (let [old (aget a i)]
+    (when flag (aset a i 42))
+    (+ old (aget a i))))
+(defn s3-loop-cond [^longs a n]
+  (loop [k 0 acc 0]
+    (if (< k n)
+      (let [old (aget a 0)]
+        (when (= k 1) (aset a 0 42))
+        (recur (+ k 1) (+ acc old (aget a 0))))
+      acc)))
+""")
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+            let i0 = mk_i(mut vm, 0i64)
+            let n4 = mk_i(mut vm, 4i64)
+            for fi in 0u64..2u64 {
+                let flag = jolt.vm.value.JVal.bool_val(fi == 1u64)
+
+                let bi = eval_clj(mut vm, mut rt, "(byte-array [3 7])")
+                jolt.vm.heap.push_root(mut vm.heap, bi)
+                let bo = eval_clj(mut vm, mut rt, "(byte-array [3 7])")
+                jolt.vm.heap.push_root(mut vm.heap, bo)
+                let exp_b = run_interp(mut vm, mut rt, "user", "s3-cond-byte", [bi, i0, flag])
+                let (got_b, _) = run_opt(mut opt, mut vm, mut rt, "user", "s3-cond-byte", [bo, i0, flag], 100_000u64)
+                assert_same_out(vm, rt, "s3-cond-byte-$fi", exp_b, got_b)
+
+                let si = eval_clj(mut vm, mut rt, "(short-array [5 9])")
+                jolt.vm.heap.push_root(mut vm.heap, si)
+                let so = eval_clj(mut vm, mut rt, "(short-array [5 9])")
+                jolt.vm.heap.push_root(mut vm.heap, so)
+                let exp_s = run_interp(mut vm, mut rt, "user", "s3-cond-short", [si, i0, flag])
+                let (got_s, _) = run_opt(mut opt, mut vm, mut rt, "user", "s3-cond-short", [so, i0, flag], 100_000u64)
+                assert_same_out(vm, rt, "s3-cond-short-$fi", exp_s, got_s)
+
+                let li = eval_clj(mut vm, mut rt, "(long-array [11 13])")
+                jolt.vm.heap.push_root(mut vm.heap, li)
+                let lo = eval_clj(mut vm, mut rt, "(long-array [11 13])")
+                jolt.vm.heap.push_root(mut vm.heap, lo)
+                let exp_l = run_interp(mut vm, mut rt, "user", "s3-cond-long", [li, i0, flag])
+                let (got_l, _) = run_opt(mut opt, mut vm, mut rt, "user", "s3-cond-long", [lo, i0, flag], 100_000u64)
+                assert_same_out(vm, rt, "s3-cond-long-$fi", exp_l, got_l)
+            }
+
+            let lci = eval_clj(mut vm, mut rt, "(long-array [1])")
+            jolt.vm.heap.push_root(mut vm.heap, lci)
+            let lco = eval_clj(mut vm, mut rt, "(long-array [1])")
+            jolt.vm.heap.push_root(mut vm.heap, lco)
+            let exp_lc = run_interp(mut vm, mut rt, "user", "s3-loop-cond", [lci, n4])
+            let (got_lc, _) = run_opt(mut opt, mut vm, mut rt, "user", "s3-loop-cond", [lco, n4], 100_000u64)
+            assert_same_out(vm, rt, "s3-loop-cond", exp_lc, got_lc)
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}
+
+test "opt_a4_s4_diff_dyn_eq_vs_num_eq" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn s4-eq-nth [v i] (= 1.0 (nth v i)))
+(defn s4-numeq-nth [v i] (== 1.0 (nth v i)))
+(defn s4-eq-lit [] (= 1.0 1))
+(defn s4-eq-params [a b] (= a b))
+""")
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let v = eval_clj(mut vm, mut rt, "[1 1.0]")
+            jolt.vm.heap.push_root(mut vm.heap, v)
+            let i0 = mk_i(mut vm, 0i64)
+            let i1 = mk_i(mut vm, 1i64)
+            let d1 = mk_d(mut vm, 1.0f64.to_bits())
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+            assert_same_out(vm, rt, "s4-eq-nth-0", run_interp(mut vm, mut rt, "user", "s4-eq-nth", [v, i0]), run_opt(mut opt, mut vm, mut rt, "user", "s4-eq-nth", [v, i0], 100_000u64).0)
+            assert_same_out(vm, rt, "s4-eq-nth-1", run_interp(mut vm, mut rt, "user", "s4-eq-nth", [v, i1]), run_opt(mut opt, mut vm, mut rt, "user", "s4-eq-nth", [v, i1], 100_000u64).0)
+            assert_same_out(vm, rt, "s4-numeq-nth-0", run_interp(mut vm, mut rt, "user", "s4-numeq-nth", [v, i0]), run_opt(mut opt, mut vm, mut rt, "user", "s4-numeq-nth", [v, i0], 100_000u64).0)
+            assert_same_out(vm, rt, "s4-numeq-nth-1", run_interp(mut vm, mut rt, "user", "s4-numeq-nth", [v, i1]), run_opt(mut opt, mut vm, mut rt, "user", "s4-numeq-nth", [v, i1], 100_000u64).0)
+            assert_same_out(vm, rt, "s4-eq-lit", run_interp(mut vm, mut rt, "user", "s4-eq-lit", []), run_opt(mut opt, mut vm, mut rt, "user", "s4-eq-lit", [], 100_000u64).0)
+            assert_same_out(vm, rt, "s4-eq-params-df", run_interp(mut vm, mut rt, "user", "s4-eq-params", [d1, i1]), run_opt(mut opt, mut vm, mut rt, "user", "s4-eq-params", [d1, i1], 100_000u64).0)
+            assert_same_out(vm, rt, "s4-eq-params-dd", run_interp(mut vm, mut rt, "user", "s4-eq-params", [d1, d1]), run_opt(mut opt, mut vm, mut rt, "user", "s4-eq-params", [d1, d1], 100_000u64).0)
+            assert_same_out(vm, rt, "s4-eq-params-ii", run_interp(mut vm, mut rt, "user", "s4-eq-params", [i1, i1]), run_opt(mut opt, mut vm, mut rt, "user", "s4-eq-params", [i1, i1], 100_000u64).0)
+
+            let exp_lit = run_interp(mut vm, mut rt, "user", "s4-eq-lit", [])
+            assert exp_lit is .Ok(jolt.vm.value.JVal { word: jolt.vm.value.VAL_FALSE })
+            let exp_numeq = run_interp(mut vm, mut rt, "user", "s4-numeq-nth", [v, i0])
+            assert exp_numeq is .Ok(jolt.vm.value.JVal { word: jolt.vm.value.VAL_TRUE })
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}
+
+test "opt_a4_s5_diff_record_field_cache_includes_type_id" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defrecord A4S5RecA [a])
+(defrecord A4S5RecB [b])
+(defn a4-s5-kw [x] [(:a x) (:b x)])
+(def a4-s5-ra (A4S5RecA. 42))
+(def a4-s5-rb (A4S5RecB. 99))
+(a4-s5-kw a4-s5-ra)
+(a4-s5-kw a4-s5-rb)
+""")
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let ra = eval_clj(mut vm, mut rt, "a4-s5-ra")
+            jolt.vm.heap.push_root(mut vm.heap, ra)
+            let rb = eval_clj(mut vm, mut rt, "a4-s5-rb")
+            jolt.vm.heap.push_root(mut vm.heap, rb)
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+            let exp_a = run_interp(mut vm, mut rt, "user", "a4-s5-kw", [ra])
+            let (got_a, _) = run_opt(mut opt, mut vm, mut rt, "user", "a4-s5-kw", [ra], 100_000u64)
+            assert_same_out(vm, rt, "s5-rec-a", exp_a, got_a)
+
+            let exp_b = run_interp(mut vm, mut rt, "user", "a4-s5-kw", [rb])
+            let (got_b, _) = run_opt(mut opt, mut vm, mut rt, "user", "a4-s5-kw", [rb], 100_000u64)
+            assert_same_out(vm, rt, "s5-rec-b", exp_b, got_b)
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}
