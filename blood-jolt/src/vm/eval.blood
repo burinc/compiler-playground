@@ -385,6 +385,7 @@ pub struct Vm {
     pub multicore_active: bool
     pub active_txn_count: u32
     pub opt_sync_entries: Vec<(u64, u32, u8)>
+    pub load_state: jolt.vm.load_state.VmLoadState = jolt.vm.load_state.VmLoadState.new()
 }
 
 pub fn restore_fiber_slot(mut vm: Vm, slot: u32) {
@@ -772,6 +773,7 @@ pub fn Vm.new() -> Vm {
         multicore_active: false
         active_txn_count: 0u32
         opt_sync_entries: []
+        load_state: jolt.vm.load_state.VmLoadState.new()
     }
     vm.protos.push(build_boot_thunk_proto(0u32))
     vm.protos.push(build_boot_call1_proto(1u32))

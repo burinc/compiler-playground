@@ -11,6 +11,8 @@ pub struct CliEnvConfig {
     pub core_image_enabled: bool
     pub no_jit: bool
     pub profile_boot: bool
+    pub bundle_path: Option<str> = .None
+    pub trace_init: bool = false
 }
 
 priv fn env_is_falsy(val: str) -> bool {
@@ -35,12 +37,22 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         .Some(v) => env_is_truthy(v)
         .None => false
     }
+    let bundle_path: Option<str> = match std.sys.Env.var("JOLT_BUNDLE") {
+        .Some(v) => if !v.is_empty() { .Some(move v) } else { .None }
+        .None => .None
+    }
+    let trace_init = match std.sys.Env.var("JOLT_TRACE_INIT") {
+        .Some(v) => env_is_truthy(v)
+        .None => false
+    }
     CliEnvConfig {
         aot_cache_enabled: cache.enabled
         cache_dir: move cache.dir
         core_image_enabled
         no_jit
         profile_boot
+        bundle_path: move bundle_path
+        trace_init
     }
 }
 
@@ -67,6 +79,7 @@ pub enum CliMode {
     RunMain { ns_name: str, script_args: Vec<str> }
     RunStdin { script_args: Vec<str> }
     Compile { is_main: bool, target: str, compile_only: bool, stats: bool, require_native: bool, dump_ir: str, script_args: Vec<str> }
+    Bundle { stdlib: bool, out_path: str, main_ns: Option<str>, includes: Vec<str>, stats: bool }
     Error { message: str }
 }
 
@@ -78,6 +91,7 @@ pub struct ParsedCli {
     pub deps_file: Option<str>
     pub no_deps: bool
     pub has_source_paths_flag: bool
+    pub bundle_paths: Vec<str>
 }
 
 priv fn path_list_sep() -> str {
@@ -143,6 +157,7 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
         deps_file: .None
         no_deps: false
         has_source_paths_flag: false
+        bundle_paths: []
     }
     if args.is_empty() {
         return move parsed
@@ -175,6 +190,175 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
             }
             if !in_subcmd && tok == "repl" {
                 parsed.mode = .Repl
+                return move parsed
+            }
+            if !in_subcmd && tok == "bundle" {
+                let b_stdlib = false
+                let b_out = ""
+                let b_main: Option<str> = .None
+                let b_includes: Vec<str> = []
+                let b_stats = false
+                let j = i + 1
+                while j < args.len() {
+                    let bt = args[j]
+                    if bt == "--stdlib" {
+                        b_stdlib = true
+                        j += 1
+                        continue
+                    }
+                    if bt == "--stats" {
+                        b_stats = true
+                        j += 1
+                        continue
+                    }
+                    if bt == "-o" || bt == "--out" {
+                        if j + 1 >= args.len() {
+                            parsed.mode = .Error { message: "missing output path after '$bt'" }
+                            return move parsed
+                        }
+                        b_out = args[j + 1].clone()
+                        j += 2
+                        continue
+                    }
+                    if bt.starts_with("-o=") {
+                        let tail: view str = bt[3..bt.len()]
+                        b_out = tail.to_owned()
+                        j += 1
+                        continue
+                    }
+                    if bt.starts_with("--out=") {
+                        let tail: view str = bt[6..bt.len()]
+                        b_out = tail.to_owned()
+                        j += 1
+                        continue
+                    }
+                    if bt == "-m" || bt == "--main" {
+                        if j + 1 >= args.len() {
+                            parsed.mode = .Error { message: "missing namespace after '$bt'" }
+                            return move parsed
+                        }
+                        b_main = .Some(args[j + 1].clone())
+                        j += 2
+                        continue
+                    }
+                    if bt.starts_with("-m=") {
+                        let tail: view str = bt[3..bt.len()]
+                        b_main = .Some(tail.to_owned())
+                        j += 1
+                        continue
+                    }
+                    if bt.starts_with("--main=") {
+                        let tail: view str = bt[7..bt.len()]
+                        b_main = .Some(tail.to_owned())
+                        j += 1
+                        continue
+                    }
+                    if bt == "--include" {
+                        if j + 1 >= args.len() {
+                            parsed.mode = .Error { message: "missing namespace after '--include'" }
+                            return move parsed
+                        }
+                        b_includes.push(args[j + 1].clone())
+                        j += 2
+                        continue
+                    }
+                    if bt.starts_with("--include=") {
+                        let tail: view str = bt[10..bt.len()]
+                        b_includes.push(tail.to_owned())
+                        j += 1
+                        continue
+                    }
+                    if bt == "--no-deps" {
+                        parsed.no_deps = true
+                        j += 1
+                        continue
+                    }
+                    if bt == "-A" || bt == "--deps-alias" || bt == "-M" {
+                        if j + 1 >= args.len() {
+                            parsed.mode = .Error { message: "missing alias argument after '$bt'" }
+                            return move parsed
+                        }
+                        push_aliases(mut parsed.aliases, args[j + 1])
+                        j += 2
+                        continue
+                    }
+                    if bt.starts_with("-A:") || bt.starts_with("-M:") {
+                        let tail: view str = bt[3..bt.len()]
+                        push_aliases(mut parsed.aliases, tail.to_owned())
+                        j += 1
+                        continue
+                    }
+                    if bt.starts_with("--deps-alias=") {
+                        let tail: view str = bt[13..bt.len()]
+                        push_aliases(mut parsed.aliases, tail.to_owned())
+                        j += 1
+                        continue
+                    }
+                    if bt == "-Sdeps" {
+                        if j + 1 >= args.len() {
+                            parsed.mode = .Error { message: "missing EDN map after '-Sdeps'" }
+                            return move parsed
+                        }
+                        parsed.sdeps = .Some(args[j + 1].clone())
+                        j += 2
+                        continue
+                    }
+                    if bt.starts_with("-Sdeps=") {
+                        let tail: view str = bt[7..bt.len()]
+                        parsed.sdeps = .Some(tail.to_owned())
+                        j += 1
+                        continue
+                    }
+                    if bt == "--source-paths" || bt == "-Scp" {
+                        if j + 1 >= args.len() {
+                            parsed.mode = .Error { message: "missing paths after '$bt'" }
+                            return move parsed
+                        }
+                        parsed.has_source_paths_flag = true
+                        push_colon_items(mut parsed.source_paths, args[j + 1])
+                        j += 2
+                        continue
+                    }
+                    if bt.starts_with("--source-paths=") {
+                        let tail: view str = bt[15..bt.len()]
+                        parsed.has_source_paths_flag = true
+                        push_colon_items(mut parsed.source_paths, tail.to_owned())
+                        j += 1
+                        continue
+                    }
+                    if bt == "--deps" || bt == "--deps-file" {
+                        if j + 1 >= args.len() {
+                            parsed.mode = .Error { message: "missing path after '$bt'" }
+                            return move parsed
+                        }
+                        parsed.deps_file = .Some(args[j + 1].clone())
+                        j += 2
+                        continue
+                    }
+                    if bt.starts_with("--deps-file=") {
+                        let tail: view str = bt[12..bt.len()]
+                        parsed.deps_file = .Some(tail.to_owned())
+                        j += 1
+                        continue
+                    }
+                    parsed.mode = .Error { message: "unknown bundle option: $bt" }
+                    return move parsed
+                }
+                if b_out.is_empty() {
+                    parsed.mode = .Error { message: "missing required -o FILE for 'bundle'" }
+                    return move parsed
+                }
+                if !b_stdlib && b_main.is_none() && b_includes.is_empty() {
+                    parsed.mode = .Error { message: "bundle requires --stdlib, -m NS, or --include NS" }
+                    return move parsed
+                }
+                parsed.mode = .Bundle {
+                    stdlib: b_stdlib
+                    out_path: move b_out
+                    main_ns: move b_main
+                    includes: move b_includes
+                    stats: b_stats
+                }
                 return move parsed
             }
             if !in_subcmd && tok == "compile" {
@@ -224,6 +408,25 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                         }
                         if ct == "--no-deps" {
                             parsed.no_deps = true
+                            j += 1
+                            continue
+                        }
+                        if ct == "--bundle" {
+                            if j + 1 >= args.len() {
+                                parsed.mode = .Error { message: "missing bundle path after '--bundle'" }
+                                return move parsed
+                            }
+                            parsed.bundle_paths.push(args[j + 1].clone())
+                            j += 2
+                            continue
+                        }
+                        if ct.starts_with("--bundle=") {
+                            let tail: view str = ct[9..ct.len()]
+                            if tail.is_empty() {
+                                parsed.mode = .Error { message: "missing bundle path after '--bundle='" }
+                                return move parsed
+                            }
+                            parsed.bundle_paths.push(tail.to_owned())
                             j += 1
                             continue
                         }
@@ -354,6 +557,25 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
             }
             if tok == "--no-deps" {
                 parsed.no_deps = true
+                i += 1
+                continue
+            }
+            if tok == "--bundle" {
+                if i + 1 >= args.len() {
+                    parsed.mode = .Error { message: "missing bundle path after '--bundle'" }
+                    return move parsed
+                }
+                parsed.bundle_paths.push(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if tok.starts_with("--bundle=") {
+                let tail: view str = tok[9..tok.len()]
+                if tail.is_empty() {
+                    parsed.mode = .Error { message: "missing bundle path after '--bundle='" }
+                    return move parsed
+                }
+                parsed.bundle_paths.push(tail.to_owned())
                 i += 1
                 continue
             }
@@ -505,6 +727,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  run -m NS [args...]     Load NS and invoke -main with args\n")
     text.push("  compile [opts] FILE [args...]  Compile numeric regions and run a source file\n")
     text.push("  compile [opts] -m NS [args...] Compile numeric regions and invoke -main\n")
+    text.push("  bundle [opts] -o FILE   Package compiled JBC1 namespaces into a JBL1 bundle\n")
     text.push("  repl                    Start an interactive line-oriented REPL\n")
     text.push("  path                    Print resolved source roots from deps.edn\n")
     text.push("  -e EXPR [args...]       Evaluate an expression and print result\n")
@@ -517,7 +740,14 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  -Sdeps EDN              Inline deps.edn override map\n")
     text.push("  --source-paths PATHS    Override source roots (colon-separated)\n")
     text.push("  --deps, --deps-file F   Specify an explicit deps.edn file\n")
-    text.push("  --no-deps               Skip reading deps.edn\n\n")
+    text.push("  --no-deps               Skip reading deps.edn\n")
+    text.push("  --bundle FILE           Load namespaces on demand from a JBL1 bundle\n\n")
+    text.push("Bundle options:\n")
+    text.push("  --stdlib                Package eligible embedded stdlib namespaces\n")
+    text.push("  -o, --out FILE          Output JBL1 bundle path\n")
+    text.push("  -m NS                   Include NS and its transitive dependencies (without -main)\n")
+    text.push("  --include NS            Include an additional namespace and its dependencies\n")
+    text.push("  --stats                 Print bundle packaging summary to stderr\n\n")
     text.push("Compile options:\n")
     text.push("  --stats                 Print optimizing compiler stats to stderr\n")
     text.push("  --compile-only          Compile -m NS without invoking -main\n")
@@ -527,6 +757,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  JOLT_CACHE_DIR          Cache directory for JIMG/JBC1 files\n")
     text.push("  JOLT_AOT_CACHE=0        Disable JBC1 namespace cache\n")
     text.push("  JOLT_CORE_IMAGE=0       Disable JIMG v1 core boot image cache\n")
+    text.push("  JOLT_BUNDLE=FILE        Select a JBL1 bundle file explicitly\n")
+    text.push("  JOLT_TRACE_INIT=1       Emit deterministic namespace init trace events to stderr\n")
     text.push("  JOLT_NO_JIT=1           Disable JIT engine flag\n")
     text.push("  JOLT_PROFILE_BOOT=1     Emit boot timing summary to stderr\n")
     let _ok: bool = try {
@@ -759,6 +991,8 @@ pub struct CliLoaderConfig {
     pub roots: Vec<str>
     pub cache: jolt.comp.cache.CacheConfig
     pub env_map: std.sys.EnvMap
+    pub bundles: Vec<jolt.comp.bundle.BundleIndex> = []
+    pub trace_init: bool = false
 }
 
 priv fn clone_env_map(m: std.sys.EnvMap) -> std.sys.EnvMap {
@@ -771,7 +1005,48 @@ pub fn make_cli_loader(cfg: CliLoaderConfig) -> jolt.comp.loader.Loader {
     let loader = jolt.comp.loader.Loader.new(cfg.roots, cfg.cache)
     loader.register_builtin_ns("jolt.cont")
     loader.register_builtin_ns("jolt.continuations")
+    if !cfg.bundles.is_empty() {
+        loader.set_bundles(cfg.bundles.view_of())
+    }
     move loader
+}
+
+priv fn make_cli_loader_for_vm(cfg: CliLoaderConfig, mut vm: jolt.vm.eval.Vm) -> jolt.comp.loader.Loader {
+    let loader = make_cli_loader(cfg)
+    let slot = vm.cur_fiber_slot
+    let fid = if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() {
+        vm.fibers[slot.to_u64()].id
+    } else {
+        0u64
+    }
+    loader.owner_id = match vm.load_state.owner_for_fiber(fid) {
+        .Some(active_owner) => active_owner
+        .None => vm.load_state.alloc_owner_id()
+    }
+    move loader
+}
+
+priv fn flush_init_trace(mut vm: jolt.vm.eval.Vm, enabled: bool) needs { std.sys.Stdio } {
+    if !enabled {
+        vm.load_state.flushed_init_events = vm.load_state.init_events.len()
+        return
+    }
+    let i = vm.load_state.flushed_init_events
+    while i < vm.load_state.init_events.len() {
+        let ev = vm.load_state.init_events[i]
+        std.sys.Stdio.eprintln("INIT_TRACE|${ev.ns_name}|${ev.origin.label()}")
+        i += 1
+    }
+    vm.load_state.flushed_init_events = i
+}
+
+priv fn resolve_cli_path(project_dir: str, raw_path: str) -> str {
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, raw_path) || project_dir.is_empty() || project_dir == "." {
+        raw_path.clone()
+    } else {
+        std.path.join_in(flavor, project_dir, raw_path)
+    }
 }
 
 priv fn make_cache_cfg(env_cfg: CliEnvConfig) -> jolt.comp.cache.CacheConfig {
@@ -1199,6 +1474,7 @@ priv fn load_ns_leaf(
     }
     jolt.vm.var_ns.set_var_root(mut vm.env, vm.env.ns_var_id, saved_ns_root)
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    flush_init_trace(mut vm, cfg.trace_init)
     move res
 }
 
@@ -1232,6 +1508,7 @@ priv fn load_ns_cli(
         }
     }
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    flush_init_trace(mut vm, cfg.trace_init)
     move res
 }
 
@@ -2442,8 +2719,10 @@ pub fn dispatch_cli_host(
     if full == "clojure.core/require" || full == "clojure.core/use" {
         let is_use = full == "clojure.core/use"
         let caller_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
-        let loader = make_cli_loader(cfg)
-        return match eval_require_args_cli(cfg, mut loader, mut vm, mut rt, caller_ns, args, is_use) {
+        let loader = make_cli_loader_for_vm(cfg, mut vm)
+        let res = eval_require_args_cli(cfg, mut loader, mut vm, mut rt, caller_ns, args, is_use)
+        flush_init_trace(mut vm, cfg.trace_init)
+        return match move res {
             .Ok(v) => .Ok(v)
             .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
         }
@@ -2458,7 +2737,7 @@ pub fn dispatch_cli_host(
             return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "load-file expects a file path string"))
         }
         let path = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
-        let loader = make_cli_loader(cfg)
+        let loader = make_cli_loader_for_vm(cfg, mut vm)
         let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
         let res = jolt.comp.loader.load_file_with_gc(mut loader, mut vm, path) { mut vm2, is_gc, hid, hargs =>
             if is_gc {
@@ -2469,6 +2748,7 @@ pub fn dispatch_cli_host(
             }
         }
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        flush_init_trace(mut vm, cfg.trace_init)
         return match move res {
             .Ok(v) => .Ok(v)
             .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
@@ -2479,7 +2759,7 @@ pub fn dispatch_cli_host(
             return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "load-string expects a string"))
         }
         let src = jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
-        let loader = make_cli_loader(cfg)
+        let loader = make_cli_loader_for_vm(cfg, mut vm)
         let cur_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
         let saved_slot = vm.cur_fiber_slot
         let saved_ns_id = if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
@@ -2512,6 +2792,7 @@ pub fn dispatch_cli_host(
         if saved_slot != jolt.vm.value.NO_ID && saved_slot.to_u64() < vm.fibers.len() {
             vm.fibers[saved_slot.to_u64()].current_ns_id = saved_ns_id
         }
+        flush_init_trace(mut vm, cfg.trace_init)
         return match move res {
             .Ok(v) => .Ok(v)
             .Err(d) => .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, d.message))
@@ -2524,7 +2805,7 @@ pub fn dispatch_cli_host(
         let .Some(qsym) = sym_or_str_name(vm.heap, args[0]) else {
             return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "requiring-resolve expects a qualified symbol"))
         }
-        let loader = make_cli_loader(cfg)
+        let loader = make_cli_loader_for_vm(cfg, mut vm)
         let saved = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
         let res = jolt.comp.loader.requiring_resolve_with_gc(mut loader, mut vm, qsym) { mut vm2, is_gc, hid, hargs =>
             if is_gc {
@@ -2535,6 +2816,7 @@ pub fn dispatch_cli_host(
             }
         }
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        flush_init_trace(mut vm, cfg.trace_init)
         return match move res {
             .Ok(.Some(vid)) => .Ok(jolt.vm.value.JVal.var_id(vid))
             .Ok(.None) => .Ok(jolt.vm.value.JVal.nil())
@@ -2545,9 +2827,11 @@ pub fn dispatch_cli_host(
         if args.len() != 1 {
             return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "eval expects 1 form"))
         }
-        let loader = make_cli_loader(cfg)
+        let loader = make_cli_loader_for_vm(cfg, mut vm)
         let cur_ns = jolt.rt.core_natives.active_ns_name(vm, rt)
-        return eval_top_form_leaf_jval(cfg, mut loader, mut vm, mut rt, mut cur_ns, args[0], "<eval>")
+        let res = eval_top_form_leaf_jval(cfg, mut loader, mut vm, mut rt, mut cur_ns, args[0], "<eval>")
+        flush_init_trace(mut vm, cfg.trace_init)
+        return move res
     }
 
     dispatch_cli_host_leaf(cfg, mut vm, mut rt, host_fn_id, args)
@@ -3367,6 +3651,7 @@ priv fn format_diag(d: jolt.comp.compiler.CompileDiag) -> str {
 priv fn print_profile_boot(
     boot_ms: u64,
     stats: jolt.comp.loader.BootTimingStats,
+    bundle_counters: jolt.vm.load_state.VmBundleCounters,
     core_img_status: str,
     heap: jolt.vm.heap.Heap,
     jit_stats: jolt.jit.runtime.JitStats,
@@ -3378,8 +3663,9 @@ priv fn print_profile_boot(
     let init_ms = stats.init_ms()
     let wc_ms = stats.write_cache_ns / 1_000_000u64
     let live = jolt.vm.heap.total_live_count(heap)
+    let bundle_bytes = bundle_counters.chunk_bytes_read + bundle_counters.fallback_bytes_read
     std.sys.Stdio.eprintln(
-        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
+        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
     )
     if heap.gc_collections > 0u64 || gc_prof.total_gc_ns > 0u64 {
         let pre_us = gc_prof.pre_telemetry_ns / 1_000u64
@@ -3402,6 +3688,107 @@ priv fn print_profile_boot(
 // ============================================================================
 // Public Entry Points
 // ============================================================================
+
+priv fn run_bundle_cmd(
+    project_dir: str,
+    parsed: ParsedCli,
+    env_cfg: CliEnvConfig,
+    stdlib: bool,
+    out_path: str,
+    main_ns: Option<str>,
+    includes: [str],
+    stats: bool
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let resolved_out = resolve_cli_path(project_dir, out_path)
+    let roots: Vec<str> = if stdlib && !parsed.has_source_paths_flag && main_ns.is_none() && includes.is_empty() {
+        []
+    } else {
+        resolve_roots_for_cli(project_dir, parsed)
+    }
+    let env_map = std.sys.Env.snapshot()
+    let cfg = CliLoaderConfig {
+        roots: move roots
+        cache: jolt.comp.cache.CacheConfig.disabled()
+        env_map: move env_map
+        bundles: []
+        trace_init: env_cfg.trace_init
+    }
+    let boot = boot_vm(env_cfg)
+    let vm = move boot.vm
+    let rt = move boot.rt
+    defer {
+        jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+    }
+    vm.min_gc_threshold = 0u64
+    vm.heap.gc_adaptive = true
+    vm.heap.gc_headroom_min = 96u64 * 1024u64
+    vm.heap.gc_burst_limit = 192u64 * 1024u64
+    let init_live = jolt.vm.heap.total_live_count(vm.heap)
+    vm.heap.next_gc_threshold = init_live + vm.heap.gc_burst_limit
+    vm.heap.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
+
+    let loader = make_cli_loader(cfg)
+    loader.enable_bundle_capture()
+
+    let skipped_count: u64 = 0
+    if stdlib && main_ns.is_none() && includes.is_empty() {
+        let inv = jolt.comp.bundle.embedded_stdlib_inventory()
+        for i in 0..inv.len() {
+            let ns_name = inv[i].0
+            if loader.builtins.contains(ns_name) {
+                continue
+            }
+            if vm.load_state.claim_of(ns_name) is .Some(.Loaded) {
+                continue
+            }
+            if load_ns_cli(cfg, mut loader, mut vm, mut rt, ns_name, false, false) is .Err(_) {
+                skipped_count += 1
+            }
+        }
+    } else {
+        // Build application bundle in fresh VM WITHOUT invoking -main!
+        if main_ns is .Some(mns) {
+            if load_ns_cli(cfg, mut loader, mut vm, mut rt, mns, false, false) is .Err(d) {
+                std.sys.Stdio.eprintln(format_diag(d))
+                return 1
+            }
+        }
+        for i in 0..includes.len() {
+            let inc_ns = includes[i]
+            if load_ns_cli(cfg, mut loader, mut vm, mut rt, inc_ns, false, false) is .Err(d) {
+                std.sys.Stdio.eprintln(format_diag(d))
+                return 1
+            }
+        }
+    }
+
+    let items = loader.take_captured_bundle_items()
+    let bflags = (if stdlib { jolt.comp.bundle.BUNDLE_FLAG_STDLIB } else { jolt.comp.bundle.BUNDLE_FLAG_APP })
+        | jolt.comp.bundle.BUNDLE_FLAG_SEALED
+    match jolt.comp.bundle.write_bundle(resolved_out, bflags, items.view_of()) {
+        .Ok(total_bytes) => {
+            if stats || env_cfg.profile_boot {
+                let compiled_n: u64 = 0
+                let fallback_n: u64 = 0
+                for i in 0..items.len() {
+                    if items[i].artifact_bytes.is_empty() {
+                        fallback_n += 1
+                    } else {
+                        compiled_n += 1
+                    }
+                }
+                std.sys.Stdio.eprintln(
+                    "bundle: out=$resolved_out entries=${items.len()} compiled=$compiled_n fallback=$fallback_n skipped=$skipped_count bytes=$total_bytes"
+                )
+            }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1
+        }
+    }
+}
 
 pub fn run_jolt_cli_in_dir(
     args: Vec<str>,
@@ -3427,16 +3814,43 @@ pub fn run_jolt_cli_in_dir(
             write_stdout_line(format_path_output(roots.view_of()))
             return 0
         }
+        .Bundle { stdlib, out_path, main_ns, includes, stats } => {
+            return run_bundle_cmd(project_dir, parsed, env_cfg, stdlib, out_path, main_ns, includes.view_of(), stats)
+        }
         _ => ()
     }
 
     let roots = resolve_roots_for_cli(project_dir, parsed)
     let cache_cfg = make_cache_cfg(env_cfg)
     let env_map = std.sys.Env.snapshot()
+    let opened_bundles: Vec<jolt.comp.bundle.BundleIndex> = []
+    if !parsed.bundle_paths.is_empty() {
+        for i in 0..parsed.bundle_paths.len() {
+            let bpath = resolve_cli_path(project_dir, parsed.bundle_paths[i])
+            match jolt.comp.bundle.BundleIndex.open(bpath) {
+                .Ok(b) => opened_bundles.push(move b)
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1
+                }
+            }
+        }
+    } else if env_cfg.bundle_path is .Some(raw_bp) {
+        let bpath = resolve_cli_path(project_dir, raw_bp)
+        match jolt.comp.bundle.BundleIndex.open(bpath) {
+            .Ok(b) => opened_bundles.push(move b)
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1
+            }
+        }
+    }
     let cfg = CliLoaderConfig {
         roots: move roots
         cache: move cache_cfg
         env_map: move env_map
+        bundles: move opened_bundles
+        trace_init: env_cfg.trace_init
     }
     let boot = boot_vm(env_cfg)
     let vm = move boot.vm
@@ -3896,8 +4310,9 @@ pub fn run_jolt_cli_in_dir(
     std.sync.Shared.release_atomic(move mc_disc)
     jolt.vm.shared_world.SharedWorld.release(move mc_world)
 
+    flush_init_trace(mut vm, env_cfg.trace_init)
     if env_cfg.profile_boot {
-        print_profile_boot(boot.boot_ms, loader.stats, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
+        print_profile_boot(boot.boot_ms, loader.stats, vm.load_state.bundle_counters, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
     }
     if rt.exit_code is .Some(code) { return code }
     exit_code

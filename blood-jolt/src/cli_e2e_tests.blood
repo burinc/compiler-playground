@@ -1355,3 +1355,314 @@ test "jolt_cli_e2e_profile_boot_init_timing_and_failures" {
     }
     } }
 }
+
+priv fn count_line_occurrences(text: str, needle: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        if line == needle {
+            n += 1
+        }
+    }
+    n
+}
+
+test "jolt_cli_e2e_bundle_app_delayed_requiring_resolve_override_and_trace_init" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_bundle_")?
+        let pdir = std.path.join(tmp.path(), "src/p")
+        let empty_dir = std.path.join(tmp.path(), "empty_src")
+        let ov_dir = std.path.join(tmp.path(), "ov_src")
+        let ov_p = std.path.join(ov_dir, "p")
+        let _ = try std.sys.Fs.make_dir_all(pdir)
+        let _ = try std.sys.Fs.make_dir_all(empty_dir)
+        let _ = try std.sys.Fs.make_dir_all(ov_p)
+
+        let main_sentinel = std.path.join(tmp.path(), "main_ran.txt")
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+        write_text_checked(
+            std.path.join(pdir, "util.clj"),
+            """
+            (ns p.util)
+            (defonce trace (atom []))
+            (defn rec! [nm] (swap! trace conj nm) (println (str "INIT|" nm)))
+            (rec! "p.util")
+            (defn base [] 10)
+            """
+        )
+        write_text_checked(
+            std.path.join(pdir, "core.clj"),
+            """
+            (ns p.core (:require [p.util :as u]))
+            (u/rec! "p.core")
+            (defn run-basic [] (+ (u/base) 32))
+            """
+        )
+        write_text_checked(
+            std.path.join(pdir, "opt.clj"),
+            """
+            (ns p.opt (:require [p.util :as u]))
+            (u/rec! "p.opt")
+            (defprotocol Scorable (score [this]))
+            (defrecord Box [v] Scorable (score [this] (+ v (u/base))))
+            (defn run-opt [x] (score (->Box x)))
+            """
+        )
+        write_text_checked(
+            std.path.join(pdir, "unused.clj"),
+            """
+            (ns p.unused (:require [p.util :as u]))
+            (u/rec! "p.unused")
+            (def never-load true)
+            """
+        )
+        let main_src = "(ns p.main (:require [p.core :as c] [p.util :as u]))\n"
+        main_src.push("(u/rec! \"p.main\")\n")
+        main_src.push("(defn -main [& args]\n")
+        main_src.push("  (spit \"$main_sentinel\" \"ran\")\n")
+        main_src.push("  (println (str \"BASIC|\" (c/run-basic)))\n")
+        main_src.push("  (when (= \"optional\" (first args))\n")
+        main_src.push("    (let [f1 (requiring-resolve 'p.opt/run-opt)\n")
+        main_src.push("          f2 (requiring-resolve 'p.opt/run-opt)]\n")
+        main_src.push("      (println (str \"OPT|\" (f1 5) \"|\" (f2 6)))))\n")
+        main_src.push("  (println (str \"TRACE|\" (clojure.string/join \",\" @u/trace))))\n")
+        write_text_checked(std.path.join(pdir, "main.clj"), main_src)
+
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+
+        // 1. Build sealed bundle WITHOUT invoking -main!
+        let bundle_file = std.path.join(tmp.path(), "p.jbl1")
+        let (cb, _ob, eb) = run_captured(
+            ["bundle", "--stats", "-o", bundle_file.clone(), "-m", "p.main", "--include", "p.opt", "--include", "p.unused"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(cb == 0, "bundle build failed code=$cb stderr='$eb'")
+        assert_msg(eb.contains("entries=5") && eb.contains("compiled=4") && eb.contains("fallback=1"), "unexpected bundle summary: '$eb'")
+        let sentinel_exists = std.sys.Fs.exists(main_sentinel) catch { std.sys.IoError { .. } => true }
+        assert_msg(!sentinel_exists, "jolt bundle must NOT invoke -main!")
+
+        // 2. Ordinary run with delayed requiring-resolve x2 initializes p.opt ONCE!
+        let (co, oo, eo) = run_captured(["run", "-m", "p.main", "optional"], tmp.path(), cfg, "")
+        assert_msg(co == 0, "ordinary optional failed stderr='$eo'")
+        assert_msg(oo.contains("BASIC|42\n"), "ordinary basic mismatch: '$oo'")
+        assert_msg(oo.contains("OPT|15|16\n"), "ordinary opt mismatch: '$oo'")
+        assert_msg(oo.contains("TRACE|p.util,p.core,p.main,p.opt\n"), "ordinary trace mismatch: '$oo'")
+        assert_msg(count_line_occurrences(oo, "INIT|p.opt") == 1, "p.opt initialized more than once: '$oo'")
+        assert_msg(!oo.contains("p.unused"), "p.unused must not be loaded: '$oo'")
+
+        // 3. Sealed bundle run from EMPTY source dir with --bundle, profile & trace_init!
+        let prof_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache2"), false, false, true)
+        prof_cfg.trace_init = true
+        let (cs, os, es) = run_captured(
+            ["--bundle", bundle_file.clone(), "--source-paths", empty_dir.clone(), "run", "-m", "p.main", "basic"],
+            tmp.path(),
+            prof_cfg,
+            ""
+        )
+        assert_msg(cs == 0, "sealed basic failed stderr='$es'")
+        assert_msg(os.contains("BASIC|42\n"), "sealed basic stdout='$os'")
+        assert_msg(os.contains("TRACE|p.util,p.core,p.main\n"), "sealed basic trace='$os'")
+        assert_msg(!os.contains("p.unused") && !es.contains("p.unused"), "p.unused leaked: o='$os' e='$es'")
+        assert_msg(es.contains("INIT_TRACE|p.util|bundle\nINIT_TRACE|p.core|bundle\nINIT_TRACE|p.main|bundle\n"), "trace_init mismatch: '$es'")
+        assert_msg(extract_profile_u64(es, "bundle_hits") == .Some(3u64), "expected bundle_hits=3 in '$es'")
+        assert_msg(extract_profile_u64(es, "bundle_chunks_read") == .Some(3u64), "expected bundle_chunks_read=3 in '$es'")
+        assert_msg(extract_profile_u64(es, "bundle_source_avoided") == .Some(3u64), "expected bundle_source_avoided=3 in '$es'")
+
+        // 4. Sealed bundle via JOLT_BUNDLE env config in optional mode from empty source dir!
+        let env_bundle_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache3"), false, false, true)
+        env_bundle_cfg.bundle_path = .Some(bundle_file.clone())
+        env_bundle_cfg.trace_init = true
+        let (copt, oopt, eopt) = run_captured(
+            ["--source-paths", empty_dir.clone(), "run", "-m", "p.main", "optional"],
+            tmp.path(),
+            env_bundle_cfg,
+            ""
+        )
+        assert_msg(copt == 0, "sealed optional failed stderr='$eopt'")
+        assert_msg(oopt.contains("OPT|15|16\n"), "sealed opt stdout='$oopt'")
+        assert_msg(oopt.contains("TRACE|p.util,p.core,p.main,p.opt\n"), "sealed opt trace='$oopt'")
+        assert_msg(count_line_occurrences(oopt, "INIT|p.opt") == 1, "sealed p.opt double-init: '$oopt'")
+        assert_msg(eopt.contains("INIT_TRACE|p.opt|bundle-fallback\n"), "missing fallback trace: '$eopt'")
+        assert_msg(extract_profile_u64(eopt, "bundle_chunks_read") == .Some(3u64), "unused chunk read? '$eopt'")
+        assert_msg(extract_profile_u64(eopt, "bundle_fallbacks") == .Some(1u64), "expected 1 uncacheable fallback: '$eopt'")
+
+        // 5. Local source override precedence over sealed bundle!
+        write_text_checked(
+            std.path.join(ov_p, "core.clj"),
+            """
+            (ns p.core (:require [p.util :as u]))
+            (u/rec! "p.core")
+            (defn run-basic [] (+ (u/base) 90))
+            """
+        )
+        let (cov, oov, eov) = run_captured(
+            ["--bundle", bundle_file, "--source-paths", ov_dir, "run", "-m", "p.main", "basic"],
+            tmp.path(),
+            prof_cfg,
+            ""
+        )
+        assert_msg(cov == 0, "override failed stderr='$eov'")
+        assert_msg(oov.contains("BASIC|100\n"), "override value mismatch: '$oov'")
+        assert_msg(eov.contains("INIT_TRACE|p.core|source\n"), "expected p.core from source: '$eov'")
+        assert_msg(extract_profile_u64(eov, "bundle_hits") == .Some(2u64), "expected 2 sealed hits with 1 override: '$eov'")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_cli_e2e_bundle_stdlib_on_demand_hit" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_stdlib_b_")?
+        let empty_dir = std.path.join(tmp.path(), "empty")
+        let _ = try std.sys.Fs.make_dir_all(empty_dir)
+        let stdlib_bundle = std.path.join(tmp.path(), "stdlib.jbl1")
+
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let (cb, _ob, eb) = run_captured(
+            ["bundle", "--stdlib", "--stats", "-o", stdlib_bundle.clone()],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(cb == 0, "stdlib bundle build failed stderr='$eb'")
+        assert_msg(eb.contains("entries=") && eb.contains("compiled="), "expected bundle stats in '$eb'")
+
+        let run_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache2"), false, false, true)
+        run_cfg.bundle_path = .Some(stdlib_bundle.clone())
+        run_cfg.trace_init = true
+        let (cr, or_, er) = run_captured(
+            ["--source-paths", empty_dir.clone(), "-e", "(require '[babashka.cli.internal :as bci]) (bci/merge* {:a 1} {:b 2})"],
+            tmp.path(),
+            run_cfg,
+            ""
+        )
+        assert_msg(cr == 0, "stdlib bundle run failed stderr='$er'")
+        assert_msg(or_.contains(":a 1") && or_.contains(":b 2"), "unexpected stdout: '$or_' stderr='$er'")
+        assert_msg(er.contains("INIT_TRACE|babashka.cli.internal|bundle\n"), "expected sealed bundle hit for babashka.cli.internal: '$er'")
+        assert_msg(extract_profile_u64(er, "bundle_hits") == .Some(1u64), "expected bundle_hits=1: '$er'")
+        assert_msg(extract_profile_u64(er, "bundle_chunks_read") == .Some(1u64), "expected bundle_chunks_read=1: '$er'")
+        assert_msg(extract_profile_u64(er, "bundle_source_avoided") == .Some(1u64), "expected source_avoided=1: '$er'")
+
+        // Uncacheable stdlib namespace (defrecord Location) falls back cleanly via bundle fallback!
+        let (cf, of, ef) = run_captured(
+            ["--source-paths", empty_dir, "-e", "(require '[jolt.parser.position :as pos]) (fn? pos/augment-location)"],
+            tmp.path(),
+            run_cfg,
+            ""
+        )
+        assert_msg(cf == 0, "stdlib bundle fallback failed stderr='$ef'")
+        assert_msg(of == "true\n", "unexpected fallback stdout: '$of' stderr='$ef'")
+        assert_msg(ef.contains("INIT_TRACE|jolt.parser.position|bundle-fallback\n"), "expected fallback trace: '$ef'")
+        assert_msg(extract_profile_u64(ef, "bundle_fallbacks") == .Some(1u64), "expected bundle_fallbacks=1: '$ef'")
+
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_cli_e2e_bundle_nested_require_and_partial_fixture" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_nested_b_")?
+        let ndir = std.path.join(tmp.path(), "src/nest")
+        let empty_dir = std.path.join(tmp.path(), "empty")
+        let _ = try std.sys.Fs.make_dir_all(ndir)
+        let _ = try std.sys.Fs.make_dir_all(empty_dir)
+
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+        write_text_checked(
+            std.path.join(ndir, "inner.clj"),
+            """
+            (ns nest.inner)
+            (println "INIT|nest.inner")
+            (def v 77)
+            """
+        )
+        write_text_checked(
+            std.path.join(ndir, "outer.clj"),
+            """
+            (ns nest.outer)
+            (println "INIT|nest.outer|before")
+            (require 'nest.inner)
+            (def resolved-v @(requiring-resolve 'nest.inner/v))
+            (println (str "INIT|nest.outer|after|" resolved-v))
+            (defn -main [& _] (println (str "NEST|" resolved-v)))
+            """
+        )
+
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let nbundle = std.path.join(tmp.path(), "nest.jbl1")
+        let (cb, _ob, eb) = run_captured(
+            ["bundle", "--stats", "-o", nbundle.clone(), "-m", "nest.outer", "--include", "nest.inner"],
+            tmp.path(),
+            cfg,
+            ""
+        )
+        assert_msg(cb == 0, "nested bundle build failed stderr='$eb'")
+        // nest.outer has top-level dynamic require/requiring-resolve -> fallback; nest.inner -> compiled chunk.
+        assert_msg(eb.contains("entries=2") && eb.contains("compiled=1") && eb.contains("fallback=1"), "nested stats mismatch: '$eb'")
+
+        let prof_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache2"), false, false, true)
+        prof_cfg.trace_init = true
+        let (cr, or_, er) = run_captured(
+            ["--bundle", nbundle, "--source-paths", empty_dir.clone(), "run", "-m", "nest.outer"],
+            tmp.path(),
+            prof_cfg,
+            ""
+        )
+        assert_msg(cr == 0, "nested sealed run failed stderr='$er'")
+        assert_msg(or_.contains("INIT|nest.outer|before\nINIT|nest.inner\nINIT|nest.outer|after|77\nNEST|77\n"), "nested order mismatch: '$or_'")
+        assert_msg(count_line_occurrences(or_, "INIT|nest.inner") == 1, "nest.inner must initialize once: '$or_'")
+        assert_msg(er.contains("INIT_TRACE|nest.inner|bundle\n"), "nest.inner should load from sealed chunk: '$er'")
+        assert_msg(er.contains("INIT_TRACE|nest.outer|bundle-fallback\n"), "nest.outer should load from fallback: '$er'")
+        assert_msg(extract_profile_u64(er, "bundle_hits") == .Some(1u64), "expected 1 sealed hit for nest.inner: '$er'")
+
+        // Also test the real benchmarks/opt-roadmap/partial fixture if present relative to blood-jolt cwd.
+        let partial_dir = "../benchmarks/opt-roadmap/partial"
+        let has_partial = std.sys.Fs.exists(std.path.join(partial_dir, "deps.edn")) catch { std.sys.IoError { .. } => false }
+        if has_partial {
+            let pbundle = std.path.join(tmp.path(), "partial.jbl1")
+            let (cpb, _opb, epb) = run_captured(
+                ["bundle", "--stats", "-o", pbundle.clone(), "-m", "partial.main", "--include", "partial.optional", "--include", "partial.unused"],
+                partial_dir,
+                cfg,
+                ""
+            )
+            assert_msg(cpb == 0, "partial fixture bundle failed stderr='$epb'")
+            assert_msg(epb.contains("entries=5") && epb.contains("compiled=4") && epb.contains("fallback=1"), "partial stats mismatch: '$epb'")
+
+            let (cpr, opr, epr) = run_captured(
+                ["--no-deps", "--source-paths", empty_dir.clone(), "--bundle", pbundle.clone(), "run", "-m", "partial.main", "basic", "42"],
+                empty_dir,
+                prof_cfg,
+                ""
+            )
+            assert_msg(cpr == 0, "partial fixture sealed basic failed stderr='$epr'")
+            assert_msg(opr.contains("TRACE|partial.util,partial.core,partial.main\n"), "partial trace mismatch: '$opr'")
+            assert_msg(!opr.contains("partial.unused") && !epr.contains("partial.unused"), "partial.unused must stay unread & uninit")
+            assert_msg(extract_profile_u64(epr, "bundle_hits") == .Some(3u64), "partial basic expected 3 hits: '$epr'")
+            assert_msg(extract_profile_u64(epr, "bundle_chunks_read") == .Some(3u64), "partial basic expected 3 chunks read: '$epr'")
+            assert_msg(extract_profile_u64(epr, "bundle_source_avoided") == .Some(3u64), "partial basic expected 3 source avoided: '$epr'")
+
+            let (cpo, opo, epo) = run_captured(
+                ["--no-deps", "--source-paths", empty_dir.clone(), "--bundle", pbundle, "run", "-m", "partial.main", "optional", "42"],
+                empty_dir,
+                prof_cfg,
+                ""
+            )
+            assert_msg(cpo == 0, "partial fixture sealed optional failed stderr='$epo'")
+            assert_msg(opo.contains("TRACE|partial.util,partial.core,partial.main,partial.optional\n"), "partial optional trace mismatch: '$opo'")
+            assert_msg(count_line_occurrences(opo, "INIT|partial.optional") == 1, "partial.optional must initialize once: '$opo'")
+            assert_msg(!opo.contains("partial.unused") && !epo.contains("partial.unused"), "partial.unused leaked in optional mode")
+            assert_msg(extract_profile_u64(epo, "bundle_chunks_read") == .Some(3u64), "partial.unused chunk read? '$epo'")
+            assert_msg(extract_profile_u64(epo, "bundle_fallbacks") == .Some(1u64), "expected 1 uncacheable fallback for partial.optional: '$epo'")
+        }
+
+        tmp.close()?
+    }
+    } }
+}

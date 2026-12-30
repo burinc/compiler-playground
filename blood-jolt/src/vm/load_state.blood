@@ -1,0 +1,191 @@
+namespace jolt.vm.load_state
+
+// VM-owned persistent namespace load state.
+//
+// Persists namespace load claims, loaded identities, source/macro fingerprints,
+// deterministic init trace events, owner-aware active loading frames, and
+// cumulative bundle read instrumentation across Loader instances and dynamic
+// `require` / `requiring-resolve` calls on the same VM.
+
+@derive(Copy, Eq, Show)
+pub enum LoadClaimState {
+    Unloaded
+    Loading(u64)
+    Loaded
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoadedOrigin {
+    Builtin
+    Source
+    Cache
+    Bundle
+    BundleFallback
+    Embedded
+}
+
+pub fn LoadedOrigin.label(origin: LoadedOrigin) -> str {
+    match origin {
+        .Builtin => "builtin"
+        .Source => "source"
+        .Cache => "cache"
+        .Bundle => "bundle"
+        .BundleFallback => "bundle-fallback"
+        .Embedded => "embedded"
+    }
+}
+
+@derive(Eq, Show)
+pub struct LoadedNsIdentity {
+    pub ns_name: str
+    pub origin: LoadedOrigin
+    pub path: str
+    pub source_hash: u64
+    pub source_fingerprint: u64
+    pub macro_fingerprint: u64
+    pub dep_macro_hash: u64
+    pub generation: u64
+}
+
+@derive(Eq, Show)
+pub struct InitTraceEvent {
+    pub ns_name: str
+    pub origin: LoadedOrigin
+}
+
+@derive(Copy, Eq, Show)
+pub struct VmBundleCounters {
+    pub chunks_read: u64
+    pub chunk_bytes_read: u64
+    pub fallback_reads: u64
+    pub fallback_bytes_read: u64
+    pub source_reads_avoided: u64
+    pub chunk_checksum_failures: u64
+    pub bundle_hits: u64
+    pub bundle_fallbacks: u64
+}
+
+pub fn VmBundleCounters.zero() -> VmBundleCounters {
+    VmBundleCounters {
+        chunks_read: 0
+        chunk_bytes_read: 0
+        fallback_reads: 0
+        fallback_bytes_read: 0
+        source_reads_avoided: 0
+        chunk_checksum_failures: 0
+        bundle_hits: 0
+        bundle_fallbacks: 0
+    }
+}
+
+pub struct VmLoadState {
+    pub claims: Map<str, LoadClaimState>
+    pub identities: Map<str, LoadedNsIdentity>
+    pub macro_fingerprints: Map<str, u64>
+    pub source_fingerprints: Map<str, u64>
+    pub failed_ns: Set<str>
+    pub init_events: Vec<InitTraceEvent>
+    pub flushed_init_events: u64
+    pub active_fiber_owners: Vec<(u64, u64)>
+    pub next_owner_id: u64
+    pub next_generation: u64
+    pub bundle_counters: VmBundleCounters
+    pub bundle_chunks_read_names: Set<str>
+}
+
+pub fn VmLoadState.new() -> VmLoadState {
+    VmLoadState {
+        claims: Map.new()
+        identities: Map.new()
+        macro_fingerprints: Map.new()
+        source_fingerprints: Map.new()
+        failed_ns: Set.new()
+        init_events: []
+        flushed_init_events: 0
+        active_fiber_owners: []
+        next_owner_id: 2
+        next_generation: 1
+        bundle_counters: VmBundleCounters.zero()
+        bundle_chunks_read_names: Set.new()
+    }
+}
+
+pub fn VmLoadState.claim_of(st: VmLoadState, ns_name: str) -> Option<LoadClaimState> {
+    st.claims.lookup(ns_name)
+}
+
+pub fn VmLoadState.set_claim(mut st: VmLoadState, ns_name: str, state: LoadClaimState) {
+    st.claims.insert(ns_name.clone(), state)
+}
+
+pub fn VmLoadState.record_loaded(
+    mut st: VmLoadState,
+    ns_name: str,
+    origin: LoadedOrigin,
+    path: str,
+    source_hash: u64,
+    source_fingerprint: u64,
+    macro_fingerprint: u64,
+    dep_macro_hash: u64
+) {
+    let gen = st.next_generation
+    st.next_generation += 1
+    st.claims.insert(ns_name.clone(), .Loaded)
+    let _ = st.failed_ns.remove(ns_name)
+    st.source_fingerprints.insert(ns_name.clone(), source_fingerprint)
+    st.macro_fingerprints.insert(ns_name.clone(), macro_fingerprint)
+    st.identities.insert(ns_name.clone(), LoadedNsIdentity {
+        ns_name: ns_name.clone()
+        origin
+        path: path.clone()
+        source_hash
+        source_fingerprint
+        macro_fingerprint
+        dep_macro_hash
+        generation: gen
+    })
+}
+
+pub fn VmLoadState.record_failed(mut st: VmLoadState, ns_name: str) {
+    st.claims.insert(ns_name.clone(), .Unloaded)
+    let _ = st.failed_ns.insert(ns_name.clone())
+}
+
+pub fn VmLoadState.record_init(mut st: VmLoadState, ns_name: str, origin: LoadedOrigin) {
+    st.init_events.push(InitTraceEvent {
+        ns_name: ns_name.clone()
+        origin
+    })
+}
+
+pub fn VmLoadState.push_fiber_owner(mut st: VmLoadState, fiber_id: u64, owner_id: u64) {
+    st.active_fiber_owners.push((fiber_id, owner_id))
+}
+
+pub fn VmLoadState.pop_fiber_owner(mut st: VmLoadState) {
+    let n = st.active_fiber_owners.len()
+    if n > 0 {
+        st.active_fiber_owners.truncate(n - 1)
+    }
+}
+
+pub fn VmLoadState.owner_for_fiber(st: VmLoadState, fiber_id: u64) -> Option<u64> {
+    if fiber_id == 0 {
+        return .None
+    }
+    let i = st.active_fiber_owners.len()
+    while i > 0 {
+        i -= 1
+        let pair = st.active_fiber_owners[i]
+        if pair.0 == fiber_id {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+pub fn VmLoadState.alloc_owner_id(mut st: VmLoadState) -> u64 {
+    let id = st.next_owner_id
+    st.next_owner_id += 1
+    id
+}
