@@ -269,7 +269,6 @@ pub struct LirCallEdge {
     pub target_proto: u32
     pub target_argc: u16
     pub target_sig: u64
-    pub target_slot: u32
     pub arg_start: u32
     pub arg_count: u16
 }
@@ -1752,7 +1751,6 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                         target_proto
                         target_argc
                         target_sig: call_sig
-                        target_slot: call_slot.to_u32()
                         arg_start: arg_origin_start
                         arg_count: target_argc
                     })

@@ -4883,7 +4883,7 @@ priv fn call_has_bottom_arg(w: WorkIr, n: jolt.opt.ir.Node) -> bool {
 
 priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.ir.Fact {
     let n = w.nodes[nid.to_u64()]
-    if (n.op is .CallDirectNative) && (!gctx.agreed_sigs.is_empty() || !gctx.agreed_ret_tags.is_empty() || !gctx.optimistic_group_protos.is_empty()) {
+    if n.op is .CallDirectNative {
         if (!gctx.agreed_ret_tags.is_empty() || !gctx.optimistic_group_protos.is_empty()) && call_has_bottom_arg(w, n) {
             return jolt.opt.ir.Fact.bottom()
         }
@@ -4909,6 +4909,7 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
         if gctx.optimistic_group_protos.contains(n.aux) {
             return jolt.opt.ir.Fact.bottom()
         }
+        return jolt.opt.ir.Fact.top()
     }
     match n.op {
         .ConstI64 => {
@@ -4980,9 +4981,9 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
             if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
-                if (fa.tag is .F64) || (fb.tag is .F64) { return fact_f64() }
-                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int || fb.tag is .F32))
-                    || (fb.tag is .Bottom && (fa.tag is .Int || fa.tag is .F32)) {
+                if (fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32) { return fact_f64() }
+                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int))
+                    || (fb.tag is .Bottom && (fa.tag is .Int)) {
                     return jolt.opt.ir.Fact.bottom()
                 }
             }
@@ -4992,19 +4993,19 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
                     known_const: false, const_bits: 0u64, non_nil: true
                 }
             }
-            if (fa.tag is .F64 && (fb.tag is .F64 || fb.tag is .Int || fb.tag is .F32)) || (fb.tag is .F64 && (fa.tag is .Int || fa.tag is .F32)) {
+            if ((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
+                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int)) {
                 return fact_f64()
             }
-            if fa.tag is .F32 && fb.tag is .F32 { return fact_f32() }
             jolt.opt.ir.Fact.top()
         }
         .DynSub | .DynSubPromote | .DynUncheckedSub | .I64Sub | .I64SubChecked | .I64SubPromote => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
             if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
-                if (fa.tag is .F64) || (fb.tag is .F64) { return fact_f64() }
-                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int || fb.tag is .F32))
-                    || (fb.tag is .Bottom && (fa.tag is .Int || fa.tag is .F32)) {
+                if (fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32) { return fact_f64() }
+                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int))
+                    || (fb.tag is .Bottom && (fa.tag is .Int)) {
                     return jolt.opt.ir.Fact.bottom()
                 }
             }
@@ -5014,19 +5015,19 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
                     known_const: false, const_bits: 0u64, non_nil: true
                 }
             }
-            if (fa.tag is .F64 && (fb.tag is .F64 || fb.tag is .Int || fb.tag is .F32)) || (fb.tag is .F64 && (fa.tag is .Int || fa.tag is .F32)) {
+            if ((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
+                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int)) {
                 return fact_f64()
             }
-            if fa.tag is .F32 && fb.tag is .F32 { return fact_f32() }
             jolt.opt.ir.Fact.top()
         }
         .DynMul | .DynMulPromote | .DynUncheckedMul | .I64Mul | .I64MulChecked | .I64MulPromote => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
             if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
-                if (fa.tag is .F64) || (fb.tag is .F64) { return fact_f64() }
-                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int || fb.tag is .F32))
-                    || (fb.tag is .Bottom && (fa.tag is .Int || fa.tag is .F32)) {
+                if (fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32) { return fact_f64() }
+                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int))
+                    || (fb.tag is .Bottom && (fa.tag is .Int)) {
                     return jolt.opt.ir.Fact.bottom()
                 }
             }
@@ -5036,23 +5037,23 @@ priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.i
                     known_const: false, const_bits: 0u64, non_nil: true
                 }
             }
-            if (fa.tag is .F64 && (fb.tag is .F64 || fb.tag is .Int || fb.tag is .F32)) || (fb.tag is .F64 && (fa.tag is .Int || fa.tag is .F32)) {
+            if ((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
+                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int)) {
                 return fact_f64()
             }
-            if fa.tag is .F32 && fb.tag is .F32 { return fact_f32() }
             jolt.opt.ir.Fact.top()
         }
         .DynDiv => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
             if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
-                if (fa.tag is .F64) || (fb.tag is .F64) { return fact_f64() }
+                if (fa.tag is .F64) || (fb.tag is .F64) || (fa.tag is .F32) || (fb.tag is .F32) { return fact_f64() }
                 if (fa.tag is .Bottom) && (fb.tag is .Bottom) { return jolt.opt.ir.Fact.bottom() }
             }
-            if (fa.tag is .F64 && (fb.tag is .F64 || fb.tag is .Int || fb.tag is .F32)) || (fb.tag is .F64 && (fa.tag is .Int || fa.tag is .F32)) {
+            if ((fa.tag is .F64 || fa.tag is .F32) && (fb.tag is .F64 || fb.tag is .F32 || fb.tag is .Int))
+                || ((fb.tag is .F64 || fb.tag is .F32) && (fa.tag is .Int)) {
                 return fact_f64()
             }
-            if fa.tag is .F32 && fb.tag is .F32 { return fact_f32() }
             jolt.opt.ir.Fact.top()
         }
         .DynMod | .I64Mod => {
@@ -6686,10 +6687,10 @@ priv fn specialize_dyn_op(
                 }
                 return .Some((op, .I64, .I64))
             }
-            let af = is_f64_like(w, want_rep, n.a)
-            let bf = is_f64_like(w, want_rep, n.b)
-            if (af && (bf || is_int_like(w, want_rep, n.b) || is_f32_like(w, want_rep, n.b)))
-                || (bf && (is_int_like(w, want_rep, n.a) || is_f32_like(w, want_rep, n.a))) {
+            let af = is_f64_like(w, want_rep, n.a) || is_f32_like(w, want_rep, n.a)
+            let bf = is_f64_like(w, want_rep, n.b) || is_f32_like(w, want_rep, n.b)
+            if (af && (bf || is_int_like(w, want_rep, n.b)))
+                || (bf && is_int_like(w, want_rep, n.a)) {
                 let op_opt: Option<jolt.opt.ir.Opcode> = match n.op {
                     .DynAdd | .DynAddPromote | .DynUncheckedAdd => .Some(.F64Add)
                     .DynSub | .DynSubPromote | .DynUncheckedSub => .Some(.F64Sub)
@@ -6700,28 +6701,14 @@ priv fn specialize_dyn_op(
                     return .Some((op, .F64, .F64))
                 }
             }
-            if is_f32_like(w, want_rep, n.a) && is_f32_like(w, want_rep, n.b) {
-                let op_opt: Option<jolt.opt.ir.Opcode> = match n.op {
-                    .DynAdd | .DynAddPromote | .DynUncheckedAdd => .Some(.F32Add)
-                    .DynSub | .DynSubPromote | .DynUncheckedSub => .Some(.F32Sub)
-                    .DynMul | .DynMulPromote | .DynUncheckedMul => .Some(.F32Mul)
-                    _ => .None
-                }
-                if op_opt is .Some(op) {
-                    return .Some((op, .F32, .F32))
-                }
-            }
             .None
         }
         .DynDiv => {
-            let af = is_f64_like(w, want_rep, n.a)
-            let bf = is_f64_like(w, want_rep, n.b)
-            if (af && (bf || is_int_like(w, want_rep, n.b) || is_f32_like(w, want_rep, n.b)))
-                || (bf && (is_int_like(w, want_rep, n.a) || is_f32_like(w, want_rep, n.a))) {
+            let af = is_f64_like(w, want_rep, n.a) || is_f32_like(w, want_rep, n.a)
+            let bf = is_f64_like(w, want_rep, n.b) || is_f32_like(w, want_rep, n.b)
+            if (af && (bf || is_int_like(w, want_rep, n.b)))
+                || (bf && is_int_like(w, want_rep, n.a)) {
                 return .Some((.F64Div, .F64, .F64))
-            }
-            if is_f32_like(w, want_rep, n.a) && is_f32_like(w, want_rep, n.b) {
-                return .Some((.F32Div, .F32, .F32))
             }
             .None
         }

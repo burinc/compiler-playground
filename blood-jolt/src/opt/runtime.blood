@@ -1225,6 +1225,10 @@ priv fn rollback_reserved_slots(
 ) {
     opt.next_unit_id = saved_next_unit_id
     opt.next_call_slot = saved_next_call_slot
+    let su = saved_next_unit_id.to_u64()
+    if opt.unit_id_to_uidx.len() > su {
+        opt.unit_id_to_uidx.truncate(su)
+    }
     for i in 0u64..newly_reserved.len() {
         let sk = newly_reserved[i]
         let _ = opt.sig_call_slot.remove(sk)
@@ -1555,7 +1559,11 @@ priv fn finalize_emitted_unit(
     })
 }
 
-priv fn publish_unit(mut opt: OptEngine, move unit: CompiledUnit) -> u32 {
+priv fn publish_unit_tracking(
+    mut opt: OptEngine,
+    move unit: CompiledUnit,
+    mut newly_reserved: Vec<SigTargetKey>
+) -> u32 {
     let uidx = opt.units.len().to_u32()
     let unit_id_u = unit.unit_id.to_u64()
     let pid = unit.proto_id
@@ -1593,8 +1601,7 @@ priv fn publish_unit(mut opt: OptEngine, move unit: CompiledUnit) -> u32 {
     if is_fn {
         opt.stats.func_regions += 1u64
         let sk = SigTargetKey { proto_id: pid, param_count: pcount, sig_bits: usig }
-        let scratch_res: Vec<SigTargetKey> = []
-        let _ = reserve_call_slot_sig(mut opt, pid, pcount, usig, mut scratch_res)
+        let _ = reserve_call_slot_sig(mut opt, pid, pcount, usig, mut newly_reserved)
         match opt.sig_fn_unit.get_view(sk) {
             .Some(prev_u) => {
                 if prev_u.to_u64() >= opt.units.len() || opt.units[prev_u.to_u64()].disabled {
@@ -1619,6 +1626,11 @@ priv fn publish_unit(mut opt: OptEngine, move unit: CompiledUnit) -> u32 {
     }
     opt.unit_mutation_gen += 1u64
     uidx
+}
+
+priv fn publish_unit(mut opt: OptEngine, move unit: CompiledUnit) -> u32 {
+    let scratch: Vec<SigTargetKey> = []
+    publish_unit_tracking(mut opt, move unit, mut scratch)
 }
 
 priv fn link_call_table(mut opt: OptEngine) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
@@ -1706,7 +1718,7 @@ priv fn take_or_refresh_module_index(mut opt: OptEngine, vm: jolt.vm.eval.Vm) ->
     move m
 }
 
-priv fn compile_fn_arity_to_emitted(
+priv fn compile_fn_arity_to_emitted_with_reserved(
     mut opt: OptEngine,
     m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm,
@@ -1715,7 +1727,8 @@ priv fn compile_fn_arity_to_emitted(
     require_profitable: bool,
     is_external_entry: bool,
     mut screen_callee_cache: Map<u64, bool>,
-    mut screen_counters: jolt.opt.decode.SummaryScreenCounters
+    mut screen_counters: jolt.opt.decode.SummaryScreenCounters,
+    mut newly_reserved: Vec<SigTargetKey>
 ) -> Result<EmittedUnitParts, RegionRejectCode> needs { std.sys.Stdio } {
     let ar = proto.arities[ai]
     let t_scr0 = std.perf.now_ns()
@@ -1746,7 +1759,20 @@ priv fn compile_fn_arity_to_emitted(
     opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa0)
     match lifted_res {
         .Ok(g) => {
-            match compile_graph_to_emitted(mut opt, m, vm, move g, proto.max_regs, ar.param_count, require_profitable, is_external_entry) {
+            match compile_graph_to_emitted_with_group(
+                mut opt,
+                m,
+                vm,
+                move g,
+                proto.max_regs,
+                ar.param_count,
+                require_profitable,
+                is_external_entry,
+                jolt.opt.abi.GROUP_ID_NONE,
+                jolt.opt.optimize.GroupOptContext.empty(),
+                0u32,
+                mut newly_reserved
+            ) {
                 .Ok(parts) => .Ok(move parts)
                 .Err(err) => {
                     opt.stats.skipped_regions += 1u64
@@ -1765,6 +1791,32 @@ priv fn compile_fn_arity_to_emitted(
             .Err(.LiftFailed)
         }
     }
+}
+
+priv fn compile_fn_arity_to_emitted(
+    mut opt: OptEngine,
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    proto: jolt.vm.bytecode.FnProto,
+    ai: u64,
+    require_profitable: bool,
+    is_external_entry: bool,
+    mut screen_callee_cache: Map<u64, bool>,
+    mut screen_counters: jolt.opt.decode.SummaryScreenCounters
+) -> Result<EmittedUnitParts, RegionRejectCode> needs { std.sys.Stdio } {
+    let scratch: Vec<SigTargetKey> = []
+    compile_fn_arity_to_emitted_with_reserved(
+        mut opt,
+        m,
+        vm,
+        proto,
+        ai,
+        require_profitable,
+        is_external_entry,
+        mut screen_callee_cache,
+        mut screen_counters,
+        mut scratch
+    )
 }
 
 priv fn compile_loop_to_emitted(
@@ -2648,7 +2700,7 @@ priv fn prepare_external_callees_for_staged_group(
     mut opt: OptEngine,
     m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm,
-    staged: StagedGroup,
+    mut staged: StagedGroup,
     mut screen_callee_cache: Map<u64, bool>,
     mut screen_counters: jolt.opt.decode.SummaryScreenCounters
 ) -> Option<Vec<EmittedUnitParts>> needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Stdio } {
@@ -2738,7 +2790,7 @@ priv fn prepare_external_callees_for_staged_group(
         let .Some(cai) = found_ai else {
             return .None
         }
-        let cparts = match compile_fn_arity_to_emitted(
+        let cparts = match compile_fn_arity_to_emitted_with_reserved(
             mut opt,
             m,
             vm,
@@ -2747,7 +2799,8 @@ priv fn prepare_external_callees_for_staged_group(
             false,
             false,
             mut screen_callee_cache,
-            mut screen_counters
+            mut screen_counters,
+            mut staged.newly_reserved
         ) {
             .Ok(cp) => move cp
             .Err(_) => return .None
@@ -2771,13 +2824,16 @@ priv fn commit_staged_group(
     mut opt: OptEngine,
     move staged: StagedGroup
 ) -> Result<Vec<u32>, str> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let saved_compiled = opt.stats.compiled_regions
+    let saved_func = opt.stats.func_regions
+    let saved_code_bytes = opt.stats.code_bytes
     let published: Vec<u32> = Vec.with_capacity(staged.spec_parts.len() + staged.generic_parts.len())
     let new_spec_uidxs: Vec<u32> = Vec.with_capacity(staged.spec_parts.len())
 
     for sp in move staged.spec_parts {
         match finalize_emitted_unit(mut opt, move sp) {
             .Ok(unit) => {
-                let su = publish_unit(mut opt, move unit)
+                let su = publish_unit_tracking(mut opt, move unit, mut staged.newly_reserved)
                 published.push(su)
                 new_spec_uidxs.push(su)
             }
@@ -2785,6 +2841,9 @@ priv fn commit_staged_group(
                 for pi in 0u64..published.len() {
                     retire_single_unit(mut opt, published[pi].to_u64())
                 }
+                opt.stats.compiled_regions = saved_compiled
+                opt.stats.func_regions = saved_func
+                opt.stats.code_bytes = saved_code_bytes
                 rollback_reserved_slots(mut opt, staged.saved_next_unit_id, staged.saved_next_call_slot, staged.newly_reserved.view_of())
                 return .Err(e)
             }
@@ -2794,13 +2853,16 @@ priv fn commit_staged_group(
     for gp in move staged.generic_parts {
         match finalize_emitted_unit(mut opt, move gp) {
             .Ok(unit) => {
-                let gu = publish_unit(mut opt, move unit)
+                let gu = publish_unit_tracking(mut opt, move unit, mut staged.newly_reserved)
                 published.push(gu)
             }
             .Err(e) => {
                 for pi in 0u64..published.len() {
                     retire_single_unit(mut opt, published[pi].to_u64())
                 }
+                opt.stats.compiled_regions = saved_compiled
+                opt.stats.func_regions = saved_func
+                opt.stats.code_bytes = saved_code_bytes
                 rollback_reserved_slots(mut opt, staged.saved_next_unit_id, staged.saved_next_call_slot, staged.newly_reserved.view_of())
                 return .Err(e)
             }
@@ -2951,7 +3013,7 @@ priv fn compile_fn_region_with_module(
                     mut opt,
                     m,
                     vm,
-                    staged,
+                    mut staged,
                     mut screen_callee_cache,
                     mut screen_counters
                 )
@@ -2967,17 +3029,23 @@ priv fn compile_fn_region_with_module(
                             return .Rejected { code: .PublishFailed }
                         }
                     }
+                    let outer_saved_compiled = opt.stats.compiled_regions
+                    let outer_saved_func = opt.stats.func_regions
+                    let outer_saved_code_bytes = opt.stats.code_bytes
                     let ext_published: Vec<u32> = []
                     for cparts in move ext_callees {
                         match finalize_emitted_unit(mut opt, move cparts) {
                             .Ok(cu) => {
-                                let cu_idx = publish_unit(mut opt, move cu)
+                                let cu_idx = publish_unit_tracking(mut opt, move cu, mut staged.newly_reserved)
                                 ext_published.push(cu_idx)
                             }
                             .Err(_) => {
                                 for ei in 0u64..ext_published.len() {
                                     retire_single_unit(mut opt, ext_published[ei].to_u64())
                                 }
+                                opt.stats.compiled_regions = outer_saved_compiled
+                                opt.stats.func_regions = outer_saved_func
+                                opt.stats.code_bytes = outer_saved_code_bytes
                                 rollback_staged_group(mut opt, staged)
                                 break
                             }
@@ -2999,6 +3067,9 @@ priv fn compile_fn_region_with_module(
                             for ei in 0u64..ext_published.len() {
                                 retire_single_unit(mut opt, ext_published[ei].to_u64())
                             }
+                            opt.stats.compiled_regions = outer_saved_compiled
+                            opt.stats.func_regions = outer_saved_func
+                            opt.stats.code_bytes = outer_saved_code_bytes
                         }
                     }
                 } else {
@@ -4936,17 +5007,25 @@ priv fn resolve_unit_binds_into(
 // Entry register packing & return/deopt value reconstruction
 // ---------------------------------------------------------------------------
 
-priv fn encode_entry_arg(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal, rep: jolt.opt.ir.Rep) -> Option<u64> {
+priv fn encode_entry_arg(v: jolt.vm.value.JVal, rep: jolt.opt.ir.Rep) -> Option<u64> {
     match rep {
         .JVal => .Some(v.word)
         .I64 => {
-            if jolt.vm.ops.as_i64_exact(vm.heap, v) is .Some(iv) {
-                .Some(iv.to_u64())
+            // Only unbox inline fixnums at VM entry so heap-backed Long64 preserves object identity.
+            if v.is_fixnum() {
+                .Some(v.as_fixnum().to_u64())
             } else {
                 .None
             }
         }
-        .F64 => jolt.vm.ops.double_raw_bits(vm.heap, v)
+        .F64 => {
+            // Only unbox inline doubles at VM entry so heap-backed RawDouble preserves object identity.
+            if v.is_inline_double() {
+                .Some(v.word)
+            } else {
+                .None
+            }
+        }
         .F32 => {
             if v.is_float32() { .Some(v.as_float32_bits().to_u64()) } else { .None }
         }
@@ -5000,7 +5079,7 @@ priv fn populate_entry_buf(mut opt: OptEngine, uidx: u64, vm: jolt.vm.eval.Vm, s
             } else {
                 .JVal
             }
-            let .Some(word) = encode_entry_arg(vm, vm.fibers[su].regs[ridx], rep) else {
+            let .Some(word) = encode_entry_arg(vm.fibers[su].regs[ridx], rep) else {
                 return false
             }
             ep.write_at(r, word)
@@ -5810,7 +5889,7 @@ priv fn enter_and_run_opt_native(
                     if !(rep is .JVal) {
                         score += 2u64
                     }
-                    if encode_entry_arg(vm, vm.fibers[su].regs[base + r], rep).is_none() {
+                    if encode_entry_arg(vm.fibers[su].regs[base + r], rep).is_none() {
                         break
                     }
                 } else {
@@ -6347,6 +6426,114 @@ test "opt_runtime_gc_mid_nested_recovery_effectful_frames" {
         assert mid_recovery_gcs >= 2u64
         assert jolt.vm.ops.equiv(vm.heap, got, exp)
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    }
+    }
+    }
+}
+
+test "opt_groups_s3_rollback_restores_slots_and_region_stats" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let opts = OptCompileOpts.default_opts(100u32)
+        let .Ok(opt) = OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+
+        let saved_next_uid = opt.next_unit_id
+        let saved_next_slot = opt.next_call_slot
+        let saved_compiled = opt.stats.compiled_regions
+        let saved_func = opt.stats.func_regions
+        let saved_code_bytes = opt.stats.code_bytes
+        let newly_reserved: Vec<SigTargetKey> = []
+
+        let ext_gen_sig = jolt.opt.ir.generic_sig_bits(1u16)
+        let ext_sk = SigTargetKey { proto_id: 200u32, param_count: 1u16, sig_bits: ext_gen_sig }
+        let spec_sig = jolt.opt.ir.encode_sig_bits([.I64], .I64)
+        let spec_sk = SigTargetKey { proto_id: 201u32, param_count: 1u16, sig_bits: spec_sig }
+
+        let _ = reserve_call_slot_sig(mut opt, 200u32, 1u16, ext_gen_sig, mut newly_reserved)
+        let uid_fake = opt.next_unit_id
+        opt.next_unit_id += 1u32
+        let fake_unit = CompiledUnit {
+            unit_id: uid_fake
+            proto_id: 201u32
+            entry_pc: 0u32
+            exit_pc: 0u32
+            kind: .Function
+            arity_idx: 0u16
+            param_count: 1u16
+            max_regs: 2u16
+            outer_entry_addr: 0u64
+            internal_entry_addr: 0u64
+            chunk_id: 0u64
+            code_bytes: 128u64
+            param_reps: [.I64]
+            return_rep: .I64
+            sig_bits: spec_sig
+            group_id: 1u32
+            spec_uidxs: []
+            loop_header_regs: []
+            deps: []
+            entry_binds: []
+            exits: []
+            exit_recs: []
+            operands: []
+            call_target_protos: []
+            call_target_argcs: []
+            call_target_sigs: []
+            call_target_slots: []
+            call_edges: []
+            call_arg_origins: []
+            is_external_entry: false
+            has_side_effects: false
+            has_bail_unsupported: false
+            has_non_self_calls: false
+            has_var_dep: false
+            has_protocol_dep: false
+            has_builtin_dep: false
+            has_shape_dep: false
+            has_proto_dep: false
+            has_kw_ic_dep: false
+            max_exit_recs: 0u64
+            validated_var_epoch: 0u64
+            validated_protocol_epoch: 0u64
+            validated_types_len: 0xFFFF_FFFF_FFFF_FFFFu64
+            validated_proto_cache_epoch: 0u64
+            bailout_count: 0u32
+            disabled: false
+        }
+        let pub_u = publish_unit_tracking(mut opt, move fake_unit, mut newly_reserved)
+        assert opt.next_call_slot == saved_next_slot + 2u32
+        assert opt.sig_call_slot.contains(ext_sk)
+        assert opt.proto_call_slot.contains(call_target_key(200u32, 1u16))
+        assert opt.sig_call_slot.contains(spec_sk)
+        assert opt.stats.compiled_regions == saved_compiled + 1u64
+        assert opt.stats.func_regions == saved_func + 1u64
+        assert opt.stats.code_bytes == saved_code_bytes + 128u64
+
+        // Simulate transaction rollback after publication failure.
+        retire_single_unit(mut opt, pub_u.to_u64())
+        opt.stats.compiled_regions = saved_compiled
+        opt.stats.func_regions = saved_func
+        opt.stats.code_bytes = saved_code_bytes
+        rollback_reserved_slots(mut opt, saved_next_uid, saved_next_slot, newly_reserved.view_of())
+
+        assert opt.next_unit_id == saved_next_uid
+        assert opt.next_call_slot == saved_next_slot
+        assert opt.unit_id_to_uidx.len() == saved_next_uid.to_u64()
+        assert !opt.sig_call_slot.contains(ext_sk)
+        assert !opt.proto_call_slot.contains(call_target_key(200u32, 1u16))
+        assert !opt.sig_call_slot.contains(spec_sk)
+        assert opt.stats.compiled_regions == saved_compiled
+        assert opt.stats.func_regions == saved_func
+        assert opt.stats.code_bytes == saved_code_bytes
+
+        // Re-reserving a different signature MUST receive the clean rolled-back slot 0 with zero collision.
+        let fresh: Vec<SigTargetKey> = []
+        let got_slot = reserve_call_slot_sig(mut opt, 202u32, 1u16, spec_sig, mut fresh)
+        assert got_slot == saved_next_slot
     }
     }
     }
