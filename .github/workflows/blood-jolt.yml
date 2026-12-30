@@ -73,3 +73,37 @@ jobs:
             sudo apt-get install -y lld
           fi
           make light-cljs-wasm
+
+  blood-jolt-macos:
+    name: Blood Jolt (macOS 26, ARM64)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Probe per-thread JIT write protection
+        run: |
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          xcrun clang -x c -o "$RUNNER_TEMP/jit-probe" - <<'EOF'
+          #include <pthread.h>
+          #include <stdio.h>
+          int main(void) {
+              printf("%d\n", pthread_jit_write_protect_supported_np());
+              return 0;
+          }
+          EOF
+          supported=$("$RUNNER_TEMP/jit-probe")
+          echo "::notice::pthread_jit_write_protect_supported_np() = $supported"
+          if [ "$supported" = 0 ]; then
+            echo "This runner cannot detect execution from writable MAP_JIT pages."
+          fi
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.26
+        run: ci/install-blood.sh
+      - name: Test Blood Jolt
+        run: make bloodtest
+      - name: Smoke test the Tier 1 JIT
+        run: |
+          make bloodbuild
+          test "$(./target/blood-jolt/jolt -e '(count [1 2 3])')" = "3"
