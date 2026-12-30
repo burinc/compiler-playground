@@ -996,6 +996,74 @@ test "opt_promotion_failed_load_and_corrupt_cache_no_leak" {
         let r_fb = test_run_lazy_var(mut promo_bud, mut opt_bud, mut jit, mut vm, mut rt, "user", "fail-budget-fn", [jolt.vm.value.JVal.fixnum(40i64)], true)
         assert r_fb.as_fixnum() == 3900i64
 
+        // 4. Populated-engine proto_cache_epoch invalidation followed by PublishFailed (R2 S2):
+        //    Reservations made AFTER invalidation (e.g. unit_id 0 < previous next_unit_id >= 2)
+        //    MUST be rolled back against a post-invalidation snapshot, leaving counters at 0
+        //    and CodePool stats untouched.
+        let _ = test_eval_clj(mut vm, mut rt, """
+        (defn pop-fn-a [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 3)))
+              acc)))
+        (defn pop-fn-b [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 7)))
+              acc)))
+        """)
+        let pid_pop_a = test_find_proto(vm, "user", "pop-fn-a")
+        let epc_pop_a = vm.protos[pid_pop_a.to_u64()].arities[0].entry_pc
+        let pid_pop_b = test_find_proto(vm, "user", "pop-fn-b")
+        let epc_pop_b = vm.protos[pid_pop_b.to_u64()].arities[0].entry_pc
+
+        let opts_pop = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt_pop) = jolt.opt.runtime.OptEngine.new(opts_pop) else {
+            assert false
+            let _ = try tmp.close()
+            return
+        }
+        defer opt_pop.destroy()
+        let promo_pop = PromotionManager.new(first_user, 20u64, opts_pop)
+        let pr_pop_a = handle_promote_request(mut promo_pop, mut opt_pop, mut vm, pid_pop_a, epc_pop_a, 1u32, PROMOTE_FLAG_CALL)
+        let pr_pop_b = handle_promote_request(mut promo_pop, mut opt_pop, mut vm, pid_pop_b, epc_pop_b, 1u32, PROMOTE_FLAG_CALL)
+        assert (pr_pop_a & PROMOTE_RESULT_PROMOTED) != 0u64
+        assert (pr_pop_b & PROMOTE_RESULT_PROMOTED) != 0u64
+        let snap_pop_pre = jolt.opt.runtime.snapshot_opt_publish(opt_pop)
+        assert snap_pop_pre.next_unit_id >= 2u32
+        assert snap_pop_pre.next_call_slot >= 2u32
+        assert snap_pop_pre.sig_call_slot_len >= 2u64
+        vm.opt_sync_entries.clear()
+
+        // Advance proto_cache_epoch WITHOUT clearing opt_pop first, then cap CodePool budget
+        // and retire the active chunk so the next emit must allocate a new chunk and hit PublishFailed.
+        vm.proto_cache_epoch += 1u64
+        let pop_stats_before = match opt_pop.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        if std.mem.replace(mut opt_pop.pool, .None) is .Some(p) {
+            p.budget_bytes = p.stats().reserved_bytes
+            if !p.chunks.is_empty() {
+                let last_ci = p.chunks.len() - 1u64
+                p.chunks[last_ci].retired_epoch = 1u64
+            }
+            opt_pop.pool = .Some(move p)
+        }
+        let pr_pop_fail = handle_promote_request(mut promo_pop, mut opt_pop, mut vm, pid_bud, epc_bud, 1u32, PROMOTE_FLAG_CALL)
+        let snap_pop_after = jolt.opt.runtime.snapshot_opt_publish(opt_pop)
+        let pop_stats_after = match opt_pop.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert (pr_pop_fail & PROMOTE_RESULT_PROMOTED) == 0u64
+        assert entry_state_of(promo_pop, bud_key) is .Failed { reason: .Rejected(.PublishFailed), .. }
+        assert opt_pop.next_unit_id == 0u32
+        assert snap_pop_after.next_call_slot == 0u32
+        assert snap_pop_after.sig_call_slot_len == 0u64
+        assert opt_pop.proto_call_slot.is_empty()
+        assert pop_stats_after == pop_stats_before
+
         tmp.close()?
     } } }
 }

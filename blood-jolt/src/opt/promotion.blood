@@ -709,6 +709,9 @@ priv fn try_materialize_one_region_with(
         .AlreadyFailed { .. } | .Disabled => return .RejectedOrFailed
     }
 
+    if jolt.opt.runtime.sync_proto_cache_epoch(mut opt, vm.proto_cache_epoch) {
+        vm.opt_sync_entries.push((0u64, 0u32, jolt.opt.runtime.OPT_ENTRY_KIND_CLEAR_ALL))
+    }
     let snap = jolt.opt.runtime.snapshot_opt_publish(opt)
     let ncache_hits_before = opt.stats.ncache_hits
     let ncache_misses_before = opt.stats.ncache_misses
@@ -838,6 +841,10 @@ priv fn handle_promote_request_with(
 
     if mgr.last_proto_cache_epoch != 0u64 && mgr.last_proto_cache_epoch != vm.proto_cache_epoch {
         clear_all_ready_states(mut mgr)
+    }
+    if jolt.opt.runtime.sync_proto_cache_epoch(mut opt, vm.proto_cache_epoch) {
+        clear_all_ready_states(mut mgr)
+        vm.opt_sync_entries.push((0u64, 0u32, jolt.opt.runtime.OPT_ENTRY_KIND_CLEAR_ALL))
     }
     mgr.last_proto_cache_epoch = vm.proto_cache_epoch
     let epochs = EpochStamp.from_vm(vm)

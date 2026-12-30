@@ -1341,6 +1341,15 @@ priv fn retire_unit(mut opt: OptEngine, uidx: u64) needs { std.Unsafe } {
     let _ = retire_unit_or_group(mut opt, uidx)
 }
 
+pub fn sync_proto_cache_epoch(mut opt: OptEngine, vm_proto_cache_epoch: u64) -> bool needs { std.Unsafe } {
+    if opt.enabled && opt.compiled_proto_cache_epoch != 0u64 && opt.compiled_proto_cache_epoch != vm_proto_cache_epoch {
+        invalidate_all_units(mut opt)
+        opt.compiled_proto_cache_epoch = vm_proto_cache_epoch
+        return true
+    }
+    false
+}
+
 priv fn invalidate_all_units(mut opt: OptEngine) needs { std.Unsafe } {
     for i in 0u64..opt.units.len() {
         opt.units[i].disabled = true
@@ -3981,10 +3990,7 @@ priv fn compile_region_impl(
     opt.stats.vm_decoded_bodies = vm.load_state.vm_decoded_bodies
     opt.stats.summary_bytes = if opt.opts.use_summaries { vm.load_state.summary_bytes } else { 0u64 }
 
-    if opt.compiled_proto_cache_epoch != 0u64 && opt.compiled_proto_cache_epoch != vm.proto_cache_epoch {
-        invalidate_all_units(mut opt)
-        opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
-    }
+    let _ = sync_proto_cache_epoch(mut opt, vm.proto_cache_epoch)
     if opt.callee_cache_epoch != vm.proto_cache_epoch {
         opt.callee_cache.clear()
         opt.callee_cache_epoch = vm.proto_cache_epoch
@@ -4135,14 +4141,11 @@ priv fn compile_region_cached_impl(
     if check_epochs && (vm.proto_cache_epoch != exp_pce || vm.env.var_epoch != exp_ve || vm.env.protocol_epoch != exp_pe) {
         return .Rejected { code: .EpochDrift }
     }
+    let _ = sync_proto_cache_epoch(mut opt, vm.proto_cache_epoch)
     let snap = snapshot_opt_publish(opt)
     if req.proto_id >= opt.opts.first_user_proto_id && req.proto_id.to_u64() < vm.protos.len() {
         let proto = vm.protos[req.proto_id.to_u64()]
         if proto.id == req.proto_id && !proto.jit_disabled && !proto.code.is_empty() {
-            if opt.compiled_proto_cache_epoch != 0u64 && opt.compiled_proto_cache_epoch != vm.proto_cache_epoch {
-                invalidate_all_units(mut opt)
-                opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
-            }
             if opt.stats.compiled_regions < opt.opts.max_regions.to_u64()
                 && opt.opts.native_cache_dir.clone() is .Some(cache_dir)
                 && !cache_dir.is_empty() {
