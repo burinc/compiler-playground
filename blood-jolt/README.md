@@ -21,13 +21,13 @@ blood build jolt.cli.main --opt 3 --lto thin -o ../target/blood-jolt/jolt
 
 ### Running a project
 
-Run `jolt -M:dev:check arg` in the project directory to combine the aliases' source paths and dependencies. The last selected `:main-opts` supplies the entry point. Arguments following `-M:…` go to that entry point. Use `-A:dev` to select an alias alongside an explicit command.
+Run `jolt -M:dev:check arg` in the project directory to combine the aliases' source paths and dependencies. The last selected `:main-opts` supplies the entry point. Arguments following `-M:…` go to that entry point. Use `-A:dev` to select an alias alongside an explicit command. An alias with `:replace-deps` replaces the project dependencies before the resolver adds `:extra-deps` from the selected aliases.
 
-The resolver follows `:local/root` and pinned `:git/url` dependencies, including their own `deps.edn` files and optional `:deps/root`. Use a full `:git/sha`, or a prefix with `:git/tag`. It reuses matching checkouts under `~/.gitlibs/libs` and writes new ones under `~/.jolt/gitlibs`. Set `JOLT_GITLIBS_DIR` to change the latter location.
+The resolver follows `:local/root` and pinned Git dependencies, including their own `deps.edn` files and optional `:deps/root`. Use a full `:git/sha`, or a prefix with `:git/tag`. Supply `:git/url` explicitly or use a host-prefixed library name such as `io.github.owner/repo`. The resolver reuses matching checkouts under `~/.gitlibs/libs` and writes new ones under `~/.jolt/gitlibs`. Set `JOLT_GITLIBS_DIR` to change the latter location.
 
 ### Native calls
 
-Only run projects and dependencies you trust. The CLI opens shared libraries declared in `:jolt/native` before executing project code. A path containing a slash is relative to the declaring manifest. Bare library names use the system search path. Candidates for the current platform are tried in order. A missing required library stops startup. Use `:optional true` for optional libraries and `:process true` for process symbols.
+Only run projects and dependencies you trust. The CLI opens shared libraries declared in `:jolt/native` before executing project code. Relative paths containing a slash resolve against the declaring manifest. The system loader handles bare library names and macOS paths starting with `@rpath/`, `@loader_path/` or `@executable_path/`. Candidates for the current platform are tried in order. A missing required library stops startup. Use `:optional true` for optional libraries and `:process true` for process symbols.
 
 ```clojure
 {:jolt/native [{:name "image"

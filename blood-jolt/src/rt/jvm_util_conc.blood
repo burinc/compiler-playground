@@ -684,7 +684,7 @@ priv fn primitive(heap: jolt.vm.heap.Heap, store: jolt.rt.jvm_nio_util.JvmStore,
 }
 
 priv fn item<T: std.Portable + std.Storable + Copy + Clone>(a: Primitive, arrays: [Vec<T>], i: u64) -> T {
-    if a.handle == 0u64 { return arrays[a.slot][i].clone() }
+    if a.handle == 0u64 { return arrays[a.slot][i] }
     jolt.rt.shared_arrays.read<T>(a.handle, i)
 }
 
