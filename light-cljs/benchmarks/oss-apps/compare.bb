@@ -434,7 +434,9 @@
 
 (defn shadow-warm-jvm! [options shadow-dir manifest mode n]
   (let [s (:shadow manifest)
-        api-fn (if (= mode :release) "api/release" "api/compile")
+        ;; clj-eval has no watch supervisor for api/compile to query.
+        ;; The batch entry points run the builds directly and throw on errors.
+        api-fn (if (= mode :release) "api/release!" "api/compile!")
         build-kw (str ":" (name (:build s)))
         {:keys [max-load load-wait]} options
         form (str "(require '[shadow.cljs.devtools.api :as api])"
@@ -445,7 +447,7 @@
                   "               (if (or (<= l " max-load ") (>= (System/currentTimeMillis) deadline)) l"
                   "                   (do (Thread/sleep 5000) (recur)))))"
                   "        t (System/nanoTime) c (.getProcessCpuTime os)]"
-                  "   (" api-fn " " build-kw ")"
+                  "   (" api-fn " " build-kw " {})"
                   "   (println \"RUN\" (/ (- (System/nanoTime) t) 1e9) (/ (- (.getProcessCpuTime os) c) 1e9) load))))")
         load (c/await-load options)
         res (c/timed shadow-dir (concat (shadow-base-cmd manifest (:jobs options)) ["clj-eval" form]))
@@ -455,6 +457,11 @@
                                 :load-1m (parse-double l)}
                          (> (parse-double l) max-load) (assoc :over-max-load true)))
                      (re-seq #"RUN ([0-9.E-]+) ([0-9.E-]+) ([0-9.E-]+)" (:out res)))]
+    ;; shadow's clj-eval can report an exception and still exit successfully.
+    (when-not (= n (count builds))
+      (throw (ex-info "Incomplete shadow-cljs warm JVM benchmark"
+                      {:mode mode :expected n :measured (count builds)
+                       :out (c/tail (:out res) 1000) :err (c/tail (:err res) 1000)})))
     (c/log "shadow warm JVM" (pr-str builds))
     {:builds builds
      :process {:wall-s (:wall-s res) :user-s (:user-s res) :system-s (:system-s res)

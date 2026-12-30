@@ -850,7 +850,7 @@ pub fn Emitter.escaped_dispatcher(
     let esc_unit = if (manifest.is_core_protocol(b) && site != e.protocol_operand && (
         b == "ICounted" || b == "ICollection" || b == "ISeq" || b == "ISeqable" || b == "INext"
         || b == "IMap" || b == "ISet" || b == "IVector" || b == "IReduce" || b == "ISequential"
-        || b == "IList" || b == "IRecord" || b == "IPrintWithWriter" || b == "IComparable"
+        || b == "IList" || b == "IPrintWithWriter" || b == "IComparable"
         || b == "IEquiv" || b == "Fn"
     )) || b == "compareProtocol" || b == "equivProtocol" {
         "hostExtEscaped"
@@ -858,6 +858,8 @@ pub fn Emitter.escaped_dispatcher(
         "hostExtSeqEscaped"
     } else if b == "prWriter" {
         "hostExtPrintEscaped"
+    } else if b == "IRecord" && is_proto_esc {
+        "hostExtRecordEscaped"
     } else {
         ""
     }

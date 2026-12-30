@@ -2947,6 +2947,7 @@ priv fn shared_tables_fast_with_slots(
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             local_watches: Set.new()
+            record_fields: Set.new()
             literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
@@ -2971,6 +2972,7 @@ priv fn shared_tables_fast_with_slots(
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         local_watches: private_watches(prog, app)
+        record_fields: record_field_names(prog)
         literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers

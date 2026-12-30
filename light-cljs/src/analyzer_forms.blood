@@ -73,6 +73,9 @@ priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId)
     let found = false
     while !pending.is_empty() {
         let value = pending.pop() catch { std.NotFound { .. } => break }
+        // A Var can point at metadata from the shared program. Only this
+        // overlay's own forms can introduce a new definition group.
+        if value.index < a.base_exprs { continue }
         let kind = a.program.exprs[an_expr_idx(a, value)].kind
         match kind {
             .Fn(_) | .Reify(_) | .DefType(_) | .ExtendType(_) => continue
@@ -84,9 +87,7 @@ priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId)
             }
             _ => ()
         }
-        light_cljs.program_fragment.visit_children(a.program, kind, { child =>
-            pending.push(child)
-        })
+        light_cljs.program_fragment.push_children_fast(a.program, kind, mut pending)
     }
     if found {
         let _ = a.reader_gen.next_binding()

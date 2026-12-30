@@ -2141,10 +2141,26 @@ priv fn NamespaceSource.ensure_full_syntax(mut f: NamespaceSource) fails { Names
     f.set_full_syntax(move full_syntax, move reader_warnings)
 }
 
+// A closed data literal cannot introduce declarations, expand a macro, or
+// observe another Var. In particular, exclude lists, metadata, readers,
+// symbols and conditional forms even when nested inside a collection.
+priv fn closed_data_literal(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> bool {
+    match tree.nodes[id.index].kind {
+        .Nil | .Boolean(_) | .Number(_) | .String(_) | .Character(_) | .Keyword { auto_resolve: false } => true
+        .Collection { kind, children } => {
+            if kind != .Map && kind != .Vector && kind != .Set { return false }
+            for child in tree.child_slice(children) {
+                if !closed_data_literal(tree, child) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
 // Save the declaration syntax before workers take ownership of the tree.
-// Unknown forms (including macro invocations) are retained in full. Only
-// plain defn bodies are opaque to downstream runtime analysis.
-priv fn defn_signature(
+// Unknown forms (including macro invocations) are retained in full.
+priv fn declaration_signature(
     tree: katamari.syntax.SyntaxTree
     source: str
     node: katamari.syntax.Node
@@ -2155,6 +2171,16 @@ priv fn defn_signature(
     if children.len() < 3 { return false }
     let head = tree.nodes[children[0].index].span
     let sym: view str = source[head.start..head.end]
+    if sym == "def" && children.len() == 3 && tree.nodes[children[1].index].kind is .Symbol
+        && tree.nodes[children[2].index].kind is .Collection { .. } && closed_data_literal(tree, children[2]) {
+        // The declaration includes the name and collection kind. The
+        // implementation key still includes the complete value.
+        let init = tree.nodes[children[2].index].span
+        spans.push(head)
+        spans.push(tree.nodes[children[1].index].span)
+        spans.push(katamari.tokenizer.Span { start: init.start, end: init.start + 1 })
+        return true
+    }
     if sym != "defn" && sym != "defn-" { return false }
     let pos: u64 = 2
     if tree.nodes[children[pos].index].kind is .String(_) { pos += 1 }
@@ -2185,7 +2211,7 @@ priv fn signature_spans(tree: katamari.syntax.SyntaxTree, source: str) -> Vec<ka
     let out: Vec<katamari.tokenizer.Span> = []
     for root in tree.roots {
         let node = tree.nodes[root.index]
-        if !defn_signature(tree, source, node, mut out) { out.push(node.span) }
+        if !declaration_signature(tree, source, node, mut out) { out.push(node.span) }
         out.push(katamari.tokenizer.Span { start: 0, end: 0 })
     }
     move out

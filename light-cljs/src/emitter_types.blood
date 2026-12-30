@@ -35,8 +35,9 @@ pub fn dev_host_ext_flag(binding: str, protocol_operand: bool) -> u8 {
     if !protocol_operand {
         match binding {
             "ICounted" | "ICollection" | "ISeq" | "ISeqable" | "INext" | "IMap" | "ISet"
-            | "IVector" | "IReduce" | "ISequential" | "IList" | "IRecord" | "IPrintWithWriter"
+            | "IVector" | "IReduce" | "ISequential" | "IList" | "IPrintWithWriter"
             | "IComparable" | "IEquiv" | "IMeta" | "Fn" => return 1
+            "IRecord" => return 8
             _ => ()
         }
     }
@@ -731,6 +732,7 @@ pub fn DevKeywordPool.new() -> DevKeywordPool {
 
 pub struct SharedTables {
     pub local_watches: Set<light_cljs.ir.LocalId>
+    pub record_fields: Set<Vec<u16>>
     pub literal_factories: Set<light_cljs.ir.GlobalId>
     pub reify_sites: Map<light_cljs.ir.ExprId, u64>
     pub js_exposed_locals: Vec<bool>
@@ -748,6 +750,7 @@ pub fn SharedTables.empty() -> SharedTables {
         js_exposed_locals: []
         assignable_locals: []
         local_watches: Set.new()
+        record_fields: Set.new()
         literal_factories: Set.new()
         has_dispatchers: false
         dispatchers: Map.new()
@@ -1637,6 +1640,9 @@ pub fn record_kit_parts(
     has_inf: bool
     inf: light_cljs.inference.Inference
 ) -> light_cljs.runtime_slice.RecordKits {
+    if has_inf && !inf.facts().protocol_members_named() {
+        return light_cljs.runtime_slice.RecordKits { equiv: false, hash: false, lookup: kits.lookup, assoc: false }
+    }
     let out = kits
     out.hash = out.hash && has_inf && inf.facts().core_protocols_intact()
     out

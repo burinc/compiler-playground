@@ -747,6 +747,7 @@ pub fn NamespaceUnits.new(prog: light_cljs.ir.Program) -> NamespaceUnits {
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             local_watches: Set.new()
+            record_fields: Set.new()
             literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
@@ -987,6 +988,7 @@ pub fn SharedTables.new_with_slots(
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         local_watches: private_watches(prog, app)
+        record_fields: record_field_names(prog)
         literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers
@@ -994,6 +996,24 @@ pub fn SharedTables.new_with_slots(
         constant_classes: move cc
         ops: []
     }
+}
+
+priv fn record_field_names(prog: light_cljs.ir.Program) -> Set<Vec<u16>> {
+    let fields: Set<Vec<u16>> = Set.new()
+    if prog.extra_def_types.is_empty() { return fields }
+    // The arena can still contain earlier versions of a type after its
+    // methods were analyzed. Cache replay only installs the final version.
+    let roots: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut roots)
+    for id in roots {
+        let .DefType(dtid) = prog.exprs[id.index].kind else { continue }
+        let dt = prog.def_type_data(dtid)
+        if !dt.record || !dt.methods.is_empty() { continue }
+        for field in dt.layout.view().fields {
+            let _ = fields.insert(str_to_utf16(field))
+        }
+    }
+    fields
 }
 
 pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direct: bool) -> SharedTables {
@@ -1004,6 +1024,7 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             local_watches: Set.new()
+            record_fields: Set.new()
             literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
@@ -1023,6 +1044,7 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         local_watches: private_watches(prog, app)
+        record_fields: record_field_names(prog)
         literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers

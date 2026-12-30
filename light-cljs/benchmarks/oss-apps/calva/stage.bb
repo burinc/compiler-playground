@@ -533,17 +533,28 @@
         (write-cljc! "instaparse--instaparse" path p)))
 
     ;; --- dartclojure (immutable jar) ---
+    ;; defparser precompiles a literal string, but emits (parser <form> ...)
+    ;; for an expression. Keep the nested macro call, as in the CLJS source,
+    ;; so both bundles construct the parser at module initialization.
     (let [bnf (read-jar-entry (jars 'org.clojars.liverm0r/dartclojure) "widget-parser.bnf")]
       (write-cljc! "org.clojars.liverm0r--dartclojure" "dumch/parse.cljc"
                     (-> (vpath "org.clojars.liverm0r--dartclojure" "dumch/parse.cljc")
-                        (replace-exact "#?(:cljs [dumch.util :refer-macros [inline-resource]])" "" "dartclojure parse rm1")
+                        (replace-exact "[dumch.util :refer [ws nl maps mapn mapcats mapcatn]]\n    #?(:cljs [dumch.util :refer-macros [inline-resource]])"
+                                       "[dumch.util :refer [ws nl maps mapn mapcats mapcatn inline-resource]]"
+                                       "dartclojure resource macro")
                         (replace-exact "#?(:clj [instaparse.core :as insta :refer [defparser]]\n       :cljs [instaparse.core :as insta :refer-macros [defparser]])"
                                        "[instaparse.core :as insta :refer [defparser]]"
-                                       "dartclojure parse rm2")
-                        (replace-exact "(inline-resource \"widget-parser.bnf\")" (pr-str bnf) "dartclojure inline bnf")))
+                                       "dartclojure parse rm2")))
       (write-cljc! "org.clojars.liverm0r--dartclojure" "dumch/util.cljc"
-                    (replace-exact (vpath "org.clojars.liverm0r--dartclojure" "dumch/util.cljc")
-                                   "#?(:cljs (:require-macros [dumch.util]))" "" "dartclojure util rm")))
+                    (-> (vpath "org.clojars.liverm0r--dartclojure" "dumch/util.cljc")
+                        (replace-exact "#?(:cljs (:require-macros [dumch.util]))" "" "dartclojure util rm")
+                        (replace-exact "(slurp (clojure.java.io/resource resource-path))"
+                                       (str "(if (= resource-path \"widget-parser.bnf\")\n"
+                                            "       " (pr-str bnf) "\n"
+                                            "       (throw (js/Error. (str \"Unknown resource: \" resource-path))))")
+                                       "dartclojure pinned resource")
+                        (replace-exact "#?(:clj\n   (defmacro inline-resource" "#?(:lcljs\n   (defmacro inline-resource"
+                                       "dartclojure inline-resource"))))
 
     ;; --- vvvvalvalval/supdate 0.2.3 ---
     (write-cljc! "vvvvalvalval--supdate" "vvvvalvalval/supdate/api.cljc"
@@ -767,13 +778,11 @@
                                               :output-dir "out/release"
                                               :dev {:output-dir "out/dev"}
                                               :modules {:main {:exports exports}}
-                                              :compiler-options {:pseudo-names false
-                                                                 :macro-memory-limit 268435456}}
+                                              :compiler-options {:pseudo-names false}}
                                   :test {:target :node-test
                                          :output-dir "out/test"
                                          :ns-regexp "-test$"
                                          :autorun false
-                                         :compiler-options {:macro-memory-limit 268435456}
                                          :release {:closure-defines {(symbol "calva.trail/enabled?") false}}}}})))
         (when (fs/exists? nm-dir)
           (Files/createSymbolicLink (fs/path light-dir "node_modules") (fs/real-path nm-dir)
@@ -825,8 +834,8 @@
                                           "Exact same 76 :exports from upstream shadow-cljs.edn :calva-lib"
                                           "Runtime npm deps (13 pinned packages matching package-lock.json) symlinked via node_modules for Node execution of :calva-lib and :test"
                                           "JVM-only deps (tools.cli, diffutils, text-diff, sci.impl.reflector, sci.impl.types, resources-optimizer-maven-plugin) omitted from light-cljs vendor roots; sci and cljs.spec.alpha (from pinned clojurescript 1.12.145) are faithfully ported (not stubbed)"
-                                          "light-cljs sets :macro-memory-limit 268435456 (256 MiB) because dumch.parse/widget-parser runs instaparse.core/defparser at macro-expansion time (exceeds default 64 MiB)"
-                                          "cljfmt static EDN resource tables and dartclojure widget-parser.bnf are inlined in light-cljs vendor sources"
+                                          "Both bundles construct the Dart parser at module load. The light-cljs inline-resource macro returns the pinned widget-parser.bnf text."
+                                          "cljfmt static EDN resource tables are inlined in light-cljs vendor sources"
                                           "Workarounds for remaining light-cljs gaps (see README.md): CJS :default imports for parinfer/vscode-oniguruma/vscode-textmate, garden.selectors macroexpand removal, csk resolve lookup table, sci cljs.analyzer.api guards"]}}))
 
         ;; Clean unpack dir before atomic move
