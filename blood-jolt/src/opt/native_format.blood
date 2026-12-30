@@ -103,6 +103,7 @@ pub const MAX_CALL_EDGES_LEN: u64 = 65_536u64
 pub const MAX_CALL_ARG_ORIGINS_LEN: u64 = 131_072u64
 pub const MAX_EXITS_LEN: u64 = 65_536u64
 pub const MAX_EXIT_RECS_LEN: u64 = 262_144u64
+pub const MAX_TOTAL_RECOVERY_VISITS: u64 = 131_072u64
 pub const MAX_VCLOSURE_DEPTH: u32 = 16u32
 pub const MAX_VIRTUAL_AGG_ELEMS: u64 = 256u64
 pub const MAX_VIRTUAL_CLOSURE_CAPS: u64 = 256u64
@@ -395,7 +396,7 @@ pub struct SymbolicExit {
 
 @derive(Eq, Show)
 pub enum SymbolicRecPayload {
-    None
+    NodeVal { box_key: u64 }
     Literal(SymbolicLiteral)
     EntrySlot(u32)
     VirtualVec { identity_key: u64 }
@@ -555,30 +556,93 @@ priv fn le_u64(data: [u8], at: u64) -> u64 {
     lo | (hi << 32u64)
 }
 
+priv struct BoundedEncoder {
+    buf: std.bytes.Bytes
+    kind: u32
+    limit: u64
+    len: u64
+}
+
+priv fn BoundedEncoder.new(kind: u32, limit: u64, initial_cap: u64) -> BoundedEncoder {
+    BoundedEncoder {
+        buf: std.bytes.Bytes.with_capacity(initial_cap)
+        kind
+        limit
+        len: 0u64
+    }
+}
+
+priv fn BoundedEncoder.ensure(enc: BoundedEncoder, add_len: u64) -> Result<(), NativeFormatError> {
+    let .Some(next) = checked_add_u64(enc.len, add_len) else {
+        return .Err(.SectionTooLarge { kind: enc.kind, actual: std.u64.MAX, limit: enc.limit })
+    }
+    if next > enc.limit {
+        return .Err(.SectionTooLarge { kind: enc.kind, actual: next, limit: enc.limit })
+    }
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_byte(mut enc: BoundedEncoder, v: u8) -> Result<(), NativeFormatError> {
+    enc.ensure(1u64)?
+    enc.buf.push_byte(v)
+    enc.len += 1u64
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_bool(mut enc: BoundedEncoder, v: bool) -> Result<(), NativeFormatError> {
+    enc.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn BoundedEncoder.push_u16_le(mut enc: BoundedEncoder, v: u16) -> Result<(), NativeFormatError> {
+    enc.ensure(2u64)?
+    enc.buf.push_u16_le(v)
+    enc.len += 2u64
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_u32_le(mut enc: BoundedEncoder, v: u32) -> Result<(), NativeFormatError> {
+    enc.ensure(4u64)?
+    enc.buf.push_u32_le(v)
+    enc.len += 4u64
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_u64_le(mut enc: BoundedEncoder, v: u64) -> Result<(), NativeFormatError> {
+    enc.ensure(8u64)?
+    enc.buf.push_u64_le(v)
+    enc.len += 8u64
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_str(mut enc: BoundedEncoder, s: str, ctx: str) -> Result<(), NativeFormatError> {
+    if s.len() > MAX_STRING_LEN {
+        return .Err(.InvalidEncodeInput { detail: "$ctx exceeds MAX_STRING_LEN (${s.len()})" })
+    }
+    let .Some(add_len) = checked_add_u64(4u64, s.len()) else {
+        return .Err(.SectionTooLarge { kind: enc.kind, actual: std.u64.MAX, limit: enc.limit })
+    }
+    enc.ensure(add_len)?
+    enc.buf.push_u32_le(s.len().to_u32())
+    enc.buf.push_str(s)
+    enc.len += add_len
+    .Ok(())
+}
+
+priv fn BoundedEncoder.push_nonempty_str(mut enc: BoundedEncoder, s: str, ctx: str) -> Result<(), NativeFormatError> {
+    if s.is_empty() {
+        return .Err(.InvalidEncodeInput { detail: "$ctx must not be empty" })
+    }
+    enc.push_str(s, ctx)
+}
+
+priv fn BoundedEncoder.into_vec(move enc: BoundedEncoder) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move enc.buf)
+}
+
 priv fn push_zero_pad(mut out: std.bytes.Bytes, count: u64) {
     for _ in 0u64..count {
         out.push_byte(0u8)
     }
-}
-
-priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
-    out.push_byte(if v { 1u8 } else { 0u8 })
-}
-
-priv fn push_str(mut out: std.bytes.Bytes, s: str, ctx: str) -> Result<(), NativeFormatError> {
-    if s.len() > MAX_STRING_LEN {
-        return .Err(.InvalidEncodeInput { detail: "$ctx exceeds MAX_STRING_LEN (${s.len()})" })
-    }
-    out.push_u32_le(s.len().to_u32())
-    out.push_str(s)
-    .Ok(())
-}
-
-priv fn push_nonempty_str(mut out: std.bytes.Bytes, s: str, ctx: str) -> Result<(), NativeFormatError> {
-    if s.is_empty() {
-        return .Err(.InvalidEncodeInput { detail: "$ctx must not be empty" })
-    }
-    push_str(mut out, s, ctx)
 }
 
 priv fn read_u8(data: [u8], mut at: u64, section: str, ctx: str) -> Result<u8, NativeFormatError> {
@@ -791,10 +855,10 @@ priv fn reloc_kind_from_u8(b: u8, section: str) -> Result<RelocKind, NativeForma
 // Symbolic reference & literal codecs
 // ---------------------------------------------------------------------------
 
-priv fn push_proto_ref(mut out: std.bytes.Bytes, p: SymbolicProtoRef, ctx: str) -> Result<(), NativeFormatError> {
-    push_nonempty_str(mut out, p.ns_name, "$ctx.ns_name")?
-    out.push_u32_le(p.proto_idx)
-    out.push_u64_le(p.proto_bytecode_hash)
+priv fn push_proto_ref(mut out: BoundedEncoder, p: SymbolicProtoRef, ctx: str) -> Result<(), NativeFormatError> {
+    out.push_nonempty_str(p.ns_name, "$ctx.ns_name")?
+    out.push_u32_le(p.proto_idx)?
+    out.push_u64_le(p.proto_bytecode_hash)?
     .Ok(())
 }
 
@@ -805,9 +869,9 @@ priv fn read_proto_ref(data: [u8], mut at: u64, section: str, ctx: str) -> Resul
     .Ok(SymbolicProtoRef { ns_name, proto_idx, proto_bytecode_hash })
 }
 
-priv fn push_type_ref(mut out: std.bytes.Bytes, t: SymbolicTypeRef, ctx: str) -> Result<(), NativeFormatError> {
-    push_str(mut out, t.ns_name, "$ctx.ns_name")?
-    push_nonempty_str(mut out, t.type_name, "$ctx.type_name")?
+priv fn push_type_ref(mut out: BoundedEncoder, t: SymbolicTypeRef, ctx: str) -> Result<(), NativeFormatError> {
+    out.push_str(t.ns_name, "$ctx.ns_name")?
+    out.push_nonempty_str(t.type_name, "$ctx.type_name")?
     .Ok(())
 }
 
@@ -817,60 +881,60 @@ priv fn read_type_ref(data: [u8], mut at: u64, section: str, ctx: str) -> Result
     .Ok(SymbolicTypeRef { ns_name, type_name })
 }
 
-priv fn push_symbolic_literal(mut out: std.bytes.Bytes, lit: SymbolicLiteral, ctx: str) -> Result<(), NativeFormatError> {
+priv fn push_symbolic_literal(mut out: BoundedEncoder, lit: SymbolicLiteral, ctx: str) -> Result<(), NativeFormatError> {
     match lit {
         .I64(v) => {
-            out.push_byte(LIT_TAG_I64)
-            out.push_u64_le(v.to_u64())
+            out.push_byte(LIT_TAG_I64)?
+            out.push_u64_le(v.to_u64())?
         }
         .F64Bits(bits) => {
-            out.push_byte(LIT_TAG_F64_BITS)
-            out.push_u64_le(bits)
+            out.push_byte(LIT_TAG_F64_BITS)?
+            out.push_u64_le(bits)?
         }
         .F32Bits(bits) => {
-            out.push_byte(LIT_TAG_F32_BITS)
-            out.push_u32_le(bits)
+            out.push_byte(LIT_TAG_F32_BITS)?
+            out.push_u32_le(bits)?
         }
         .Bool(b) => {
-            out.push_byte(LIT_TAG_BOOL)
-            push_bool(mut out, b)
+            out.push_byte(LIT_TAG_BOOL)?
+            out.push_bool(b)?
         }
         .Nil => {
-            out.push_byte(LIT_TAG_NIL)
+            out.push_byte(LIT_TAG_NIL)?
         }
         .Keyword { ns, name } => {
-            out.push_byte(LIT_TAG_KEYWORD)
-            push_str(mut out, ns, "$ctx.keyword.ns")?
-            push_nonempty_str(mut out, name, "$ctx.keyword.name")?
+            out.push_byte(LIT_TAG_KEYWORD)?
+            out.push_str(ns, "$ctx.keyword.ns")?
+            out.push_nonempty_str(name, "$ctx.keyword.name")?
         }
         .Symbol { ns, name } => {
-            out.push_byte(LIT_TAG_SYMBOL)
-            push_str(mut out, ns, "$ctx.symbol.ns")?
-            push_nonempty_str(mut out, name, "$ctx.symbol.name")?
+            out.push_byte(LIT_TAG_SYMBOL)?
+            out.push_str(ns, "$ctx.symbol.ns")?
+            out.push_nonempty_str(name, "$ctx.symbol.name")?
         }
         .String(text) => {
-            out.push_byte(LIT_TAG_STRING)
-            push_str(mut out, text, "$ctx.string")?
+            out.push_byte(LIT_TAG_STRING)?
+            out.push_str(text, "$ctx.string")?
         }
         .VarRef { ns, name } => {
-            out.push_byte(LIT_TAG_VAR_REF)
-            push_nonempty_str(mut out, ns, "$ctx.var_ref.ns")?
-            push_nonempty_str(mut out, name, "$ctx.var_ref.name")?
+            out.push_byte(LIT_TAG_VAR_REF)?
+            out.push_nonempty_str(ns, "$ctx.var_ref.ns")?
+            out.push_nonempty_str(name, "$ctx.var_ref.name")?
         }
         .HostFn(name) => {
-            out.push_byte(LIT_TAG_HOST_FN)
-            push_nonempty_str(mut out, name, "$ctx.host_fn")?
+            out.push_byte(LIT_TAG_HOST_FN)?
+            out.push_nonempty_str(name, "$ctx.host_fn")?
         }
         .TypeRef { ns, name } => {
-            out.push_byte(LIT_TAG_TYPE_REF)
-            push_str(mut out, ns, "$ctx.type_ref.ns")?
-            push_nonempty_str(mut out, name, "$ctx.type_ref.name")?
+            out.push_byte(LIT_TAG_TYPE_REF)?
+            out.push_str(ns, "$ctx.type_ref.ns")?
+            out.push_nonempty_str(name, "$ctx.type_ref.name")?
         }
         .ProtoRef { ns, proto_idx, bytecode_hash } => {
-            out.push_byte(LIT_TAG_PROTO_REF)
-            push_nonempty_str(mut out, ns, "$ctx.proto_ref.ns")?
-            out.push_u32_le(proto_idx)
-            out.push_u64_le(bytecode_hash)
+            out.push_byte(LIT_TAG_PROTO_REF)?
+            out.push_nonempty_str(ns, "$ctx.proto_ref.ns")?
+            out.push_u32_le(proto_idx)?
+            out.push_u64_le(bytecode_hash)?
         }
     }
     .Ok(())
@@ -934,11 +998,11 @@ priv fn read_symbolic_literal(data: [u8], mut at: u64, section: str, ctx: str) -
     }
 }
 
-priv fn push_opt_literal(mut out: std.bytes.Bytes, opt: Option<SymbolicLiteral>, ctx: str) -> Result<(), NativeFormatError> {
+priv fn push_opt_literal(mut out: BoundedEncoder, opt: Option<SymbolicLiteral>, ctx: str) -> Result<(), NativeFormatError> {
     match opt {
-        .None => out.push_byte(0u8)
+        .None => out.push_byte(0u8)?
         .Some(lit) => {
-            out.push_byte(1u8)
+            out.push_byte(1u8)?
             push_symbolic_literal(mut out, lit, ctx)?
         }
     }
@@ -954,11 +1018,11 @@ priv fn read_opt_literal(data: [u8], mut at: u64, section: str, ctx: str) -> Res
     .Ok(.Some(move lit))
 }
 
-priv fn push_opt_type_ref(mut out: std.bytes.Bytes, opt: Option<SymbolicTypeRef>, ctx: str) -> Result<(), NativeFormatError> {
+priv fn push_opt_type_ref(mut out: BoundedEncoder, opt: Option<SymbolicTypeRef>, ctx: str) -> Result<(), NativeFormatError> {
     match opt {
-        .None => out.push_byte(0u8)
+        .None => out.push_byte(0u8)?
         .Some(t) => {
-            out.push_byte(1u8)
+            out.push_byte(1u8)?
             push_type_ref(mut out, t, ctx)?
         }
     }
@@ -1063,8 +1127,8 @@ priv fn validate_rec_payload_matches_kind(rec: SymbolicResolvedRec, exit_idx: u6
     }
     match rec.kind {
         .NodeVal => {
-            if !(rec.payload is .None) {
-                return .Err(.InvalidRecoveryStream { exit_idx, detail: "NodeVal must carry SymbolicRecPayload.None" })
+            if !(rec.payload is .NodeVal { .. }) {
+                return .Err(.InvalidRecoveryStream { exit_idx, detail: "NodeVal must carry SymbolicRecPayload.NodeVal" })
             }
             if rec.loc is .Unassigned {
                 return .Err(.InvalidRecoveryStream { exit_idx, detail: "NodeVal must have assigned Reg or Spill PhysLoc" })
@@ -1166,10 +1230,39 @@ priv fn validate_symbolic_vclosure_stream(
     .Ok(cur)
 }
 
+priv fn validate_virtual_agg_children(
+    exit_recs: [SymbolicResolvedRec],
+    rs: u64,
+    rc: u64,
+    k: u64,
+    cnt: u64,
+    allow_empty: bool,
+    label: str,
+    exit_idx: u64
+) -> Result<(), NativeFormatError> {
+    if (!allow_empty && cnt == 0u64) || cnt > MAX_VIRTUAL_AGG_ELEMS || cnt > rc - 1u64 - k {
+        return .Err(.InvalidRecoveryStream { exit_idx, detail: "malformed $label child count $cnt at offset $k (remaining ${rc - 1u64 - k})" })
+    }
+    for ci in 0u64..cnt {
+        let crec = exit_recs[rs + k + 1u64 + ci]
+        if crec.vm_reg != CHILD_VM_REG_SENTINEL {
+            return .Err(.InvalidRecoveryStream { exit_idx, detail: "$label child vm_reg ${crec.vm_reg} != 0xFFFF" })
+        }
+        if !(crec.kind is .NodeVal) {
+            return .Err(.InvalidRecoveryStream { exit_idx, detail: "$label child must be NodeVal" })
+        }
+    }
+    .Ok(())
+}
+
 priv fn validate_exit_recovery_streams(
     exits: [SymbolicExit],
     exit_recs: [SymbolicResolvedRec]
 ) -> Result<(), NativeFormatError> {
+    for ri in 0u64..exit_recs.len() {
+        validate_rec_payload_matches_kind(exit_recs[ri], ri)?
+    }
+    let total_visited: u64 = 0u64
     for ei in 0u64..exits.len() {
         let ex = exits[ei]
         let rs = ex.rec_start.to_u64()
@@ -1180,47 +1273,29 @@ priv fn validate_exit_recovery_streams(
         if rend > exit_recs.len() {
             return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "recovery slice [$rs..$rend] out of bounds (${exit_recs.len()})" })
         }
+        let .Some(next_visited) = checked_add_u64(total_visited, rc) else {
+            return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "cumulative recovery record visits overflow" })
+        }
+        if next_visited > MAX_TOTAL_RECOVERY_VISITS {
+            return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "cumulative recovery record visits $next_visited exceed limit $MAX_TOTAL_RECOVERY_VISITS" })
+        }
+        total_visited = next_visited
         let k: u64 = 0u64
         while k < rc {
             let rec = exit_recs[rs + k]
             if rec.vm_reg == CHILD_VM_REG_SENTINEL {
                 return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "unexpected child sentinel vm_reg 0xFFFF at top-level record $k" })
             }
-            validate_rec_payload_matches_kind(rec, ei)?
             if rec.kind is .VirtualClosure {
                 let next_k = validate_symbolic_vclosure_stream(exit_recs, rs, rc, k, 0u32, ei)?
                 k = next_k
             } else if rec.kind is .VirtualVec3 {
                 let cnt = rec.aux.to_u64()
-                if cnt == 0u64 || cnt > MAX_VIRTUAL_AGG_ELEMS || cnt > rc - 1u64 - k {
-                    return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "malformed VirtualVec3 element count $cnt at offset $k (remaining ${rc - 1u64 - k})" })
-                }
-                for ci in 0u64..cnt {
-                    let crec = exit_recs[rs + k + 1u64 + ci]
-                    if crec.vm_reg != CHILD_VM_REG_SENTINEL {
-                        return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "VirtualVec3 child vm_reg ${crec.vm_reg} != 0xFFFF" })
-                    }
-                    validate_rec_payload_matches_kind(crec, ei)?
-                    if !((crec.kind is .NodeVal) || (crec.kind is .ConstWord) || (crec.kind is .EntryReg)) {
-                        return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "VirtualVec3 child must be scalar recovery record" })
-                    }
-                }
+                validate_virtual_agg_children(exit_recs, rs, rc, k, cnt, false, "VirtualVec3", ei)?
                 k += 1u64 + cnt
             } else if rec.kind is .VirtualRecord {
                 let cnt = rec.aux.to_u64()
-                if cnt > MAX_VIRTUAL_AGG_ELEMS || cnt > rc - 1u64 - k {
-                    return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "malformed VirtualRecord field count $cnt at offset $k (remaining ${rc - 1u64 - k})" })
-                }
-                for ci in 0u64..cnt {
-                    let crec = exit_recs[rs + k + 1u64 + ci]
-                    if crec.vm_reg != CHILD_VM_REG_SENTINEL {
-                        return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "VirtualRecord child vm_reg ${crec.vm_reg} != 0xFFFF" })
-                    }
-                    validate_rec_payload_matches_kind(crec, ei)?
-                    if !((crec.kind is .NodeVal) || (crec.kind is .ConstWord) || (crec.kind is .EntryReg)) {
-                        return .Err(.InvalidRecoveryStream { exit_idx: ei, detail: "VirtualRecord child must be scalar recovery record" })
-                    }
-                }
+                validate_virtual_agg_children(exit_recs, rs, rc, k, cnt, true, "VirtualRecord", ei)?
                 k += 1u64 + cnt
             } else {
                 k += 1u64
@@ -1241,47 +1316,43 @@ priv fn encode_meta_section(meta: NativeUnitMeta, source: SourceIdentity) -> Res
     if meta.loop_header_regs.len() > MAX_LOOP_HEADER_REGS {
         return .Err(.InvalidEncodeInput { detail: "loop_header_regs len ${meta.loop_header_regs.len()} exceeds $MAX_LOOP_HEADER_REGS" })
     }
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_byte(region_kind_to_u8(meta.kind))
+    let out = BoundedEncoder.new(SEC_META, MAX_META_SECTION_BYTES, 256u64)
+    out.push_byte(region_kind_to_u8(meta.kind))?
     let mflags: u8 = 0u8
     if meta.is_external_entry { mflags = mflags | META_FLAG_EXTERNAL_ENTRY }
     if meta.has_side_effects { mflags = mflags | META_FLAG_SIDE_EFFECTS }
     if meta.has_bail_unsupported { mflags = mflags | META_FLAG_BAIL_UNSUPPORTED }
     if meta.has_non_self_calls { mflags = mflags | META_FLAG_NON_SELF_CALLS }
-    out.push_byte(mflags)
-    out.push_u16_le(meta.arity_idx)
-    out.push_u16_le(meta.param_count)
-    out.push_u16_le(meta.max_regs)
-    out.push_byte(rep_to_u8(meta.return_rep))
-    out.push_u64_le(meta.sig_bits)
-    out.push_u32_le(meta.group_id)
-    out.push_u32_le(meta.outer_entry_off)
-    out.push_u32_le(meta.internal_entry_off)
+    out.push_byte(mflags)?
+    out.push_u16_le(meta.arity_idx)?
+    out.push_u16_le(meta.param_count)?
+    out.push_u16_le(meta.max_regs)?
+    out.push_byte(rep_to_u8(meta.return_rep))?
+    out.push_u64_le(meta.sig_bits)?
+    out.push_u32_le(meta.group_id)?
+    out.push_u32_le(meta.outer_entry_off)?
+    out.push_u32_le(meta.internal_entry_off)?
 
-    out.push_u32_le(meta.param_reps.len().to_u32())
+    out.push_u32_le(meta.param_reps.len().to_u32())?
     for i in 0u64..meta.param_reps.len() {
-        out.push_byte(rep_to_u8(meta.param_reps[i]))
+        out.push_byte(rep_to_u8(meta.param_reps[i]))?
     }
-    out.push_u32_le(meta.loop_header_regs.len().to_u32())
+    out.push_u32_le(meta.loop_header_regs.len().to_u32())?
     for i in 0u64..meta.loop_header_regs.len() {
-        out.push_u16_le(meta.loop_header_regs[i])
+        out.push_u16_le(meta.loop_header_regs[i])?
     }
 
-    push_nonempty_str(mut out, source.ns_name, "source.ns_name")?
-    push_str(mut out, source.proto_name, "source.proto_name")?
-    out.push_u32_le(source.proto_index)
-    out.push_u32_le(source.entry_pc)
-    out.push_u32_le(source.exit_pc)
-    out.push_u64_le(source.proto_bytecode_hash)
-    out.push_u64_le(source.source_hash)
-    out.push_u64_le(source.dep_macro_hash)
-    out.push_u64_le(source.jbc_checksum)
+    out.push_nonempty_str(source.ns_name, "source.ns_name")?
+    out.push_str(source.proto_name, "source.proto_name")?
+    out.push_u32_le(source.proto_index)?
+    out.push_u32_le(source.entry_pc)?
+    out.push_u32_le(source.exit_pc)?
+    out.push_u64_le(source.proto_bytecode_hash)?
+    out.push_u64_le(source.source_hash)?
+    out.push_u64_le(source.dep_macro_hash)?
+    out.push_u64_le(source.jbc_checksum)?
 
-    let bytes = std.bytes.Bytes.into_vec(move out)
-    if bytes.len() > MAX_META_SECTION_BYTES {
-        return .Err(.SectionTooLarge { kind: SEC_META, actual: bytes.len(), limit: MAX_META_SECTION_BYTES })
-    }
-    .Ok(move bytes)
+    .Ok(out.into_vec())
 }
 
 priv fn encode_relocs_section(
@@ -1298,24 +1369,20 @@ priv fn encode_relocs_section(
     }
     validate_relocs(target_arch, code_len, const_pool.len(), relocs)?
 
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_u32_le(const_pool.len().to_u32())
+    let out = BoundedEncoder.new(SEC_RELOCS, MAX_RELOCS_SECTION_BYTES, 256u64)
+    out.push_u32_le(const_pool.len().to_u32())?
     for i in 0u64..const_pool.len() {
         push_symbolic_literal(mut out, const_pool[i], "const_pool[$i]")?
     }
-    out.push_u32_le(relocs.len().to_u32())
+    out.push_u32_le(relocs.len().to_u32())?
     for i in 0u64..relocs.len() {
         let r = relocs[i]
-        out.push_u32_le(r.code_off)
-        out.push_byte(reloc_kind_to_u8(r.kind))
-        out.push_u32_le(r.symbol_idx)
-        out.push_u64_le(r.addend.to_u64())
+        out.push_u32_le(r.code_off)?
+        out.push_byte(reloc_kind_to_u8(r.kind))?
+        out.push_u32_le(r.symbol_idx)?
+        out.push_u64_le(r.addend.to_u64())?
     }
-    let bytes = std.bytes.Bytes.into_vec(move out)
-    if bytes.len() > MAX_RELOCS_SECTION_BYTES {
-        return .Err(.SectionTooLarge { kind: SEC_RELOCS, actual: bytes.len(), limit: MAX_RELOCS_SECTION_BYTES })
-    }
-    .Ok(move bytes)
+    .Ok(out.into_vec())
 }
 
 priv fn encode_deps_section(
@@ -1341,92 +1408,92 @@ priv fn encode_deps_section(
         return .Err(.InvalidEncodeInput { detail: "call_arg_origins len ${call_arg_origins.len()} exceeds $MAX_CALL_ARG_ORIGINS_LEN" })
     }
 
-    let out = std.bytes.Bytes.with_capacity(256u64)
+    let out = BoundedEncoder.new(SEC_DEPS, MAX_DEPS_SECTION_BYTES, 256u64)
 
     // 1. SymbolicDeps
-    out.push_u32_le(deps.len().to_u32())
+    out.push_u32_le(deps.len().to_u32())?
     for i in 0u64..deps.len() {
         match deps[i] {
             .VarDep { ns_name, var_name, root_version, expected_fingerprint, expected_val } => {
-                out.push_byte(DEP_TAG_VAR)
-                push_nonempty_str(mut out, ns_name, "dep[$i].var.ns")?
-                push_nonempty_str(mut out, var_name, "dep[$i].var.name")?
-                out.push_u64_le(root_version)
-                out.push_u64_le(expected_fingerprint)
+                out.push_byte(DEP_TAG_VAR)?
+                out.push_nonempty_str(ns_name, "dep[$i].var.ns")?
+                out.push_nonempty_str(var_name, "dep[$i].var.name")?
+                out.push_u64_le(root_version)?
+                out.push_u64_le(expected_fingerprint)?
                 push_opt_literal(mut out, expected_val, "dep[$i].var.expected_val")?
             }
             .ProtocolDep { protocol_ns, protocol_name, method_name, recv_type, protocol_version, impl_proto } => {
-                out.push_byte(DEP_TAG_PROTOCOL)
-                push_nonempty_str(mut out, protocol_ns, "dep[$i].protocol.ns")?
-                push_nonempty_str(mut out, protocol_name, "dep[$i].protocol.name")?
-                push_nonempty_str(mut out, method_name, "dep[$i].protocol.method")?
+                out.push_byte(DEP_TAG_PROTOCOL)?
+                out.push_nonempty_str(protocol_ns, "dep[$i].protocol.ns")?
+                out.push_nonempty_str(protocol_name, "dep[$i].protocol.name")?
+                out.push_nonempty_str(method_name, "dep[$i].protocol.method")?
                 push_type_ref(mut out, recv_type, "dep[$i].protocol.recv_type")?
-                out.push_u64_le(protocol_version)
+                out.push_u64_le(protocol_version)?
                 push_proto_ref(mut out, impl_proto, "dep[$i].protocol.impl_proto")?
             }
             .BuiltinDep { protocol_ns, protocol_name, expect_empty } => {
-                out.push_byte(DEP_TAG_BUILTIN)
-                push_nonempty_str(mut out, protocol_ns, "dep[$i].builtin.ns")?
-                push_nonempty_str(mut out, protocol_name, "dep[$i].builtin.name")?
-                push_bool(mut out, expect_empty)
+                out.push_byte(DEP_TAG_BUILTIN)?
+                out.push_nonempty_str(protocol_ns, "dep[$i].builtin.ns")?
+                out.push_nonempty_str(protocol_name, "dep[$i].builtin.name")?
+                out.push_bool(expect_empty)?
             }
             .ShapeDep { type_ref, field_idx, field_kw_ns, field_kw_name, require_immutable_record } => {
-                out.push_byte(DEP_TAG_SHAPE)
+                out.push_byte(DEP_TAG_SHAPE)?
                 push_type_ref(mut out, type_ref, "dep[$i].shape.type_ref")?
-                out.push_u32_le(field_idx)
-                push_str(mut out, field_kw_ns, "dep[$i].shape.field_kw_ns")?
-                push_str(mut out, field_kw_name, "dep[$i].shape.field_kw_name")?
-                push_bool(mut out, require_immutable_record)
+                out.push_u32_le(field_idx)?
+                out.push_str(field_kw_ns, "dep[$i].shape.field_kw_ns")?
+                out.push_str(field_kw_name, "dep[$i].shape.field_kw_name")?
+                out.push_bool(require_immutable_record)?
             }
             .ProtoDep { proto, require_jit_enabled } => {
-                out.push_byte(DEP_TAG_PROTO)
+                out.push_byte(DEP_TAG_PROTO)?
                 push_proto_ref(mut out, proto, "dep[$i].proto")?
-                push_bool(mut out, require_jit_enabled)
+                out.push_bool(require_jit_enabled)?
             }
             .KeywordIcDep { owner_proto, site_pc, kw_ns, kw_name, expected_type, expected_field_idx } => {
-                out.push_byte(DEP_TAG_KEYWORD_IC)
+                out.push_byte(DEP_TAG_KEYWORD_IC)?
                 push_proto_ref(mut out, owner_proto, "dep[$i].kw_ic.owner_proto")?
-                out.push_u32_le(site_pc)
-                push_str(mut out, kw_ns, "dep[$i].kw_ic.kw_ns")?
-                push_nonempty_str(mut out, kw_name, "dep[$i].kw_ic.kw_name")?
+                out.push_u32_le(site_pc)?
+                out.push_str(kw_ns, "dep[$i].kw_ic.kw_ns")?
+                out.push_nonempty_str(kw_name, "dep[$i].kw_ic.kw_name")?
                 push_opt_type_ref(mut out, expected_type, "dep[$i].kw_ic.expected_type")?
-                out.push_u32_le(expected_field_idx)
+                out.push_u32_le(expected_field_idx)?
             }
         }
     }
 
     // 2. SymbolicEntryBinds
-    out.push_u32_le(entry_binds.len().to_u32())
+    out.push_u32_le(entry_binds.len().to_u32())?
     for i in 0u64..entry_binds.len() {
         let b = entry_binds[i]
         if b.access != jolt.opt.ir.BIND_ACCESS_READ && b.access != jolt.opt.ir.BIND_ACCESS_READ_WRITE {
             return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] invalid access ${b.access}" })
         }
-        out.push_byte(b.access)
-        out.push_byte(b.array_kind)
-        out.push_u32_le(b.owner_bind)
+        out.push_byte(b.access)?
+        out.push_byte(b.array_kind)?
+        out.push_u32_le(b.owner_bind)?
         match b.kind {
             .VarRoot { ns_name, var_name } => {
                 if b.owner_bind != jolt.opt.ir.NO_ID {
                     return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] VarRoot must have owner_bind == NO_ID" })
                 }
-                out.push_byte(BIND_TAG_VAR_ROOT)
-                push_nonempty_str(mut out, ns_name, "entry_bind[$i].var_root.ns")?
-                push_nonempty_str(mut out, var_name, "entry_bind[$i].var_root.name")?
+                out.push_byte(BIND_TAG_VAR_ROOT)?
+                out.push_nonempty_str(ns_name, "entry_bind[$i].var_root.ns")?
+                out.push_nonempty_str(var_name, "entry_bind[$i].var_root.name")?
             }
             .VmReg { vm_reg } => {
                 if b.owner_bind != jolt.opt.ir.NO_ID {
                     return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] VmReg must have owner_bind == NO_ID" })
                 }
-                out.push_byte(BIND_TAG_VM_REG)
-                out.push_u32_le(vm_reg)
+                out.push_byte(BIND_TAG_VM_REG)?
+                out.push_u32_le(vm_reg)?
             }
             .RecordField { field_idx, expected_type } => {
                 if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= i {
                     return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] RecordField owner_bind ${b.owner_bind} invalid" })
                 }
-                out.push_byte(BIND_TAG_RECORD_FIELD)
-                out.push_u32_le(field_idx)
+                out.push_byte(BIND_TAG_RECORD_FIELD)?
+                out.push_u32_le(field_idx)?
                 push_opt_type_ref(mut out, expected_type, "entry_bind[$i].record_field.expected_type")?
             }
             .ArrayView { vm_reg, from_vm_reg } => {
@@ -1439,81 +1506,81 @@ priv fn encode_deps_section(
                         return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] ArrayView owner_bind ${b.owner_bind} invalid" })
                     }
                 }
-                out.push_byte(BIND_TAG_ARRAY_VIEW)
-                out.push_u32_le(vm_reg)
-                push_bool(mut out, from_vm_reg)
+                out.push_byte(BIND_TAG_ARRAY_VIEW)?
+                out.push_u32_le(vm_reg)?
+                out.push_bool(from_vm_reg)?
             }
             .ConstVal { literal } => {
                 if b.owner_bind != jolt.opt.ir.NO_ID {
                     return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] ConstVal must have owner_bind == NO_ID" })
                 }
-                out.push_byte(BIND_TAG_CONST_VAL)
+                out.push_byte(BIND_TAG_CONST_VAL)?
                 push_symbolic_literal(mut out, literal, "entry_bind[$i].const_val")?
             }
             .KeywordGet { kw_ns, kw_name, default_val } => {
                 if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= i {
                     return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] KeywordGet owner_bind ${b.owner_bind} invalid" })
                 }
-                out.push_byte(BIND_TAG_KEYWORD_GET)
-                push_str(mut out, kw_ns, "entry_bind[$i].keyword_get.ns")?
-                push_nonempty_str(mut out, kw_name, "entry_bind[$i].keyword_get.name")?
+                out.push_byte(BIND_TAG_KEYWORD_GET)?
+                out.push_str(kw_ns, "entry_bind[$i].keyword_get.ns")?
+                out.push_nonempty_str(kw_name, "entry_bind[$i].keyword_get.name")?
                 push_opt_literal(mut out, default_val, "entry_bind[$i].keyword_get.default_val")?
             }
             .VecElem { elem_idx, has_default } => {
                 if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= i {
                     return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] VecElem owner_bind ${b.owner_bind} invalid" })
                 }
-                out.push_byte(BIND_TAG_VEC_ELEM)
-                out.push_u32_le(elem_idx.to_u32())
-                push_bool(mut out, has_default)
+                out.push_byte(BIND_TAG_VEC_ELEM)?
+                out.push_u32_le(elem_idx.to_u32())?
+                out.push_bool(has_default)?
             }
             .VecView => {
                 if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= i {
                     return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] VecView owner_bind ${b.owner_bind} invalid" })
                 }
-                out.push_byte(BIND_TAG_VEC_VIEW)
+                out.push_byte(BIND_TAG_VEC_VIEW)?
             }
         }
     }
 
     // 3. SymbolicCallTargets
-    out.push_u32_le(call_targets.len().to_u32())
+    out.push_u32_le(call_targets.len().to_u32())?
     for i in 0u64..call_targets.len() {
         let ct = call_targets[i]
-        push_nonempty_str(mut out, ct.ns_name, "call_target[$i].ns_name")?
-        out.push_u32_le(ct.proto_idx)
-        out.push_u64_le(ct.proto_bytecode_hash)
-        out.push_u16_le(ct.param_count)
-        out.push_u64_le(ct.sig_bits)
+        out.push_nonempty_str(ct.ns_name, "call_target[$i].ns_name")?
+        out.push_u32_le(ct.proto_idx)?
+        out.push_u64_le(ct.proto_bytecode_hash)?
+        out.push_u16_le(ct.param_count)?
+        out.push_u64_le(ct.sig_bits)?
     }
 
     // 4. SymbolicCallArgOrigins
-    out.push_u32_le(call_arg_origins.len().to_u32())
+    out.push_u32_le(call_arg_origins.len().to_u32())?
     for i in 0u64..call_arg_origins.len() {
         match call_arg_origins[i] {
             .Dynamic => {
-                out.push_byte(jolt.opt.ir.CALL_ARG_DYNAMIC)
+                out.push_byte(jolt.opt.ir.CALL_ARG_DYNAMIC)?
             }
             .CallerReg(r) => {
-                out.push_byte(jolt.opt.ir.CALL_ARG_CALLER_REG)
-                out.push_u32_le(r)
+                out.push_byte(jolt.opt.ir.CALL_ARG_CALLER_REG)?
+                out.push_u32_le(r)?
             }
             .ConstLiteral(lit) => {
-                out.push_byte(jolt.opt.ir.CALL_ARG_CONST_WORD)
+                out.push_byte(jolt.opt.ir.CALL_ARG_CONST_WORD)?
                 push_symbolic_literal(mut out, lit, "call_arg_origin[$i].const_literal")?
             }
             .CallerBind(bidx) => {
                 if bidx.to_u64() >= entry_binds.len() {
                     return .Err(.InvalidEncodeInput { detail: "call_arg_origin[$i] CallerBind($bidx) out of bounds" })
                 }
-                out.push_byte(jolt.opt.ir.CALL_ARG_CALLER_BIND)
-                out.push_u32_le(bidx)
+                out.push_byte(jolt.opt.ir.CALL_ARG_CALLER_BIND)?
+                out.push_u32_le(bidx)?
             }
         }
     }
 
     // 5. SymbolicCallEdges
-    out.push_u32_le(call_edges.len().to_u32())
+    out.push_u32_le(call_edges.len().to_u32())?
     for i in 0u64..call_edges.len() {
         let ce = call_edges[i]
         if ce.target_idx.to_u64() >= call_targets.len() {
@@ -1525,16 +1592,12 @@ priv fn encode_deps_section(
         if aend > call_arg_origins.len() {
             return .Err(.InvalidEncodeInput { detail: "call_edge[$i] arg range [$aend] out of bounds" })
         }
-        out.push_u32_le(ce.target_idx)
-        out.push_u32_le(ce.arg_start)
-        out.push_u16_le(ce.arg_count)
+        out.push_u32_le(ce.target_idx)?
+        out.push_u32_le(ce.arg_start)?
+        out.push_u16_le(ce.arg_count)?
     }
 
-    let bytes = std.bytes.Bytes.into_vec(move out)
-    if bytes.len() > MAX_DEPS_SECTION_BYTES {
-        return .Err(.SectionTooLarge { kind: SEC_DEPS, actual: bytes.len(), limit: MAX_DEPS_SECTION_BYTES })
-    }
-    .Ok(move bytes)
+    .Ok(out.into_vec())
 }
 
 priv fn encode_exits_section(
@@ -1549,88 +1612,84 @@ priv fn encode_exits_section(
     }
     validate_exit_recovery_streams(exits, exit_recs)?
 
-    let out = std.bytes.Bytes.with_capacity(256u64)
+    let out = BoundedEncoder.new(SEC_EXITS, MAX_EXITS_SECTION_BYTES, 256u64)
 
     // 1. SymbolicExits
-    out.push_u32_le(exits.len().to_u32())
+    out.push_u32_le(exits.len().to_u32())?
     for i in 0u64..exits.len() {
         let ex = exits[i]
         push_proto_ref(mut out, ex.origin.proto, "exit[$i].origin.proto")?
-        out.push_u32_le(ex.origin.pc)
-        out.push_u32_le(ex.origin.completed_steps)
-        out.push_byte(exit_phase_to_u8(ex.origin.phase))
-        out.push_u32_le(ex.origin.inline_parent)
-        out.push_u64_le(ex.exit_status.to_u64())
-        out.push_u32_le(ex.rec_start)
-        out.push_u16_le(ex.rec_count)
-        out.push_u16_le(ex.dst_reg)
-        out.push_u32_le(ex.exit_pc)
-        out.push_u32_le(ex.resume_pc)
-        out.push_u16_le(ex.callee_argc)
+        out.push_u32_le(ex.origin.pc)?
+        out.push_u32_le(ex.origin.completed_steps)?
+        out.push_byte(exit_phase_to_u8(ex.origin.phase))?
+        out.push_u32_le(ex.origin.inline_parent)?
+        out.push_u64_le(ex.exit_status.to_u64())?
+        out.push_u32_le(ex.rec_start)?
+        out.push_u16_le(ex.rec_count)?
+        out.push_u16_le(ex.dst_reg)?
+        out.push_u32_le(ex.exit_pc)?
+        out.push_u32_le(ex.resume_pc)?
+        out.push_u16_le(ex.callee_argc)?
         let eflags: u8 = 0u8
         if ex.is_normal_loop_exit { eflags = eflags | EXIT_FLAG_NORMAL_LOOP }
         if ex.is_tail_call { eflags = eflags | EXIT_FLAG_TAIL_CALL }
         if ex.callee_proto.is_some() { eflags = eflags | EXIT_FLAG_HAS_CALLEE_PROTO }
-        out.push_byte(eflags)
+        out.push_byte(eflags)?
         if ex.callee_proto is .Some(cp) {
             push_proto_ref(mut out, cp, "exit[$i].callee_proto")?
         }
         match ex.callee_closure {
-            .Synth => out.push_byte(jolt.opt.ir.CALLEE_CLOSURE_SYNTH)
+            .Synth => out.push_byte(jolt.opt.ir.CALLEE_CLOSURE_SYNTH)?
             .Var { ns_name, var_name } => {
-                out.push_byte(jolt.opt.ir.CALLEE_CLOSURE_VAR)
-                push_nonempty_str(mut out, ns_name, "exit[$i].callee_closure.var.ns")?
-                push_nonempty_str(mut out, var_name, "exit[$i].callee_closure.var.name")?
+                out.push_byte(jolt.opt.ir.CALLEE_CLOSURE_VAR)?
+                out.push_nonempty_str(ns_name, "exit[$i].callee_closure.var.ns")?
+                out.push_nonempty_str(var_name, "exit[$i].callee_closure.var.name")?
             }
             .Proto { proto, recv_type } => {
-                out.push_byte(jolt.opt.ir.CALLEE_CLOSURE_PROTO)
+                out.push_byte(jolt.opt.ir.CALLEE_CLOSURE_PROTO)?
                 push_proto_ref(mut out, proto, "exit[$i].callee_closure.proto")?
                 push_type_ref(mut out, recv_type, "exit[$i].callee_closure.recv_type")?
             }
-            .SelfClosure => out.push_byte(jolt.opt.ir.CALLEE_CLOSURE_SELF)
+            .SelfClosure => out.push_byte(jolt.opt.ir.CALLEE_CLOSURE_SELF)?
         }
     }
 
     // 2. SymbolicResolvedRecs
-    out.push_u32_le(exit_recs.len().to_u32())
+    out.push_u32_le(exit_recs.len().to_u32())?
     for i in 0u64..exit_recs.len() {
         let r = exit_recs[i]
-        out.push_u16_le(r.vm_reg)
-        out.push_byte(recovery_kind_to_u8(r.kind))
+        out.push_u16_le(r.vm_reg)?
+        out.push_byte(recovery_kind_to_u8(r.kind))?
         match r.loc {
-            .Unassigned => out.push_byte(PHYS_TAG_UNASSIGNED)
+            .Unassigned => out.push_byte(PHYS_TAG_UNASSIGNED)?
             .Reg(reg) => {
-                out.push_byte(PHYS_TAG_REG)
-                out.push_byte(reg)
+                out.push_byte(PHYS_TAG_REG)?
+                out.push_byte(reg)?
             }
             .Spill(slot) => {
-                out.push_byte(PHYS_TAG_SPILL)
-                out.push_u32_le(slot)
+                out.push_byte(PHYS_TAG_SPILL)?
+                out.push_u32_le(slot)?
             }
         }
-        out.push_byte(rep_to_u8(r.rep))
-        out.push_u32_le(r.aux)
+        out.push_byte(rep_to_u8(r.rep))?
+        out.push_u32_le(r.aux)?
         match r.payload {
-            .None => ()
+            .NodeVal { box_key } => out.push_u64_le(box_key)?
             .Literal(lit) => push_symbolic_literal(mut out, lit, "exit_rec[$i].literal")?
-            .EntrySlot(slot) => out.push_u32_le(slot)
-            .VirtualVec { identity_key } => out.push_u64_le(identity_key)
+            .EntrySlot(slot) => out.push_u32_le(slot)?
+            .VirtualVec { identity_key } => out.push_u64_le(identity_key)?
             .VirtualRecord { type_ref, identity_key } => {
                 push_type_ref(mut out, type_ref, "exit_rec[$i].virtual_record.type_ref")?
-                out.push_u32_le(identity_key)
+                out.push_u32_le(identity_key)?
             }
             .VirtualClosure { proto_ref, identity_key } => {
                 push_proto_ref(mut out, proto_ref, "exit_rec[$i].virtual_closure.proto_ref")?
-                out.push_u32_le(identity_key)
+                out.push_u32_le(identity_key)?
             }
         }
     }
 
-    let bytes = std.bytes.Bytes.into_vec(move out)
-    if bytes.len() > MAX_EXITS_SECTION_BYTES {
-        return .Err(.SectionTooLarge { kind: SEC_EXITS, actual: bytes.len(), limit: MAX_EXITS_SECTION_BYTES })
-    }
-    .Ok(move bytes)
+    .Ok(out.into_vec())
 }
 
 // ---------------------------------------------------------------------------
@@ -2385,7 +2444,10 @@ priv fn decode_exits_section(sec: [u8]) -> Result<(Vec<SymbolicExit>, Vec<Symbol
         let rep = rep_from_u8(rtag, "SEC_EXITS")?
         let aux = read_u32(sec, mut at, "SEC_EXITS", "exit_rec[$i].aux")?
         let payload: SymbolicRecPayload = match kind {
-            .NodeVal => .None
+            .NodeVal => {
+                let box_key = read_u64(sec, mut at, "SEC_EXITS", "exit_rec[$i].box_key")?
+                .NodeVal { box_key }
+            }
             .ConstWord => {
                 let lit = read_symbolic_literal(sec, mut at, "SEC_EXITS", "exit_rec[$i].literal")?
                 .Literal(move lit)

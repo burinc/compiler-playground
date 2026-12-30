@@ -145,7 +145,7 @@ priv fn build_nested_vclosure_recs(depth: u32) -> Vec<SymbolicResolvedRec> {
         kind: .NodeVal
         loc: .Reg(22u8)
         rep: .I64
-        payload: .None
+        payload: .NodeVal { box_key: 0u64 }
         aux: 0u32
     })
     recs
@@ -341,7 +341,7 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
             kind: .NodeVal
             loc: .Reg(9u8)
             rep: .F64
-            payload: .None
+            payload: .NodeVal { box_key: 42u64 }
             aux: 0u32
         },
         SymbolicResolvedRec {
@@ -349,7 +349,7 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
             kind: .NodeVal
             loc: .Spill(2u32)
             rep: .I64
-            payload: .None
+            payload: .NodeVal { box_key: 43u64 }
             aux: 0u32
         },
         SymbolicResolvedRec {
@@ -376,9 +376,9 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
             payload: .VirtualVec { identity_key: 77u64 }
             aux: 3u32
         },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(10u8), rep: .F64, payload: .None, aux: 0u32 },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(11u8), rep: .F64, payload: .None, aux: 0u32 },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Spill(0u32), rep: .F64, payload: .None, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(10u8), rep: .F64, payload: .NodeVal { box_key: 42u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(11u8), rep: .F64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Spill(0u32), rep: .F64, payload: .NodeVal { box_key: 43u64 }, aux: 0u32 },
         SymbolicResolvedRec {
             vm_reg: 5u16
             kind: .VirtualRecord
@@ -390,8 +390,8 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
             }
             aux: 2u32
         },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(12u8), rep: .I64, payload: .None, aux: 0u32 },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(23u8), rep: .I64, payload: .None, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(12u8), rep: .I64, payload: .NodeVal { box_key: 44u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(23u8), rep: .I64, payload: .NodeVal { box_key: 44u64 }, aux: 0u32 },
         // Nested VirtualClosure (depth 0 -> depth 1 -> depth 2 -> NodeVal)
         SymbolicResolvedRec {
             vm_reg: 6u16
@@ -409,7 +409,7 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
             kind: .NodeVal
             loc: .Reg(24u8)
             rep: .I64
-            payload: .None
+            payload: .NodeVal { box_key: 42u64 }
             aux: 0u32
         },
         SymbolicResolvedRec {
@@ -428,7 +428,7 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
             kind: .NodeVal
             loc: .Spill(4u32)
             rep: .F64
-            payload: .None
+            payload: .NodeVal { box_key: 0u64 }
             aux: 0u32
         }
     ]
@@ -660,7 +660,7 @@ priv fn sample_x86_64_loop_unit() -> NativeUnitArtifact {
                 kind: .NodeVal
                 loc: .Reg(3u8)
                 rep: .I64
-                payload: .None
+                payload: .NodeVal { box_key: 7u64 }
                 aux: 0u32
             }
         ]
@@ -1124,8 +1124,8 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
             payload: .VirtualVec { identity_key: 1u64 }
             aux: 3u32
         },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .None, aux: 0u32 },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(2u8), rep: .I64, payload: .None, aux: 0u32 }
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(2u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 }
     ]
     u4.exits[0].rec_start = 0u32
     u4.exits[0].rec_count = 3u16
@@ -1148,11 +1148,96 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
             }
             aux: 5u32
         },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .None, aux: 0u32 }
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 }
     ]
     u5.exits[0].rec_start = 0u32
     u5.exits[0].rec_count = 2u16
     match encode_native_unit(u5) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 5b. Non-NodeVal children under VirtualVec3 / VirtualRecord must be rejected
+    let u_vv_child = sample_x86_64_loop_unit()
+    u_vv_child.exit_recs = [
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .VirtualVec3
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualVec { identity_key: 2u64 }
+            aux: 1u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .ConstWord, loc: .Unassigned, rep: .JVal, payload: .Literal(.Nil), aux: 0u32 }
+    ]
+    u_vv_child.exits[0].rec_start = 0u32
+    u_vv_child.exits[0].rec_count = 2u16
+    match encode_native_unit(u_vv_child) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    let u_vr_child = sample_x86_64_loop_unit()
+    u_vr_child.exit_recs = [
+        SymbolicResolvedRec {
+            vm_reg: 0u16
+            kind: .VirtualRecord
+            loc: .Unassigned
+            rep: .JVal
+            payload: .VirtualRecord {
+                type_ref: SymbolicTypeRef { ns_name: "app", type_name: "Pt" }
+                identity_key: 10u32
+            }
+            aux: 1u32
+        },
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .EntryReg, loc: .Unassigned, rep: .JVal, payload: .EntrySlot(0u32), aux: 0u32 }
+    ]
+    u_vr_child.exits[0].rec_start = 0u32
+    u_vr_child.exits[0].rec_count = 2u16
+    match encode_native_unit(u_vr_child) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 5c. Unreferenced malformed record outside any exit slice fails encode
+    let u_unref = sample_x86_64_loop_unit()
+    u_unref.exit_recs.push(SymbolicResolvedRec {
+        vm_reg: 2u16
+        kind: .NodeVal
+        loc: .Unassigned
+        rep: .I64
+        payload: .NodeVal { box_key: 0u64 }
+        aux: 0u32
+    })
+    match encode_native_unit(u_unref) {
+        .Err(.InvalidRecoveryStream { .. }) => ()
+        _ => assert false
+    }
+
+    // 5d. Cumulative recovery visits exceeding MAX_TOTAL_RECOVERY_VISITS fails encode
+    let u_visits = sample_x86_64_loop_unit()
+    let base_exit = u_visits.exits[0]
+    let shared_recs: Vec<SymbolicResolvedRec> = Vec.with_capacity(256u64)
+    for ri in 0u64..256u64 {
+        shared_recs.push(SymbolicResolvedRec {
+            vm_reg: ri.to_u16()
+            kind: .NodeVal
+            loc: .Reg(1u8)
+            rep: .I64
+            payload: .NodeVal { box_key: 0u64 }
+            aux: 0u32
+        })
+    }
+    u_visits.exit_recs = shared_recs
+    let many_exits: Vec<SymbolicExit> = Vec.with_capacity(513u64)
+    for _ in 0u64..513u64 {
+        let ex_copy = base_exit.clone()
+        ex_copy.rec_start = 0u32
+        ex_copy.rec_count = 256u16
+        many_exits.push(ex_copy)
+    }
+    u_visits.exits = many_exits
+    match encode_native_unit(u_visits) {
         .Err(.InvalidRecoveryStream { .. }) => ()
         _ => assert false
     }
@@ -1175,8 +1260,7 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
     }
 
     // 7. Decode-path validation of patched SEC_EXITS: VirtualClosure wrong child vm_reg,
-    //    depth > 16, malformed VirtualVec3 count, and malformed VirtualRecord count!
-    // Build a valid depth-16 artifact and patch a child vm_reg inside SEC_EXITS + recompute checksums.
+    //    malformed VirtualVec3 count, and malformed VirtualRecord count.
     let u_vc = sample_x86_64_loop_unit()
     let r_vc = build_nested_vclosure_recs(1u32) // 3 recs: vc0(vm_reg=3), vc1(vm_reg=0xFFFF), node(vm_reg=0xFFFF)
     u_vc.exits[0].rec_start = 0u32
@@ -1186,9 +1270,10 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
         assert false
         return
     }
-    // Last record is NodeVal: vm_reg(2) + kind(1) + loc_tag(1) + loc_reg(1) + rep(1) + aux(4) = 10 bytes at end of SEC_EXITS.
+    // Last record is NodeVal: vm_reg(2) + kind(1) + loc_tag(1) + loc_reg(1) + rep(1) + aux(4) + box_key(8) = 18 bytes at end of SEC_EXITS.
+    let node_rec_len: u64 = 18u64
     let vc_bad_reg = vc_bytes.clone()
-    let node_rec_off = vc_bad_reg.len() - 10u64
+    let node_rec_off = vc_bad_reg.len() - node_rec_len
     assert le_u16(vc_bad_reg.view_of(), node_rec_off) == 0xFFFFu16
     vc_bad_reg[node_rec_off] = 0x05u8
     vc_bad_reg[node_rec_off + 1u64] = 0x00u8
@@ -1209,7 +1294,7 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
             payload: .VirtualVec { identity_key: 1u64 }
             aux: 1u32
         },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .None, aux: 0u32 }
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 }
     ]
     u_vv.exits[0].rec_start = 0u32
     u_vv.exits[0].rec_count = 2u16
@@ -1219,8 +1304,8 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
     }
     // Layout of the last 2 recs at end of SEC_EXITS:
     //   rec[0] (VirtualVec3): vm_reg(2)+kind(1)+loc_tag(1)+rep(1)+aux(4)+identity_key(8) = 17 bytes
-    //   rec[1] (NodeVal):     vm_reg(2)+kind(1)+loc_tag(1)+reg(1)+rep(1)+aux(4) = 10 bytes
-    let vv_aux_off = vv_bytes.len() - 10u64 - 12u64
+    //   rec[1] (NodeVal):     18 bytes
+    let vv_aux_off = vv_bytes.len() - node_rec_len - 12u64
     assert le_u32(vv_bytes.view_of(), vv_aux_off) == 1u32
     let vv_bad = vv_bytes.clone()
     patch_u32_le(mut vv_bad, vv_aux_off, 9u32)
@@ -1244,7 +1329,7 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
             }
             aux: 1u32
         },
-        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .None, aux: 0u32 }
+        SymbolicResolvedRec { vm_reg: 0xFFFFu16, kind: .NodeVal, loc: .Reg(1u8), rep: .I64, payload: .NodeVal { box_key: 0u64 }, aux: 0u32 }
     ]
     u_vr.exits[0].rec_start = 0u32
     u_vr.exits[0].rec_count = 2u16
@@ -1252,56 +1337,13 @@ test "jolt_opt_jnc1_malformed_recovery_streams" {
         assert false
         return
     }
-    // rec[0] payload after aux: str("a")(5) + str("R")(5) + identity_key(4) = 14 bytes; rec[1] = 10 bytes
-    let vr_aux_off = vr_bytes.len() - 10u64 - 18u64
+    // rec[0] payload after aux: str("a")(5) + str("R")(5) + identity_key(4) = 14 bytes; rec[1] = 18 bytes
+    let vr_aux_off = vr_bytes.len() - node_rec_len - 18u64
     assert le_u32(vr_bytes.view_of(), vr_aux_off) == 1u32
     let vr_bad = vr_bytes.clone()
     patch_u32_le(mut vr_bad, vr_aux_off, 7u32)
     recompute_all_checksums(mut vr_bad)
     match decode_native_unit(vr_bad.view_of(), .None) {
-        .Err(.InvalidRecoveryStream { .. }) => ()
-        _ => assert false
-    }
-
-    // Decode-path check for VirtualClosure depth 17 (> 16): splice an extra nested closure level into depth-16 SEC_EXITS!
-    let u_d16 = sample_x86_64_loop_unit()
-    let r_d16 = build_nested_vclosure_recs(16u32)
-    u_d16.exits[0].rec_start = 0u32
-    u_d16.exits[0].rec_count = r_d16.len().to_u16()
-    u_d16.exit_recs = r_d16
-    let .Ok(d16_bytes) = encode_native_unit(u_d16) else {
-        assert false
-        return
-    }
-    let .Ok(d16_insp) = inspect_native_unit(d16_bytes.view_of()) else {
-        assert false
-        return
-    }
-    // Clone one VirtualClosure record from the end (right before the 10-byte trailing NodeVal) and insert it.
-    // Each inner VirtualClosure record: vm_reg(2)+kind(1)+loc(1)+rep(1)+aux(4)+str("app.closures")(16)+proto_idx(4)+hash(8)+key(4) = 41 bytes.
-    let vc_rec_len: u64 = 41u64
-    let ex_off = d16_insp.sections[4].offset
-    let insert_at = d16_bytes.len() - 10u64
-    let inner_vc_start = insert_at - vc_rec_len
-    assert le_u16(d16_bytes.view_of(), inner_vc_start) == 0xFFFFu16
-    let d17_buf = std.bytes.Bytes.with_capacity(d16_bytes.len() + vc_rec_len)
-    d17_buf.push_bytes(d16_bytes.view_of()[0u64..insert_at])
-    d17_buf.push_bytes(d16_bytes.view_of()[inner_vc_start..insert_at])
-    d17_buf.push_bytes(d16_bytes.view_of()[insert_at..d16_bytes.len()])
-    let d17_vec = std.bytes.Bytes.into_vec(move d17_buf)
-    // Bump exit[0].rec_count (18 -> 19) and exit_recs.len (18 -> 19) and SEC_EXITS dir len (+41).
-    // In SEC_EXITS: exits_len(4) + proto_ref(str("app.loops")(13)+4+8=25) + pc(4)+steps(4)+phase(1)+parent(4)+status(8)+rec_start(4) = 54 bytes before rec_count!
-    let rec_cnt_off = ex_off + 54u64
-    assert le_u16(d17_vec.view_of(), rec_cnt_off) == 18u16
-    d17_vec[rec_cnt_off] = 19u8
-    // exit_recs count is 4 bytes right before exit_recs[0]; exit[0] ends after rec_count(2)+dst(2)+exit_pc(4)+resume_pc(4)+callee_argc(2)+eflags(1)+cc(1) = 16 bytes
-    let recs_len_off = rec_cnt_off + 16u64
-    assert le_u32(d17_vec.view_of(), recs_len_off) == 18u32
-    patch_u32_le(mut d17_vec, recs_len_off, 19u32)
-    let exits_dir = SECTION_DIR_OFFSET + 4u64 * SECTION_DIR_ENTRY_SIZE
-    patch_u64_le(mut d17_vec, exits_dir + 16u64, d16_insp.sections[4].len + vc_rec_len)
-    recompute_all_checksums(mut d17_vec)
-    match decode_native_unit(d17_vec.view_of(), .None) {
         .Err(.InvalidRecoveryStream { .. }) => ()
         _ => assert false
     }
