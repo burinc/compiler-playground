@@ -184,8 +184,8 @@ pub enum LirOp {
     StoreI32Scaled
     LoadI16Scaled
     StoreI16Scaled
-    LoadU8Scaled
-    StoreU8Scaled
+    LoadI8Scaled
+    StoreI8Scaled
 
     // Collection loads & selection
     VecLoadJVal
@@ -486,8 +486,8 @@ pub fn lir_op_name(op: LirOp) -> str {
         .StoreI32Scaled => "st.i32.sc"
         .LoadI16Scaled => "ld.i16.sc"
         .StoreI16Scaled => "st.i16.sc"
-        .LoadU8Scaled => "ld.u8.sc"
-        .StoreU8Scaled => "st.u8.sc"
+        .LoadI8Scaled => "ld.i8.sc"
+        .StoreI8Scaled => "st.i8.sc"
         .VecLoadJVal => "vec.ld.jval"
         .VecLoadDefaultJVal => "vec.ld_def.jval"
         .SelectJVal => "select.jval"
@@ -1635,8 +1635,8 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                 .ArrayStoreI32 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreI32Scaled, n)?
                 .ArrayLoadI16 => emit_load_scaled(mut lir, node_to_vreg, .LoadI16Scaled, nid, n.a, n.b, n.aux)?
                 .ArrayStoreI16 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreI16Scaled, n)?
-                .ArrayLoadU8 => emit_load_scaled(mut lir, node_to_vreg, .LoadU8Scaled, nid, n.a, n.b, n.aux)?
-                .ArrayStoreU8 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreU8Scaled, n)?
+                .ArrayLoadI8 => emit_load_scaled(mut lir, node_to_vreg, .LoadI8Scaled, nid, n.a, n.b, n.aux)?
+                .ArrayStoreI8 => emit_store_scaled(mut lir, g, node_to_vreg, .StoreI8Scaled, n)?
                 .VecLoadJVal => {
                     let ex = lower_exit(mut lir, g, node_to_vreg, nid, n.op, blk.flags)?
                     let dst = node_vreg(node_to_vreg, nid)?

@@ -479,7 +479,7 @@ priv fn is_node_ref_b(op: jolt.opt.ir.Opcode) -> bool {
         | .F32Add | .F32Sub | .F32Mul | .F32Div
         | .MathCall2
         | .ArrayBoundsCheck
-        | .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadU8
+        | .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadI8
         | .VecLoadJVal
         | .SetFieldIc | .Nth | .Get | .Conj | .StoreMutCell | .InstanceOf => true
         _ => false
@@ -1389,7 +1389,7 @@ priv fn fact_for_array_elem(tag: jolt.opt.ir.TypeTag) -> jolt.opt.ir.Fact {
         }
         .ArrayByte => jolt.opt.ir.Fact {
             tag: .Int, shape_id: jolt.opt.ir.NO_ID
-            range: jolt.opt.ir.IntRange.from_bounds(0i64, 255i64)
+            range: jolt.opt.ir.IntRange.from_bounds(-128i64, 127i64)
             known_const: false, const_bits: 0u64, non_nil: true
         }
         _ => jolt.opt.ir.Fact.top()
@@ -1403,7 +1403,7 @@ priv fn array_load_op(tag: jolt.opt.ir.TypeTag) -> Option<(jolt.opt.ir.Opcode, j
         .ArrayLong => .Some((.ArrayLoadI64, .I64))
         .ArrayInt => .Some((.ArrayLoadI32, .I64))
         .ArrayShort => .Some((.ArrayLoadI16, .I64))
-        .ArrayByte => .Some((.ArrayLoadU8, .I64))
+        .ArrayByte => .Some((.ArrayLoadI8, .I64))
         _ => .None
     }
 }
@@ -1415,7 +1415,7 @@ priv fn array_store_op(tag: jolt.opt.ir.TypeTag) -> Option<(jolt.opt.ir.Opcode, 
         .ArrayLong => .Some((.ArrayStoreI64, .I64))
         .ArrayInt => .Some((.ArrayStoreI32, .I64))
         .ArrayShort => .Some((.ArrayStoreI16, .I64))
-        .ArrayByte => .Some((.ArrayStoreU8, .I64))
+        .ArrayByte => .Some((.ArrayStoreI8, .I64))
         _ => .None
     }
 }
@@ -2106,7 +2106,18 @@ priv fn emit_unbox_for_store(
         emitted.push(f)
         return f
     }
-    let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, cv, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
+    if (w.nodes[cv.to_u64()].op is .BoxI64Infallible) || (w.nodes[cv.to_u64()].op is .BoxI64Checked) {
+        return w_canon(w, w.nodes[cv.to_u64()].a)
+    }
+    let src_jval = if snap != jolt.opt.ir.NO_ID {
+        let gs = clone_snap_as_type_guard(mut w, snap)
+        let gf = w_new_node(mut w, jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: cv, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID }, fixnum_guard_fact(), orig, gs)
+        emitted.push(gf)
+        gf
+    } else {
+        cv
+    }
+    let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, src_jval, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
     emitted.push(u)
     u
 }
@@ -2133,7 +2144,15 @@ priv fn try_lower_core_op(
             let idx_i64 = if w.nodes[idx.to_u64()].rep is .I64 {
                 idx
             } else {
-                let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, idx, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
+                let idx_jval = if snap != jolt.opt.ir.NO_ID {
+                    let gs = clone_snap_as_type_guard(mut w, snap)
+                    let gf = w_new_node(mut w, jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: idx, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID }, fixnum_guard_fact(), orig, gs)
+                    emitted.push(gf)
+                    gf
+                } else {
+                    idx
+                }
+                let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, idx_jval, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
                 emitted.push(u)
                 u
             }
@@ -2171,7 +2190,15 @@ priv fn try_lower_core_op(
             let idx_i64 = if w.nodes[idx.to_u64()].rep is .I64 {
                 idx
             } else {
-                let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, idx, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
+                let idx_jval = if snap != jolt.opt.ir.NO_ID {
+                    let gs = clone_snap_as_type_guard(mut w, snap)
+                    let gf = w_new_node(mut w, jolt.opt.ir.Node { op: .GuardFixnum, rep: .JVal, flags: jolt.opt.ir.NODE_FLAG_MAY_FAIL, a: idx, b: jolt.opt.ir.NO_ID, aux: jolt.opt.ir.NO_ID }, fixnum_guard_fact(), orig, gs)
+                    emitted.push(gf)
+                    gf
+                } else {
+                    idx
+                }
+                let u = w_new_node(mut w, jolt.opt.ir.Node.mk(.UnboxI64, .I64, idx_jval, jolt.opt.ir.NO_ID, jolt.opt.ir.NO_ID), fact_int(), orig, snap)
                 emitted.push(u)
                 u
             }
@@ -3221,7 +3248,7 @@ pub fn is_inlineable_callee_template(callee: jolt.opt.ir.Graph, max_inline_nodes
         if is_dead(n) { continue }
         match n.op {
             .BailUnsupported | .Deopt | .MakeMutCell | .LoadMutCell | .StoreMutCell
-            | .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8
+            | .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreI8
             | .SetVar | .DefVar | .DefOnce | .SetFieldIc => return false
             _ => ()
         }
@@ -4111,7 +4138,7 @@ priv fn pass_speculate_int_params(mut w: WorkIr) {
                         .ArrayBoundsCheck | .GuardFixnum => {
                             saw_int_use = true
                         }
-                        .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadU8 | .VecLoadJVal => {
+                        .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadI8 | .VecLoadJVal => {
                             if w_canon(w, un.b) == a { saw_int_use = true } else { saw_non_int_use = true }
                         }
                         .VecLoadDefaultJVal => {
@@ -4122,7 +4149,7 @@ priv fn pass_speculate_int_params(mut w: WorkIr) {
                                 saw_non_int_use = true
                             }
                         }
-                        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8 => {
+                        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreI8 => {
                             let s = un.a.to_u64()
                             if un.b >= 3u32 && w_canon(w, w.operands[s + 1u64]) == a {
                                 saw_int_use = true
@@ -4463,7 +4490,7 @@ priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
         .ArrayLoadI64 => fact_for_array_elem(.ArrayLong)
         .ArrayLoadI32 => fact_for_array_elem(.ArrayInt)
         .ArrayLoadI16 => fact_for_array_elem(.ArrayShort)
-        .ArrayLoadU8 => fact_for_array_elem(.ArrayByte)
+        .ArrayLoadI8 => fact_for_array_elem(.ArrayByte)
         .F64ToI64 => fact_int()
         .NewRecord => jolt.opt.ir.Fact {
             tag: .Record, shape_id: n.aux, range: jolt.opt.ir.IntRange.unknown()
@@ -4852,7 +4879,7 @@ priv fn opcode_gvn_id(op: jolt.opt.ir.Opcode) -> u16 {
         .ArrayLoadI64 => 83u16
         .ArrayLoadI32 => 84u16
         .ArrayLoadI16 => 85u16
-        .ArrayLoadU8 => 86u16
+        .ArrayLoadI8 => 86u16
         .EntryCollectionVal => 87u16
         .VecLoadJVal => 88u16
         _ => 0u16
@@ -4861,7 +4888,7 @@ priv fn opcode_gvn_id(op: jolt.opt.ir.Opcode) -> u16 {
 
 priv fn bumps_mem_epoch(op: jolt.opt.ir.Opcode) -> bool {
     match op {
-        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8
+        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreI8
         | .SetVar | .DefVar | .DefOnce | .SetFieldIc | .StoreMutCell
         | .Call | .CallDirectIc | .CallDirectNative | .TailCall | .Apply
         | .ProtocolCallIc | .InvokeStatic | .InvokeMethodIc | .NewInstance | .CallHost => true
@@ -6190,7 +6217,7 @@ priv fn op_operand_rep(op: jolt.opt.ir.Opcode, is_b: bool) -> jolt.opt.ir.Rep {
         | .I64Eq | .I64Lt | .I64Le | .I64Gt | .I64Ge
         | .I64ToF64 | .I64ToF32 | .BoxI64Checked | .BoxI64Infallible
         | .ArrayBoundsCheck => .I64
-        .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadU8 | .VecLoadJVal => {
+        .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadI8 | .VecLoadJVal => {
             if is_b { .I64 } else { .ArrayPtr }
         }
         .F64Add | .F64Sub | .F64Mul | .F64Div | .F64Neg | .F64Abs | .F64Sqrt
@@ -6685,7 +6712,7 @@ priv fn pass_rep_select(mut w: WorkIr) {
             // Ensure operands of specialized or JVal-consuming ops match required reps.
             if is_varargs(n) {
                 let is_store = match n.op {
-                    .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8 => true
+                    .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreI8 => true
                     _ => false
                 }
                 if is_store && n.b == 3u32 {
@@ -6748,14 +6775,14 @@ priv fn is_safepoint_op(op: jolt.opt.ir.Opcode) -> bool {
 
 priv fn is_array_load_op(op: jolt.opt.ir.Opcode) -> bool {
     match op {
-        .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadU8 | .VecLoadJVal => true
+        .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadI8 | .VecLoadJVal => true
         _ => false
     }
 }
 
 priv fn is_array_store_op(op: jolt.opt.ir.Opcode) -> bool {
     match op {
-        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8 | .VecLoadDefaultJVal => true
+        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreI8 | .VecLoadDefaultJVal => true
         _ => false
     }
 }

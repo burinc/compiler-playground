@@ -2492,3 +2492,204 @@ test "opt_a4_diff_collection_loads_vectors_subvecs_maps_records_and_bailouts" {
     }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 10. Pinned byte[] / short[] arrays: signed extension, truncation, return value,
+//     aliasing, empty arrays, and type/bounds/value bailouts
+// ---------------------------------------------------------------------------
+
+test "opt_a4_diff_byte_and_short_arrays_signed_truncation_alias_empty" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+
+            let _ = eval_clj(mut vm, mut rt, """
+(defn byte-sum [^bytes ba]
+  (let [n (alength ba)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (recur (+ i 1) (+ acc (aget ba i)))
+        acc))))
+
+(defn short-sum [^shorts sa]
+  (let [n (alength sa)]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (recur (+ i 1) (+ acc (aget sa i)))
+        acc))))
+
+(defn byte-neg-count [^bytes ba]
+  (let [n (alength ba)]
+    (loop [i 0 c 0]
+      (if (< i n)
+        (recur (+ i 1) (if (< (aget ba i) 0) (+ c 1) c))
+        c))))
+
+(defn byte-aset-ret-and-read [^bytes ba i v]
+  (let [r (aset ba i v)
+        s (aget ba i)]
+    (+ (* r 1000) s)))
+
+(defn short-aset-ret-and-read [^shorts sa i v]
+  (let [r (aset sa i v)
+        s (aget sa i)]
+    (+ (* r 100000) s)))
+
+(defn byte-alias-rw [^bytes a ^bytes b n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [old (aget b i)]
+        (aset a i (+ old 200))
+        (recur (+ i 1) (+ acc (aget b i))))
+      acc)))
+
+(defn short-alias-rw [^shorts a ^shorts b n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [old (aget b i)]
+        (aset a i (+ old 40000))
+        (recur (+ i 1) (+ acc (aget b i))))
+      acc)))
+
+(defn byte-get-at [^bytes ba i] (aget ba i))
+(defn short-get-at [^shorts sa i] (aget sa i))
+(defn byte-set-at [^bytes ba i v] (aset ba i v))
+(defn short-set-at [^shorts sa i v] (aset sa i v))
+(defn byte-len [^bytes ba] (alength ba))
+(defn short-len [^shorts sa] (alength sa))
+(defn dbl-len [^doubles da] (alength da))
+(defn lng-len [^longs la] (alength la))
+(defn dbl-get-at [^doubles da i] (aget da i))
+(defn lng-get-at [^longs la i] (aget la i))
+""")
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+            assert n_comp >= 1u64
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            // Boundary arrays: byte [-128, -1, 0, 127], short [-32768, -1, 0, 32767]
+            let ba_bounds = eval_clj(mut vm, mut rt, "(byte-array [-128 -1 0 127])")
+            jolt.vm.heap.push_root(mut vm.heap, ba_bounds)
+            let sa_bounds = eval_clj(mut vm, mut rt, "(short-array 4 [-32768 -1 0 32767])")
+            jolt.vm.heap.push_root(mut vm.heap, sa_bounds)
+            let ba_empty = eval_clj(mut vm, mut rt, "(byte-array 0)")
+            jolt.vm.heap.push_root(mut vm.heap, ba_empty)
+            let sa_empty = eval_clj(mut vm, mut rt, "(short-array 0)")
+            jolt.vm.heap.push_root(mut vm.heap, sa_empty)
+            let da_empty = eval_clj(mut vm, mut rt, "(double-array 0)")
+            jolt.vm.heap.push_root(mut vm.heap, da_empty)
+            let la_empty = eval_clj(mut vm, mut rt, "(long-array 0)")
+            jolt.vm.heap.push_root(mut vm.heap, la_empty)
+            let str_bad = jolt.vm.heap.alloc_string(mut vm.heap, "bad")
+            jolt.vm.heap.push_root(mut vm.heap, str_bad)
+            let big_long = eval_clj(mut vm, mut rt, "1125899906842625") // > 48-bit fixnum (Long64)
+            jolt.vm.heap.push_root(mut vm.heap, big_long)
+
+            let i0 = mk_i(mut vm, 0i64)
+            let i1 = mk_i(mut vm, 1i64)
+            let i2 = mk_i(mut vm, 2i64)
+            let i3 = mk_i(mut vm, 3i64)
+            let i4 = mk_i(mut vm, 4i64)
+            let im1 = mk_i(mut vm, -1i64)
+            let i255 = mk_i(mut vm, 255i64)
+            let im129 = mk_i(mut vm, -129i64)
+            let i40000 = mk_i(mut vm, 40000i64)
+            let i65535 = mk_i(mut vm, 65535i64)
+
+            // 1. Signed byte & short sums + negative-range branch test (proves -128..127, NOT 0..255!)
+            let ok0 = opt.stats.exits_ok
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-sum", "user", "byte-sum", [ba_bounds], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-neg-count", "user", "byte-neg-count", [ba_bounds], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "short-sum", "user", "short-sum", [sa_bounds], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-empty-sum", "user", "byte-sum", [ba_empty], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "short-empty-sum", "user", "short-sum", [sa_empty], 100_000u64)
+            assert opt.stats.exits_ok >= ok0 + 5u64
+
+            // 2. Store truncation AND original return-value preservation on fresh pair of arrays (interp vs opt)
+            let ba_i1 = eval_clj(mut vm, mut rt, "(byte-array [1 2 3 4])")
+            jolt.vm.heap.push_root(mut vm.heap, ba_i1)
+            let ba_o1 = eval_clj(mut vm, mut rt, "(byte-array [1 2 3 4])")
+            jolt.vm.heap.push_root(mut vm.heap, ba_o1)
+            let r_bi1 = run_interp(mut vm, mut rt, "user", "byte-aset-ret-and-read", [ba_i1, i0, i255])
+            let (r_bo1, _) = run_opt(mut opt, mut vm, mut rt, "user", "byte-aset-ret-and-read", [ba_o1, i0, i255], 100_000u64)
+            assert_same_out(vm, rt, "byte-trunc-255", r_bi1, r_bo1)
+            // Expected: r = 255, stored s = -1 => 255 * 1000 + (-1) = 254999
+            if r_bo1 is .Ok(v) { assert v.as_fixnum() == 254999i64 } else { assert false }
+            let r_bi2 = run_interp(mut vm, mut rt, "user", "byte-aset-ret-and-read", [ba_i1, i1, im129])
+            let (r_bo2, _) = run_opt(mut opt, mut vm, mut rt, "user", "byte-aset-ret-and-read", [ba_o1, i1, im129], 100_000u64)
+            assert_same_out(vm, rt, "byte-trunc-m129", r_bi2, r_bo2)
+            // Expected: r = -129, stored s = 127 => -129 * 1000 + 127 = -128873
+            if r_bo2 is .Ok(v) { assert v.as_fixnum() == -128873i64 } else { assert false }
+
+            let sa_i1 = eval_clj(mut vm, mut rt, "(short-array 4 [1 2 3 4])")
+            jolt.vm.heap.push_root(mut vm.heap, sa_i1)
+            let sa_o1 = eval_clj(mut vm, mut rt, "(short-array 4 [1 2 3 4])")
+            jolt.vm.heap.push_root(mut vm.heap, sa_o1)
+            let r_si1 = run_interp(mut vm, mut rt, "user", "short-aset-ret-and-read", [sa_i1, i0, i40000])
+            let (r_so1, _) = run_opt(mut opt, mut vm, mut rt, "user", "short-aset-ret-and-read", [sa_o1, i0, i40000], 100_000u64)
+            assert_same_out(vm, rt, "short-trunc-40000", r_si1, r_so1)
+            // Expected: r = 40000, stored s = -25536 => 40000 * 100000 + (-25536) = 3999974464
+            if r_so1 is .Ok(v) { assert v.as_fixnum() == 3999974464i64 } else { assert false }
+            let r_si2 = run_interp(mut vm, mut rt, "user", "short-aset-ret-and-read", [sa_i1, i1, i65535])
+            let (r_so2, _) = run_opt(mut opt, mut vm, mut rt, "user", "short-aset-ret-and-read", [sa_o1, i1, i65535], 100_000u64)
+            assert_same_out(vm, rt, "short-trunc-65535", r_si2, r_so2)
+            if r_so2 is .Ok(v) { assert v.as_fixnum() == 6553499999i64 } else { assert false }
+
+            // 3. Aliased byte[] and short[] passed in two separate parameters
+            let ok_alias0 = opt.stats.exits_ok
+            let ba_ai = eval_clj(mut vm, mut rt, "(byte-array [-128 -1 0 127])")
+            jolt.vm.heap.push_root(mut vm.heap, ba_ai)
+            let ba_ao = eval_clj(mut vm, mut rt, "(byte-array [-128 -1 0 127])")
+            jolt.vm.heap.push_root(mut vm.heap, ba_ao)
+            let rai = run_interp(mut vm, mut rt, "user", "byte-alias-rw", [ba_ai, ba_ai, i4])
+            let (rao, _) = run_opt(mut opt, mut vm, mut rt, "user", "byte-alias-rw", [ba_ao, ba_ao, i4], 100_000u64)
+            assert_same_out(vm, rt, "byte-alias-rw", rai, rao)
+            assert_same_out(vm, rt, "byte-alias-post", run_interp(mut vm, mut rt, "user", "byte-sum", [ba_ai]), run_interp(mut vm, mut rt, "user", "byte-sum", [ba_ao]))
+
+            let sa_ai = eval_clj(mut vm, mut rt, "(short-array 4 [-32768 -1 0 32767])")
+            jolt.vm.heap.push_root(mut vm.heap, sa_ai)
+            let sa_ao = eval_clj(mut vm, mut rt, "(short-array 4 [-32768 -1 0 32767])")
+            jolt.vm.heap.push_root(mut vm.heap, sa_ao)
+            let rsai = run_interp(mut vm, mut rt, "user", "short-alias-rw", [sa_ai, sa_ai, i4])
+            let (rsao, _) = run_opt(mut opt, mut vm, mut rt, "user", "short-alias-rw", [sa_ao, sa_ao, i4], 100_000u64)
+            assert_same_out(vm, rt, "short-alias-rw", rsai, rsao)
+            assert_same_out(vm, rt, "short-alias-post", run_interp(mut vm, mut rt, "user", "short-sum", [sa_ai]), run_interp(mut vm, mut rt, "user", "short-sum", [sa_ao]))
+            assert opt.stats.exits_ok >= ok_alias0 + 2u64
+
+            // 4. Empty array safety (alength == 0, aget/aset OOB throws cleanly without null deref)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-empty-len", "user", "byte-len", [ba_empty], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "short-empty-len", "user", "short-len", [sa_empty], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "dbl-empty-len", "user", "dbl-len", [da_empty], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "lng-empty-len", "user", "lng-len", [la_empty], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-empty-oob0", "user", "byte-get-at", [ba_empty, i0], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-empty-oobm1", "user", "byte-get-at", [ba_empty, im1], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "short-empty-oob0", "user", "short-get-at", [sa_empty, i0], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-empty-set0", "user", "byte-set-at", [ba_empty, i0, i1], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "short-empty-set0", "user", "short-set-at", [sa_empty, i0, i1], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "dbl-empty-oob0", "user", "dbl-get-at", [da_empty, i0], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "lng-empty-oob0", "user", "lng-get-at", [la_empty, i0], 100_000u64)
+
+            // 5. Type mismatch, OOB, Long64 value, and non-fixnum index/value bailouts
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-oob-hi", "user", "byte-get-at", [ba_bounds, i4], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-oob-neg", "user", "byte-get-at", [ba_bounds, im1], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "short-oob-hi", "user", "short-get-at", [sa_bounds, i4], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-wrong-arr-short", "user", "byte-get-at", [sa_bounds, i0], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "short-wrong-arr-byte", "user", "short-get-at", [ba_bounds, i3], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-wrong-arr-str", "user", "byte-get-at", [str_bad, i0], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-bad-idx", "user", "byte-get-at", [ba_bounds, str_bad], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-bad-val", "user", "byte-set-at", [ba_o1, i2, str_bad], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "byte-long64-val", "user", "byte-aset-ret-and-read", [ba_o1, i2, big_long], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "short-long64-val", "user", "short-aset-ret-and-read", [sa_o1, i2, big_long], 100_000u64)
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}

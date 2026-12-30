@@ -1437,3 +1437,94 @@ test "jolt_jit_asm_wave4b_call_and_tail_call_stubs_and_overlap" {
         }
     }
 }
+
+test "jolt_jit_asm_arm64_narrow_signed_load_store_encodings" {
+    // Byte-for-byte encodings cross-verified against `clang -target arm64-apple-macos` + `objdump -d`.
+    let a = jolt.jit.arm64_asm.AsmBuf.new()
+    a.ldrsb_x_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.ldrsb_x_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X11)
+    a.ldrsh_x_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.ldrsh_x_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X11)
+    a.strb_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.strb_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X11)
+    a.strh_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X2)
+    a.strh_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X11)
+    let code = assembled_bytes(a.try_finish())
+    assert code.len() == 32u64
+    assert read_u32le(code, 0u64) == 0x38A2_6820u32
+    assert read_u32le(code, 4u64) == 0x38AB_6949u32
+    assert read_u32le(code, 8u64) == 0x78A2_7820u32
+    assert read_u32le(code, 12u64) == 0x78AB_7949u32
+    assert read_u32le(code, 16u64) == 0x3822_6820u32
+    assert read_u32le(code, 20u64) == 0x382B_6949u32
+    assert read_u32le(code, 24u64) == 0x7822_7820u32
+    assert read_u32le(code, 28u64) == 0x782B_7949u32
+
+    // Live ARM64 execution of signed narrow loads & truncating stores via ptr_of_u8_mut / ptr_of_i16_mut.
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let pool = jolt.jit.host.CodePool.new()
+            defer { pool.destroy() }
+            let _ = pool.ensure_ptr_stub()
+
+            // Byte store-then-signed-load: fn(ptr: u64, val: i64) -> i64
+            // Stores val at byte[2] via strb, returns ldrsb(byte[0]) + ldrsb(byte[1]) + ldrsb(byte[2]) + ldrsb(byte[3]).
+            let ab = jolt.jit.arm64_asm.AsmBuf.new()
+            ab.mov_imm64(jolt.jit.arm64_asm.X2, 2u64)
+            ab.strb_reg(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            ab.mov_imm64(jolt.jit.arm64_asm.X2, 0u64)
+            ab.ldrsb_x_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            ab.mov_imm64(jolt.jit.arm64_asm.X2, 1u64)
+            ab.ldrsb_x_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            ab.add_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+            ab.mov_imm64(jolt.jit.arm64_asm.X2, 2u64)
+            ab.ldrsb_x_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            ab.add_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+            ab.mov_imm64(jolt.jit.arm64_asm.X2, 3u64)
+            ab.ldrsb_x_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            ab.add_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+            ab.ret()
+            let cb = assembled_bytes(ab.try_finish())
+            let fb_addr = pool.publish_code_with_chunk(cb).0
+            assert fb_addr != 0u64
+
+            // Short store-then-signed-load: fn(ptr: u64, val: i64) -> i64
+            let as_buf = jolt.jit.arm64_asm.AsmBuf.new()
+            as_buf.mov_imm64(jolt.jit.arm64_asm.X2, 2u64)
+            as_buf.strh_reg(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            as_buf.mov_imm64(jolt.jit.arm64_asm.X2, 0u64)
+            as_buf.ldrsh_x_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            as_buf.mov_imm64(jolt.jit.arm64_asm.X2, 1u64)
+            as_buf.ldrsh_x_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            as_buf.add_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+            as_buf.mov_imm64(jolt.jit.arm64_asm.X2, 2u64)
+            as_buf.ldrsh_x_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            as_buf.add_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+            as_buf.mov_imm64(jolt.jit.arm64_asm.X2, 3u64)
+            as_buf.ldrsh_x_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X2)
+            as_buf.add_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
+            as_buf.ret()
+            let cs = assembled_bytes(as_buf.try_finish())
+            let fs_addr = pool.publish_code_with_chunk(cs).0
+            assert fs_addr != 0u64
+
+            let bytes: Vec<u8> = [0x80u8, 0xFFu8, 0x00u8, 0x7Fu8] // [-128, -1, 0, 127]
+            let bptr = bbp.host.sys.BbpHostSys.ptr_of_u8_mut(pool.ptr_stub_addr, mut bytes.items.slice_mut(0u64, 4u64))
+            // Store 255 -> truncates to -1: -128 + -1 + -1 + 127 = -3
+            let bsum = bbp.host.sys.BbpHostSys.call_enter(fb_addr, bptr, 255i64)
+            let _keep_b = bytes.len()
+            assert bsum == -3i64
+            assert bytes[2] == 0xFFu8
+
+            let shorts: Vec<i16> = [-32768i16, -1i16, 0i16, 32767i16]
+            let sptr = bbp.host.sys.BbpHostSys.ptr_of_i16_mut(pool.ptr_stub_addr, mut shorts.items.slice_mut(0u64, 4u64))
+            // Store 40000 -> truncates to -25536: -32768 + -1 + -25536 + 32767 = -25538
+            let ssum = bbp.host.sys.BbpHostSys.call_enter(fs_addr, sptr, 40000i64)
+            let _keep_s = shorts.len()
+            assert ssum == -25538i64
+            assert shorts[2] == -25536i16
+        }
+    }
+}

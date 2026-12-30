@@ -1706,24 +1706,24 @@ pub fn emit_arm64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<EmittedCode, 
                     let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, x16)?
                     let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, x17)?
                     let rd = gp_dst_reg(dst, x16)?
-                    a.ldrsh_x_reg_scaled(rd, base, idx)
+                    a.ldrsh_x_reg(rd, base, idx)
                     commit_gp_dst(mut a, dst, rd)
                 }
                 .StoreI16Scaled => {
                     let (base, idx, val) = resolve_store_gp_triple(mut a, inst_loc(alloc, inst, 0u16)?, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?)?
-                    a.strh_reg_scaled(val, base, idx)
+                    a.strh_reg(val, base, idx)
                 }
-                .LoadU8Scaled => {
+                .LoadI8Scaled => {
                     let dst = inst_loc(alloc, inst, 0u16)?
                     let base = ensure_gp_in(mut a, inst_loc(alloc, inst, 1u16)?, x16)?
                     let idx = ensure_gp_in(mut a, inst_loc(alloc, inst, 2u16)?, x17)?
                     let rd = gp_dst_reg(dst, x16)?
-                    a.ldrb_reg_scaled(rd, base, idx)
+                    a.ldrsb_x_reg(rd, base, idx)
                     commit_gp_dst(mut a, dst, rd)
                 }
-                .StoreU8Scaled => {
+                .StoreI8Scaled => {
                     let (base, idx, val) = resolve_store_gp_triple(mut a, inst_loc(alloc, inst, 0u16)?, inst_loc(alloc, inst, 1u16)?, inst_loc(alloc, inst, 2u16)?)?
-                    a.strb_reg_scaled(val, base, idx)
+                    a.strb_reg(val, base, idx)
                 }
                 .VecLoadJVal => {
                     let exit_lbl = get_exit_label(exit_labels.view_of(), inst.exit_id)?

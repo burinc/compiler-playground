@@ -356,8 +356,8 @@ pub enum Opcode {
     ArrayStoreI32
     ArrayLoadI16
     ArrayStoreI16
-    ArrayLoadU8
-    ArrayStoreU8
+    ArrayLoadI8
+    ArrayStoreI8
 
     // Records, fields, collections, protocols
     GetFieldIc
@@ -423,7 +423,7 @@ pub fn Opcode.is_terminator(op: Opcode) -> bool {
 
 pub fn Opcode.has_side_effect(op: Opcode) -> bool {
     match op {
-        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8
+        .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreI8
         | .SetVar | .DefVar | .DefOnce | .SetFieldIc | .StoreMutCell
         | .Call | .CallDirectIc | .CallDirectNative | .TailCall | .Apply
         | .ProtocolCallIc | .InvokeStatic | .InvokeMethodIc | .NewInstance | .CallHost
@@ -844,8 +844,8 @@ pub fn opcode_name(op: Opcode) -> str {
         .ArrayStoreI32 => "arr.st.i32"
         .ArrayLoadI16 => "arr.ld.i16"
         .ArrayStoreI16 => "arr.st.i16"
-        .ArrayLoadU8 => "arr.ld.u8"
-        .ArrayStoreU8 => "arr.st.u8"
+        .ArrayLoadI8 => "arr.ld.i8"
+        .ArrayStoreI8 => "arr.st.i8"
         .GetFieldIc => "get_field_ic"
         .SetFieldIc => "set_field_ic"
         .GetKeywordIc => "get_kw_ic"

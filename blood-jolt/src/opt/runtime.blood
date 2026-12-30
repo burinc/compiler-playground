@@ -834,8 +834,8 @@ priv fn is_graph_profitable(g: jolt.opt.ir.Graph, has_lifted_closures: bool) -> 
             match n.op {
                 .CallDirectNative | .MathCall1 | .MathCall2
                 | .VecLoadJVal | .VecLoadDefaultJVal
-                | .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadU8
-                | .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreU8 => {
+                | .ArrayLoadF64 | .ArrayLoadF32 | .ArrayLoadI64 | .ArrayLoadI32 | .ArrayLoadI16 | .ArrayLoadI8
+                | .ArrayStoreF64 | .ArrayStoreF32 | .ArrayStoreI64 | .ArrayStoreI32 | .ArrayStoreI16 | .ArrayStoreI8 => {
                     return true
                 }
                 .I64Add | .I64AddChecked | .I64AddPromote
@@ -2513,16 +2513,20 @@ priv fn prepare_call_table_for_unit(mut opt: OptEngine, uidx: u64, vm: jolt.vm.e
 
 priv fn extract_array_desc(
     stub: u64,
+    empty_stub_ptr: u64,
     mut jvm: jolt.rt.jvm_nio_util.JvmStore,
     kind: u32,
     payload_idx: u32
 ) -> Option<(u64, u64)> needs { bbp.host.sys.BbpHostSys } {
+    if empty_stub_ptr == 0u64 {
+        return .None
+    }
     let pi = payload_idx.to_u64()
     match kind.to_u64() {
         jolt.opt.abi.ARR_KIND_DOUBLE => {
             if pi >= jvm.double_arrays.len() { return .None }
             let len = jvm.double_arrays[pi].len()
-            if len == 0u64 { return .Some((0u64, 0u64)) }
+            if len == 0u64 { return .Some((empty_stub_ptr, 0u64)) }
             let ptr = bbp.host.sys.BbpHostSys.ptr_of_u64_mut(stub, mut jvm.double_arrays[pi].items.slice_mut(0u64, len))
             if ptr == 0u64 { return .None }
             .Some((ptr, len))
@@ -2530,7 +2534,7 @@ priv fn extract_array_desc(
         jolt.opt.abi.ARR_KIND_FLOAT => {
             if pi >= jvm.float_arrays.len() { return .None }
             let len = jvm.float_arrays[pi].len()
-            if len == 0u64 { return .Some((0u64, 0u64)) }
+            if len == 0u64 { return .Some((empty_stub_ptr, 0u64)) }
             let ptr = bbp.host.sys.BbpHostSys.ptr_of_u32_mut(stub, mut jvm.float_arrays[pi].items.slice_mut(0u64, len))
             if ptr == 0u64 { return .None }
             .Some((ptr, len))
@@ -2538,7 +2542,7 @@ priv fn extract_array_desc(
         jolt.opt.abi.ARR_KIND_LONG => {
             if pi >= jvm.long_arrays.len() { return .None }
             let len = jvm.long_arrays[pi].len()
-            if len == 0u64 { return .Some((0u64, 0u64)) }
+            if len == 0u64 { return .Some((empty_stub_ptr, 0u64)) }
             let ptr = bbp.host.sys.BbpHostSys.ptr_of_i64_mut(stub, mut jvm.long_arrays[pi].items.slice_mut(0u64, len))
             if ptr == 0u64 { return .None }
             .Some((ptr, len))
@@ -2546,7 +2550,7 @@ priv fn extract_array_desc(
         jolt.opt.abi.ARR_KIND_INT => {
             if pi >= jvm.int_arrays.len() { return .None }
             let len = jvm.int_arrays[pi].len()
-            if len == 0u64 { return .Some((0u64, 0u64)) }
+            if len == 0u64 { return .Some((empty_stub_ptr, 0u64)) }
             let ptr = bbp.host.sys.BbpHostSys.ptr_of_i32_mut(stub, mut jvm.int_arrays[pi].items.slice_mut(0u64, len))
             if ptr == 0u64 { return .None }
             .Some((ptr, len))
@@ -2554,16 +2558,18 @@ priv fn extract_array_desc(
         jolt.opt.abi.ARR_KIND_SHORT => {
             if pi >= jvm.short_arrays.len() { return .None }
             let len = jvm.short_arrays[pi].len()
-            if len == 0u64 { return .Some((0u64, 0u64)) }
-            // BbpHostSys does not expose ptr_of_i16_mut.
-            .None
+            if len == 0u64 { return .Some((empty_stub_ptr, 0u64)) }
+            let ptr = bbp.host.sys.BbpHostSys.ptr_of_i16_mut(stub, mut jvm.short_arrays[pi].items.slice_mut(0u64, len))
+            if ptr == 0u64 { return .None }
+            .Some((ptr, len))
         }
         jolt.opt.abi.ARR_KIND_BYTE => {
             if pi >= jvm.byte_arrays.len() { return .None }
             let len = jvm.byte_arrays[pi].len()
-            if len == 0u64 { return .Some((0u64, 0u64)) }
-            // BbpHostSys does not expose ptr_of_u8_mut.
-            .None
+            if len == 0u64 { return .Some((empty_stub_ptr, 0u64)) }
+            let ptr = bbp.host.sys.BbpHostSys.ptr_of_u8_mut(stub, mut jvm.byte_arrays[pi].items.slice_mut(0u64, len))
+            if ptr == 0u64 { return .None }
+            .Some((ptr, len))
         }
         _ => .None
     }
@@ -3055,7 +3061,7 @@ priv fn resolve_entry_binds(
                     dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_LEN, dp.read_at(prev_base + jolt.opt.abi.ARRAY_DESC_LEN))
                     dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_KIND, dp.read_at(prev_base + jolt.opt.abi.ARRAY_DESC_KIND))
                 } else {
-                    let .Some((ptr, len)) = extract_array_desc(stub, mut jvm, obj_kind, payload_idx) else {
+                    let .Some((ptr, len)) = extract_array_desc(stub, opt.array_descs.addr, mut jvm, obj_kind, payload_idx) else {
                         return false
                     }
                     dp.write_at(desc_base + jolt.opt.abi.ARRAY_DESC_DATA_PTR, ptr)
@@ -3648,7 +3654,13 @@ priv fn enter_and_run_opt_native(
     let rc = jolt.jit.host.call_native(outer_addr, opt.ctx.addr)
 
     // Keep `jvm` backing array Vecs and `vm.heap.jval_slab` live past `call_native`.
-    let _keep_jvm = jvm.double_arrays.len() + jvm.float_arrays.len() + jvm.long_arrays.len() + jvm.int_arrays.len() + vm.heap.jval_slab.len()
+    let _keep_jvm = jvm.double_arrays.len()
+        + jvm.float_arrays.len()
+        + jvm.long_arrays.len()
+        + jvm.int_arrays.len()
+        + jvm.short_arrays.len()
+        + jvm.byte_arrays.len()
+        + vm.heap.jval_slab.len()
 
     let rem = cp.read_at(jolt.opt.abi.CTX_STEPS_REMAINING)
     let rem_i = rem.to_i64()

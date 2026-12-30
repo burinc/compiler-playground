@@ -594,15 +594,15 @@ pub fn AsmBuf.ldp_x_post(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes
 }
 
 @overflow(wrap)
-pub fn AsmBuf.ldrb_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
+pub fn AsmBuf.ldrsb_x_reg(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
     assert_valid_gp(dst)
     assert_valid_gp(base)
     assert_valid_gp(idx)
-    a.emit_u32(0x3860_6800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | dst.to_u32())
+    a.emit_u32(0x38A0_6800u32 | (idx.to_u32() << 16) | (base.to_u32() << 5) | dst.to_u32())
 }
 
 @overflow(wrap)
-pub fn AsmBuf.strb_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
+pub fn AsmBuf.strb_reg(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
     assert_valid_gp(src)
     assert_valid_gp(base)
     assert_valid_gp(idx)
@@ -610,7 +610,7 @@ pub fn AsmBuf.strb_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
 }
 
 @overflow(wrap)
-pub fn AsmBuf.ldrsh_x_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
+pub fn AsmBuf.ldrsh_x_reg(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
     assert_valid_gp(dst)
     assert_valid_gp(base)
     assert_valid_gp(idx)
@@ -618,7 +618,7 @@ pub fn AsmBuf.ldrsh_x_reg_scaled(mut a: AsmBuf, dst: u8, base: u8, idx: u8) {
 }
 
 @overflow(wrap)
-pub fn AsmBuf.strh_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
+pub fn AsmBuf.strh_reg(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
     assert_valid_gp(src)
     assert_valid_gp(base)
     assert_valid_gp(idx)

@@ -287,12 +287,16 @@ priv fn tag_val_to_array_hint(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) ->
         if s == "floats" || s == "[F" { return .ArrayFloat }
         if s == "longs" || s == "[J" { return .ArrayLong }
         if s == "ints" || s == "[I" { return .ArrayInt }
+        if s == "shorts" || s == "[S" { return .ArrayShort }
+        if s == "bytes" || s == "[B" { return .ArrayByte }
     } else if v.is_string() {
         let s: view str = jolt.vm.intern.get_str_view(heap.intern.strings, v.as_string_id())
         if s == "doubles" || s == "[D" { return .ArrayDouble }
         if s == "floats" || s == "[F" { return .ArrayFloat }
         if s == "longs" || s == "[J" { return .ArrayLong }
         if s == "ints" || s == "[I" { return .ArrayInt }
+        if s == "shorts" || s == "[S" { return .ArrayShort }
+        if s == "bytes" || s == "[B" { return .ArrayByte }
     }
     .Any
 }
