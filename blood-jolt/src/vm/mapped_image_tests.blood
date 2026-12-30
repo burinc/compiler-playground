@@ -1557,6 +1557,47 @@ test "jolt_mapped_image_review_regressions_s2_s6" {
         let .Ok(v33_bytes) = freeze_mapped_vm(vm_v33, TEST_FP) else { tmp.close_quiet(); assert false; return }
         expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_vec33.jimg"), v33_bytes.view_of(), TEST_FP, "tree coverage")
 
+        // S3d: Classic Internal root with partial 1-element leaf, shift=5, tail_len=32, count=33.
+        let vm_vc = jolt.vm.eval.Vm.new()
+        let vc = jolt.vm.ops.vec_empty(vm_vc.heap)
+        for vi in 0..64 {
+            let .Ok(nv) = jolt.vm.ops.vec_conj(mut vm_vc.heap, vc, jolt.vm.value.JVal.fixnum(vi.to_i64())) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            vc = nv
+        }
+        let vc_oid = vc.as_obj_id().to_u64()
+        let (vc_meta, vc_root, vc_tail_off, vc_hash_cache, vc_shift, vc_tail_len, vc_has_hash) = match vm_vc.heap.objs[vc_oid].obj {
+            .Vector { meta, root, tail_off, hash_cache, shift, tail_len, has_hash, .. } => (meta, root, tail_off, hash_cache, shift, tail_len, has_hash)
+            _ => { tmp.close_quiet(); assert false; return }
+        }
+        let vc_leaf = match vm_vc.heap.vec_nodes[vc_root.to_u64()].kind {
+            .Internal { children } => children[0]
+            _ => { tmp.close_quiet(); assert false; return }
+        }
+        let vc_leaf_off = match vm_vc.heap.vec_nodes[vc_leaf.to_u64()].kind {
+            .Leaf { off, .. } => off
+            _ => { tmp.close_quiet(); assert false; return }
+        }
+        let bad_leaf = jolt.vm.heap.alloc_vec_node(mut vm_vc.heap, 0u64, .Leaf { off: vc_leaf_off, len: 1u8 })
+        let bad_root = jolt.vm.heap.alloc_vec_node(mut vm_vc.heap, 0u64, .Internal { children: [bad_leaf] })
+        vm_vc.heap.objs[vc_oid].obj = .Vector {
+            meta: vc_meta
+            count: 33u32
+            root: bad_root
+            tail_off: vc_tail_off
+            hash_cache: vc_hash_cache
+            shift: vc_shift
+            tail_len: vc_tail_len
+            has_hash: vc_has_hash
+        }
+        let vvc = jolt.vm.var_ns.intern_var(mut vm_vc.env, "user", "vc")
+        jolt.vm.var_ns.set_var_root(mut vm_vc.env, vvc, vc)
+        let .Ok(vc_bytes) = freeze_mapped_vm(vm_vc, TEST_FP) else { tmp.close_quiet(); assert false; return }
+        expect_thaw_err_from_bytes(pjoin(tmp.path(), "bad_vec_classic_partial.jimg"), vc_bytes.view_of(), TEST_FP, "multiple of 32")
+
         // S3b: Out-of-bounds SubVec (end > Vector count) and inverted SubVec (start > end).
         let vm_sv = jolt.vm.eval.Vm.new()
         let backing = jolt.vm.ops.vec_from_slice(mut vm_sv.heap, [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)])

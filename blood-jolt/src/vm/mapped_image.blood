@@ -4845,6 +4845,22 @@ priv fn validate_and_remap_heap_objs(
                     if covered != tree_count.to_u64() {
                         return .Err("Vector[$i] tree coverage $covered != count - tail_len ($tree_count)")
                     }
+                    if heap.vec_nodes[root.to_u64()].kind is .Internal { .. } {
+                        if (tree_count & 0x1fu32) != 0u32 {
+                            return .Err("Vector[$i] classic Internal root tree coverage $tree_count is not a multiple of 32")
+                        }
+                        let spine = root
+                        let lv = shift
+                        while lv > 0u8 {
+                            match heap.vec_nodes[spine.to_u64()].kind {
+                                .Internal { children } => {
+                                    spine = children[children.len() - 1u64]
+                                    lv -= 5u8
+                                }
+                                _ => return .Err("Vector[$i] classic Internal root has non-Internal node on right spine")
+                            }
+                        }
+                    }
                 } else if root != jolt.vm.value.NO_ID {
                     return .Err("tail-only Vector[$i] has non-NO_ID root $root")
                 }
