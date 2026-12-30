@@ -2834,7 +2834,7 @@ priv fn thaw_app_snapshot_impl(
     })
 }
 
-priv fn cleanup_io_fds(mut rt: jolt.rt.core_natives.RuntimeHost) needs { std.sys.Fs } {
+pub fn cleanup_io_fds(mut rt: jolt.rt.core_natives.RuntimeHost) needs { std.sys.Fs } {
     for i in 0u64..rt.jvm.fis_list.len() {
         let raw = rt.jvm.fis_list[i].raw_fd
         if raw >= 0i32 {

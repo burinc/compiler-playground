@@ -323,6 +323,10 @@ priv fn hash_sym_jval(h: u64, vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> u64
     }
     if v.is_class() {
         let cid = v.as_class_id()
+        if cid >= jolt.vm.var_ns.CLASS_USER_BASE {
+            let tid = cid - jolt.vm.var_ns.CLASS_USER_BASE
+            return hash_sym_type(fnv1a_byte(h, 21u8), vm, tid)
+        }
         let cname = jolt.vm.var_ns.class_name(cid)
         if !cname.is_empty() {
             return fnv1a_str(fnv1a_byte(h, 2u8), cname)
@@ -339,12 +343,25 @@ priv fn hash_sym_jval(h: u64, vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> u64
     if v.is_var() {
         return hash_sym_var(fnv1a_byte(h, 4u8), vm, v.as_var_id())
     }
+    if v.is_sym_spelling() {
+        let su = v.as_sym_spelling_id().to_u64()
+        if su < vm.heap.intern.sym_spellings.entries.len() {
+            return fnv1a_str(fnv1a_byte(h, 5u8), vm.heap.intern.sym_spellings.entries[su].full)
+        }
+        return fnv1a_u32(fnv1a_byte(h, 50u8), v.as_sym_spelling_id())
+    }
+    if v.is_host_fn() {
+        return hash_sym_host(fnv1a_byte(h, 10u8), vm, v.as_host_fn_id())
+    }
     if v.is_obj() {
         let ou = v.as_obj_id().to_u64()
         if ou < vm.heap.objs.len() && vm.heap.objs[ou].alive {
             match vm.heap.objs[ou].obj {
                 .Long64(n) => return fnv1a_u64(fnv1a_byte(h, 6u8), n.to_u64())
-                .RawDouble { bits, .. } => return fnv1a_u64(fnv1a_byte(h, 7u8), bits)
+                .RawDouble { bits, boxed } => {
+                    let x = fnv1a_byte(fnv1a_byte(h, 7u8), if boxed { 1u8 } else { 0u8 })
+                    return fnv1a_u64(x, bits)
+                }
                 .Symbol { spelling_id, .. } => {
                     let su = spelling_id.to_u64()
                     if su < vm.heap.intern.sym_spellings.entries.len() {
@@ -357,6 +374,8 @@ priv fn hash_sym_jval(h: u64, vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> u64
         }
         return fnv1a_byte(h, 90u8)
     }
+    // Inline IEEE 754 f64 (Double), Float32, Fixnum, Nil, Bool, Char, Sentinel:
+    // all have canonical value-only bit representations in `v.word`.
     fnv1a_u64(fnv1a_byte(h, 0u8), v.word)
 }
 
@@ -389,6 +408,16 @@ priv fn hash_canonical_proto_bytecode(vm: jolt.vm.eval.Vm, pid: u32, depth: u32)
     for ii in 0u64..insns.len() {
         let ins = insns[ii]
         match ins.op {
+            jolt.vm.bytecode.OP_LOAD_CONST => {
+                h = fnv1a_byte(h, ins.op)
+                h = fnv1a_u32(h, ins.a.to_u32())
+                let ci = ins.bx.to_u64()
+                if ci < proto.consts.len() {
+                    h = hash_sym_jval(fnv1a_byte(h, 1u8), vm, proto.consts[ci])
+                } else {
+                    h = fnv1a_u32(fnv1a_byte(h, 0xFEu8), ins.bx)
+                }
+            }
             jolt.vm.bytecode.OP_JUMP | jolt.vm.bytecode.OP_JUMP_IF_FALSY
             | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY | jolt.vm.bytecode.OP_JUMP_IF_NIL
             | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => {
@@ -1138,23 +1167,39 @@ priv fn read_training_profile_file_impl(
 // Pure read-only live-VM hot-region collector (ZERO mutation of vm/heap/vars)
 // ---------------------------------------------------------------------------
 
-priv fn resolve_symbolic_proto_index(
-    vm: jolt.vm.eval.Vm,
+@derive(Eq, Hash)
+priv struct CanonicalProtoOrdinalKey {
+    ns_name: str
+    proto_name: str
+    proto_bytecode_hash: u64
+}
+
+priv fn resolve_proto_ns_name(
+    proto: jolt.vm.bytecode.FnProto,
     pid: u32,
-    ns_name: str,
-    fallback_ordinal: u32
-) -> u32 {
-    if vm.load_state.proto_provenance.get_view(pid) is .Some(prov) {
-        let su = prov.ns_slot.to_u64()
-        if su < vm.load_state.ns_summaries.len() {
-            if vm.load_state.ns_summaries[su] is .Some(loaded) {
-                if loaded.ns_name == ns_name {
-                    return prov.local_proto_idx
-                }
-            }
-        }
+    var_names: Map<u32, (str, str)>
+) -> str {
+    if !proto.ns_name.is_empty() {
+        proto.ns_name.clone()
+    } else if var_names.get_cloned(pid) is .Some(pair) {
+        pair.0
+    } else {
+        ""
     }
-    fallback_ordinal
+}
+
+priv fn resolve_proto_name(
+    proto: jolt.vm.bytecode.FnProto,
+    pid: u32,
+    var_names: Map<u32, (str, str)>
+) -> str {
+    if !proto.name.is_empty() && proto.name != "fn" {
+        proto.name.clone()
+    } else if var_names.get_cloned(pid) is .Some(pair) {
+        pair.1
+    } else {
+        proto.name.clone()
+    }
 }
 
 priv fn build_proto_var_names(vm: jolt.vm.eval.Vm) -> Map<u32, (str, str)> {
@@ -1195,7 +1240,7 @@ priv fn collect_training_profile_from_vm_impl(
 ) -> TrainingProfile {
     let records: Vec<HotRegionRecord> = []
     let seen: Set<RecordIdentityKey> = Set.new()
-    let ns_ordinals: Map<str, u32> = Map.new()
+    let canonical_ordinals: Map<CanonicalProtoOrdinalKey, u32> = Map.new()
     let var_names = build_proto_var_names(vm)
 
     let start_idx = first_user_proto_id.to_u64()
@@ -1204,23 +1249,23 @@ priv fn collect_training_profile_from_vm_impl(
     if start_idx < total_protos {
         for pu in start_idx..total_protos {
             let proto = vm.protos[pu]
-            let pid = pu.to_u32()
-            let ns_name = if !proto.ns_name.is_empty() {
-                proto.ns_name.clone()
-            } else if var_names.get_cloned(pid) is .Some(pair) {
-                pair.0
-            } else {
-                ""
-            }
-            if ns_name.is_empty() {
-                continue
-            }
-            let ordinal = ns_ordinals.get_cloned(ns_name) ?? 0u32
-            ns_ordinals.insert(ns_name.clone(), saturating_add_u32(ordinal, 1u32))
-
             if proto.jit_disabled || proto.code.is_empty() || proto.arities.is_empty() {
                 continue
             }
+            let pid = pu.to_u32()
+            let ns_name = resolve_proto_ns_name(proto, pid, var_names)
+            if ns_name.is_empty() {
+                continue
+            }
+            let proto_name = resolve_proto_name(proto, pid, var_names)
+            let proto_bytecode_hash = hash_canonical_proto_bytecode(vm, pid, 0u32)
+            let ord_key = CanonicalProtoOrdinalKey {
+                ns_name: ns_name.clone()
+                proto_name: proto_name.clone()
+                proto_bytecode_hash
+            }
+            let proto_index = canonical_ordinals.get_cloned(ord_key) ?? 0u32
+            canonical_ordinals.insert(move ord_key, saturating_add_u32(proto_index, 1u32))
 
             let fn_hot = proto.call_count > 0u64 && proto.call_count >= min_calls
             let loop_hot = proto.backedge_count > 0u64 && proto.backedge_count >= min_backedges
@@ -1228,15 +1273,6 @@ priv fn collect_training_profile_from_vm_impl(
                 continue
             }
 
-            let proto_name = if !proto.name.is_empty() && proto.name != "fn" {
-                proto.name.clone()
-            } else if var_names.get_cloned(pid) is .Some(pair) {
-                pair.1
-            } else {
-                proto.name.clone()
-            }
-            let proto_index = resolve_symbolic_proto_index(vm, pid, ns_name, ordinal)
-            let proto_bytecode_hash = hash_canonical_proto_bytecode(vm, pid, 0u32)
             let total_weight = saturating_add_u64(proto.call_count, proto.backedge_count)
 
             if fn_hot {
@@ -1416,6 +1452,7 @@ priv fn select_precompile_targets_impl(
 @derive(Eq, Hash)
 priv struct ProtoMatchKey {
     ns_name: str
+    proto_name: str
     proto_index: u32
     proto_bytecode_hash: u64
 }
@@ -1452,33 +1489,32 @@ priv fn match_training_targets_to_vm_impl(
     }
 
     let var_names = build_proto_var_names(vm)
-    let ns_ordinals: Map<str, u32> = Map.new()
+    let canonical_ordinals: Map<CanonicalProtoOrdinalKey, u32> = Map.new()
     let by_key: Map<ProtoMatchKey, Vec<u32>> = Map.new()
 
     for pu in start_idx..total_protos {
         let proto = vm.protos[pu]
-        let pid = pu.to_u32()
-        let ns_name = if !proto.ns_name.is_empty() {
-            proto.ns_name.clone()
-        } else if var_names.get_cloned(pid) is .Some(pair) {
-            pair.0
-        } else {
-            ""
-        }
-        if ns_name.is_empty() || !wanted_ns.contains(ns_name) {
-            continue
-        }
-        let ordinal = ns_ordinals.get_cloned(ns_name) ?? 0u32
-        ns_ordinals.insert(ns_name.clone(), saturating_add_u32(ordinal, 1u32))
-
         if proto.jit_disabled || proto.code.is_empty() || proto.arities.is_empty() {
             continue
         }
-
-        let proto_index = resolve_symbolic_proto_index(vm, pid, ns_name, ordinal)
+        let pid = pu.to_u32()
+        let ns_name = resolve_proto_ns_name(proto, pid, var_names)
+        if ns_name.is_empty() || !wanted_ns.contains(ns_name) {
+            continue
+        }
+        let proto_name = resolve_proto_name(proto, pid, var_names)
         let proto_bytecode_hash = hash_canonical_proto_bytecode(vm, pid, 0u32)
+        let ord_key = CanonicalProtoOrdinalKey {
+            ns_name: ns_name.clone()
+            proto_name: proto_name.clone()
+            proto_bytecode_hash
+        }
+        let proto_index = canonical_ordinals.get_cloned(ord_key) ?? 0u32
+        canonical_ordinals.insert(move ord_key, saturating_add_u32(proto_index, 1u32))
+
         let mk = ProtoMatchKey {
             ns_name: move ns_name
+            proto_name: move proto_name
             proto_index
             proto_bytecode_hash
         }
@@ -1498,6 +1534,7 @@ priv fn match_training_targets_to_vm_impl(
         let rec = targets[ti]
         let mk = ProtoMatchKey {
             ns_name: rec.ns_name.clone()
+            proto_name: rec.proto_name.clone()
             proto_index: rec.proto_index
             proto_bytecode_hash: rec.proto_bytecode_hash
         }

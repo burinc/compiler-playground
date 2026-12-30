@@ -2871,6 +2871,21 @@ test "jolt_cli_e2e_app_snapshot_restore_hooks_init_once_and_cold_features" {
     } }
 }
 
+priv fn count_files_with_ext_recursive(dir: str, ext: str) -> u64 needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).unwrap_or([])
+    let n: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let full = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            n += count_files_with_ext_recursive(full, ext)
+        } else if ext.is_empty() || e.name.ends_with(ext) {
+            n += 1u64
+        }
+    }
+    n
+}
+
 test "jolt_cli_e2e_training_isolation_pgo_cache_and_corrupt_snapshot" {
     if !opt_host_supported() { return }
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
@@ -2885,6 +2900,13 @@ test "jolt_cli_e2e_training_isolation_pgo_cache_and_corrupt_snapshot" {
             std.path.join(src_dir, "core.clj"),
             """
             (ns pgoapp.core)
+
+            (defmacro expand-training-flag []
+              (boolean (some-> (find-var 'jolt.snapshot/*training-active*) deref)))
+
+            ;; Expanded at compile time: MUST be false in production JBC1 cache, even if
+            ;; cold training ran first against the same cache_dir (S2).
+            (def expanded-during-training (expand-training-flag))
 
             (def state-atom (atom :clean))
 
@@ -2911,66 +2933,95 @@ test "jolt_cli_e2e_training_isolation_pgo_cache_and_corrupt_snapshot" {
                     ;; Deliberate training side effects that MUST NOT leak into shipped .japp!
                     (reset! state-atom :tainted-by-training)
                     (spit "$train_side_file" "TRAINED\n")
-                    (println "TRAIN" (hot-loop 1500) (some-> (find-var 'jolt.snapshot/*training-active*) deref)))
-                  (prn [@state-atom (hot-loop 2200) (cold-numeric 40)]))))
+                    ;; Run 2500 iterations (> DEFAULT_TIER2_THRESHOLD 1024) to verify S4:
+                    ;; Tier 2 stays disabled during training capture so backedge_count reaches 2500.
+                    (println "TRAIN" (hot-loop 2500) expanded-during-training (some-> (find-var 'jolt.snapshot/*training-active*) deref)))
+                  (prn [@state-atom expanded-during-training (hot-loop 2200) (cold-numeric 40)]))))
             """
         )
 
         let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache_base"), false, false, false)
 
-        // Plain launch ground truth (in-process fresh VM via run_captured).
-        let (c_plain, o_plain, e_plain) = run_captured(["run", "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
-        assert_msg(c_plain == 0, "plain serve failed: e='$e_plain'")
-        assert_msg(o_plain.starts_with("[:clean "), "expected :clean in plain serve: '$o_plain'")
-
-        // 1. Collect training profiles via JOLT_TRAIN_OUT (env) and --train-out (CLI).
+        // 1. S2 + S4: Start with ONE initially empty production JBC1 cache_dir (aot_cache_enabled = true,
+        //    tier2_enabled = true). Run cold training first and verify:
+        //    - training macro saw *training-active* = true,
+        //    - production cache_dir was NOT polluted by training (0 files / 0 .jbc1),
+        //    - long-running loop recorded full backedge_count >= 2500 (passed --train-min-backedges 2000).
+        let prod_cache_dir = std.path.join(tmp.path(), "prod_jbc_cache")
         let train1 = std.path.join(tmp.path(), "profiles/run1.jtr1")
         let train2 = std.path.join(tmp.path(), "profiles/run2.jtr1")
-        let cfg_train = mk_env_cfg(std.path.join(tmp.path(), "cache_tr"), false, false, false)
+        let cfg_train = mk_env_cfg(prod_cache_dir, true, false, false)
+        cfg_train.tier2_enabled = true
         cfg_train.train_out_path = .Some(train1.clone())
 
-        let (ct1, ot1, et1) = run_captured(["run", "--stats", "-m", "pgoapp.core", "train"], tmp.path(), cfg_train, "")
+        let (ct1, ot1, et1) = run_captured(
+            ["run", "--stats", "--train-min-backedges", "2000", "-m", "pgoapp.core", "train"],
+            tmp.path(),
+            cfg_train,
+            ""
+        )
         assert_msg(ct1 == 0, "training run #1 failed: c=$ct1 o='$ot1' e='$et1'")
-        assert_msg(ot1.contains("TRAIN ") && ot1.contains(" true"), "expected *training-active*=true during training: '$ot1'")
+        assert_msg(ot1.contains("TRAIN ") && ot1.contains(" true true"), "expected *training-active*=true at expand+run time during training: '$ot1'")
         assert_msg(et1.contains("JTR1 training profile:"), "expected training summary in --stats: '$et1'")
+        assert_msg(count_files_with_ext_recursive(prod_cache_dir, "") == 0u64, "S2 violation: training polluted production cache_dir")
 
-        let (ct2, ot2, et2) = run_captured(["run", "--train-out", train2.clone(), "-m", "pgoapp.core", "train"], tmp.path(), base_cfg, "")
+        let (ct2, ot2, et2) = run_captured(
+            ["run", "--train-out", train2.clone(), "--train-min-backedges", "2000", "-m", "pgoapp.core", "train"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
         assert_msg(ct2 == 0 && ot2 == ot1, "training run #2 failed: c=$ct2 o='$ot2' e='$et2'")
 
-        // Validate collected JTR1 profile: hot functions present, cold-numeric absent!
+        // Validate collected JTR1 profile: hot-step and hot-loop (with backedge_count >= 2500) present, cold-numeric absent!
         let .Ok(prof1) = jolt.opt.training.read_training_profile_file(train1) else {
             tmp.close_quiet()
             assert_msg(false, "failed to read train1.jtr1")
             return
         }
         assert_msg(!prof1.records.is_empty(), "expected non-empty training profile")
-        let saw_hot = false
+        let saw_hot_step = false
+        let saw_hot_loop_be = false
         let saw_cold = false
         for r in prof1.records {
-            if r.proto_name == "hot-loop" || r.proto_name == "hot-step" {
-                saw_hot = true
+            if r.proto_name == "hot-step" {
+                saw_hot_step = true
+            }
+            if r.proto_name == "hot-loop" && (r.kind is .NaturalLoop) && r.backedge_count >= 2500u64 {
+                saw_hot_loop_be = true
             }
             if r.proto_name == "cold-numeric" {
                 saw_cold = true
             }
         }
-        assert_msg(saw_hot, "training profile must include hot-loop/hot-step")
+        assert_msg(saw_hot_step, "training profile must include hot-step")
+        assert_msg(saw_hot_loop_be, "S4 violation: training profile must include hot-loop NaturalLoop with backedge_count >= 2500")
         assert_msg(!saw_cold, "training profile must NOT include cold-numeric")
 
-        // 2. Trained-code-only standalone mode: `jolt compile --training ... --native-cache ... --compile-only`
-        //    followed by warm `JOLT_NATIVE_CACHE=... jolt run`.
+        // Now populate warm JBC1 + JOS1 summaries in prod_cache_dir via clean production run.
+        let cfg_prod_warm = mk_env_cfg(prod_cache_dir, true, false, false)
+        cfg_prod_warm.opt_summaries_enabled = true
+        let (c_plain, o_plain, e_plain) = run_captured(["run", "--summary", "-m", "pgoapp.core", "serve"], tmp.path(), cfg_prod_warm, "")
+        assert_msg(c_plain == 0, "plain warm-populate serve failed: e='$e_plain'")
+        assert_msg(o_plain.starts_with("[:clean false "), "expected [:clean false ...] in plain serve (macro unpolluted): '$o_plain'")
+        assert_msg(count_files_with_ext_recursive(prod_cache_dir, ".jbc1") >= 1u64, "expected .jbc1 artifacts in warm prod_cache_dir")
+
+        // 2. S1 + Trained-code-only standalone mode on WARM JBC1 cache:
+        //    `jolt compile --training ... --native-cache ... --compile-only` loads from warm JBC1,
+        //    matches ALL cold-trained hot functions, and writes `.jnc1` artifacts!
         let ncache_only = std.path.join(tmp.path(), "ncache_trained_only")
         let (cc_only, _, ec_only) = run_captured(
             ["compile", "--stats", "--compile-only", "--require-native", "--training", train1.clone(), "--training", train2.clone(), "--native-cache", ncache_only.clone(), "-m", "pgoapp.core"],
             tmp.path(),
-            base_cfg,
+            cfg_prod_warm,
             ""
         )
-        assert_msg(cc_only == 0, "trained-code-only compile failed: c=$cc_only e='$ec_only'")
+        assert_msg(cc_only == 0, "warm JBC1 trained-code-only compile failed: c=$cc_only e='$ec_only'")
         assert_msg(ec_only.contains("JTR1 training profile: runs=2"), "expected merged runs=2 summary: '$ec_only'")
+        assert_msg(ec_only.contains("selected=${prof1.records.len()} matched=${prof1.records.len()}"), "S1 violation: expected all hot functions matched on warm JBC1: '$ec_only'")
         assert_msg(count_jnc1_in_dir(ncache_only) >= 1u64, "trained-code-only compile must write .jnc1 files")
 
-        let cfg_nc_only = mk_env_cfg(std.path.join(tmp.path(), "cache_nco"), false, false, false)
+        let cfg_nc_only = mk_env_cfg(prod_cache_dir, true, false, false)
         cfg_nc_only.native_cache_dir = .Some(ncache_only.clone())
         let (cw_only, ow_only, ew_only) = run_captured(["run", "--stats", "-m", "pgoapp.core", "serve"], tmp.path(), cfg_nc_only, "")
         assert_msg(cw_only == 0 && ow_only == o_plain, "trained-code-only warm launch mismatch: c=$cw_only o='$ow_only' ref='$o_plain' e='$ew_only'")
@@ -2978,17 +3029,18 @@ test "jolt_cli_e2e_training_isolation_pgo_cache_and_corrupt_snapshot" {
         assert_msg((extract_ncache_u64(ew_only, "writes") ?? 1u64) == 0u64, "trained-code-only warm launch expected writes=0: '$ew_only'")
         assert_msg(ew_only.contains("ssa_lifts=0"), "trained-code-only warm launch expected ssa_lifts=0: '$ew_only'")
 
-        // 3. Snapshot + trained code (`jolt snapshot --training ... --native-cache ... -o app.japp -m pgoapp.core`):
-        //    Training side effects MUST NOT leak into .japp, AND warm restore hits the JNC1 cache!
+        // 3. S6 + Snapshot + trained code with `--summary` on warm JBC1+JOS1 cache:
+        //    Training side effects MUST NOT leak into .japp, AND restored JOLT_APP_IMAGE launch
+        //    hits the JNC1 cache (`hits >= 1`, `writes == 0`, `ssa_lifts=0`) despite `--summary`!
         let snap_path = std.path.join(tmp.path(), "pgoapp.japp")
         let ncache_snap = std.path.join(tmp.path(), "ncache_snap")
         let (cs, _, es) = run_captured(
-            ["snapshot", "--stats", "-o", snap_path.clone(), "--training", train1, "--training", train2, "--native-cache", ncache_snap.clone(), "-m", "pgoapp.core"],
+            ["snapshot", "--stats", "--summary", "-o", snap_path.clone(), "--training", train1.clone(), "--training", train2.clone(), "--native-cache", ncache_snap.clone(), "-m", "pgoapp.core"],
             tmp.path(),
-            base_cfg,
+            cfg_prod_warm,
             ""
         )
-        assert_msg(cs == 0, "snapshot + training build failed: c=$cs e='$es'")
+        assert_msg(cs == 0, "snapshot + training --summary build failed: c=$cs e='$es'")
         assert_msg(es.contains("snapshot training:") && es.contains("JTR1 training profile: runs=2"), "missing snapshot training stats: '$es'")
         assert_msg(count_jnc1_in_dir(ncache_snap) >= 1u64, "snapshot + training must populate .jnc1 cache")
 
@@ -2997,10 +3049,32 @@ test "jolt_cli_e2e_training_isolation_pgo_cache_and_corrupt_snapshot" {
         cfg_both.native_cache_dir = .Some(ncache_snap.clone())
         let (cw_both, ow_both, ew_both) = run_captured(["run", "--stats", "-m", "pgoapp.core", "serve"], tmp.path(), cfg_both, "")
         assert_msg(cw_both == 0 && ow_both == o_plain, "snapshot+trained warm launch mismatch: c=$cw_both o='$ow_both' ref='$o_plain' e='$ew_both'")
-        assert_msg(ow_both.starts_with("[:clean ") && !ow_both.contains("tainted"), "training side effect leaked into .japp state: '$ow_both'")
-        assert_msg((extract_ncache_u64(ew_both, "hits") ?? 0u64) >= 1u64, "snapshot+trained warm launch expected hits>=1: '$ew_both'")
-        assert_msg((extract_ncache_u64(ew_both, "writes") ?? 1u64) == 0u64, "snapshot+trained warm launch expected writes=0: '$ew_both'")
+        assert_msg(ow_both.starts_with("[:clean false ") && !ow_both.contains("tainted"), "training side effect leaked into .japp state: '$ow_both'")
+        assert_msg((extract_ncache_u64(ew_both, "hits") ?? 0u64) >= 1u64, "S6 violation: snapshot+trained (--summary) warm launch expected hits>=1: '$ew_both'")
+        assert_msg((extract_ncache_u64(ew_both, "writes") ?? 1u64) == 0u64, "S6 violation: snapshot+trained (--summary) warm launch expected writes=0: '$ew_both'")
         assert_msg(ew_both.contains("ssa_lifts=0"), "snapshot+trained warm launch expected ssa_lifts=0: '$ew_both'")
+
+        // 3b. S5: Supplying an existing regular file as --native-cache fails immediately with exit 1
+        //     in BOTH `jolt snapshot --training` and `jolt compile --compile-only --training --require-native`.
+        let bad_ncache_file = std.path.join(tmp.path(), "not_a_dir_ncache")
+        write_text_checked(bad_ncache_file, "regular-file-not-dir\n")
+        let bad_snap_out = std.path.join(tmp.path(), "bad_ncache_snap.japp")
+        let (cs_bad_nc, _, es_bad_nc) = run_captured(
+            ["snapshot", "-o", bad_snap_out.clone(), "--training", train1.clone(), "--native-cache", bad_ncache_file.clone(), "-m", "pgoapp.core"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cs_bad_nc == 1 && es_bad_nc.contains("not a directory"), "S5 violation: snapshot with file --native-cache must fail with exit 1: c=$cs_bad_nc e='$es_bad_nc'")
+        assert_msg(!((try std.sys.Fs.exists(bad_snap_out)).unwrap_or(true)), "failed snapshot must not create output file")
+
+        let (cc_bad_nc, _, ec_bad_nc) = run_captured(
+            ["compile", "--compile-only", "--require-native", "--training", train1, "--native-cache", bad_ncache_file, "-m", "pgoapp.core"],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(cc_bad_nc == 1 && ec_bad_nc.contains("not a directory"), "S5 violation: compile --require-native with file --native-cache must fail with exit 1: c=$cc_bad_nc e='$ec_bad_nc'")
 
         // 4. `jolt compile --app-image` works cleanly on a thawed application snapshot.
         let (cca, oca, eca) = run_captured(["compile", "--app-image", snap_path.clone(), "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")

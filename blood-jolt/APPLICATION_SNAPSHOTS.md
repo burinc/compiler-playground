@@ -3,7 +3,7 @@
 Blood Jolt supports two composable ahead-of-time startup/warmup mechanisms that can be used independently or together:
 
 1. **Application Snapshots (`JAPP` v1, `.japp`)** — freezes clean post-initialization VM heap/namespace/code state (wrapping a checksummed `JIMG` v1 image plus `VmLoadState`, metadata, deterministic restore hooks, and optional native-cache manifest) so subsequent launches skip namespace loading and top-level initialization and execute registered restore hooks to reopen process-local resources.
-2. **PGO Training Profiles (`JTR1` v1, `.jtr1`) + Selective Native Precompilation (`JNC1` v1, `.jnc1`)** — records symbolic hot-region execution counters (function calls and natural loop backedges) during a separate representative training run, merges profiles across runs, and precompiles **only** the profile-selected hot regions into the relocatable `JNC1` native cache without leaking training side effects into shipped snapshot state.
+2. **PGO Training Profiles (`JTR1` v1, `.jtr1`) + Selective Native Precompilation (`JNC1` v2, `.jnc1`)** — records symbolic hot-region execution counters (function calls and natural loop backedges) during a separate representative training run, merges profiles across runs, and precompiles **only** the profile-selected hot regions into the relocatable `JNC1` native cache without leaking training side effects into shipped snapshot state.
 
 ---
 
@@ -150,14 +150,14 @@ Process-local OS resources (log files, output streams, sockets, env-configured h
 
 | Build Step | Median Wall (ms) | Opt Compile (ms) | Peak RSS (MiB) | Artifacts Produced | Artifact Size |
 |---|---:|---:|---:|---|---:|
-| Training run (`JOLT_TRAIN_OUT=train.jtr1`) | 35.97 | 1.56 | 31.53 | `train.jtr1` (11 hot records) | **2,132 B** (2.1 KiB) |
+| Training run (`JOLT_TRAIN_OUT=train.jtr1`) | 35.97 | 0.00 | 31.53 | `train.jtr1` (11 hot records) | **2,132 B** (2.1 KiB) |
 | Mode 2: Snapshot-only (`jolt snapshot -o app.japp`) | 30.16 | 0.00 | 28.69 | `app_only.japp` | **1,129,961 B** (1.08 MiB) |
 | Mode 3: Trained-code-only (`jolt compile --compile-only --training`) | 29.27 | **2.25** | 30.59 | **16** `.jnc1` files (17 regions) | **52,812 B** (51.6 KiB) |
-| Mode 4: Snapshot + trained (`jolt snapshot --training --native-cache`) | 35.54 | **2.06** | 30.14 | `app_pgo.japp` + **16** `.jnc1` files | **1,130,121 B** + **52,812 B** |
+| Mode 4: Snapshot + trained (`jolt snapshot --training --native-cache`) | 35.54 | **2.06** | 30.14 | `app_pgo.japp` + **16** `.jnc1` files | **1,129,961 B** + **52,812 B** |
 | *Reference: Eager compile-all (`jolt compile --compile-only`, no `--training`)* | *36.10* | *5.67* | *31.84* | *42 `.jnc1` files (44 regions)* | *150,027 B (146.5 KiB)* |
 
-- **Selective PGO vs. eager compile-all**: `--training` avoids compiling all 30 cold numeric kernels, cutting native compiler time by **60–64%** (`5.67 ms -> 2.06–2.25 ms`, `98 -> 44` SSA lifts) and shrinking the `.jnc1` cache by **64.8%** (`150.0 KiB -> 52.8 KiB`, `42 -> 16` files).
-- **Manifest overhead**: Embedding `SEC_NATIVE_MANIFEST` in `app_pgo.japp` adds only **160 bytes** (`1,129,961 B -> 1,130,121 B`).
+- **Selective PGO vs. eager compile-all**: `--training` avoids compiling all 30 cold numeric kernels, cutting native compiler time by **60–64%** (`5.67 ms -> 2.06–2.25 ms`, `98 -> 44` SSA lifts) and shrinking the `.jnc1` cache by **64.8%** (`146.5 KiB -> 51.6 KiB`, `42 -> 16` files).
+- **Training capture counters**: Lazy Tier 2 promotion is disabled during `--train-out` / `JOLT_TRAIN_OUT` runs (`Opt Compile = 0.00 ms`) so Sparkplug Tier 1 updates VM call and backedge counters accurately throughout training. `SEC_NATIVE_MANIFEST` is omitted (`None`) until real artifact manifest metadata is tracked.
 
 ### 2. Startup (`noop` — fresh OS process to `-main` exit)
 
@@ -200,10 +200,10 @@ Across all 4 modes in fresh OS processes:
 1. **What Application Snapshots deliver (Mode 2 & Mode 4 vs. Mode 1 & Mode 3)**:
    - **Startup & first-use latency**: Eliminates 100% of namespace bytecode decoding (`191 -> 0` bodies) and top-level initialization (`15.2 ms -> 0.0 ms`), cutting `noop` startup by **47.3%** (`24.69 ms -> 13.01 ms`, **1.90x**) and `first-use` wall-clock by **34.5%** (`34.51 ms -> 22.61 ms`, **1.53x**).
    - **Peak memory (RSS & heap)**: Freezing after GC discards all transient initialization allocations (`54,247 -> 6,491` live heap objects, `53,762 -> 10` startup allocs), cutting peak RSS by **50–55%** (`30.3–31.7 MiB -> 13.75–15.81 MiB`) and peak memory footprint by **45–47%**.
-   - **Steady-state parity**: Zero regression in steady-state Tier 2 throughput (`248.9–251.1 iters/s` across all 4 modes).
+   - **Steady-state parity**: Observed median steady-state Tier 2 throughput differences (`248.9–251.1 iters/s`, within ~0.9%) are within measurement noise across all 4 modes.
 
 2. **What Trained Code Selection delivers (Mode 3 & Mode 4 vs. Mode 1, Mode 2, and eager compile-all)**:
-   - **Zero startup penalty**: Because `JOLT_NATIVE_CACHE` restores lazily on promotion, startup latency and RSS in Mode 3 match Mode 1 (`24.85 vs 24.69 ms`, `30.38 vs 30.34 MiB`) and Mode 4 matches Mode 2 (`13.01 vs 13.02 ms`, `13.75 vs 13.75 MiB`).
-   - **Selective build cost & compact cache**: Compared to eager `jolt compile --compile-only` (without `--training`), PGO selection skips all 30 cold numeric functions—cutting build-time native compile work by **64%** (`5.67 ms -> 2.06 ms`) and disk cache size by **65%** (`150.0 KiB -> 52.8 KiB`).
+   - **Negligible startup overhead**: Because `JOLT_NATIVE_CACHE` restores lazily on promotion, observed median startup latency and RSS differences between Mode 3 and Mode 1 (`24.85 vs 24.69 ms`, `+0.6%`; `30.38 vs 30.34 MiB`, `+0.1%`) and between Mode 4 and Mode 2 (`13.01 vs 13.02 ms`; `13.75 vs 13.75 MiB`) are within measurement noise.
+   - **Selective build cost & compact cache**: Compared to eager `jolt compile --compile-only` (without `--training`), PGO selection skips all 30 cold numeric functions—cutting build-time native compile work by **64%** (`5.67 ms -> 2.06 ms`) and disk cache size by **65%** (`146.5 KiB -> 51.6 KiB`).
    - **Zero backend codegen on warm first-use**: Every compiled hot region restores directly from `.jnc1` (`14/14` hits, `writes=0`, `ra=0`, `emit=0`), cutting SSA lifts by **53%** (`34 -> 16`) and SSA+opt time in half (`887 us -> 419 us`).
    - **Observed bottleneck for future work**: On this micro-sized Tier 2 workload (~1.5 ms total compile time across 14 small functions), `JNC1` load+validation (`~0.95 ms`) plus re-screening 16 non-compilable regions (e.g., mixed loop/allocation wrappers that cannot be cached as positive `.jnc1` units today) nearly offsets the `~0.75 ms` saved on RA/emit/opt—so warm `first-use` median wall-clock is currently dominated by snapshot init savings (`-11.9 ms`), with trained code delivering its clearest wall-clock wins on larger/heavier optimization functions or when negative rejection tombstones are persisted alongside positive `.jnc1` entries.
