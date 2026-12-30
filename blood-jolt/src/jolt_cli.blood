@@ -3339,7 +3339,10 @@ priv fn eval_top_form_cli_with_opt(
             return .Ok(last_v)
         }
     }
+    let opt_rmark1 = jolt.vm.heap.root_mark(vm.heap)
+    jolt.opt.runtime.push_opt_roots(mut vm, opt)
     let dir1 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form_cur)
+    jolt.vm.heap.pop_roots(mut vm.heap, opt_rmark1)
     match move dir1 {
         .Ok(.Some(v)) => {
             if eager_opt {
@@ -3407,7 +3410,10 @@ priv fn eval_top_form_cli_with_opt(
                 return .Ok(last_v)
             }
         }
+        let opt_rmark2 = jolt.vm.heap.root_mark(vm.heap)
+        jolt.opt.runtime.push_opt_roots(mut vm, opt)
         let dir2 = try_eval_cli_directive(cfg, mut loader, mut vm, mut rt, mut cur_ns, form)
+        jolt.vm.heap.pop_roots(mut vm.heap, opt_rmark2)
         match move dir2 {
             .Ok(.Some(v)) => {
                 if eager_opt {
@@ -3439,9 +3445,12 @@ priv fn eval_top_form_cli_with_opt(
     }
 
     let t_comp = std.perf.now_ns()
+    let opt_rmark3 = jolt.vm.heap.root_mark(vm.heap)
+    jolt.opt.runtime.push_opt_roots(mut vm, opt)
     let pid_res = jolt.comp.compiler.compile_form_to_proto_with(mut vm, cur_ns, form, "__cli_eval__") { mut vm2, hid, hargs =>
         dispatch_cli_host_leaf(cfg, mut vm2, mut rt, hid, hargs)
     }
+    jolt.vm.heap.pop_roots(mut vm.heap, opt_rmark3)
     loader.stats.compile_ns += (std.perf.now_ns() - t_comp)
     loader.stats.compile_ms = loader.stats.compile_ns / 1_000_000u64
     let pid = match move pid_res {

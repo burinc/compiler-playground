@@ -3734,7 +3734,9 @@ pub fn compile_region_cached(
                 invalidate_all_units(mut opt)
                 opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
             }
-            if opt.opts.native_cache_dir.clone() is .Some(cache_dir) && !cache_dir.is_empty() {
+            if opt.stats.compiled_regions < opt.opts.max_regions.to_u64()
+                && opt.opts.native_cache_dir.clone() is .Some(cache_dir)
+                && !cache_dir.is_empty() {
                 let t0 = std.perf.now_ns()
                 match req.kind {
                     .Function => {

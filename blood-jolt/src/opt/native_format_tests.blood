@@ -138,7 +138,8 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
         .VarRef { ns: "app.math", name: "scale" },
         .HostFn("sin"),
         .TypeRef { ns: "app.math", name: "Vec3" },
-        .ProtoRef { ns: "app.math.kernels", proto_idx: 8u32, bytecode_hash: 0x5555_6666_7777_8888u64 }
+        .ProtoRef { ns: "app.math.kernels", proto_idx: 8u32, bytecode_hash: 0x5555_6666_7777_8888u64 },
+        .VarRootVal { ns: "app.math", name: "shared-box" }
     ]
 
     // Exercise ALL 4 RelocKind variants with valid per-kind symbol_idx bounds
@@ -213,7 +214,7 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
             owner_bind: jolt.opt.ir.NO_ID
         },
         SymbolicEntryBind {
-            kind: .VmReg { vm_reg: 0u32 }
+            kind: .VmReg { vm_reg: 0u32, expected_type: .None }
             access: jolt.opt.ir.BIND_ACCESS_READ
             array_kind: 0u8
             owner_bind: jolt.opt.ir.NO_ID
@@ -266,6 +267,15 @@ priv fn sample_arm64_unit() -> NativeUnitArtifact {
             access: jolt.opt.ir.BIND_ACCESS_READ
             array_kind: jolt.opt.abi.VEC_VIEW_FLAT.to_u8()
             owner_bind: 6u32
+        },
+        SymbolicEntryBind {
+            kind: .VmReg {
+                vm_reg: 1u32
+                expected_type: .Some(SymbolicTypeRef { ns_name: "app.math", type_name: "Vec3" })
+            }
+            access: jolt.opt.ir.BIND_ACCESS_READ
+            array_kind: 0u8
+            owner_bind: jolt.opt.ir.NO_ID
         }
     ]
 
@@ -1045,6 +1055,17 @@ test "jolt_opt_jnc1_invalid_entry_offsets_and_relocs" {
     patch_u32_le(mut bad_call_rel, call_sym_off, 1u32)
     recompute_all_checksums(mut bad_call_rel)
     assert decode_native_unit(bad_call_rel.view_of(), .None) is .Err(.InvalidReloc { .. })
+
+    // 7. VarRootVal is rejected inside VarDep.expected_val on encode and decode.
+    let u_vr = sample_arm64_unit()
+    u_vr.deps[0] = .VarDep {
+        ns_name: "app.math"
+        var_name: "scale"
+        root_version: 3u64
+        expected_fingerprint: 0u64
+        expected_val: .Some(.VarRootVal { ns: "app.math", name: "scale" })
+    }
+    assert encode_native_unit(u_vr) is .Err(.InvalidEncodeInput { .. })
 }
 
 test "jolt_opt_jnc1_malformed_recovery_streams" {

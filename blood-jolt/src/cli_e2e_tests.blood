@@ -2532,3 +2532,59 @@ test "jolt_cli_e2e_native_cache_fresh_process_restore_deopt_and_stats" {
     }
     } }
 }
+
+test "jolt_cli_e2e_s3_directive_gc_preserves_opt_roots" {
+    if !opt_host_supported() { return }
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_s3_")?
+        let src_dir = std.path.join(tmp.path(), "src")
+        let _ = try std.sys.Fs.make_dir_all(src_dir)
+        write_text_checked(
+            std.path.join(tmp.path(), "deps.edn"),
+            "{:paths [\"src\"]}"
+        )
+        write_text_checked(
+            std.path.join(src_dir, "s3helper.clj"),
+            """
+            (ns s3helper)
+            (dotimes [_ 120] (vec (range 32)))
+            (System/gc)
+            (def loaded-ok true)
+            """
+        )
+        let main_script = std.path.join(tmp.path(), "s3main.clj")
+        write_text_checked(
+            main_script,
+            """
+            (defn ret-str [n]
+              (let [s (loop [i 0 acc 0]
+                        (if (< i n)
+                          (recur (+ i 1) (+ acc i))
+                          acc))]
+                (if (> s 0) "s3-surviving-str" "small")))
+            (defn ret-long [n]
+              (let [s (loop [i 0 acc 0]
+                        (if (< i n)
+                          (recur (+ i 1) (+ acc i))
+                          acc))]
+                (if (> s 0) 9000000000000000000 0)))
+            (prn (ret-str 5) (ret-long 5))
+            (require 's3helper)
+            (prn (ret-str 5) (ret-long 5))
+            """
+        )
+        let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let ncache_dir = std.path.join(tmp.path(), "ncache_s3")
+        let (code, out, err) = run_captured(
+            ["compile", "--stats", "--require-native", "--native-cache", ncache_dir, main_script],
+            tmp.path(),
+            base_cfg,
+            ""
+        )
+        assert_msg(code == 0, "s3 compile failed: o='$out' e='$err'")
+        assert_msg(out == "\"s3-surviving-str\" 9000000000000000000\n\"s3-surviving-str\" 9000000000000000000\n", "s3 output mismatch: o='$out' e='$err'")
+        tmp.close()?
+    }
+    } }
+}

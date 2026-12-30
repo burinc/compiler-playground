@@ -118,6 +118,7 @@ priv const LIT_TAG_VAR_REF: u8 = 8u8
 priv const LIT_TAG_HOST_FN: u8 = 9u8
 priv const LIT_TAG_TYPE_REF: u8 = 10u8
 priv const LIT_TAG_PROTO_REF: u8 = 11u8
+priv const LIT_TAG_VAR_ROOT_VAL: u8 = 14u8
 
 priv const RELOC_TAG_CONST_POOL: u8 = 0u8
 priv const RELOC_TAG_CALL_TABLE: u8 = 1u8
@@ -254,6 +255,7 @@ pub enum SymbolicLiteral {
     HostFn(str)
     TypeRef { ns: str, name: str }
     ProtoRef { ns: str, proto_idx: u32, bytecode_hash: u64 }
+    VarRootVal { ns: str, name: str }
 }
 
 @derive(Copy, Eq, Show)
@@ -318,7 +320,7 @@ pub enum SymbolicDep {
 @derive(Eq, Show)
 pub enum SymbolicEntryBindKind {
     VarRoot { ns_name: str, var_name: str }
-    VmReg { vm_reg: u32 }
+    VmReg { vm_reg: u32, expected_type: Option<SymbolicTypeRef> }
     RecordField { field_idx: u32, expected_type: Option<SymbolicTypeRef> }
     ArrayView { vm_reg: u32, from_vm_reg: bool }
     ConstVal { literal: SymbolicLiteral }
@@ -934,6 +936,11 @@ priv fn push_symbolic_literal(mut out: BoundedEncoder, lit: SymbolicLiteral, ctx
             out.push_u32_le(proto_idx)?
             out.push_u64_le(bytecode_hash)?
         }
+        .VarRootVal { ns, name } => {
+            out.push_byte(LIT_TAG_VAR_ROOT_VAL)?
+            out.push_nonempty_str(ns, "$ctx.var_root_val.ns")?
+            out.push_nonempty_str(name, "$ctx.var_root_val.name")?
+        }
     }
     .Ok(())
 }
@@ -991,6 +998,11 @@ priv fn read_symbolic_literal(data: [u8], mut at: u64, section: str, ctx: str) -
             let proto_idx = read_u32(data, mut at, section, "$ctx.proto_ref.proto_idx")?
             let bytecode_hash = read_u64(data, mut at, section, "$ctx.proto_ref.bytecode_hash")?
             .Ok(.ProtoRef { ns, proto_idx, bytecode_hash })
+        }
+        LIT_TAG_VAR_ROOT_VAL => {
+            let ns = read_nonempty_str(data, mut at, section, "$ctx.var_root_val.ns")?
+            let name = read_nonempty_str(data, mut at, section, "$ctx.var_root_val.name")?
+            .Ok(.VarRootVal { ns, name })
         }
         _ => .Err(.CorruptSectionData { section: section.clone(), detail: "invalid SymbolicLiteral tag $tag in $ctx" })
     }
@@ -1442,6 +1454,9 @@ priv fn encode_deps_section(
     for i in 0u64..deps.len() {
         match deps[i] {
             .VarDep { ns_name, var_name, root_version, expected_fingerprint, expected_val } => {
+                if expected_val is .Some(.VarRootVal { .. }) {
+                    return .Err(.InvalidEncodeInput { detail: "dep[$i].var.expected_val must not be VarRootVal" })
+                }
                 out.push_byte(DEP_TAG_VAR)?
                 out.push_nonempty_str(ns_name, "dep[$i].var.ns")?
                 out.push_nonempty_str(var_name, "dep[$i].var.name")?
@@ -1508,12 +1523,13 @@ priv fn encode_deps_section(
                 out.push_nonempty_str(ns_name, "entry_bind[$i].var_root.ns")?
                 out.push_nonempty_str(var_name, "entry_bind[$i].var_root.name")?
             }
-            .VmReg { vm_reg } => {
+            .VmReg { vm_reg, expected_type } => {
                 if b.owner_bind != jolt.opt.ir.NO_ID {
                     return .Err(.InvalidEncodeInput { detail: "entry_bind[$i] VmReg must have owner_bind == NO_ID" })
                 }
                 out.push_byte(BIND_TAG_VM_REG)?
                 out.push_u32_le(vm_reg)?
+                push_opt_type_ref(mut out, expected_type, "entry_bind[$i].vm_reg.expected_type")?
             }
             .RecordField { field_idx, expected_type } => {
                 if b.owner_bind == jolt.opt.ir.NO_ID || b.owner_bind.to_u64() >= i {
@@ -2167,6 +2183,9 @@ priv fn decode_deps_section(sec: [u8]) -> Result<DecodedDepsSection, NativeForma
                 let root_version = read_u64(sec, mut at, "SEC_DEPS", "dep[$i].var.root_version")?
                 let expected_fingerprint = read_u64(sec, mut at, "SEC_DEPS", "dep[$i].var.fingerprint")?
                 let expected_val = read_opt_literal(sec, mut at, "SEC_DEPS", "dep[$i].var.expected_val")?
+                if expected_val is .Some(.VarRootVal { .. }) {
+                    return .Err(.CorruptSectionData { section: "SEC_DEPS", detail: "dep[$i].var.expected_val must not be VarRootVal" })
+                }
                 deps.push(.VarDep { ns_name, var_name, root_version, expected_fingerprint, expected_val })
             }
             DEP_TAG_PROTOCOL => {
@@ -2255,7 +2274,8 @@ priv fn decode_deps_section(sec: [u8]) -> Result<DecodedDepsSection, NativeForma
                     return .Err(.CorruptSectionData { section: "SEC_DEPS", detail: "VmReg bind must have NO_ID owner" })
                 }
                 let vm_reg = read_u32(sec, mut at, "SEC_DEPS", "entry_bind[$i].vm_reg")?
-                .VmReg { vm_reg }
+                let expected_type = read_opt_type_ref(sec, mut at, "SEC_DEPS", "entry_bind[$i].vm_reg.expected_type")?
+                .VmReg { vm_reg, expected_type }
             }
             BIND_TAG_RECORD_FIELD => {
                 if owner_bind == jolt.opt.ir.NO_ID || owner_bind.to_u64() >= i {

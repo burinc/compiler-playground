@@ -345,6 +345,33 @@ priv fn proto_wrapper_symbolic_id(vm: jolt.vm.eval.Vm, proto: jolt.vm.bytecode.F
     }
 }
 
+priv fn build_proto_pc_tables(proto: jolt.vm.bytecode.FnProto) -> Option<(Map<u32, u32>, Vec<u32>)> {
+    let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
+        return .None
+    }
+    let pc_to_ord: Map<u32, u32> = Map.with_capacity(insns.len() + 1u64)
+    let ord_to_pc: Vec<u32> = Vec.with_capacity(insns.len() + 1u64)
+    for i in 0u64..insns.len() {
+        let pc = insns[i].pc
+        pc_to_ord.insert(pc, i.to_u32())
+        ord_to_pc.push(pc)
+    }
+    let end_pc = proto.code.len().to_u32()
+    pc_to_ord.insert(end_pc, insns.len().to_u32())
+    ord_to_pc.push(end_pc)
+    .Some((move pc_to_ord, move ord_to_pc))
+}
+
+priv fn hash_pc_as_ord(mut buf: std.bytes.Bytes, pc_to_ord: Map<u32, u32>, pc: u32) {
+    if pc_to_ord.get_view(pc) is .Some(ord) {
+        buf.push_byte(1u8)
+        buf.push_u32_le(ord)
+    } else {
+        buf.push_byte(0u8)
+        buf.push_u32_le(pc)
+    }
+}
+
 priv fn compute_proto_bytecode_hash_depth(
     vm: jolt.vm.eval.Vm,
     proto: jolt.vm.bytecode.FnProto,
@@ -356,12 +383,27 @@ priv fn compute_proto_bytecode_hash_depth(
     push_len_str(mut buf, proto.name)
     buf.push_u16_le(proto.max_regs)
 
+    let decoded_res = jolt.opt.decode.decode_proto(proto)
+    let pc_to_ord: Map<u32, u32> = Map.new()
+    let has_decoded = false
+    if decoded_res is .Ok(insns_ref) {
+        has_decoded = true
+        for i in 0u64..insns_ref.len() {
+            pc_to_ord.insert(insns_ref[i].pc, i.to_u32())
+        }
+        pc_to_ord.insert(proto.code.len().to_u32(), insns_ref.len().to_u32())
+    }
+
     buf.push_u32_le(proto.arities.len().to_u32())
     for i in 0u64..proto.arities.len() {
         let ar = proto.arities[i]
         buf.push_u16_le(ar.param_count)
         buf.push_byte(if ar.is_variadic { 1u8 } else { 0u8 })
-        buf.push_u32_le(ar.entry_pc)
+        if has_decoded {
+            hash_pc_as_ord(mut buf, pc_to_ord, ar.entry_pc)
+        } else {
+            buf.push_u32_le(ar.entry_pc)
+        }
         buf.push_u16_le(ar.max_regs)
     }
 
@@ -389,17 +431,33 @@ priv fn compute_proto_bytecode_hash_depth(
     for i in 0u64..proto.handlers.len() {
         let h = proto.handlers[i]
         hash_jval_symbolic_into(mut buf, vm, h.catch_class, depth)
-        buf.push_u32_le(h.catch_pc)
-        buf.push_u32_le(h.finally_pc)
-        buf.push_u16_le(h.exc_reg)
         buf.push_byte(if h.has_catch { 1u8 } else { 0u8 })
+        if h.has_catch {
+            if has_decoded {
+                hash_pc_as_ord(mut buf, pc_to_ord, h.catch_pc)
+            } else {
+                buf.push_u32_le(h.catch_pc)
+            }
+        }
         buf.push_byte(if h.has_finally { 1u8 } else { 0u8 })
+        if h.has_finally {
+            if has_decoded {
+                hash_pc_as_ord(mut buf, pc_to_ord, h.finally_pc)
+            } else {
+                buf.push_u32_le(h.finally_pc)
+            }
+        }
+        buf.push_u16_le(h.exc_reg)
     }
 
     buf.push_u32_le(proto.switches.len().to_u32())
     for i in 0u64..proto.switches.len() {
         let sw = proto.switches[i]
-        buf.push_u32_le(sw.default_pc)
+        if has_decoded {
+            hash_pc_as_ord(mut buf, pc_to_ord, sw.default_pc)
+        } else {
+            buf.push_u32_le(sw.default_pc)
+        }
         buf.push_byte(if sw.is_int_dense { 1u8 } else { 0u8 })
         buf.push_u64_le(sw.min_int.to_u64())
         buf.push_u32_le(sw.keys.len().to_u32())
@@ -408,25 +466,70 @@ priv fn compute_proto_bytecode_hash_depth(
         }
         buf.push_u32_le(sw.targets.len().to_u32())
         for ti in 0u64..sw.targets.len() {
-            buf.push_u32_le(sw.targets[ti])
+            if has_decoded {
+                hash_pc_as_ord(mut buf, pc_to_ord, sw.targets[ti])
+            } else {
+                buf.push_u32_le(sw.targets[ti])
+            }
         }
         buf.push_u32_le(sw.dense_targets.len().to_u32())
         for ti in 0u64..sw.dense_targets.len() {
-            buf.push_u32_le(sw.dense_targets[ti])
+            if has_decoded {
+                hash_pc_as_ord(mut buf, pc_to_ord, sw.dense_targets[ti])
+            } else {
+                buf.push_u32_le(sw.dense_targets[ti])
+            }
         }
     }
 
-    match jolt.opt.decode.decode_proto(proto) {
+    match decoded_res {
         .Ok(insns) => {
             buf.push_byte(1u8)
             buf.push_u32_le(insns.len().to_u32())
             for i in 0u64..insns.len() {
                 let insn = insns[i]
-                buf.push_u32_le(insn.pc)
-                buf.push_u32_le(insn.word_len)
                 buf.push_byte(insn.op)
                 buf.push_u16_le(insn.a)
                 match insn.op {
+                    jolt.vm.bytecode.OP_JUMP
+                    | jolt.vm.bytecode.OP_JUMP_IF_FALSY
+                    | jolt.vm.bytecode.OP_JUMP_IF_TRUTHY
+                    | jolt.vm.bytecode.OP_JUMP_IF_NIL
+                    | jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL => {
+                        if jolt.opt.decode.branch_target_pc(insn) is .Some(dest) {
+                            buf.push_byte(1u8)
+                            hash_pc_as_ord(mut buf, pc_to_ord, dest)
+                        } else {
+                            buf.push_byte(0u8)
+                            buf.push_u64_le(insn.sbx.to_u64())
+                        }
+                    }
+                    jolt.vm.bytecode.OP_JUMP_IF_LT | jolt.vm.bytecode.OP_JUMP_IF_EQ => {
+                        buf.push_u16_le(insn.b)
+                        if jolt.opt.decode.branch_target_pc(insn) is .Some(dest) {
+                            buf.push_byte(1u8)
+                            hash_pc_as_ord(mut buf, pc_to_ord, dest)
+                        } else {
+                            buf.push_byte(0u8)
+                            buf.push_u64_le(insn.sbx.to_u64())
+                        }
+                    }
+                    jolt.vm.bytecode.OP_SWITCH_TABLE
+                    | jolt.vm.bytecode.OP_PUSH_HANDLER
+                    | jolt.vm.bytecode.OP_LOAD_CONST => {
+                        buf.push_u32_le(insn.bx)
+                    }
+                    jolt.vm.bytecode.OP_CALL
+                    | jolt.vm.bytecode.OP_TAIL_CALL
+                    | jolt.vm.bytecode.OP_APPLY
+                    | jolt.vm.bytecode.OP_RECUR
+                    | jolt.vm.bytecode.OP_MAKE_VEC
+                    | jolt.vm.bytecode.OP_MAKE_MAP
+                    | jolt.vm.bytecode.OP_MAKE_SET
+                    | jolt.vm.bytecode.OP_MAKE_LIST => {
+                        buf.push_u16_le(insn.b)
+                        buf.push_u16_le(insn.c)
+                    }
                     jolt.vm.bytecode.OP_GET_VAR
                     | jolt.vm.bytecode.OP_SET_VAR
                     | jolt.vm.bytecode.OP_DEF_VAR
@@ -465,7 +568,7 @@ priv fn compute_proto_bytecode_hash_depth(
                             buf.push_u32_le(ic_id)
                         }
                     }
-                    jolt.vm.bytecode.OP_GET_FIELD_IC | jolt.vm.bytecode.OP_SET_FIELD_IC => {
+                    jolt.vm.bytecode.OP_GET_FIELD_IC => {
                         buf.push_u16_le(insn.b)
                         let ic_id = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
                         let icu = ic_id.to_u64()
@@ -479,6 +582,11 @@ priv fn compute_proto_bytecode_hash_depth(
                         } else {
                             buf.push_u32_le(ic_id)
                         }
+                    }
+                    jolt.vm.bytecode.OP_SET_FIELD_IC => {
+                        buf.push_u16_le(insn.b)
+                        let field_idx = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
+                        buf.push_u32_le(field_idx)
                     }
                     jolt.vm.bytecode.OP_PROTOCOL_CALL_IC => {
                         buf.push_u16_le(insn.c)
@@ -625,12 +733,26 @@ priv fn build_source_identity(
             }
         }
     }
+    let .Some((p2o, _o2p)) = build_proto_pc_tables(proto) else {
+        return .None
+    }
+    let .Some(entry_ord) = p2o.get_view(entry_pc) else {
+        return .None
+    }
+    let exit_ord: u32 = if exit_pc == jolt.opt.ir.NO_ID {
+        jolt.opt.ir.NO_ID
+    } else {
+        let .Some(eo) = p2o.get_view(exit_pc) else {
+            return .None
+        }
+        eo
+    }
     .Some(jolt.opt.native_format.SourceIdentity {
         ns_name: proto.ns_name.clone()
         proto_name: proto.name.clone()
         proto_index
-        entry_pc
-        exit_pc
+        entry_pc: entry_ord
+        exit_pc: exit_ord
         proto_bytecode_hash: bhash
         source_hash
         dep_macro_hash
@@ -1052,6 +1174,29 @@ priv fn rebind_relocatable_literal(
     }
 }
 
+priv fn extract_const_literal_for_unit(
+    mut opt: jolt.opt.runtime.OptEngine,
+    vm: jolt.vm.eval.Vm,
+    deps: [jolt.opt.ir.Dep],
+    v: jolt.vm.value.JVal
+) -> Option<jolt.opt.native_format.SymbolicLiteral> {
+    if v.is_obj() || v.is_string() {
+        for di in 0u64..deps.len() {
+            let d = deps[di]
+            if (d.kind is .VarDep) && d.expected == v.word {
+                let vu = d.id0.to_u64()
+                if vu < vm.env.vars.len() {
+                    let cell = vm.env.vars[vu]
+                    if !cell.ns_name.is_empty() && !cell.name.is_empty() {
+                        return .Some(.VarRootVal { ns: cell.ns_name.clone(), name: cell.name.clone() })
+                    }
+                }
+            }
+        }
+    }
+    extract_relocatable_literal(mut opt, vm, v)
+}
+
 priv fn push_symbolic_literal_bytes(mut buf: std.bytes.Bytes, lit: jolt.opt.native_format.SymbolicLiteral) {
     match lit {
         .I64(n) => { buf.push_byte(1u8); buf.push_u64_le(n.to_u64()) }
@@ -1070,6 +1215,11 @@ priv fn push_symbolic_literal_bytes(mut buf: std.bytes.Bytes, lit: jolt.opt.nati
             push_len_str(mut buf, ns)
             buf.push_u32_le(proto_idx)
             buf.push_u64_le(bytecode_hash)
+        }
+        .VarRootVal { ns, name } => {
+            buf.push_byte(14u8)
+            push_len_str(mut buf, ns)
+            push_len_str(mut buf, name)
         }
     }
 }
@@ -1230,6 +1380,16 @@ priv fn rebind_value_literal(
         }
         // ProtoRef cannot mint a Closure constant directly; only valid inside VarDep.expected_val.
         .ProtoRef { .. } => .None
+        .VarRootVal { ns, name } => {
+            let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns, name) else {
+                return .None
+            }
+            let cell = vm.env.vars[vid.to_u64()]
+            if !cell.is_bound || cell.ever_bound {
+                return .None
+            }
+            .Some(cell.root)
+        }
     }
 }
 
@@ -1267,6 +1427,7 @@ priv fn live_val_matches_expected_literal(
                 _ => false
             }
         }
+        .VarRootVal { .. } => false
         _ => {
             let .Some(actual_lit) = extract_value_literal(vm, live_val) else {
                 return false
@@ -1366,7 +1527,7 @@ priv fn find_kw_ic_site_in_proto(proto: jolt.vm.bytecode.FnProto, target_ic_idx:
         if insn.op == jolt.vm.bytecode.OP_GET_KEYWORD_IC {
             let ic_id = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
             if ic_id == target_ic_idx {
-                return .Some(insn.pc)
+                return .Some(i.to_u32())
             }
         }
     }
@@ -1391,16 +1552,18 @@ priv fn find_kw_ic_owner(vm: jolt.vm.eval.Vm, preferred_proto_id: u32, target_ic
     .None
 }
 
-priv fn lookup_kw_ic_at_site(proto: jolt.vm.bytecode.FnProto, site_pc: u32) -> Option<u32> {
+priv fn lookup_kw_ic_at_site(proto: jolt.vm.bytecode.FnProto, site_ord: u32) -> Option<u32> {
     let .Ok(insns) = jolt.opt.decode.decode_proto(proto) else {
         return .None
     }
-    for i in 0u64..insns.len() {
-        let insn = insns[i]
-        if insn.pc == site_pc && insn.op == jolt.vm.bytecode.OP_GET_KEYWORD_IC {
-            let ic_id = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
-            return .Some(ic_id)
-        }
+    let idx = site_ord.to_u64()
+    if idx >= insns.len() {
+        return .None
+    }
+    let insn = insns[idx]
+    if insn.op == jolt.vm.bytecode.OP_GET_KEYWORD_IC {
+        let ic_id = if insn.is_wide { insn.bx } else { insn.c.to_u32() }
+        return .Some(ic_id)
     }
     .None
 }
@@ -1427,10 +1590,10 @@ pub fn build_native_artifact(
         return .None
     }
 
-    // 1. Symbolic constant pool (must represent every process-local JVal safely).
+    // 1. Symbolic constant pool (prefer validated Var roots for heap/string identity).
     let const_pool: Vec<jolt.opt.native_format.SymbolicLiteral> = Vec.with_capacity(const_pool_words.len())
     for i in 0u64..const_pool_words.len() {
-        let .Some(lit) = extract_relocatable_literal(mut opt, vm, jolt.vm.value.JVal { word: const_pool_words[i] }) else {
+        let .Some(lit) = extract_const_literal_for_unit(mut opt, vm, unit.deps.view_of(), jolt.vm.value.JVal { word: const_pool_words[i] }) else {
             return .None
         }
         const_pool.push(move lit)
@@ -1501,9 +1664,15 @@ pub fn build_native_artifact(
                 })
             }
             .ShapeDep => {
+                let tu = d.id0.to_u64()
+                if tu >= vm.env.types.len() {
+                    return .None
+                }
+                let td = vm.env.types[tu]
                 let .Some(type_ref) = extract_type_ref(vm, d.id0) else {
                     return .None
                 }
+                let fidx = d.id1.to_u64()
                 let field_kw_ns = ""
                 let field_kw_name = ""
                 if d.expected != 0u64 && d.version != jolt.opt.ir.NO_ID.to_u64() {
@@ -1512,6 +1681,16 @@ pub fn build_native_artifact(
                     }
                     field_kw_ns = kns
                     field_kw_name = kname
+                } else if fidx < td.field_kw_ids.len() {
+                    let .Some((kns, kname)) = extract_keyword_parts(vm, td.field_kw_ids[fidx]) else {
+                        return .None
+                    }
+                    field_kw_ns = kns
+                    field_kw_name = kname
+                } else if fidx < td.fields.len() {
+                    field_kw_name = td.fields[fidx].clone()
+                } else if d.expected != 0u64 || d.id1 > 0u32 {
+                    return .None
                 }
                 deps.push(.ShapeDep {
                     type_ref
@@ -1576,7 +1755,17 @@ pub fn build_native_artifact(
                 }
                 .VarRoot { ns_name: cell.ns_name.clone(), var_name: cell.name.clone() }
             }
-            .VmReg => .VmReg { vm_reg: b.id0 }
+            .VmReg => {
+                let expected_type: Option<jolt.opt.native_format.SymbolicTypeRef> = if b.expected_type_id != jolt.opt.ir.NO_ID {
+                    let .Some(tr) = extract_type_ref(vm, b.expected_type_id) else {
+                        return .None
+                    }
+                    .Some(tr)
+                } else {
+                    .None
+                }
+                .VmReg { vm_reg: b.id0, expected_type }
+            }
             .RecordField => {
                 let expected_type: Option<jolt.opt.native_format.SymbolicTypeRef> = if b.expected_type_id != jolt.opt.ir.NO_ID {
                     let .Some(tr) = extract_type_ref(vm, b.expected_type_id) else {
@@ -1591,7 +1780,7 @@ pub fn build_native_artifact(
             .ArrayView => .ArrayView { vm_reg: b.id0, from_vm_reg: b.owner_bind == jolt.opt.ir.NO_ID && b.id1 == 1u32 }
             .ConstVal => {
                 let word = (b.id1.to_u64() << 32u64) | b.id0.to_u64()
-                let .Some(lit) = extract_relocatable_literal(mut opt, vm, jolt.vm.value.JVal { word }) else {
+                let .Some(lit) = extract_const_literal_for_unit(mut opt, vm, unit.deps.view_of(), jolt.vm.value.JVal { word }) else {
                     return .None
                 }
                 .ConstVal { literal: move lit }
@@ -1643,7 +1832,7 @@ pub fn build_native_artifact(
             jolt.opt.ir.CALL_ARG_CALLER_REG => call_arg_origins.push(.CallerReg(ao.val))
             jolt.opt.ir.CALL_ARG_CALLER_BIND => call_arg_origins.push(.CallerBind(ao.val))
             jolt.opt.ir.CALL_ARG_CONST_WORD => {
-                let .Some(lit) = extract_relocatable_literal(mut opt, vm, jolt.vm.value.JVal { word: ao.const_word }) else {
+                let .Some(lit) = extract_const_literal_for_unit(mut opt, vm, unit.deps.view_of(), jolt.vm.value.JVal { word: ao.const_word }) else {
                     return .None
                 }
                 call_arg_origins.push(.ConstLiteral(move lit))
@@ -1693,10 +1882,43 @@ pub fn build_native_artifact(
         })
     }
 
-    // 5. Symbolic exits & resolved recovery records.
+    // 5. Symbolic exits & resolved recovery records (PCs translated to instruction ordinals).
     let exits: Vec<jolt.opt.native_format.SymbolicExit> = Vec.with_capacity(unit.exits.len())
+    let cached_orig_pid = jolt.opt.ir.NO_ID
+    let cached_p2o: Map<u32, u32> = Map.new()
     for i in 0u64..unit.exits.len() {
         let ex = unit.exits[i]
+        if ex.origin.proto_id != cached_orig_pid {
+            let opu = ex.origin.proto_id.to_u64()
+            if opu >= vm.protos.len() {
+                return .None
+            }
+            let .Some((np2o, _no2p)) = build_proto_pc_tables(vm.protos[opu]) else {
+                return .None
+            }
+            cached_orig_pid = ex.origin.proto_id
+            cached_p2o = move np2o
+        }
+        let .Some(orig_pc_ord) = cached_p2o.get_view(ex.origin.pc) else {
+            return .None
+        }
+        let exit_pc_ord: u32 = if ex.exit_pc == jolt.opt.ir.NO_ID {
+            jolt.opt.ir.NO_ID
+        } else {
+            let .Some(eo) = cached_p2o.get_view(ex.exit_pc) else {
+                return .None
+            }
+            eo
+        }
+        let resume_pc_ord: u32 = if ex.resume_pc == jolt.opt.ir.NO_ID {
+            jolt.opt.ir.NO_ID
+        } else if cached_p2o.get_view(ex.resume_pc) is .Some(ro) {
+            ro
+        } else if ex.callee_proto_id == jolt.opt.ir.NO_ID && ex.resume_pc == ex.origin.pc + 1u32 {
+            orig_pc_ord + 1u32
+        } else {
+            return .None
+        }
         let .Some(opref) = extract_proto_ref(mut opt, vm, ex.origin.proto_id) else {
             return .None
         }
@@ -1746,7 +1968,7 @@ pub fn build_native_artifact(
         exits.push(jolt.opt.native_format.SymbolicExit {
             origin: jolt.opt.native_format.SymbolicOrigin {
                 proto: opref
-                pc: ex.origin.pc
+                pc: orig_pc_ord
                 completed_steps: ex.origin.completed_steps
                 phase: ex.origin.phase
                 inline_parent: ex.origin.inline_parent
@@ -1755,9 +1977,9 @@ pub fn build_native_artifact(
             rec_start: ex.rec_start
             rec_count: ex.rec_count
             dst_reg: ex.dst_reg
-            exit_pc: ex.exit_pc
+            exit_pc: exit_pc_ord
             is_normal_loop_exit: ex.is_normal_loop_exit
-            resume_pc: ex.resume_pc
+            resume_pc: resume_pc_ord
             is_tail_call: ex.is_tail_call
             callee_proto
             callee_argc: ex.callee_argc
@@ -1778,32 +2000,10 @@ pub fn build_native_artifact(
                     .F32 => .F32Bits((r.const_bits & 0xFFFF_FFFFu64).to_u32())
                     .Bool => .Bool(r.const_bits != 0u64)
                     .JVal => {
-                        if extract_relocatable_literal(mut opt, vm, jolt.vm.value.JVal { word: r.const_bits }) is .Some(lv) {
-                            move lv
-                        } else {
-                            // If this exit constant equals a validated VarDep's root (e.g. a protocol
-                            // wrapper, immutable record instance, or primitive-array global), encode it
-                            // symbolically as VarRef with `rec_aux = 1u32` ("dereference live var root").
-                            let matched_var: Option<(str, str)> = .None
-                            for di in 0u64..unit.deps.len() {
-                                let d = unit.deps[di]
-                                if (d.kind is .VarDep) && d.expected == r.const_bits {
-                                    let vu = d.id0.to_u64()
-                                    if vu < vm.env.vars.len() {
-                                        let cell = vm.env.vars[vu]
-                                        if !cell.ns_name.is_empty() && !cell.name.is_empty() {
-                                            matched_var = .Some((cell.ns_name.clone(), cell.name.clone()))
-                                            break
-                                        }
-                                    }
-                                }
-                            }
-                            let .Some((vns, vname)) = matched_var else {
-                                return .None
-                            }
-                            rec_aux = 1u32
-                            .VarRef { ns: vns, name: vname }
+                        let .Some(lv) = extract_const_literal_for_unit(mut opt, vm, unit.deps.view_of(), jolt.vm.value.JVal { word: r.const_bits }) else {
+                            return .None
                         }
+                        move lv
                     }
                     _ => return .None
                 }
@@ -1941,6 +2141,20 @@ pub fn write_native_artifact_to_cache(
         return false
     }
     let path = cache_file_path(cache_dir, key_hex)
+    if !artifact.meta.is_external_entry {
+        let existing: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if existing is .Some(ebytes) {
+            if jolt.opt.native_format.inspect_native_unit(ebytes.view_of()) is .Ok(insp) {
+                if insp.meta.is_external_entry {
+                    return false
+                }
+            }
+        }
+    }
     let wr_ok: bool = try {
         std.sys.Fs.write_atomic(path, bytes.view_of())?
         true
@@ -2066,21 +2280,34 @@ priv fn resolve_and_validate_deps(
                 let fidx = field_idx.to_u64()
                 let kw_ver = if require_immutable_record { jolt.opt.ir.NO_ID.to_u64() } else { 0u64 }
                 if require_immutable_record {
-                    if !td.is_record || fidx >= td.field_kw_ids.len() {
+                    if !td.is_record || fidx >= td.field_kw_ids.len() || field_kw_name.is_empty() {
                         return .None
                     }
                     if fidx < td.mutable_fields.len() && td.mutable_fields[fidx] {
                         return .None
                     }
-                    if !field_kw_name.is_empty() {
-                        let actual_kw_id = td.field_kw_ids[fidx]
-                        let .Some((ak_ns, ak_name)) = extract_keyword_parts(vm, actual_kw_id) else {
+                    let actual_kw_id = td.field_kw_ids[fidx]
+                    let .Some((ak_ns, ak_name)) = extract_keyword_parts(vm, actual_kw_id) else {
+                        return .None
+                    }
+                    if ak_ns != field_kw_ns || ak_name != field_kw_name {
+                        return .None
+                    }
+                    kw_ver = actual_kw_id.to_u64()
+                } else if !field_kw_name.is_empty() {
+                    if fidx < td.field_kw_ids.len() {
+                        let .Some((ak_ns, ak_name)) = extract_keyword_parts(vm, td.field_kw_ids[fidx]) else {
                             return .None
                         }
                         if ak_ns != field_kw_ns || ak_name != field_kw_name {
                             return .None
                         }
-                        kw_ver = actual_kw_id.to_u64()
+                    } else if fidx < td.fields.len() {
+                        if !field_kw_ns.is_empty() || td.fields[fidx] != field_kw_name {
+                            return .None
+                        }
+                    } else {
+                        return .None
                     }
                 } else if field_idx > 0u32 && fidx >= td.field_kw_ids.len() {
                     return .None
@@ -2195,11 +2422,21 @@ priv fn find_arity_for_entry_pc(proto: jolt.vm.bytecode.FnProto, entry_pc: u32, 
     .None
 }
 
+priv struct StagedRestoredUnit {
+    unit: jolt.opt.runtime.CompiledUnit
+    rw_code: Vec<u8>
+    outer_entry_off: u32
+    internal_entry_off: u32
+    artifact_bytes_len: u64
+}
+
 priv fn restore_unit_in_txn(
     mut opt: jolt.opt.runtime.OptEngine,
     mut vm: jolt.vm.eval.Vm,
     mut txn: jolt.opt.runtime.RestoreTxn,
     mut in_progress: Map<str, u32>,
+    mut staged: Vec<StagedRestoredUnit>,
+    mut pending_count: u64,
     cache_dir: str,
     compat_base: jolt.opt.native_format.NativeCompatSpec,
     proto_id: u32,
@@ -2208,6 +2445,7 @@ priv fn restore_unit_in_txn(
     arity_idx: u16,
     sig_bits: u64,
     lazy_materialize: bool,
+    require_external: bool,
     depth: u32
 ) -> Option<u32> needs { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     if depth > MAX_CACHE_RESTORE_DEPTH {
@@ -2219,6 +2457,14 @@ priv fn restore_unit_in_txn(
     }
     let proto = vm.protos[pu]
     if proto.jit_disabled || proto.code.is_empty() {
+        return .None
+    }
+    if opt.stats.compiled_regions + pending_count >= opt.opts.max_regions.to_u64() {
+        return .None
+    }
+    pending_count += 1u64
+
+    let .Some((_root_p2o, root_ord_to_pc)) = build_proto_pc_tables(proto) else {
         return .None
     }
 
@@ -2255,11 +2501,11 @@ priv fn restore_unit_in_txn(
         }
     }
 
-    // For NaturalLoop, allow the persisted exit_pc provided it is NO_ID or in-bounds of `proto.code`.
+    // For NaturalLoop, allow the persisted exit_pc ordinal provided it is NO_ID or in-bounds of `root_ord_to_pc`.
     let want_source = src_id.clone()
     if kind is .NaturalLoop {
         let ep = insp.source.exit_pc
-        if ep != jolt.opt.ir.NO_ID && ep.to_u64() >= proto.code.len() {
+        if ep != jolt.opt.ir.NO_ID && ep.to_u64() >= root_ord_to_pc.len() {
             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
             opt.stats.ncache_misses += 1u64
             return .None
@@ -2305,6 +2551,20 @@ priv fn restore_unit_in_txn(
         opt.stats.ncache_misses += 1u64
         return .None
     }
+    if require_external && !artifact.meta.is_external_entry {
+        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+        opt.stats.ncache_misses += 1u64
+        return .None
+    }
+    let live_unit_exit_pc: u32 = if artifact.source.exit_pc == jolt.opt.ir.NO_ID {
+        jolt.opt.ir.NO_ID
+    } else if artifact.source.exit_pc.to_u64() < root_ord_to_pc.len() {
+        root_ord_to_pc[artifact.source.exit_pc.to_u64()]
+    } else {
+        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+        opt.stats.ncache_misses += 1u64
+        return .None
+    }
 
     // Validate ALL symbolic dependencies against the receiving live VM BEFORE publishing.
     let .Some(live_deps) = resolve_and_validate_deps(mut opt, vm, artifact.deps.view_of()) else {
@@ -2334,14 +2594,13 @@ priv fn restore_unit_in_txn(
         in_progress.insert(key_hex.clone(), own_slot)
     }
 
-    // Root all heap values allocated while rebinding const_pool, entry_binds, call_arg_origins, and exit_recs.
-    let rmark = jolt.vm.heap.root_mark(vm.heap)
+    // Heap values allocated during staging are rooted by the caller (`try_restore_cached_unit`)
+    // across the entire transaction until `commit_restore_txn` or `rollback_restore_txn`.
 
     // 1. Rebind symbolic const_pool literals.
     let cp_words: Vec<u64> = Vec.with_capacity(artifact.const_pool.len())
     for i in 0u64..artifact.const_pool.len() {
         let .Some(jv) = rebind_relocatable_literal(mut opt, mut vm, artifact.const_pool[i]) else {
-            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
             opt.stats.ncache_misses += 1u64
             return .None
@@ -2357,7 +2616,6 @@ priv fn restore_unit_in_txn(
         let eb: jolt.opt.ir.EntryBind = match sb.kind {
             .VarRoot { ns_name, var_name } => {
                 let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
@@ -2372,19 +2630,30 @@ priv fn restore_unit_in_txn(
                     expected_type_id: jolt.opt.ir.NO_ID
                 }
             }
-            .VmReg { vm_reg } => jolt.opt.ir.EntryBind {
-                kind: .VmReg
-                access: sb.access
-                array_kind: sb.array_kind
-                owner_bind: sb.owner_bind
-                id0: vm_reg
-                id1: 0u32
-                expected_type_id: jolt.opt.ir.NO_ID
+            .VmReg { vm_reg, expected_type } => {
+                let etid = if expected_type is .Some(tref) {
+                    let .Some(tid) = resolve_type_ref(vm, tref) else {
+                        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                        opt.stats.ncache_misses += 1u64
+                        return .None
+                    }
+                    tid
+                } else {
+                    jolt.opt.ir.NO_ID
+                }
+                jolt.opt.ir.EntryBind {
+                    kind: .VmReg
+                    access: sb.access
+                    array_kind: sb.array_kind
+                    owner_bind: sb.owner_bind
+                    id0: vm_reg
+                    id1: 0u32
+                    expected_type_id: etid
+                }
             }
             .RecordField { field_idx, expected_type } => {
                 let etid = if expected_type is .Some(tref) {
                     let .Some(tid) = resolve_type_ref(vm, tref) else {
-                        jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                         opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                         opt.stats.ncache_misses += 1u64
                         return .None
@@ -2414,7 +2683,6 @@ priv fn restore_unit_in_txn(
             }
             .ConstVal { literal } => {
                 let .Some(jv) = rebind_relocatable_literal(mut opt, mut vm, literal) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
@@ -2485,7 +2753,6 @@ priv fn restore_unit_in_txn(
             proto_bytecode_hash: ct.proto_bytecode_hash
         }
         let .Some(tpid) = resolve_proto_ref(mut opt, vm, tref) else {
-            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
             opt.stats.ncache_misses += 1u64
             return .None
@@ -2500,14 +2767,12 @@ priv fn restore_unit_in_txn(
             if !already_live {
                 let cproto = vm.protos[tpid.to_u64()]
                 let .Some(cai) = find_arity_for_entry_pc(cproto, 0u32, ct.param_count) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
                 }
                 let cepc = cproto.arities[cai.to_u64()].entry_pc
                 let .Some(csrc) = build_source_identity(mut opt, vm, tpid, cepc, jolt.opt.ir.NO_ID) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
@@ -2519,6 +2784,8 @@ priv fn restore_unit_in_txn(
                         mut vm,
                         mut txn,
                         mut in_progress,
+                        mut staged,
+                        mut pending_count,
                         cache_dir,
                         compat_base,
                         tpid,
@@ -2527,9 +2794,9 @@ priv fn restore_unit_in_txn(
                         cai,
                         ct.sig_bits,
                         lazy_materialize,
+                        false,
                         depth + 1u32
                     ).is_none() {
-                        jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                         opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                         return .None
                     }
@@ -2563,7 +2830,6 @@ priv fn restore_unit_in_txn(
             })
             .ConstLiteral(lit) => {
                 let .Some(jv) = rebind_relocatable_literal(mut opt, mut vm, lit) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
@@ -2583,7 +2849,6 @@ priv fn restore_unit_in_txn(
         let ce = artifact.call_edges[i]
         let ti = ce.target_idx.to_u64()
         if ti >= ct_protos.len() {
-            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
             opt.stats.ncache_misses += 1u64
             return .None
@@ -2597,19 +2862,58 @@ priv fn restore_unit_in_txn(
         })
     }
 
-    // 5. Rebind symbolic exits & recovery streams.
+    // 5. Rebind symbolic exits & recovery streams (translating ordinals back to live word PCs).
     let live_exits: Vec<jolt.opt.lir.LirExit> = Vec.with_capacity(artifact.exits.len())
+    let cached_orig_pid = jolt.opt.ir.NO_ID
+    let cached_o2p: Vec<u32> = []
     for i in 0u64..artifact.exits.len() {
         let sx = artifact.exits[i]
         let .Some(orig_pid) = resolve_proto_ref(mut opt, vm, sx.origin.proto) else {
-            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        if orig_pid != cached_orig_pid {
+            let opu = orig_pid.to_u64()
+            if opu >= vm.protos.len() {
+                opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+            let .Some((_np2o, no2p)) = build_proto_pc_tables(vm.protos[opu]) else {
+                opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+            cached_orig_pid = orig_pid
+            cached_o2p = move no2p
+        }
+        if sx.origin.pc.to_u64() >= cached_o2p.len() {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        let live_orig_pc = cached_o2p[sx.origin.pc.to_u64()]
+        let live_exit_pc: u32 = if sx.exit_pc == jolt.opt.ir.NO_ID {
+            jolt.opt.ir.NO_ID
+        } else if sx.exit_pc.to_u64() < cached_o2p.len() {
+            cached_o2p[sx.exit_pc.to_u64()]
+        } else {
+            opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
+            opt.stats.ncache_misses += 1u64
+            return .None
+        }
+        let live_resume_pc: u32 = if sx.resume_pc == jolt.opt.ir.NO_ID {
+            jolt.opt.ir.NO_ID
+        } else if sx.resume_pc.to_u64() < cached_o2p.len() {
+            cached_o2p[sx.resume_pc.to_u64()]
+        } else {
             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
             opt.stats.ncache_misses += 1u64
             return .None
         }
         let cpid = if sx.callee_proto is .Some(cp) {
             let .Some(rp) = resolve_proto_ref(mut opt, vm, cp) else {
-                jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                 opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                 opt.stats.ncache_misses += 1u64
                 return .None
@@ -2626,7 +2930,6 @@ priv fn restore_unit_in_txn(
             .SelfClosure => ckind = jolt.opt.ir.CALLEE_CLOSURE_SELF
             .Var { ns_name, var_name } => {
                 let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
@@ -2636,13 +2939,11 @@ priv fn restore_unit_in_txn(
             }
             .Proto { proto: pref, recv_type } => {
                 let .Some(sub_pid) = resolve_protocol_by_ns_and_hash(vm, pref.ns_name, pref.proto_bytecode_hash) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
                 }
                 let .Some(rtid) = resolve_type_ref(vm, recv_type) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
@@ -2655,7 +2956,7 @@ priv fn restore_unit_in_txn(
         live_exits.push(jolt.opt.lir.LirExit {
             origin: jolt.opt.ir.Origin {
                 proto_id: orig_pid
-                pc: sx.origin.pc
+                pc: live_orig_pc
                 completed_steps: sx.origin.completed_steps
                 phase: sx.origin.phase
                 inline_parent: sx.origin.inline_parent
@@ -2664,9 +2965,9 @@ priv fn restore_unit_in_txn(
             rec_start: sx.rec_start
             rec_count: sx.rec_count
             dst_reg: sx.dst_reg
-            exit_pc: sx.exit_pc
+            exit_pc: live_exit_pc
             is_normal_loop_exit: sx.is_normal_loop_exit
-            resume_pc: sx.resume_pc
+            resume_pc: live_resume_pc
             is_tail_call: sx.is_tail_call
             callee_proto_id: cpid
             callee_argc: sx.callee_argc
@@ -2687,7 +2988,6 @@ priv fn restore_unit_in_txn(
                 match sr.rep {
                     .I64 => {
                         let .I64(n) = lit else {
-                            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                             opt.stats.ncache_misses += 1u64
                             return .None
@@ -2696,7 +2996,6 @@ priv fn restore_unit_in_txn(
                     }
                     .F64 => {
                         let .F64Bits(b) = lit else {
-                            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                             opt.stats.ncache_misses += 1u64
                             return .None
@@ -2705,7 +3004,6 @@ priv fn restore_unit_in_txn(
                     }
                     .F32 => {
                         let .F32Bits(b) = lit else {
-                            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                             opt.stats.ncache_misses += 1u64
                             return .None
@@ -2714,7 +3012,6 @@ priv fn restore_unit_in_txn(
                     }
                     .Bool => {
                         let .Bool(b) = lit else {
-                            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                             opt.stats.ncache_misses += 1u64
                             return .None
@@ -2722,27 +3019,7 @@ priv fn restore_unit_in_txn(
                         const_bits = if b { 1u64 } else { 0u64 }
                     }
                     .JVal => {
-                        let jv_opt: Option<jolt.vm.value.JVal> = if sr.aux == 1u32 {
-                            match lit {
-                                .VarRef { ns, name } => {
-                                    if jolt.vm.var_ns.find_var(vm.env, ns, name) is .Some(vid) {
-                                        let cell = vm.env.vars[vid.to_u64()]
-                                        if cell.is_bound && !cell.ever_bound {
-                                            .Some(cell.root)
-                                        } else {
-                                            .None
-                                        }
-                                    } else {
-                                        .None
-                                    }
-                                }
-                                _ => .None
-                            }
-                        } else {
-                            rebind_relocatable_literal(mut opt, mut vm, lit)
-                        }
-                        let .Some(jv) = jv_opt else {
-                            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+                        let .Some(jv) = rebind_relocatable_literal(mut opt, mut vm, lit) else {
                             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                             opt.stats.ncache_misses += 1u64
                             return .None
@@ -2752,7 +3029,6 @@ priv fn restore_unit_in_txn(
                         aux = 0u32
                     }
                     _ => {
-                        jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                         opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                         opt.stats.ncache_misses += 1u64
                         return .None
@@ -2766,7 +3042,6 @@ priv fn restore_unit_in_txn(
             .VirtualVec { identity_key } => const_bits = identity_key
             .VirtualRecord { type_ref, identity_key } => {
                 let .Some(tid) = resolve_type_ref(vm, type_ref) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
@@ -2775,7 +3050,6 @@ priv fn restore_unit_in_txn(
             }
             .VirtualClosure { proto_ref, identity_key } => {
                 let .Some(vpid) = resolve_proto_ref(mut opt, vm, proto_ref) else {
-                    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
                     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
                     opt.stats.ncache_misses += 1u64
                     return .None
@@ -2794,12 +3068,12 @@ priv fn restore_unit_in_txn(
     }
 
     // 6. Transactionally reserve unit_id and const_pool slots, patch mutable RW code copy,
-    //    and publish into CodePool.
+    //    and stage the unit WITHOUT publishing into CodePool or opt.units until the full
+    //    dependency graph succeeds.
     let unit_id = jolt.opt.runtime.txn_alloc_unit_id(mut opt)
     let cp_global_slots = match jolt.opt.runtime.txn_alloc_const_pool(mut opt, cp_words.view_of()) {
         .Ok(slots) => move slots
         .Err(_) => {
-            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
             opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
             opt.stats.ncache_misses += 1u64
             return .None
@@ -2827,22 +3101,6 @@ priv fn restore_unit_in_txn(
         .Err("unsupported relocation target arch")
     }
     if patch_res is .Err(_) {
-        jolt.vm.heap.pop_roots(mut vm.heap, rmark)
-        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
-        opt.stats.ncache_misses += 1u64
-        return .None
-    }
-
-    let .Some(pool) = std.mem.replace(mut opt.pool, .None) else {
-        jolt.vm.heap.pop_roots(mut vm.heap, rmark)
-        opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
-        opt.stats.ncache_misses += 1u64
-        return .None
-    }
-    let (base_addr, chunk_id) = pool.publish_code_with_chunk(rw_code.view_of())
-    opt.pool = .Some(move pool)
-    if base_addr == 0u64 {
-        jolt.vm.heap.pop_roots(mut vm.heap, rmark)
         opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
         opt.stats.ncache_misses += 1u64
         return .None
@@ -2873,18 +3131,18 @@ priv fn restore_unit_in_txn(
     }
     let ct_slots_init: Vec<u32> = Vec.filled(ct_protos.len(), jolt.opt.ir.NO_ID)
 
-    let restored_unit = jolt.opt.runtime.CompiledUnit {
+    let staged_unit = jolt.opt.runtime.CompiledUnit {
         unit_id
         proto_id
         entry_pc
-        exit_pc: artifact.source.exit_pc
+        exit_pc: live_unit_exit_pc
         kind: artifact.meta.kind
         arity_idx: artifact.meta.arity_idx
         param_count: artifact.meta.param_count
         max_regs: artifact.meta.max_regs
-        outer_entry_addr: base_addr + artifact.meta.outer_entry_off.to_u64()
-        internal_entry_addr: base_addr + artifact.meta.internal_entry_off.to_u64()
-        chunk_id
+        outer_entry_addr: 0u64
+        internal_entry_addr: 0u64
+        chunk_id: 0u64
         code_bytes: rw_code.len()
         param_reps: artifact.meta.param_reps
         return_rep: artifact.meta.return_rep
@@ -2923,12 +3181,16 @@ priv fn restore_unit_in_txn(
         restored_from_cache: true
     }
 
-    let uidx = jolt.opt.runtime.txn_publish_unit(mut opt, mut txn, move restored_unit)
-    jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+    let staged_idx = staged.len().to_u32()
+    staged.push(StagedRestoredUnit {
+        unit: move staged_unit
+        rw_code: move rw_code
+        outer_entry_off: artifact.meta.outer_entry_off
+        internal_entry_off: artifact.meta.internal_entry_off
+        artifact_bytes_len: bytes.len()
+    })
     opt.stats.ncache_validate_ns += (std.perf.now_ns() - t_val0)
-    opt.stats.ncache_hits += 1u64
-    opt.stats.ncache_bytes += bytes.len()
-    .Some(uidx)
+    .Some(staged_idx)
 }
 
 pub fn try_restore_cached_unit(
@@ -2955,11 +3217,16 @@ pub fn try_restore_cached_unit(
 
     let txn = jolt.opt.runtime.begin_restore_txn(opt)
     let in_progress: Map<str, u32> = Map.new()
+    let staged: Vec<StagedRestoredUnit> = []
+    let pending_count: u64 = 0u64
+    let rmark = jolt.vm.heap.root_mark(vm.heap)
     match restore_unit_in_txn(
         mut opt,
         mut vm,
         mut txn,
         mut in_progress,
+        mut staged,
+        mut pending_count,
         cache_dir,
         compat_base,
         proto_id,
@@ -2968,13 +3235,58 @@ pub fn try_restore_cached_unit(
         arity_idx,
         sig_bits,
         lazy_materialize,
+        true,
         0u32
     ) {
-        .Some(uidx) => {
+        .Some(root_staged_idx) => {
+            let pub_addrs: Vec<(u64, u64)> = Vec.with_capacity(staged.len())
+            let pool_ok = true
+            let .Some(pool) = std.mem.replace(mut opt.pool, .None) else {
+                jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+                jolt.opt.runtime.rollback_restore_txn(mut opt, txn)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+            for i in 0u64..staged.len() {
+                let (base_addr, chunk_id) = pool.publish_code_with_chunk(staged[i].rw_code.view_of())
+                if base_addr == 0u64 {
+                    pool_ok = false
+                    break
+                }
+                pub_addrs.push((base_addr, chunk_id))
+            }
+            opt.pool = .Some(move pool)
+            if !pool_ok {
+                jolt.vm.heap.pop_roots(mut vm.heap, rmark)
+                jolt.opt.runtime.rollback_restore_txn(mut opt, txn)
+                opt.stats.ncache_misses += 1u64
+                return .None
+            }
+
+            let root_uidx: u32 = jolt.opt.ir.NO_ID
+            while !staged.is_empty() {
+                let su_idx = staged.len() - 1u64
+                let .Ok(su) = try staged.pop() else {
+                    break
+                }
+                let (base_addr, chunk_id) = pub_addrs[su_idx]
+                let u = su.unit
+                u.outer_entry_addr = base_addr + su.outer_entry_off.to_u64()
+                u.internal_entry_addr = base_addr + su.internal_entry_off.to_u64()
+                u.chunk_id = chunk_id
+                let uidx = jolt.opt.runtime.txn_publish_unit(mut opt, mut txn, move u)
+                opt.stats.ncache_hits += 1u64
+                opt.stats.ncache_bytes += su.artifact_bytes_len
+                if su_idx == root_staged_idx.to_u64() {
+                    root_uidx = uidx
+                }
+            }
+            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
             jolt.opt.runtime.commit_restore_txn(mut opt, vm.proto_cache_epoch)
-            .Some(uidx)
+            .Some(root_uidx)
         }
         .None => {
+            jolt.vm.heap.pop_roots(mut vm.heap, rmark)
             jolt.opt.runtime.rollback_restore_txn(mut opt, txn)
             .None
         }
