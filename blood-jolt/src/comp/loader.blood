@@ -47,6 +47,12 @@ pub struct ParsedUnit {
     pub outcome: ParseOutcome
 }
 
+@derive(Copy, Eq, Show)
+pub struct InitTimingScope {
+    pub start_ns: u64
+    pub prior_init_ns: u64
+}
+
 @derive(Eq, Show)
 pub struct BootTimingStats {
     pub discover_ms: u64
@@ -57,7 +63,6 @@ pub struct BootTimingStats {
     pub init_ns: u64
     pub write_cache_ns: u64
     pub compile_ms: u64
-    pub init_ms: u64
     pub cache_hits: u64
     pub cache_misses: u64
     pub cache_write_errors: u64
@@ -75,13 +80,35 @@ pub fn BootTimingStats.new() -> BootTimingStats {
         init_ns: 0
         write_cache_ns: 0
         compile_ms: 0
-        init_ms: 0
         cache_hits: 0
         cache_misses: 0
         cache_write_errors: 0
         ns_count: 0
         form_count: 0
     }
+}
+
+pub fn BootTimingStats.begin_init(stats: BootTimingStats, start_ns: u64) -> InitTimingScope {
+    InitTimingScope {
+        start_ns
+        prior_init_ns: stats.init_ns
+    }
+}
+
+pub fn BootTimingStats.end_init(mut stats: BootTimingStats, scope: InitTimingScope, end_ns: u64) {
+    let elapsed = if end_ns >= scope.start_ns { end_ns - scope.start_ns } else { 0u64 }
+    let child_added = if stats.init_ns >= scope.prior_init_ns {
+        stats.init_ns - scope.prior_init_ns
+    } else {
+        0u64
+    }
+    if elapsed > child_added {
+        stats.init_ns += (elapsed - child_added)
+    }
+}
+
+pub fn BootTimingStats.init_ms(stats: BootTimingStats) -> u64 {
+    stats.init_ns / 1_000_000u64
 }
 
 pub struct Loader {
@@ -2154,6 +2181,21 @@ priv fn try_eval_loader_directive(
     .Ok(.None)
 }
 
+priv fn exec_init_proto(
+    mut loader: Loader,
+    mut vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    cur_ns_id: u32,
+    file: str,
+    mut warn_on_reflection: jolt.vm.value.JVal,
+    host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let init_scope = loader.stats.begin_init(std.perf.now_ns())
+    let exec_res = exec_proto_with_host(mut vm, proto_id, cur_ns_id, file, mut warn_on_reflection, host_dispatch_gc)
+    loader.stats.end_init(init_scope, std.perf.now_ns())
+    exec_res
+}
+
 priv fn eval_top_level_form(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
@@ -2291,10 +2333,7 @@ priv fn eval_top_level_form(
     st.forms_evaled += 1
 
     let cur_ns_id = st.cur_ns_id
-    let t_init = std.perf.now_ns()
-    let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
-    loader.stats.init_ns += (std.perf.now_ns() - t_init)
-    loader.stats.init_ms = loader.stats.init_ns / 1_000_000u64
+    let exec_res = exec_init_proto(mut loader, mut vm, pid, cur_ns_id, st.file, mut st.warn_on_reflection, host_dispatch_gc)
     let out = match exec_res {
         .Ok(v) => .Ok(v)
         .Err(exc) => .Err(mk_diag_from_form(vm.heap, form, st.file, jolt.vm.eval.throwable_message(vm.heap, exc)))
@@ -2453,7 +2492,7 @@ priv fn load_cached_entry_after_deps(
     source_hash: u64,
     entry: jolt.comp.cache.CachedNsEntry,
     host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) -> Result<bool, jolt.comp.compiler.CompileDiag> needs { std.sys.Clock } {
+) -> Result<bool, jolt.comp.compiler.CompileDiag> {
     let tx = jolt.comp.cache.begin_install_tx(mut vm, entry)
     let entry_pids = match jolt.comp.cache.install_cached_ns(mut vm, entry) {
         .Ok(pids) => move pids
@@ -2469,20 +2508,17 @@ priv fn load_cached_entry_after_deps(
     jolt.comp.cache.commit_install_tx(mut vm, move tx)
     let cur_ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, entry.ns_spec.name)
     init_default_jvm_imports_loader(mut vm.env, cur_ns_id)
-    let t_init = std.time.Timer.start()
     let warn_v = current_warn_on_reflection(vm)
     for pid in entry_pids {
-        let exec_res = exec_proto_with_host(mut vm, pid, cur_ns_id, file, mut warn_v, host_dispatch_gc)
+        let exec_res = exec_init_proto(mut loader, mut vm, pid, cur_ns_id, file, mut warn_v, host_dispatch_gc)
         match exec_res {
             .Ok(_) => ()
             .Err(exc) => {
-                loader.stats.init_ms += t_init.elapsed_ms()
                 return .Err(mk_diag(jolt.vm.eval.throwable_message(vm.heap, exc), file, 0, 0))
             }
         }
     }
     poll_loader_gc(mut vm, host_dispatch_gc)
-    loader.stats.init_ms += t_init.elapsed_ms()
     loader.stats.cache_hits += 1
     loader.stats.ns_count += 1
     loader.stats.form_count += entry.ns_spec.form_count

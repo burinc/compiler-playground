@@ -1240,3 +1240,118 @@ test "cli_compile_require_native_failure_modes" {
     }
     } }
 }
+
+priv fn extract_profile_u64(stderr: str, key: str) -> Option<u64> {
+    let prefix = "$key="
+    for line in stderr.lines() {
+        if !line.starts_with("boot_ms=") {
+            continue
+        }
+        for tok in line.split(" ") {
+            if tok.starts_with(prefix) {
+                let tail: view str = tok[prefix.len()..tok.len()]
+                let parsed: Option<u64> = try std.num.parse_u64(tail)
+                if parsed is .Some(v) {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+test "jolt_cli_e2e_profile_boot_init_timing_and_failures" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_prof_init_")?
+        let prof_dir = std.path.join(tmp.path(), "src/prof")
+        let _ = try std.sys.Fs.make_dir_all(prof_dir)
+        let sentinel = std.path.join(tmp.path(), "trigger_fail")
+
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+        write_text_checked(
+            std.path.join(prof_dir, "dep.clj"),
+            """
+            (ns prof.dep)
+            (def acc (loop [i 0 s 0] (if (< i 2000) (recur (inc i) (+ s i)) s)))
+            """
+        )
+        write_text_checked(
+            std.path.join(prof_dir, "app.clj"),
+            """
+            (ns prof.app (:require [prof.dep :as d]))
+            (def total (+ d/acc (loop [i 0 s 0] (if (< i 2000) (recur (inc i) (+ s i)) s))))
+            (defn -main [] (println total))
+            """
+        )
+        write_text_checked(
+            std.path.join(prof_dir, "boom.clj"),
+            "(ns prof.boom)\n(def pre (loop [i 0 s 0] (if (< i 2000) (recur (inc i) (+ s i)) s)))\n(def check (when (babashka.fs/exists? \"$sentinel\") (throw (ex-info \"boom-cached-init\" {}))))\n(defn -main [] (println pre))\n"
+        )
+
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, true, true)
+
+        // 1. Cold run: cache_misses=2, cache_hits=0, init_ns > 0, init_ms == init_ns / 1_000_000.
+        let (c1, o1, e1) = run_captured(["-m", "prof.app"], tmp.path(), cfg, "")
+        assert_msg(c1 == 0 && o1 == "3998000\n", "cold c=$c1 o='$o1' e='$e1'")
+        assert_msg(extract_profile_u64(e1, "cache_misses") == .Some(2u64), "cold misses e='$e1'")
+        assert_msg(extract_profile_u64(e1, "cache_hits") == .Some(0u64), "cold hits e='$e1'")
+        assert_msg(extract_profile_u64(e1, "ns_count") == .Some(2u64), "cold ns_count e='$e1'")
+        let .Some(cold_ns) = extract_profile_u64(e1, "init_ns") else { assert false; return }
+        let .Some(cold_ms) = extract_profile_u64(e1, "init_ms") else { assert false; return }
+        assert_msg(cold_ns > 0u64, "expected cold init_ns > 0 in '$e1'")
+        assert_msg(cold_ms == cold_ns / 1_000_000u64, "cold init_ms mismatch in '$e1'")
+
+        // 2. All-warm run: cache_hits=2, cache_misses=0, compile_ms=0, init_ns > 0.
+        let (c2, o2, e2) = run_captured(["-m", "prof.app"], tmp.path(), cfg, "")
+        assert_msg(c2 == 0 && o2 == "3998000\n", "warm c=$c2 o='$o2' e='$e2'")
+        assert_msg(e2.contains("core_img=hit"), "expected core_img=hit in '$e2'")
+        assert_msg(extract_profile_u64(e2, "cache_hits") == .Some(2u64), "warm hits e='$e2'")
+        assert_msg(extract_profile_u64(e2, "cache_misses") == .Some(0u64), "warm misses e='$e2'")
+        assert_msg(extract_profile_u64(e2, "ns_count") == .Some(2u64), "warm ns_count e='$e2'")
+        assert_msg(extract_profile_u64(e2, "compile_ms") == .Some(0u64), "warm compile_ms e='$e2'")
+        let .Some(warm_ns) = extract_profile_u64(e2, "init_ns") else { assert false; return }
+        let .Some(warm_ms) = extract_profile_u64(e2, "init_ms") else { assert false; return }
+        assert_msg(warm_ns > 0u64, "expected warm init_ns > 0 in '$e2'")
+        assert_msg(warm_ms == warm_ns / 1_000_000u64, "warm init_ms mismatch in '$e2'")
+
+        // 3. Mixed run (edit prof.dep): cache_hits=1, cache_misses=1, init_ns > 0.
+        write_text_checked(
+            std.path.join(prof_dir, "dep.clj"),
+            """
+            (ns prof.dep)
+            (def acc (loop [i 0 s 1] (if (< i 2000) (recur (inc i) (+ s i)) s)))
+            """
+        )
+        let (c3, o3, e3) = run_captured(["-m", "prof.app"], tmp.path(), cfg, "")
+        assert_msg(c3 == 0 && o3 == "3998001\n", "mixed c=$c3 o='$o3' e='$e3'")
+        assert_msg(extract_profile_u64(e3, "cache_hits") == .Some(1u64), "mixed hits e='$e3'")
+        assert_msg(extract_profile_u64(e3, "cache_misses") == .Some(1u64), "mixed misses e='$e3'")
+        assert_msg(extract_profile_u64(e3, "ns_count") == .Some(2u64), "mixed ns_count e='$e3'")
+        let .Some(mix_ns) = extract_profile_u64(e3, "init_ns") else { assert false; return }
+        let .Some(mix_ms) = extract_profile_u64(e3, "init_ms") else { assert false; return }
+        assert_msg(mix_ns > 0u64, "expected mixed init_ns > 0 in '$e3'")
+        assert_msg(mix_ms == mix_ns / 1_000_000u64, "mixed init_ms mismatch in '$e3'")
+
+        // 4. Failed cached initialization: populates cache cold, then fails warm with init_ns > 0.
+        let (c4, o4, e4) = run_captured(["-m", "prof.boom"], tmp.path(), cfg, "")
+        assert_msg(c4 == 0 && o4 == "1999000\n", "boom cold c=$c4 o='$o4' e='$e4'")
+        assert_msg(extract_profile_u64(e4, "cache_misses") == .Some(1u64), "boom cold misses e='$e4'")
+        assert_msg(extract_profile_u64(e4, "cache_hits") == .Some(0u64), "boom cold hits e='$e4'")
+
+        write_text_checked(sentinel, "fail\n")
+        let (c5, _o5, e5) = run_captured(["-m", "prof.boom"], tmp.path(), cfg, "")
+        assert_msg(c5 == 1, "expected exit 1 on failed cached init, got $c5 stderr='$e5'")
+        assert_msg(e5.contains("boom-cached-init"), "missing error message in '$e5'")
+        assert_msg(extract_profile_u64(e5, "cache_hits") == .Some(0u64), "failed cached init should not count cache_hits: '$e5'")
+        assert_msg(extract_profile_u64(e5, "cache_misses") == .Some(0u64), "failed cached init should not count cache_misses: '$e5'")
+        assert_msg(extract_profile_u64(e5, "ns_count") == .Some(0u64), "failed cached init should not count ns_count: '$e5'")
+        let .Some(fail_ns) = extract_profile_u64(e5, "init_ns") else { assert false; return }
+        let .Some(fail_ms) = extract_profile_u64(e5, "init_ms") else { assert false; return }
+        assert_msg(fail_ns > 0u64, "expected failed cached init_ns > 0 in '$e5'")
+        assert_msg(fail_ms == fail_ns / 1_000_000u64, "failed init_ms mismatch in '$e5'")
+
+        tmp.close()?
+    }
+    } }
+}

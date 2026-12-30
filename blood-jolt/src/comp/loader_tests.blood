@@ -3593,3 +3593,372 @@ test "jolt_comp_loader_tiny_gc_threshold_and_nested_tx_rollback" {
         }
     }
 }
+
+// ============================================================================
+// Issue #13: Cached namespace initialization timing in BootTimingStats
+// ============================================================================
+
+test "jolt_comp_loader_boot_timing_accumulation_and_nesting_unit" {
+    // Sub-millisecond init spans accumulate in ns and convert to ms once.
+    let stats = jolt.comp.loader.BootTimingStats.new()
+    assert stats.init_ns == 0u64
+    assert stats.init_ms() == 0u64
+
+    let s1 = stats.begin_init(1_000u64)
+    stats.end_init(s1, 401_000u64)
+    assert stats.init_ns == 400_000u64
+    assert stats.init_ms() == 0u64
+
+    let s2 = stats.begin_init(500_000u64)
+    stats.end_init(s2, 1_200_000u64)
+    assert stats.init_ns == 1_100_000u64
+    assert stats.init_ms() == 1u64
+
+    // Nested overlapping init scopes never double-count parent + child durations.
+    let nested = jolt.comp.loader.BootTimingStats.new()
+    let pre = nested.begin_init(0u64)
+    nested.end_init(pre, 50_000u64)
+    assert nested.init_ns == 50_000u64
+
+    let outer = nested.begin_init(1_000u64)
+    let child1 = nested.begin_init(101_000u64)
+    let grand = nested.begin_init(201_000u64)
+    nested.end_init(grand, 351_000u64)
+    assert nested.init_ns == 200_000u64
+    nested.end_init(child1, 501_000u64)
+    assert nested.init_ns == 450_000u64
+
+    let child2 = nested.begin_init(601_000u64)
+    nested.end_init(child2, 801_000u64)
+    assert nested.init_ns == 650_000u64
+
+    nested.end_init(outer, 1_001_000u64)
+    assert nested.init_ns == 1_050_000u64
+    assert nested.init_ms() == 1u64
+
+    // Non-monotonic timestamps clamp safely without underflow.
+    let bad = nested.begin_init(2_000u64)
+    nested.end_init(bad, 1_000u64)
+    assert nested.init_ns == 1_050_000u64
+}
+
+priv fn run_cached_init_timing_suite(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "t")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+
+    write_file(
+        pjoin(app, "boot.clj"),
+        """
+        (ns t.boot)
+        (def factor (loop [i 0 acc 0] (if (< i 200) (recur (inc i) (+ acc 1)) 3)))
+        """
+    )
+    write_file(
+        pjoin(app, "mac.clj"),
+        """
+        (ns t.mac)
+        (defmacro scale [x] (list '* x 2))
+        """
+    )
+    write_file(
+        pjoin(app, "mid.clj"),
+        """
+        (ns t.mid (:require [t.boot :as b] [t.mac :refer [scale]]))
+        (def val (scale (+ b/factor 7)))
+        """
+    )
+    write_file(
+        pjoin(app, "main.clj"),
+        """
+        (ns t.main (:require [t.mid :as m]))
+        (def result (+ m/val (loop [i 0 acc 0] (if (< i 200) (recur (inc i) (+ acc 1)) 1))))
+        """
+    )
+
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    // 1. All-cold load timing.
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    let w1_start = std.perf.now_ns()
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "t.main", loader_test_host_gc) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("cold load failed: ${d.message}")
+    }
+    let w1_ns = std.perf.now_ns() - w1_start
+    if l1.stats.cache_misses != 4 || l1.stats.cache_hits != 0 || l1.stats.ns_count != 4 {
+        return .Err("cold counters mismatch: hits=${l1.stats.cache_hits} misses=${l1.stats.cache_misses} ns=${l1.stats.ns_count}")
+    }
+    if l1.stats.init_ns == 0u64 || l1.stats.init_ns > w1_ns {
+        return .Err("cold init_ns out of bounds: init_ns=${l1.stats.init_ns} wall_ns=$w1_ns")
+    }
+    if var_i64(vm1, "t.main", "result") != .Some(21) {
+        return .Err("cold result != 21")
+    }
+
+    // 2. All-warm cache-hit load timing.
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    let w2_start = std.perf.now_ns()
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "t.main", loader_test_host_gc) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("warm load failed: ${d.message}")
+    }
+    let w2_ns = std.perf.now_ns() - w2_start
+    if l2.stats.cache_hits != 4 || l2.stats.cache_misses != 0 || l2.stats.ns_count != 4 {
+        return .Err("warm counters mismatch: hits=${l2.stats.cache_hits} misses=${l2.stats.cache_misses} ns=${l2.stats.ns_count}")
+    }
+    if l2.stats.compile_ns != 0u64 {
+        return .Err("expected warm compile_ns == 0, got ${l2.stats.compile_ns}")
+    }
+    if l2.stats.init_ns == 0u64 || l2.stats.init_ns > w2_ns {
+        return .Err("warm init_ns out of bounds: init_ns=${l2.stats.init_ns} wall_ns=$w2_ns")
+    }
+    if var_i64(vm2, "t.main", "result") != .Some(21) {
+        return .Err("warm result != 21")
+    }
+
+    // 3. Mixed 3-hit / 1-miss load timing (edit non-macro leaf t.boot).
+    write_file(
+        pjoin(app, "boot.clj"),
+        """
+        (ns t.boot)
+        (def factor (loop [i 0 acc 0] (if (< i 200) (recur (inc i) (+ acc 1)) 5)))
+        """
+    )
+    let vm3 = make_loader_vm()
+    let l3 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    let w3_start = std.perf.now_ns()
+    match jolt.comp.loader.load_ns_with_gc(mut l3, mut vm3, "t.main", loader_test_host_gc) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("mixed load failed: ${d.message}")
+    }
+    let w3_ns = std.perf.now_ns() - w3_start
+    if l3.stats.cache_hits != 3 || l3.stats.cache_misses != 1 || l3.stats.ns_count != 4 {
+        return .Err("mixed counters mismatch: hits=${l3.stats.cache_hits} misses=${l3.stats.cache_misses} ns=${l3.stats.ns_count}")
+    }
+    if l3.stats.init_ns == 0u64 || l3.stats.init_ns > w3_ns {
+        return .Err("mixed init_ns out of bounds: init_ns=${l3.stats.init_ns} wall_ns=$w3_ns")
+    }
+    if var_i64(vm3, "t.main", "result") != .Some(25) {
+        return .Err("mixed result != 25")
+    }
+
+    // 4. Macro invalidation timing (edit t.mac -> misses=2, hits=2).
+    write_file(
+        pjoin(app, "mac.clj"),
+        """
+        (ns t.mac)
+        (defmacro scale [x] (list '* x 3))
+        """
+    )
+    let vm4 = make_loader_vm()
+    let l4 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    let w4_start = std.perf.now_ns()
+    match jolt.comp.loader.load_ns_with_gc(mut l4, mut vm4, "t.main", loader_test_host_gc) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("macro invalidation load failed: ${d.message}")
+    }
+    let w4_ns = std.perf.now_ns() - w4_start
+    if l4.stats.cache_hits != 2 || l4.stats.cache_misses != 2 || l4.stats.ns_count != 4 {
+        return .Err("macro inv counters mismatch: hits=${l4.stats.cache_hits} misses=${l4.stats.cache_misses} ns=${l4.stats.ns_count}")
+    }
+    if l4.stats.init_ns == 0u64 || l4.stats.init_ns > w4_ns {
+        return .Err("macro inv init_ns out of bounds: init_ns=${l4.stats.init_ns} wall_ns=$w4_ns")
+    }
+    if var_i64(vm4, "t.main", "result") != .Some(37) {
+        return .Err("macro inv result != 37")
+    }
+
+    .Ok(())
+}
+
+test "jolt_comp_loader_cached_init_timing_cold_warm_mixed_and_macro" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-init-timing")?
+        let r = run_cached_init_timing_suite(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+priv fn run_failed_init_timing(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "f")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+
+    write_file(
+        pjoin(app, "cached_fail.clj"),
+        """
+        (ns f.cached-fail)
+        (def pre (loop [i 0 acc 0] (if (< i 500) (recur (inc i) (+ acc i)) acc)))
+        (def guard (if fail-now (throw (ex-info "cached-init-boom" {})) pre))
+        """
+    )
+    write_file(
+        pjoin(app, "cold_fail.clj"),
+        """
+        (ns f.cold-fail)
+        (def pre (loop [i 0 acc 0] (if (< i 500) (recur (inc i) (+ acc i)) acc)))
+        (def guard (throw (ex-info "cold-init-boom" {})))
+        """
+    )
+
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    // Cold load succeeds with fail-now=false and writes JBC1 cache entry.
+    let vm1 = make_loader_vm()
+    def_core_val(mut vm1, "fail-now", jolt.vm.value.JVal.false_val())
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "f.cached-fail", loader_test_host_gc) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("cold populate failed: ${d.message}")
+    }
+    if l1.stats.cache_misses != 1 || l1.stats.cache_hits != 0 || l1.stats.ns_count != 1 || l1.stats.init_ns == 0u64 {
+        return .Err("unexpected cold populate stats: misses=${l1.stats.cache_misses} hits=${l1.stats.cache_hits} ns=${l1.stats.ns_count} init_ns=${l1.stats.init_ns}")
+    }
+
+    // Warm cached load fails during init with fail-now=true; init_ns must still accumulate
+    // while cache_hits, cache_misses, ns_count, and compile_ns remain 0.
+    let vm2 = make_loader_vm()
+    def_core_val(mut vm2, "fail-now", jolt.vm.value.JVal.true_val())
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "f.cached-fail", loader_test_host_gc) {
+        .Ok(()) => return .Err("expected warm cached init failure")
+        .Err(d) => if !d.message.contains("cached-init-boom") {
+            return .Err("unexpected warm error: ${d.message}")
+        }
+    }
+    if l2.stats.init_ns == 0u64 {
+        return .Err("expected failed cached init to accumulate init_ns > 0")
+    }
+    if l2.stats.cache_hits != 0 || l2.stats.cache_misses != 0 || l2.stats.ns_count != 0 || l2.stats.compile_ns != 0u64 {
+        return .Err("failed cached init corrupted counters: hits=${l2.stats.cache_hits} misses=${l2.stats.cache_misses} ns=${l2.stats.ns_count} compile_ns=${l2.stats.compile_ns}")
+    }
+
+    // Failed cold initialization preserves source-attempt counter (cache_misses=1) and accumulates init_ns.
+    let vm3 = make_loader_vm()
+    let l3 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with_gc(mut l3, mut vm3, "f.cold-fail", loader_test_host_gc) {
+        .Ok(()) => return .Err("expected cold init failure")
+        .Err(d) => if !d.message.contains("cold-init-boom") {
+            return .Err("unexpected cold error: ${d.message}")
+        }
+    }
+    if l3.stats.init_ns == 0u64 {
+        return .Err("expected failed cold init to accumulate init_ns > 0")
+    }
+    if l3.stats.cache_misses != 1 || l3.stats.cache_hits != 0 || l3.stats.ns_count != 0 {
+        return .Err("failed cold init counters mismatch: hits=${l3.stats.cache_hits} misses=${l3.stats.cache_misses} ns=${l3.stats.ns_count}")
+    }
+
+    .Ok(())
+}
+
+test "jolt_comp_loader_failed_cached_init_accumulates_ns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-fail-init")?
+        let r = run_failed_init_timing(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+priv fn run_nested_loader_no_double_count(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let app = pjoin(src, "n")
+    let cache_dir = pjoin(base, "cache")
+    mkdir_all(app)
+
+    let extra_file = pjoin(base, "extra_child.clj")
+    write_file(
+        extra_file,
+        "(ns n.extra)\n(def extra-work (loop [i 0 acc 0] (if (< i 1500) (recur (inc i) (+ acc i)) acc)))\n"
+    )
+    write_file(
+        pjoin(app, "leaf.clj"),
+        """
+        (ns n.leaf)
+        (def leaf-work (loop [i 0 acc 0] (if (< i 1500) (recur (inc i) (+ acc i)) acc)))
+        """
+    )
+    write_file(
+        pjoin(app, "mid.clj"),
+        """
+        (ns n.mid (:require [n.leaf :as l]))
+        (def mid-work (+ l/leaf-work (loop [i 0 acc 0] (if (< i 1500) (recur (inc i) (+ acc i)) acc))))
+        """
+    )
+    write_file(
+        pjoin(app, "cached_top.clj"),
+        """
+        (ns n.cached-top (:require [n.mid :as m]))
+        (def top-work (+ m/mid-work (loop [i 0 acc 0] (if (< i 1500) (recur (inc i) (+ acc i)) acc))))
+        """
+    )
+    write_file(
+        pjoin(app, "nested_top.clj"),
+        "(ns n.nested-top (:require [n.mid :as m]))\n(load-file \"$extra_file\")\n(load-string \"(def str-work (loop [i 0 acc 0] (if (< i 1500) (recur (inc i) (+ acc i)) acc)))\")\n(def total (+ m/mid-work (+ n.extra/extra-work str-work)))\n"
+    )
+
+    let cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    // Cold nested load via :require + load-file + load-string.
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    let t1 = std.perf.now_ns()
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "n.nested-top", loader_test_host_gc) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("nested cold load failed: ${d.message}")
+    }
+    let wall1 = std.perf.now_ns() - t1
+    if l1.stats.init_ns == 0u64 || l1.stats.init_ns > wall1 {
+        return .Err("nested cold init_ns exceeded wall time: init_ns=${l1.stats.init_ns} wall_ns=$wall1")
+    }
+
+    // Populate and warm-load 3-level cached chain (n.cached-top -> n.mid -> n.leaf).
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "n.cached-top", loader_test_host_gc) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("cached chain cold load failed: ${d.message}")
+    }
+
+    let vm3 = make_loader_vm()
+    let l3 = jolt.comp.loader.Loader.new([src.clone()], cfg)
+    let t3 = std.perf.now_ns()
+    match jolt.comp.loader.load_ns_with_gc(mut l3, mut vm3, "n.cached-top", loader_test_host_gc) {
+        .Ok(()) => ()
+        .Err(d) => return .Err("cached chain warm load failed: ${d.message}")
+    }
+    let wall3 = std.perf.now_ns() - t3
+    if l3.stats.cache_hits != 3 || l3.stats.cache_misses != 0 {
+        return .Err("expected 3 cached hits, got hits=${l3.stats.cache_hits} misses=${l3.stats.cache_misses}")
+    }
+    if l3.stats.init_ns == 0u64 || l3.stats.init_ns > wall3 {
+        return .Err("nested warm init_ns exceeded wall time: init_ns=${l3.stats.init_ns} wall_ns=$wall3")
+    }
+
+    .Ok(())
+}
+
+test "jolt_comp_loader_nested_execution_no_double_counting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt-nested-timing")?
+        let r = run_nested_loader_no_double_count(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}

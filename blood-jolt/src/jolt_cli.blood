@@ -2222,10 +2222,9 @@ priv fn eval_top_form_leaf(
         }
     }
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
-    let t_init = std.perf.now_ns()
+    let init_scope = loader.stats.begin_init(std.perf.now_ns())
     let run_res = exec_proto_leaf(cfg, mut vm, mut rt, pid, [], ns_id)
-    loader.stats.init_ns += (std.perf.now_ns() - t_init)
-    loader.stats.init_ms = loader.stats.init_ns / 1_000_000u64
+    loader.stats.end_init(init_scope, std.perf.now_ns())
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     match move run_res {
         .Ok(v) => {
@@ -2866,10 +2865,9 @@ priv fn eval_top_form_cli_with_opt(
     }
 
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
-    let t_init = std.perf.now_ns()
+    let init_scope = loader.stats.begin_init(std.perf.now_ns())
     let run_res = exec_proto_cli_with_opt(cfg, mut vm, mut rt, mut jit_engine, mut opt, mut pool_h, task_ch, pid, [], ns_id)
-    loader.stats.init_ns += (std.perf.now_ns() - t_init)
-    loader.stats.init_ms = loader.stats.init_ns / 1_000_000u64
+    loader.stats.end_init(init_scope, std.perf.now_ns())
     match move run_res {
         .Ok(v) => {
             if opt.enabled {
@@ -3171,10 +3169,9 @@ priv fn eval_top_form_cli(
     }
 
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
-    let t_init = std.perf.now_ns()
+    let init_scope = loader.stats.begin_init(std.perf.now_ns())
     let run_res = exec_proto_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, pid, [], ns_id)
-    loader.stats.init_ns += (std.perf.now_ns() - t_init)
-    loader.stats.init_ms = loader.stats.init_ns / 1_000_000u64
+    loader.stats.end_init(init_scope, std.perf.now_ns())
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     match move run_res {
         .Ok(v) => {
@@ -3378,11 +3375,11 @@ priv fn print_profile_boot(
     let conv_ms = stats.convert_ns / 1_000_000u64
     let exp_ms = stats.expand_ns / 1_000_000u64
     let comp_ms = stats.compile_ns / 1_000_000u64
-    let init_ms = stats.init_ns / 1_000_000u64
+    let init_ms = stats.init_ms()
     let wc_ms = stats.write_cache_ns / 1_000_000u64
     let live = jolt.vm.heap.total_live_count(heap)
     std.sys.Stdio.eprintln(
-        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
+        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
     )
     if heap.gc_collections > 0u64 || gc_prof.total_gc_ns > 0u64 {
         let pre_us = gc_prof.pre_telemetry_ns / 1_000u64
