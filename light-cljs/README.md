@@ -56,9 +56,25 @@ Read [Why light-cljs exists](docs/rationale.md) for the full design rationale.
 
 ## Benchmarks
 
-On December 28, 2026, we compared `:advanced` releases of a generated 200,000-line ClojureScript project on an Apple M3 Ultra VM. These figures compare light-cljs using its default single job with shadow-cljs.
+### Real-world open-source applications (`light-cljs` vs. `shadow-cljs 3.5.15`)
 
-- **22.7× faster** clean release builds (`1.89 s` vs. `43.02 s`)
+Our primary comparison suite ([`benchmarks/oss-apps/`](benchmarks/oss-apps/README.md)) builds three real-world ClojureScript applications head-to-head against `shadow-cljs 3.5.15` with matched single-bundle release configs, no release source maps, external JS, and real production-code leaf edits. Parallelism is matched with `--jobs N` on `light-cljs` and `-J-XX:ActiveProcessorCount=N` on `shadow-cljs`.
+
+*Preliminary single-round measurements on an Apple M3 Ultra VM (`--opt 3 --lto thin`, non-PGO, fresh process per run; multi-round PGO + warm-JVM tables to follow):*
+
+| Application | Jobs | Clean release (`light` / `shadow`) | Peak RSS (`light` / `shadow`) | Real-code leaf edit (`light` / `shadow`) | `gzip -9` bundle | Verification |
+| --- | ---: | --- | --- | --- | --- | --- |
+| **Athens Research** (322 ns) | 1 / 12 | **3.16 s / 2.81 s** vs. 33.93 s / 20.25 s (**10.7× / 7.2×**) | **0.90 / 1.22 GB** vs. 1.40 / 2.27 GB | **0.48 s / 0.32 s** vs. 23.02 s / 17.12 s | **414 KB** vs. 470 KB (**-12.0%**) | Node ESM parse |
+| **Logseq** (669 ns) | 1 / 12 | **4.51 s / 3.64 s** vs. 68.13 s / 42.79 s (**15.1× / 11.8×**) | **1.25 / 2.10 GB** vs. 3.25 / 3.11 GB | **1.43 s / 0.84 s** vs. 48.48 s / 33.34 s | **1,687 KB** vs. 1,931 KB (**-12.6%**) | Node ESM parse |
+| **Calva** (238 ns) | 1 / 12 | **6.02 s / 6.03 s** vs. 24.81 s / 16.17 s (**4.1× / 2.7×**) | 1.56 / 1.88 GB vs. 1.05 / 1.79 GB | **5.95 s / 5.74 s** vs. 18.22 s / 14.77 s | **384 KB** vs. 420 KB (**-8.6%**) | **509 / 509** Node tests (2,161 assertions) |
+
+All three apps produce byte-identical JavaScript across `--jobs 1`, `--jobs 8`, and `--jobs 12`.
+
+### Synthetic 50k & 200k projects (+ Clojurific & Node runtime)
+
+On December 28, 2026, we also compared `:advanced` releases, dead-code elimination, startup, and steady-state Node throughput of generated 50,000- and 200,000-line ClojureScript projects on the same M3 Ultra VM (default single job for light-cljs, PGO build):
+
+- **22.7× faster** clean release builds at 200k (`1.89 s` vs. `43.02 s`)
 - **76% less peak build memory** (`0.96 GB` vs. `4.04 GB`)
 - **30.3% smaller** gzipped output (`699 KB` vs. `1,003 KB`)
 - **17.1% less time per iteration** in steady state (`20.04 ms/iter` vs. `24.17 ms/iter` on Node 26)
@@ -79,8 +95,6 @@ With `--jobs 8` at 50k and `--jobs 16` at 200k, clean builds took **0.19 s** and
 Comparisons use unrounded medians. The warm-JVM time is the best of four shadow-cljs releases in one process. See the [benchmark tables](https://isaksky.github.io/light-cljs/benchmarks/) or the [full report, samples and reproduction steps](benchmarks/three-way-comparison.md).
 
 **Startup.** In a fresh Node process, light-cljs produced its first output after 283 ms at 200k, compared with 311 ms for shadow-cljs. At 50k the medians were close (124 ms vs. 127 ms) and the ranges overlapped.
-
-**Penpot.** A release took 11.29 s for the light-cljs port with caching off and 13.89 s when filling an empty cache. Upstream Penpot took 65.13 s with shadow-cljs, including cache writes. Unchanged rebuilds took 0.37 s and 41.19 s, respectively. The port compiles `app.main` into one module. Upstream includes extra entry points and release source maps. See the [Penpot comparison](benchmarks/penpot-comparison.md) for development builds, edits, peak memory and output sizes.
 
 **Small apps.** We [optimize bundle size for projects with 50k+ lines](docs/rationale.md#which-projects-do-we-optimize-for-size). In the separate [November 2026 Chromium benchmarks](benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126), TodoMVC was 13% larger gzipped and took 23% longer to become interactive, but added 1,000 todos in `753 ms` vs. `935 ms`. Some lazy-seq pipelines also remain slower than upstream ClojureScript.
 

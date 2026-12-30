@@ -1177,6 +1177,10 @@ priv struct Analyzer {
     two_file_runtime_path: str
     two_file_bindings: Map<str, (u8, katamari.tokenizer.Span)>
     base_active: bool
+    predicted_booleans: Vec<(str, str)>
+    allow_late_bindings: bool
+    late_bindings: Set<u64>
+    late_writes: Set<u64>
     base_exprs: u64
     base_globals: u64
     base_strings: u64
@@ -1453,6 +1457,10 @@ priv fn new_analyzer(
         two_file_runtime_path: "",
         two_file_bindings: Map.new(),
         base_active: false,
+        predicted_booleans: [],
+        allow_late_bindings: false,
+        late_bindings: Set.new(),
+        late_writes: Set.new(),
         base_exprs: 0,
         base_globals: 0,
         base_strings: 0,
@@ -2076,6 +2084,17 @@ priv fn an_remove_record_constructor(mut a: Analyzer, g: light_cljs.ir.GlobalId)
     }
 }
 
+priv fn an_late_binding(mut a: Analyzer, g: light_cljs.ir.GlobalId) {
+    let i = g.index - a.base_globals
+    if !a.late_bindings.insert(i) { return }
+    for (ns, name) in a.predicted_booleans {
+        if name == a.program.globals[i].name && ns == a.program.globals[i].ns {
+            a.program.globals[i].boolean_tag = true
+            break
+        }
+    }
+}
+
 priv fn an_reserve_global(
     mut a: Analyzer,
     ns: str,
@@ -2299,7 +2318,13 @@ priv fn an_has_loaded_namespace(mut a: Analyzer, ns: str) -> bool needs { Resolu
         return true
     }
     an_sync_loaded_namespaces(mut a)
-    a.loaded_namespaces.contains(ns)
+    if a.loaded_namespaces.contains(ns) {
+        return true
+    }
+    if a.base_active && !a.reflected_namespaces.contains(ns) {
+        a.reflected_namespaces.push(ns.clone())
+    }
+    false
 }
 
 priv fn an_js_path_key(path: [str]) -> str {

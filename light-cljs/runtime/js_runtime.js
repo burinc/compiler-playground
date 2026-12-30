@@ -19491,7 +19491,7 @@
       }
       if (opts.profile === 'code' && ch === '"') return rePattern(quoted(s, true));
       if (opts.profile === 'code' && ch === "'") { take(s); return rt.listFromArray([rt.symbol(null, 'var'), required(depth + 1)]); }
-      if (ch == null || whitespace(ch) || /[=!?('"+\-]/.test(ch)) fail(s, 'Unsupported dispatch syntax');
+      if (ch == null || whitespace(ch) || (/[=!?('"+\-]/.test(ch) && !(ch === '=' && opts.profile === 'reader' && (opts.readers.has('=') || opts.fallback != null)))) fail(s, 'Unsupported dispatch syntax');
       const tag = token(s, opts.profile === 'code'); if (tag.startsWith(':')) fail(s, 'Invalid data tag');
       const symbol = named(s, tag), value = required(depth + 1);
       if (suppressTags) return value;
