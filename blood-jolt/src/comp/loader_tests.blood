@@ -2147,8 +2147,8 @@ test "jolt_jbc1_interns_dense_and_sparse_hosts_by_id" {
     let dst = make_loader_vm()
     let a = jolt.vm.eval.register_host_fn(mut dst, "test/sparse")
     let b = jolt.vm.eval.register_host_fn(mut dst, "test/dense")
-    let .Ok(pids) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
-    let consts = dst.protos[pids[0].to_u64()].consts.view_of()
+    let .Ok(inst) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
+    let consts = dst.protos[inst.entry_proto_ids[0].to_u64()].consts.view_of()
     let offset = consts.len() - 4
     let expected = [b, a, a, b]
     for i in 0..4u64 {
@@ -2180,10 +2180,10 @@ test "jolt_jbc1_reserves_narrow_keyword_slots_across_protos" {
     while dst.ics.get_keyword.len() < 255 {
         let _ = jolt.vm.bytecode.add_get_keyword_ic(mut dst.ics, other)
     }
-    let .Ok(pids) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
+    let .Ok(inst) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
     assert dst.ics.get_keyword.len() == 257
     let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
-    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt, pids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(73))
+    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt, inst.entry_proto_ids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(73))
     // A truly full narrow table still requires a clean source fallback.
     let n = dst.protos.len()
     assert jolt.comp.cache.install_cached_ns(mut dst, entry).is_err()
@@ -2228,10 +2228,10 @@ test "jolt_edit_guard_relocates_original_closure_across_vms" {
     }
     jolt.vm.var_ns.set_var_root(mut dst.env, vid, replacement)
     let _ = jolt.rt.core_natives.gc_collect(mut dst, mut rt2)
-    let .Ok(pids) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
-    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt2, pids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(90))
+    let .Ok(inst) = jolt.comp.cache.install_cached_ns(mut dst, entry) else { assert false; return }
+    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt2, inst.entry_proto_ids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(90))
     jolt.vm.var_ns.set_var_root(mut dst.env, vid, original)
-    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt2, pids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(2))
+    assert jolt.rt.core_natives.exec_proto_with_host(mut dst, mut rt2, inst.entry_proto_ids[0], []) == .Ok(jolt.vm.value.JVal.fixnum(2))
 
     // An arbitrary Var reference cannot grant access to a closure.
     let n = dst.protos.len()
@@ -2273,7 +2273,7 @@ test "jolt_comp_loader_reg_m08_string_identity_preserved_across_jbc1" {
     }
     let vm2 = make_loader_vm()
     let pids = match jolt.comp.cache.install_cached_ns(mut vm2, decoded) {
-        .Ok(ps) => move ps
+        .Ok(inst) => move inst.entry_proto_ids
         .Err(e) => { dbg(e); assert false; return }
     }
     let cs = vm2.protos[pids[0].to_u64()].consts.view_of()
@@ -4460,6 +4460,213 @@ test "jolt_comp_loader_bundle_review_regressions_s3_s5_s7" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("jolt_bundle_rv_")?
         let r = run_bundle_review_regressions(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
+priv fn run_opt_summary_loader_scenarios(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let src = pjoin(base, "src")
+    let pkg = pjoin(src, "sumld")
+    let cache_dir = pjoin(base, "cache")
+    let empty_dir = pjoin(base, "empty")
+    mkdir_all(pkg)
+    mkdir_all(cache_dir)
+    mkdir_all(empty_dir)
+
+    let mac_path = pjoin(pkg, "mac.clj")
+    let app_path = pjoin(pkg, "app.clj")
+    write_file(mac_path, "(ns sumld.mac)\n(defmacro bump [x] (list '+ x 1))\n")
+    write_file(app_path, "(ns sumld.app (:require [sumld.mac :as m]))\n(defn work [n] (loop [i 0 acc 0] (if (< i n) (recur (m/bump i) (+ acc i)) acc)))\n(def ans (work 5))\n")
+
+    let cache_cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+    // 1. Cold load persists both .jbc1 and .jos1 sidecars.
+    let vm1 = make_loader_vm()
+    let l1 = jolt.comp.loader.Loader.new([src.clone()], cache_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("cold load failed: ${d.message}")
+    }
+    if var_i64(vm1, "sumld.app", "ans") != .Some(10) {
+        return .Err("cold ans mismatch")
+    }
+    let .Some(app_ident1) = vm1.load_state.identities.get_view("sumld.app") else {
+        return .Err("missing sumld.app identity")
+    }
+    let app_key = jolt.comp.cache.cache_key("sumld.app", app_ident1.source_hash, app_ident1.dep_macro_hash)
+    let app_jos1 = jolt.comp.summary.summary_file_path(cache_cfg, app_key)
+    let has_jos1 = std.sys.Fs.exists(app_jos1) catch { err => return .Err("stat failed for ${err.path}") }
+    if !has_jos1 {
+        return .Err("expected .jos1 sidecar to be persisted at $app_jos1")
+    }
+
+    // 2. Warm load decodes JBC1 + JOS1, registers post-commit provenance, tracks vm_decoded_bodies & summary_bytes.
+    let vm2 = make_loader_vm()
+    let l2 = jolt.comp.loader.Loader.new([src.clone()], cache_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("warm load failed: ${d.message}")
+    }
+    if l2.stats.cache_hits < 2 || l2.stats.vm_decoded_bodies == 0 || vm2.load_state.vm_decoded_bodies == 0 {
+        return .Err("expected cache hits and vm_decoded_bodies > 0")
+    }
+    if l2.stats.summary_bytes == 0 || vm2.load_state.summary_bytes == 0 {
+        return .Err("expected persisted summary_bytes > 0 on warm load")
+    }
+    if !vm2.load_state.ns_summary_by_name.contains("sumld.app") {
+        return .Err("expected sumld.app summary registered in VmLoadState")
+    }
+    let .Some(work_vid) = jolt.vm.var_ns.find_var(vm2.env, "sumld.app", "work") else {
+        return .Err("missing sumld.app/work var")
+    }
+    let .Some(work_pid) = jolt.opt.module.closure_proto_if_no_upvals(vm2, vm2.env.vars[work_vid.to_u64()].root) else {
+        return .Err("missing work proto")
+    }
+    if vm2.load_state.lookup_valid_proto_summary(vm2.protos.view_of(), work_pid).is_none() {
+        return .Err("expected valid provenance lookup for sumld.app/work proto $work_pid")
+    }
+
+    // 3. :reload clears stale provenance cleanly (when source changes and recompiles from source).
+    let old_work_pid = work_pid
+    write_file(app_path, "(ns sumld.app (:require [sumld.mac :as m]))\n(defn work [n] (loop [i 0 acc 0] (if (< i n) (recur (m/bump i) (+ acc i 1)) acc)))\n(def ans (work 5))\n")
+    if jolt.comp.loader.load_ns_reload_with_gc(mut l2, mut vm2, "sumld.app", false, loader_test_host_gc) is .Err(d) {
+        return .Err("reload failed: ${d.message}")
+    }
+    if var_i64(vm2, "sumld.app", "ans") != .Some(15) {
+        return .Err("reloaded ans mismatch")
+    }
+    if vm2.load_state.lookup_valid_proto_summary(vm2.protos.view_of(), old_work_pid).is_some() {
+        return .Err("stale provenance survived :reload for old_work_pid=$old_work_pid")
+    }
+
+    // Restore original app source to test corrupt/missing/directory sidecar fallback.
+    write_file(app_path, "(ns sumld.app (:require [sumld.mac :as m]))\n(defn work [n] (loop [i 0 acc 0] (if (< i n) (recur (m/bump i) (+ acc i)) acc)))\n(def ans (work 5))\n")
+
+    // 4. Corrupt .jos1 sidecar -> namespace still loads from JBC1 cleanly with no summary registered.
+    std.sys.Fs.write(app_jos1, [0x4Au8, 0x4Fu8, 0x53u8, 0x31u8, 0xFFu8]) catch { err => return .Err("corrupt write failed: ${err.path}") }
+    let vm3 = make_loader_vm()
+    let l3 = jolt.comp.loader.Loader.new([src.clone()], cache_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l3, mut vm3, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("warm load with corrupt .jos1 failed: ${d.message}")
+    }
+    if var_i64(vm3, "sumld.app", "ans") != .Some(10) {
+        return .Err("corrupt .jos1 fallback ans mismatch")
+    }
+    if vm3.load_state.ns_summary_by_name.contains("sumld.app") {
+        return .Err("corrupt .jos1 must not register summary for sumld.app")
+    }
+
+    // 5. Missing .jos1 sidecar -> loads cleanly with no summary registered.
+    std.sys.Fs.remove(app_jos1) catch { err => return .Err("remove failed: ${err.path}") }
+    let vm4 = make_loader_vm()
+    let l4 = jolt.comp.loader.Loader.new([src.clone()], cache_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l4, mut vm4, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("warm load with missing .jos1 failed: ${d.message}")
+    }
+    if vm4.load_state.ns_summary_by_name.contains("sumld.app") {
+        return .Err("missing .jos1 must not register summary")
+    }
+
+    // 6. Directory placed at .jos1 sidecar path -> loads cleanly with no summary registered.
+    mkdir_all(app_jos1)
+    let vm5 = make_loader_vm()
+    let l5 = jolt.comp.loader.Loader.new([src.clone()], cache_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l5, mut vm5, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("warm load with dir at .jos1 failed: ${d.message}")
+    }
+    if vm5.load_state.ns_summary_by_name.contains("sumld.app") {
+        return .Err("directory at .jos1 must not register summary")
+    }
+
+    // 7. Macro change invalidates BOTH cached JBC1 and JOS1 (recompiles and writes fresh summary under new dep_macro_hash).
+    write_file(mac_path, "(ns sumld.mac)\n(defmacro bump [x] (list '+ x 2))\n")
+    let vm6 = make_loader_vm()
+    let l6 = jolt.comp.loader.Loader.new([src.clone()], cache_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l6, mut vm6, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("macro-changed load failed: ${d.message}")
+    }
+    // i = 0, 2, 4 -> sum = 6
+    if var_i64(vm6, "sumld.app", "ans") != .Some(6) {
+        return .Err("macro-changed ans expected 6")
+    }
+    let vm7 = make_loader_vm()
+    let l7 = jolt.comp.loader.Loader.new([src.clone()], cache_cfg)
+    if jolt.comp.loader.load_ns_with_gc(mut l7, mut vm7, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("warm load after macro change failed: ${d.message}")
+    }
+    if !vm7.load_state.ns_summary_by_name.contains("sumld.app") || var_i64(vm7, "sumld.app", "ans") != .Some(6) {
+        return .Err("expected fresh summary hit after macro change")
+    }
+
+    // 8. JBL1 bundle embeds indexed JOS1 summary slices and loads them into VmLoadState;
+    //    corrupting ONLY a bundle's summary slice still loads the JBC1 chunk cleanly!
+    let vm_b = make_loader_vm()
+    let l_b = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.disabled())
+    l_b.enable_bundle_capture()
+    if jolt.comp.loader.load_ns_with_gc(mut l_b, mut vm_b, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("bundle capture load failed: ${d.message}")
+    }
+    let bpath = pjoin(base, "sumld.jbl1")
+    let _ = jolt.comp.bundle.write_bundle(
+        bpath,
+        jolt.comp.bundle.BUNDLE_FLAG_APP | jolt.comp.bundle.BUNDLE_FLAG_SEALED,
+        l_b.captured_bundle_items.view_of()
+    )?
+    let .Ok(bidx) = jolt.comp.bundle.BundleIndex.open(bpath) else {
+        return .Err("failed to open sumld.jbl1")
+    }
+    let .Some(be) = bidx.lookup_entry("sumld.app") else {
+        return .Err("sumld.app missing from bundle")
+    }
+    if !be.has_summary() || be.summary_len < jolt.comp.summary.SUMMARY_HEADER_SIZE {
+        return .Err("expected indexed JOS1 summary slice in bundle")
+    }
+    let vm_br = make_loader_vm()
+    let l_br = jolt.comp.loader.Loader.new([empty_dir.clone()], jolt.comp.cache.CacheConfig.disabled())
+    l_br.add_bundle(move bidx)
+    if jolt.comp.loader.load_ns_with_gc(mut l_br, mut vm_br, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("bundle load failed: ${d.message}")
+    }
+    if !vm_br.load_state.ns_summary_by_name.contains("sumld.app") || vm_br.load_state.summary_bytes == 0 {
+        return .Err("expected bundle summary registered in VmLoadState")
+    }
+    if vm_br.load_state.bundle_summary_reads == 0 || vm_br.load_state.bundle_summary_bytes_read == 0 {
+        return .Err("expected bundle summary read counters > 0")
+    }
+
+    // Corrupt only the summary slice in a copy of the bundle -> chunk still hits, summary cleanly skipped!
+    let bad_sum_bytes = std.sys.Fs.read(bpath) catch { err => return .Err("read bundle failed: ${err.path}") }
+    bad_sum_bytes[be.summary_offset] ^= 0xFFu8
+    let bad_bpath = pjoin(base, "sumld_bad_sum.jbl1")
+    std.sys.Fs.write(bad_bpath, bad_sum_bytes) catch { err => return .Err("write bad bundle failed: ${err.path}") }
+    let .Ok(bad_bidx) = jolt.comp.bundle.BundleIndex.open(bad_bpath) else {
+        return .Err("open bad_sum bundle failed")
+    }
+    let vm_bad = make_loader_vm()
+    let l_bad = jolt.comp.loader.Loader.new([empty_dir], jolt.comp.cache.CacheConfig.disabled())
+    l_bad.add_bundle(move bad_bidx)
+    if jolt.comp.loader.load_ns_with_gc(mut l_bad, mut vm_bad, "sumld.app", loader_test_host_gc) is .Err(d) {
+        return .Err("bundle with corrupt summary slice failed to load chunk: ${d.message}")
+    }
+    if var_i64(vm_bad, "sumld.app", "ans") != .Some(6) {
+        return .Err("corrupt summary slice bundle ans mismatch")
+    }
+    if vm_bad.load_state.ns_summary_by_name.contains("sumld.app") {
+        return .Err("corrupt bundle summary slice must not be registered")
+    }
+    if l_bad.bundle_stats.bundle_hits < 2 {
+        return .Err("corrupt summary slice must not break sealed JBC1 bundle hits")
+    }
+
+    .Ok(())
+}
+
+test "jolt_comp_loader_opt_summary_sidecar_bundle_macro_and_reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_sum_ld_")?
+        let r = run_opt_summary_loader_scenarios(tmp.path())
         tmp.close()?
         match r {
             .Ok(()) => ()

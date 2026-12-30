@@ -494,6 +494,18 @@ pub fn lookup_var(m: ModuleIndex, vid: u32) -> Option<view VarInfo> {
     m.vars.get_view(vid.to_u64())
 }
 
+pub fn lookup_var_by_name(vm: jolt.vm.eval.Vm, ns_name: str, sym_name: str) -> Option<u32> {
+    jolt.vm.var_ns.find_var(vm.env, ns_name, sym_name)
+}
+
+pub fn lookup_host_id_by_name(vm: jolt.vm.eval.Vm, host_name: str) -> Option<u32> {
+    if vm.host_fn_by_name.get_view(host_name) is .Some(hid) {
+        .Some(hid)
+    } else {
+        .None
+    }
+}
+
 pub fn closure_proto_if_no_upvals(vm: jolt.vm.eval.Vm, val: jolt.vm.value.JVal) -> Option<u32> {
     if !val.is_obj() { return .None }
     let u = val.as_obj_id().to_u64()

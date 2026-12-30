@@ -13,6 +13,7 @@ pub struct CliEnvConfig {
     pub profile_boot: bool
     pub bundle_path: Option<str> = .None
     pub trace_init: bool = false
+    pub opt_summaries_enabled: bool = true
 }
 
 priv fn env_is_falsy(val: str) -> bool {
@@ -45,6 +46,10 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         .Some(v) => env_is_truthy(v)
         .None => false
     }
+    let opt_summaries_enabled = match std.sys.Env.var("JOLT_OPT_SUMMARIES") {
+        .Some(v) => !env_is_falsy(v)
+        .None => true
+    }
     CliEnvConfig {
         aot_cache_enabled: cache.enabled
         cache_dir: move cache.dir
@@ -53,6 +58,7 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         profile_boot
         bundle_path: move bundle_path
         trace_init
+        opt_summaries_enabled
     }
 }
 
@@ -92,6 +98,7 @@ pub struct ParsedCli {
     pub no_deps: bool
     pub has_source_paths_flag: bool
     pub bundle_paths: Vec<str>
+    pub opt_summaries: Option<bool> = .None
 }
 
 priv fn path_list_sep() -> str {
@@ -411,6 +418,16 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                             j += 1
                             continue
                         }
+                        if ct == "--summary" {
+                            parsed.opt_summaries = .Some(true)
+                            j += 1
+                            continue
+                        }
+                        if ct == "--no-summary" {
+                            parsed.opt_summaries = .Some(false)
+                            j += 1
+                            continue
+                        }
                         if ct == "--bundle" {
                             if j + 1 >= args.len() {
                                 parsed.mode = .Error { message: "missing bundle path after '--bundle'" }
@@ -557,6 +574,16 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
             }
             if tok == "--no-deps" {
                 parsed.no_deps = true
+                i += 1
+                continue
+            }
+            if tok == "--summary" {
+                parsed.opt_summaries = .Some(true)
+                i += 1
+                continue
+            }
+            if tok == "--no-summary" {
+                parsed.opt_summaries = .Some(false)
                 i += 1
                 continue
             }
@@ -741,7 +768,9 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  --source-paths PATHS    Override source roots (colon-separated)\n")
     text.push("  --deps, --deps-file F   Specify an explicit deps.edn file\n")
     text.push("  --no-deps               Skip reading deps.edn\n")
-    text.push("  --bundle FILE           Load namespaces on demand from a JBL1 bundle\n\n")
+    text.push("  --bundle FILE           Load namespaces on demand from a JBL1 bundle\n")
+    text.push("  --summary               Enable persisted per-arity optimizer summaries (default)\n")
+    text.push("  --no-summary            Disable persisted per-arity optimizer summaries\n\n")
     text.push("Bundle options:\n")
     text.push("  --stdlib                Package eligible embedded stdlib namespaces\n")
     text.push("  -o, --out FILE          Output JBL1 bundle path\n")
@@ -760,6 +789,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  JOLT_BUNDLE=FILE        Select a JBL1 bundle file explicitly\n")
     text.push("  JOLT_TRACE_INIT=1       Emit deterministic namespace init trace events to stderr\n")
     text.push("  JOLT_NO_JIT=1           Disable JIT engine flag\n")
+    text.push("  JOLT_OPT_SUMMARIES=0    Disable persisted per-arity optimizer summaries\n")
     text.push("  JOLT_PROFILE_BOOT=1     Emit boot timing summary to stderr\n")
     let _ok: bool = try {
         std.sys.Stdio.write_out(std.bytes.of_str(text))?
@@ -993,6 +1023,8 @@ pub struct CliLoaderConfig {
     pub env_map: std.sys.EnvMap
     pub bundles: Vec<jolt.comp.bundle.BundleIndex> = []
     pub trace_init: bool = false
+    pub opt_summaries_enabled: bool = true
+    pub write_opt_summaries: bool = true
 }
 
 priv fn clone_env_map(m: std.sys.EnvMap) -> std.sys.EnvMap {
@@ -1003,6 +1035,8 @@ priv fn clone_env_map(m: std.sys.EnvMap) -> std.sys.EnvMap {
 
 pub fn make_cli_loader(cfg: CliLoaderConfig) -> jolt.comp.loader.Loader {
     let loader = jolt.comp.loader.Loader.new(cfg.roots, cfg.cache)
+    loader.opt_summaries_enabled = cfg.opt_summaries_enabled
+    loader.write_opt_summaries = cfg.write_opt_summaries
     loader.register_builtin_ns("jolt.cont")
     loader.register_builtin_ns("jolt.continuations")
     if !cfg.bundles.is_empty() {
@@ -2913,9 +2947,10 @@ priv fn try_eval_cli_directive(
     .Ok(.None)
 }
 
-priv fn parse_opt_compile_opts(first_user_proto_id: u32, dump_ir: str) -> jolt.opt.runtime.OptCompileOpts {
+priv fn parse_opt_compile_opts(first_user_proto_id: u32, dump_ir: str, use_summaries: bool) -> jolt.opt.runtime.OptCompileOpts {
     let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user_proto_id)
     opts.profitability_gate = true
+    opts.use_summaries = use_summaries
     if !dump_ir.is_empty() {
         let parts = dump_ir.split(",")
         for p in parts {
@@ -3654,7 +3689,9 @@ priv fn format_diag(d: jolt.comp.compiler.CompileDiag) -> str {
 priv fn print_profile_boot(
     boot_ms: u64,
     stats: jolt.comp.loader.BootTimingStats,
-    bundle_counters: jolt.vm.load_state.VmBundleCounters,
+    load_state: jolt.vm.load_state.VmLoadState,
+    opt_stats: jolt.opt.runtime.OptStats,
+    use_summaries: bool,
     core_img_status: str,
     heap: jolt.vm.heap.Heap,
     jit_stats: jolt.jit.runtime.JitStats,
@@ -3666,9 +3703,12 @@ priv fn print_profile_boot(
     let init_ms = stats.init_ms()
     let wc_ms = stats.write_cache_ns / 1_000_000u64
     let live = jolt.vm.heap.total_live_count(heap)
-    let bundle_bytes = bundle_counters.chunk_bytes_read + bundle_counters.fallback_bytes_read
+    let bundle_counters = load_state.bundle_counters
+    let bundle_bytes = bundle_counters.chunk_bytes_read + load_state.bundle_summary_bytes_read + bundle_counters.fallback_bytes_read
+    let vm_decoded = load_state.vm_decoded_bodies
+    let sum_bytes = if use_summaries { load_state.summary_bytes } else { 0u64 }
     std.sys.Stdio.eprintln(
-        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
+        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} vm_decoded_bodies=$vm_decoded opt_examined_bodies=${opt_stats.opt_examined_bodies} opt_ssa_lifts=${opt_stats.opt_ssa_lifts} summary_hits=${opt_stats.summary_hits} summary_misses=${opt_stats.summary_misses} summary_bytes=$sum_bytes ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns}"
     )
     if heap.gc_collections > 0u64 || gc_prof.total_gc_ns > 0u64 {
         let pre_us = gc_prof.pre_telemetry_ns / 1_000u64
@@ -3777,15 +3817,21 @@ priv fn run_bundle_cmd(
             if stats || env_cfg.profile_boot {
                 let compiled_n: u64 = 0
                 let fallback_n: u64 = 0
+                let sum_n: u64 = 0
+                let sum_bytes: u64 = 0
                 for i in 0..items.len() {
                     if items[i].artifact_bytes.is_empty() {
                         fallback_n += 1
                     } else {
                         compiled_n += 1
                     }
+                    if !items[i].summary_bytes.is_empty() {
+                        sum_n += 1
+                        sum_bytes += items[i].summary_bytes.len()
+                    }
                 }
                 std.sys.Stdio.eprintln(
-                    "bundle: out=$resolved_out entries=${items.len()} compiled=$compiled_n fallback=$fallback_n skipped=$skipped_count bytes=$total_bytes"
+                    "bundle: out=$resolved_out entries=${items.len()} compiled=$compiled_n summaries=$sum_n summary_bytes=$sum_bytes fallback=$fallback_n skipped=$skipped_count bytes=$total_bytes"
                 )
             }
             0
@@ -3852,12 +3898,25 @@ pub fn run_jolt_cli_in_dir(
             }
         }
     }
+    let effective_opt_summaries = match parsed.opt_summaries {
+        .Some(v) => v
+        .None => env_cfg.opt_summaries_enabled
+    }
+    let loader_opt_summaries = match parsed.mode {
+        .Compile { .. } => effective_opt_summaries
+        _ => match parsed.opt_summaries {
+            .Some(v) => v
+            .None => false
+        }
+    }
     let cfg = CliLoaderConfig {
         roots: move roots
         cache: move cache_cfg
         env_map: move env_map
         bundles: move opened_bundles
         trace_init: env_cfg.trace_init
+        opt_summaries_enabled: loader_opt_summaries
+        write_opt_summaries: effective_opt_summaries
     }
     let boot = boot_vm(env_cfg)
     let vm = move boot.vm
@@ -3899,7 +3958,7 @@ pub fn run_jolt_cli_in_dir(
         jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
     }
     if parsed.mode is .Compile { dump_ir, .. } {
-        let opts = parse_opt_compile_opts(first_user_proto_id, dump_ir)
+        let opts = parse_opt_compile_opts(first_user_proto_id, dump_ir, effective_opt_summaries)
         match jolt.opt.runtime.OptEngine.new(opts) {
             .Ok(e) => opt = move e
             .Err(msg) => {
@@ -4319,7 +4378,7 @@ pub fn run_jolt_cli_in_dir(
 
     flush_init_trace(mut vm, env_cfg.trace_init)
     if env_cfg.profile_boot {
-        print_profile_boot(boot.boot_ms, loader.stats, vm.load_state.bundle_counters, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
+        print_profile_boot(boot.boot_ms, loader.stats, vm.load_state, opt.stats, effective_opt_summaries, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
     }
     if rt.exit_code is .Some(code) { return code }
     exit_code

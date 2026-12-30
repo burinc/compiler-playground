@@ -67,6 +67,24 @@ pub struct CapturedBundleRecord {
 }
 
 @derive(Copy, Eq, Show)
+pub struct ProtoProvenance {
+    pub ns_slot: u32
+    pub local_proto_idx: u32
+    pub generation: u64
+}
+
+pub struct LoadedNsSummary {
+    pub ns_name: str
+    pub generation: u64
+    pub source_hash: u64
+    pub dep_macro_hash: u64
+    pub base_proto_id: u32
+    pub proto_count: u32
+    pub local_to_live_protos: Vec<u32>
+    pub summary: jolt.comp.summary.NamespaceSummary
+}
+
+@derive(Copy, Eq, Show)
 pub struct VmBundleCounters {
     pub chunks_read: u64
     pub chunk_bytes_read: u64
@@ -103,10 +121,17 @@ pub struct VmLoadState {
     pub next_owner_id: u64
     pub next_generation: u64
     pub bundle_counters: VmBundleCounters
+    pub bundle_summary_reads: u64
+    pub bundle_summary_bytes_read: u64
     pub bundle_chunks_read_names: Set<str>
     pub bundle_capture_enabled: bool
     pub captured_bundle_items: Vec<CapturedBundleRecord>
     pub captured_bundle_seen: Set<str>
+    pub ns_summaries: Vec<Option<LoadedNsSummary>>
+    pub ns_summary_by_name: Map<str, u32>
+    pub proto_provenance: Map<u32, ProtoProvenance>
+    pub vm_decoded_bodies: u64
+    pub summary_bytes: u64
 }
 
 pub fn VmLoadState.new() -> VmLoadState {
@@ -122,10 +147,17 @@ pub fn VmLoadState.new() -> VmLoadState {
         next_owner_id: 2
         next_generation: 1
         bundle_counters: VmBundleCounters.zero()
+        bundle_summary_reads: 0
+        bundle_summary_bytes_read: 0
         bundle_chunks_read_names: Set.new()
         bundle_capture_enabled: false
         captured_bundle_items: []
         captured_bundle_seen: Set.new()
+        ns_summaries: []
+        ns_summary_by_name: Map.new()
+        proto_provenance: Map.new()
+        vm_decoded_bodies: 0
+        summary_bytes: 0
     }
 }
 
@@ -155,6 +187,141 @@ pub fn VmLoadState.set_claim(mut st: VmLoadState, ns_name: str, state: LoadClaim
     st.claims.insert(ns_name.clone(), state)
 }
 
+pub fn VmLoadState.clear_ns_summary(mut st: VmLoadState, ns_name: str) {
+    if st.ns_summary_by_name.remove(ns_name) is .Some(slot) {
+        let su = slot.to_u64()
+        if su < st.ns_summaries.len() {
+            if std.mem.replace(mut st.ns_summaries[su], .None) is .Some(old) {
+                for pid in old.local_to_live_protos {
+                    if st.proto_provenance.get_view(pid) is .Some(prov) {
+                        if prov.ns_slot == slot {
+                            let _ = st.proto_provenance.remove(pid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn VmLoadState.prune_proto_provenance(mut st: VmLoadState, valid_proto_len: u64) {
+    let ks = st.proto_provenance.keys_view()
+    let stale: Vec<u32> = []
+    for i in 0u64..ks.len() {
+        if ks[i].to_u64() >= valid_proto_len {
+            stale.push(ks[i])
+        }
+    }
+    for pid in stale {
+        let _ = st.proto_provenance.remove(pid)
+    }
+}
+
+pub fn VmLoadState.register_ns_summary(
+    mut st: VmLoadState,
+    ns_name: str,
+    base_proto_id: u32,
+    move local_to_live_protos: Vec<u32>,
+    move summary: jolt.comp.summary.NamespaceSummary
+) -> bool {
+    let .Some(ident) = st.identities.get_view(ns_name) else {
+        return false
+    }
+    if !(st.claim_of(ns_name) is .Some(.Loaded)) {
+        return false
+    }
+    if summary.ns_name != ns_name
+        || summary.source_hash != ident.source_hash
+        || summary.dep_macro_hash != ident.dep_macro_hash
+        || summary.protos.len() != local_to_live_protos.len()
+    {
+        return false
+    }
+    let gen = ident.generation
+    let src_hash = ident.source_hash
+    let dep_hash = ident.dep_macro_hash
+    st.clear_ns_summary(ns_name)
+
+    let ns_slot = st.ns_summaries.len().to_u32()
+    let proto_count = local_to_live_protos.len().to_u32()
+    let bytes_len = summary.encoded_bytes_len
+    for local_i in 0u64..local_to_live_protos.len() {
+        let live_pid = local_to_live_protos[local_i]
+        st.proto_provenance.insert(live_pid, ProtoProvenance {
+            ns_slot
+            local_proto_idx: local_i.to_u32()
+            generation: gen
+        })
+    }
+    st.ns_summaries.push(.Some(LoadedNsSummary {
+        ns_name: ns_name.clone()
+        generation: gen
+        source_hash: src_hash
+        dep_macro_hash: dep_hash
+        base_proto_id
+        proto_count
+        local_to_live_protos: move local_to_live_protos
+        summary: move summary
+    }))
+    st.ns_summary_by_name.insert(ns_name.clone(), ns_slot)
+    st.summary_bytes += bytes_len
+    true
+}
+
+pub fn VmLoadState.lookup_valid_proto_summary(
+    st: VmLoadState,
+    protos: [jolt.vm.bytecode.FnProto],
+    live_proto_id: u32
+) -> Option<(u32, u32)> {
+    let pu = live_proto_id.to_u64()
+    if pu >= protos.len() {
+        return .None
+    }
+    let .Some(prov) = st.proto_provenance.get_view(live_proto_id) else {
+        return .None
+    }
+    let su = prov.ns_slot.to_u64()
+    if su >= st.ns_summaries.len() {
+        return .None
+    }
+    let .Some(ns_rec) = st.ns_summaries[su] else {
+        return .None
+    }
+    if ns_rec.generation != prov.generation {
+        return .None
+    }
+    if !(st.claim_of(ns_rec.ns_name) is .Some(.Loaded)) {
+        return .None
+    }
+    let .Some(ident) = st.identities.get_view(ns_rec.ns_name) else {
+        return .None
+    }
+    if ident.generation != ns_rec.generation
+        || ident.source_hash != ns_rec.source_hash
+        || ident.dep_macro_hash != ns_rec.dep_macro_hash
+    {
+        return .None
+    }
+    let lu = prov.local_proto_idx.to_u64()
+    if lu >= ns_rec.summary.protos.len() || lu >= ns_rec.local_to_live_protos.len() {
+        return .None
+    }
+    if ns_rec.local_to_live_protos[lu] != live_proto_id {
+        return .None
+    }
+    let ps = ns_rec.summary.protos[lu]
+    let proto = protos[pu]
+    if proto.jit_disabled != ps.is_jit_disabled
+        || proto.code.len() != ps.code_len.to_u64()
+        || proto.max_regs != ps.max_regs
+        || proto.arities.len() != ps.arity_count.to_u64()
+        || proto.upvalues.len() != ps.upvalue_count.to_u64()
+    {
+        return .None
+    }
+    .Some((prov.ns_slot, prov.local_proto_idx))
+}
+
 pub fn VmLoadState.record_loaded(
     mut st: VmLoadState,
     ns_name: str,
@@ -165,6 +332,7 @@ pub fn VmLoadState.record_loaded(
     macro_fingerprint: u64,
     dep_macro_hash: u64
 ) {
+    st.clear_ns_summary(ns_name)
     let gen = st.next_generation
     st.next_generation += 1
     st.claims.insert(ns_name.clone(), .Loaded)
@@ -184,6 +352,7 @@ pub fn VmLoadState.record_loaded(
 }
 
 pub fn VmLoadState.record_failed(mut st: VmLoadState, ns_name: str) {
+    st.clear_ns_summary(ns_name)
     st.claims.insert(ns_name.clone(), .Unloaded)
     let _ = st.failed_ns.insert(ns_name.clone())
 }

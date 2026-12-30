@@ -133,11 +133,17 @@ pub fn BundleEntry.has_fallback(e: BundleEntry) -> bool {
     e.fallback_len > 0
 }
 
+pub fn BundleEntry.has_summary(e: BundleEntry) -> bool {
+    e.summary_len > 0
+}
+
 @derive(Eq, Show)
 pub struct BundleReadStats {
     pub index_bytes_read: u64
     pub chunks_read: u64
     pub chunk_bytes_read: u64
+    pub summary_reads: u64 = 0
+    pub summary_bytes_read: u64 = 0
     pub fallback_reads: u64
     pub fallback_bytes_read: u64
     pub bytes_read: u64
@@ -152,6 +158,8 @@ pub fn BundleReadStats.clone_stats(s: BundleReadStats) -> BundleReadStats {
         index_bytes_read: s.index_bytes_read
         chunks_read: s.chunks_read
         chunk_bytes_read: s.chunk_bytes_read
+        summary_reads: s.summary_reads
+        summary_bytes_read: s.summary_bytes_read
         fallback_reads: s.fallback_reads
         fallback_bytes_read: s.fallback_bytes_read
         bytes_read: s.bytes_read
@@ -167,6 +175,8 @@ pub fn BundleReadStats.zero() -> BundleReadStats {
         index_bytes_read: 0
         chunks_read: 0
         chunk_bytes_read: 0
+        summary_reads: 0
+        summary_bytes_read: 0
         fallback_reads: 0
         fallback_bytes_read: 0
         bytes_read: 0
@@ -625,6 +635,22 @@ priv fn read_artifact_bytes_from_fd(
     .Ok(move bytes)
 }
 
+priv fn read_summary_bytes_from_fd(
+    idx: BundleIndex,
+    fd: std.os.Fd,
+    entry: BundleEntry
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if entry.summary_len == 0 {
+        return .Err("JBL1 entry ${entry.ns_name} has no optimizer summary slice")
+    }
+    let bytes = read_bounded_at(fd, entry.summary_offset, entry.summary_len, idx.generation.file_size)?
+    let actual_chk = jolt.vm.image.fnv1a_64(bytes.view_of())
+    if actual_chk != entry.summary_checksum {
+        return .Err("JBL1 summary checksum mismatch for ${entry.ns_name}")
+    }
+    .Ok(move bytes)
+}
+
 priv fn read_fallback_source_from_fd(
     idx: BundleIndex,
     fd: std.os.Fd,
@@ -692,6 +718,25 @@ pub fn BundleIndex.read_chunk_stateless(
     .Ok((move decoded, n))
 }
 
+pub fn BundleIndex.read_summary_stateless(
+    idx: BundleIndex,
+    ns_name: str
+) -> Result<jolt.comp.summary.NamespaceSummary, str> needs { std.sys.Fs } {
+    let .Some(entry) = idx.lookup_entry(ns_name) else {
+        return .Err("namespace $ns_name not found in JBL1 bundle ${idx.path}")
+    }
+    let fd = open_verified_fd(idx)?
+    let bytes_res = read_summary_bytes_from_fd(idx, fd, entry)
+    std.sys.Fs.close_quiet(move fd)
+    let bytes = bytes_res?
+    jolt.comp.summary.decode_namespace_summary(
+        bytes.view_of(),
+        .Some(entry.ns_name),
+        .Some(entry.source_hash),
+        .Some(entry.dep_macro_hash)
+    )
+}
+
 pub fn BundleIndex.read_fallback_source(
     mut idx: BundleIndex,
     ns_name: str
@@ -750,6 +795,26 @@ pub fn BundleHandle.read_chunk_entry(
     h.index.stats.bytes_read += n
     let decoded = decode_bundle_chunk(entry, bytes.view_of())?
     .Ok((move decoded, n))
+}
+
+pub fn BundleHandle.read_summary_entry(
+    mut h: BundleHandle,
+    ns_name: str
+) -> Result<jolt.comp.summary.NamespaceSummary, str> needs { std.sys.Fs } {
+    let .Some(entry) = h.index.lookup_entry(ns_name) else {
+        return .Err("namespace $ns_name not found in JBL1 bundle ${h.index.path}")
+    }
+    let bytes = read_summary_bytes_from_fd(h.index, h.fd, entry)?
+    let n = bytes.len()
+    h.index.stats.summary_reads += 1
+    h.index.stats.summary_bytes_read += n
+    h.index.stats.bytes_read += n
+    jolt.comp.summary.decode_namespace_summary(
+        bytes.view_of(),
+        .Some(entry.ns_name),
+        .Some(entry.source_hash),
+        .Some(entry.dep_macro_hash)
+    )
 }
 
 pub fn BundleHandle.read_fallback_source(

@@ -22,6 +22,7 @@ pub struct OptCompileOpts {
     pub dump_asm: bool
     pub max_regions: u32
     pub profitability_gate: bool
+    pub use_summaries: bool = true
 }
 
 pub fn OptCompileOpts.default_opts(first_user_proto_id: u32) -> OptCompileOpts {
@@ -32,6 +33,7 @@ pub fn OptCompileOpts.default_opts(first_user_proto_id: u32) -> OptCompileOpts {
         dump_asm: false
         max_regions: 65_536u32
         profitability_gate: false
+        use_summaries: true
     }
 }
 
@@ -63,6 +65,12 @@ pub struct OptStats {
     pub emit_ns: u64
     pub inline_cache_hits: u64
     pub inline_cache_misses: u64
+    pub vm_decoded_bodies: u64 = 0u64
+    pub opt_examined_bodies: u64 = 0u64
+    pub opt_ssa_lifts: u64 = 0u64
+    pub summary_hits: u64 = 0u64
+    pub summary_misses: u64 = 0u64
+    pub summary_bytes: u64 = 0u64
     pub entries: u64
     pub native_steps: u64
     pub exits_ok: u64
@@ -105,6 +113,12 @@ pub fn OptStats.empty() -> OptStats {
         emit_ns: 0u64
         inline_cache_hits: 0u64
         inline_cache_misses: 0u64
+        vm_decoded_bodies: 0u64
+        opt_examined_bodies: 0u64
+        opt_ssa_lifts: 0u64
+        summary_hits: 0u64
+        summary_misses: 0u64
+        summary_bytes: 0u64
         entries: 0u64
         native_steps: 0u64
         exits_ok: 0u64
@@ -121,7 +135,7 @@ pub fn OptStats.empty() -> OptStats {
 }
 
 pub fn format_stats(s: OptStats) -> str {
-    "opt stats: regions=${s.compiled_regions} (fn=${s.func_regions}, loop=${s.loop_regions}, skip=${s.skipped_regions}) code=${s.code_bytes}B compile_ns=${s.compile_ns} (mod=${s.module_ns} screen=${s.screen_ns} decode=${s.decode_ns} ssa=${s.ssa_ns} inl_lift=${s.inline_lift_ns} verify=${s.verify_ns} opt=${s.opt_ns}[cfg=${s.opt_cfg_ns} canon=${s.opt_canon_ns} inl=${s.opt_inline_ns} sr=${s.opt_sr_ns} abs=${s.opt_abs_ns} gvn=${s.opt_gvn_dce_ns} loop=${s.opt_loop_ns} rep=${s.opt_rep_ns}] lir=${s.lir_ns} ra=${s.regalloc_ns} emit=${s.emit_ns} icache=${s.inline_cache_hits}/${s.inline_cache_misses}) entries=${s.entries} steps=${s.native_steps} exits(ok=${s.exits_ok} deopt=${s.exits_deopt} preempt=${s.exits_preempt} ovf=${s.exits_overflow} bnd=${s.exits_bounds} guard=${s.exits_type_guard} div0=${s.exits_div_zero} nan=${s.exits_nan_box} depth=${s.exits_depth_limit} dep=${s.exits_dep_invalid})"
+    "opt stats: regions=${s.compiled_regions} (fn=${s.func_regions}, loop=${s.loop_regions}, skip=${s.skipped_regions}) code=${s.code_bytes}B compile_ns=${s.compile_ns} (mod=${s.module_ns} screen=${s.screen_ns} decode=${s.decode_ns} ssa=${s.ssa_ns} inl_lift=${s.inline_lift_ns} verify=${s.verify_ns} opt=${s.opt_ns}[cfg=${s.opt_cfg_ns} canon=${s.opt_canon_ns} inl=${s.opt_inline_ns} sr=${s.opt_sr_ns} abs=${s.opt_abs_ns} gvn=${s.opt_gvn_dce_ns} loop=${s.opt_loop_ns} rep=${s.opt_rep_ns}] lir=${s.lir_ns} ra=${s.regalloc_ns} emit=${s.emit_ns} icache=${s.inline_cache_hits}/${s.inline_cache_misses}) bodies(vm_decoded=${s.vm_decoded_bodies} opt_examined=${s.opt_examined_bodies} ssa_lifts=${s.opt_ssa_lifts}) summary(hits=${s.summary_hits} misses=${s.summary_misses} bytes=${s.summary_bytes}) entries=${s.entries} steps=${s.native_steps} exits(ok=${s.exits_ok} deopt=${s.exits_deopt} preempt=${s.exits_preempt} ovf=${s.exits_overflow} bnd=${s.exits_bounds} guard=${s.exits_type_guard} div0=${s.exits_div_zero} nan=${s.exits_nan_box} depth=${s.exits_depth_limit} dep=${s.exits_dep_invalid})"
 }
 
 @derive(Copy, Eq, Show)
@@ -579,10 +593,24 @@ priv fn lift_callee_for_inliner(
     for ai in 0u64..proto.arities.len() {
         let ar = proto.arities[ai]
         if !ar.is_variadic && ar.param_count == argc {
-            if !jolt.opt.decode.prescreen_inline_linear_candidate(proto, ai.to_u16(), vm.protos.view_of(), max_inline_nodes) {
+            let inl_counters = jolt.opt.decode.SummaryScreenCounters.zero()
+            let can_inl = jolt.opt.decode.prescreen_inline_linear_with_summaries(
+                proto,
+                ai.to_u16(),
+                vm,
+                max_inline_nodes,
+                opt.opts.use_summaries,
+                mut inl_counters
+            )
+            opt.stats.summary_hits += inl_counters.summary_hits
+            opt.stats.summary_misses += inl_counters.summary_misses
+            opt.stats.opt_examined_bodies += inl_counters.opt_examined_bodies
+            if !can_inl {
                 opt.callee_cache.insert(ckey, .None)
                 return .None
             }
+            opt.stats.opt_examined_bodies += 1u64
+            opt.stats.opt_ssa_lifts += 1u64
             let t0 = std.perf.now_ns()
             let lifted = jolt.opt.ssa.lift_function(proto, ai.to_u16(), vm.protos.view_of())
             opt.stats.inline_lift_ns += (std.perf.now_ns() - t0)
@@ -945,6 +973,8 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
         return .Ok(0u64)
     }
     let t_total0 = std.perf.now_ns()
+    opt.stats.vm_decoded_bodies = vm.load_state.vm_decoded_bodies
+    opt.stats.summary_bytes = if opt.opts.use_summaries { vm.load_state.summary_bytes } else { 0u64 }
     let total_protos = vm.protos.len()
     ensure_owned_protos_len(mut opt, total_protos)
 
@@ -970,6 +1000,7 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
     let m = jolt.opt.module.ModuleIndex.build(vm)
     opt.stats.module_ns += (std.perf.now_ns() - t_mod0)
     let screen_callee_cache: Map<u64, bool> = Map.new()
+    let screen_counters = jolt.opt.decode.SummaryScreenCounters.zero()
     let compiled_in_batch: u64 = 0u64
     let units_before_batch = opt.units.len()
     let max_regions = opt.opts.max_regions.to_u64()
@@ -1004,7 +1035,20 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                 continue
             }
             let t_scr0 = std.perf.now_ns()
-            let pass_screen = jolt.opt.decode.prescreen_arity_reachable_cached(proto, ai.to_u16(), m, vm, opt.opts.profitability_gate, opt.opts.first_user_proto_id, mut screen_callee_cache)
+            let screen_opts = jolt.opt.decode.PrescreenOpts {
+                require_profitable: opt.opts.profitability_gate
+                use_summaries: opt.opts.use_summaries
+                min_direct_proto_id: opt.opts.first_user_proto_id
+            }
+            let pass_screen = jolt.opt.decode.prescreen_arity_with_summaries(
+                proto,
+                ai.to_u16(),
+                m,
+                vm,
+                screen_opts,
+                mut screen_callee_cache,
+                mut screen_counters
+            )
             opt.stats.screen_ns += (std.perf.now_ns() - t_scr0)
             if !pass_screen {
                 opt.stats.skipped_regions += 1u64
@@ -1012,6 +1056,8 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                 continue
             }
 
+            opt.stats.opt_examined_bodies += 1u64
+            opt.stats.opt_ssa_lifts += 1u64
             let t_ssa0 = std.perf.now_ns()
             let lifted_res = jolt.opt.ssa.lift_function(proto, ai.to_u16(), vm.protos.view_of())
             opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa0)
@@ -1046,9 +1092,12 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
 
         // Also compile natural-loop re-entry units when not all fixed arities compiled as functions.
         let t_lchk0 = std.perf.now_ns()
-        let has_ploop = opt.stats.compiled_regions < max_regions && !all_fixed_compiled && jolt.opt.decode.proto_has_possible_loop(proto)
+        let has_ploop = opt.stats.compiled_regions < max_regions
+            && !all_fixed_compiled
+            && jolt.opt.decode.proto_has_possible_loop_with_summaries(proto, vm, opt.opts.use_summaries, mut screen_counters)
         opt.stats.screen_ns += (std.perf.now_ns() - t_lchk0)
         if has_ploop {
+            opt.stats.opt_examined_bodies += 1u64
             let t_dec0 = std.perf.now_ns()
             let dec_res = jolt.opt.decode.decode_proto(proto)
             if dec_res is .Ok(insns) {
@@ -1074,6 +1123,7 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                         opt.stats.skipped_regions += 1u64
                         continue
                     }
+                    opt.stats.opt_ssa_lifts += 1u64
                     let t_ssa1 = std.perf.now_ns()
                     let lg_res = jolt.opt.ssa.lift_loop(proto, lp.header_pc, vm.protos.view_of())
                     opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa1)
@@ -1151,12 +1201,27 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                 let ar = cproto.arities[ai]
                 if !ar.is_variadic && ar.param_count == targc {
                     let t_iscr = std.perf.now_ns()
-                    let pass_int = jolt.opt.decode.prescreen_arity_reachable(cproto, ai.to_u16(), m, vm, false)
+                    let int_opts = jolt.opt.decode.PrescreenOpts {
+                        require_profitable: false
+                        use_summaries: opt.opts.use_summaries
+                        min_direct_proto_id: opt.opts.first_user_proto_id
+                    }
+                    let pass_int = jolt.opt.decode.prescreen_arity_with_summaries(
+                        cproto,
+                        ai.to_u16(),
+                        m,
+                        vm,
+                        int_opts,
+                        mut screen_callee_cache,
+                        mut screen_counters
+                    )
                     opt.stats.screen_ns += (std.perf.now_ns() - t_iscr)
                     if !pass_int {
                         opt.stats.skipped_regions += 1u64
                         break
                     }
+                    opt.stats.opt_examined_bodies += 1u64
+                    opt.stats.opt_ssa_lifts += 1u64
                     let t_ssa2 = std.perf.now_ns()
                     let clift = jolt.opt.ssa.lift_function(cproto, ai.to_u16(), vm.protos.view_of())
                     opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa2)
@@ -1181,6 +1246,10 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
             }
         }
     }
+
+    opt.stats.summary_hits += screen_counters.summary_hits
+    opt.stats.summary_misses += screen_counters.summary_misses
+    opt.stats.opt_examined_bodies += screen_counters.opt_examined_bodies
 
     // Pass 2: link call_table after all units in the batch are published.
     link_call_table(mut opt)

@@ -52,11 +52,14 @@ pub struct ParsedUnit {
     pub has_bundle_fallback: bool = false
     pub bundle_chunks_read: u64 = 0
     pub bundle_chunk_bytes: u64 = 0
+    pub bundle_summary_reads: u64 = 0
+    pub bundle_summary_bytes: u64 = 0
     pub bundle_fallback_reads: u64 = 0
     pub bundle_fallback_bytes: u64 = 0
     pub bundle_source_avoided: u64 = 0
     pub bundle_checksum_failures: u64 = 0
     pub bundle_fallbacks: u64 = 0
+    pub summary: Option<jolt.comp.summary.NamespaceSummary> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -80,6 +83,8 @@ pub struct BootTimingStats {
     pub cache_write_errors: u64
     pub ns_count: u64
     pub form_count: u64
+    pub vm_decoded_bodies: u64 = 0
+    pub summary_bytes: u64 = 0
 }
 
 pub fn BootTimingStats.new() -> BootTimingStats {
@@ -97,6 +102,8 @@ pub fn BootTimingStats.new() -> BootTimingStats {
         cache_write_errors: 0
         ns_count: 0
         form_count: 0
+        vm_decoded_bodies: 0
+        summary_bytes: 0
     }
 }
 
@@ -144,6 +151,8 @@ pub struct Loader {
     pub capture_for_bundle: bool
     pub captured_bundle_items: Vec<jolt.comp.bundle.BundleBuildItem>
     pub captured_bundle_seen: Set<str>
+    pub opt_summaries_enabled: bool = true
+    pub write_opt_summaries: bool = true
 }
 
 priv fn default_builtin_namespaces() -> Set<str> {
@@ -212,6 +221,8 @@ pub fn Loader.new(roots: Vec<str>, cache: jolt.comp.cache.CacheConfig) -> Loader
         capture_for_bundle: false
         captured_bundle_items: []
         captured_bundle_seen: Set.new()
+        opt_summaries_enabled: true
+        write_opt_summaries: true
     }
 }
 
@@ -358,15 +369,19 @@ priv fn record_bundle_unit_stats(mut loader: Loader, mut vm: jolt.vm.eval.Vm, un
     }
     loader.bundle_stats.chunks_read += unit.bundle_chunks_read
     loader.bundle_stats.chunk_bytes_read += unit.bundle_chunk_bytes
+    loader.bundle_stats.summary_reads += unit.bundle_summary_reads
+    loader.bundle_stats.summary_bytes_read += unit.bundle_summary_bytes
     loader.bundle_stats.fallback_reads += unit.bundle_fallback_reads
     loader.bundle_stats.fallback_bytes_read += unit.bundle_fallback_bytes
-    loader.bundle_stats.bytes_read += (unit.bundle_chunk_bytes + unit.bundle_fallback_bytes)
+    loader.bundle_stats.bytes_read += (unit.bundle_chunk_bytes + unit.bundle_summary_bytes + unit.bundle_fallback_bytes)
     loader.bundle_stats.source_reads_avoided += unit.bundle_source_avoided
     loader.bundle_stats.chunk_checksum_failures += unit.bundle_checksum_failures
     loader.bundle_stats.bundle_fallbacks += unit.bundle_fallbacks
 
     vm.load_state.bundle_counters.chunks_read += unit.bundle_chunks_read
     vm.load_state.bundle_counters.chunk_bytes_read += unit.bundle_chunk_bytes
+    vm.load_state.bundle_summary_reads += unit.bundle_summary_reads
+    vm.load_state.bundle_summary_bytes_read += unit.bundle_summary_bytes
     vm.load_state.bundle_counters.fallback_reads += unit.bundle_fallback_reads
     vm.load_state.bundle_counters.fallback_bytes_read += unit.bundle_fallback_bytes
     vm.load_state.bundle_counters.source_reads_avoided += unit.bundle_source_avoided
@@ -380,9 +395,11 @@ priv fn record_bundle_unit_stats(mut loader: Loader, mut vm: jolt.vm.eval.Vm, un
     if unit.bundle_idx < loader.bundles.len() {
         loader.bundles[unit.bundle_idx].stats.chunks_read += unit.bundle_chunks_read
         loader.bundles[unit.bundle_idx].stats.chunk_bytes_read += unit.bundle_chunk_bytes
+        loader.bundles[unit.bundle_idx].stats.summary_reads += unit.bundle_summary_reads
+        loader.bundles[unit.bundle_idx].stats.summary_bytes_read += unit.bundle_summary_bytes
         loader.bundles[unit.bundle_idx].stats.fallback_reads += unit.bundle_fallback_reads
         loader.bundles[unit.bundle_idx].stats.fallback_bytes_read += unit.bundle_fallback_bytes
-        loader.bundles[unit.bundle_idx].stats.bytes_read += (unit.bundle_chunk_bytes + unit.bundle_fallback_bytes)
+        loader.bundles[unit.bundle_idx].stats.bytes_read += (unit.bundle_chunk_bytes + unit.bundle_summary_bytes + unit.bundle_fallback_bytes)
         loader.bundles[unit.bundle_idx].stats.source_reads_avoided += unit.bundle_source_avoided
         loader.bundles[unit.bundle_idx].stats.chunk_checksum_failures += unit.bundle_checksum_failures
         loader.bundles[unit.bundle_idx].stats.bundle_fallbacks += unit.bundle_fallbacks
@@ -2119,7 +2136,9 @@ priv fn parse_source_text_to_unit(
     meta: SourceUnitMeta,
     move source: str,
     index: jolt.comp.cache.CacheIndex,
-    allow_disk_cache: bool
+    cache_cfg: jolt.comp.cache.CacheConfig,
+    allow_disk_cache: bool,
+    load_opt_summaries: bool
 ) -> ParsedUnit needs { std.sys.Fs } {
     let sbytes_hash: [u8] = source
     let source_hash = jolt.comp.cache.hash_source_bytes(sbytes_hash)
@@ -2133,6 +2152,14 @@ priv fn parse_source_text_to_unit(
                 if should_load_require(r) {
                     push_unique(mut reqs, r.ns_name.clone())
                 }
+            }
+            let summary_opt: Option<jolt.comp.summary.NamespaceSummary> = if load_opt_summaries {
+                match jolt.comp.summary.read_summary_entry(cache_cfg, meta.ns_name, source_hash, entry.dep_macro_hash) {
+                    .Ok(s) => .Some(move s)
+                    .Err(_) => .None
+                }
+            } else {
+                .None
             }
             return ParsedUnit {
                 ns_name: meta.ns_name.clone()
@@ -2153,6 +2180,7 @@ priv fn parse_source_text_to_unit(
                 bundle_source_avoided: 0
                 bundle_checksum_failures: meta.bundle_checksum_failures
                 bundle_fallbacks: meta.bundle_fallbacks
+                summary: move summary_opt
             }
         }
     }
@@ -2224,7 +2252,8 @@ priv fn read_bundle_fallback_unit(
     chunk_bytes: u64,
     checksum_failures: u64,
     reject_reason: str,
-    index: jolt.comp.cache.CacheIndex
+    index: jolt.comp.cache.CacheIndex,
+    cache_cfg: jolt.comp.cache.CacheConfig
 ) -> ParsedUnit needs { std.sys.Fs } {
     if entry.has_fallback() {
         match bundle.read_fallback_source_stateless(entry) {
@@ -2245,7 +2274,7 @@ priv fn read_bundle_fallback_unit(
                     bundle_checksum_failures: checksum_failures
                     bundle_fallbacks: 1
                 }
-                return parse_source_text_to_unit(meta, move src, index, false)
+                return parse_source_text_to_unit(meta, move src, index, cache_cfg, false, false)
             }
             .Err(fb_err) => {
                 if jolt.comp.embedded_stdlib.find_embedded_ns_path(ns_name) is .Some(rel) {
@@ -2265,7 +2294,7 @@ priv fn read_bundle_fallback_unit(
                             bundle_checksum_failures: checksum_failures
                             bundle_fallbacks: 1
                         }
-                        return parse_source_text_to_unit(meta, move emb_src, index, false)
+                        return parse_source_text_to_unit(meta, move emb_src, index, cache_cfg, false, false)
                     }
                 }
                 return ParsedUnit {
@@ -2305,7 +2334,7 @@ priv fn read_bundle_fallback_unit(
                 bundle_checksum_failures: checksum_failures
                 bundle_fallbacks: 1
             }
-            return parse_source_text_to_unit(meta, move emb_src, index, false)
+            return parse_source_text_to_unit(meta, move emb_src, index, cache_cfg, false, false)
         }
     }
     ParsedUnit {
@@ -2333,7 +2362,8 @@ priv fn build_sealed_bundle_unit(
     entry: jolt.comp.bundle.BundleEntry,
     bundle_idx: u64,
     move decoded: jolt.comp.cache.CachedNsEntry,
-    chunk_len: u64
+    chunk_len: u64,
+    move summary_opt: Option<jolt.comp.summary.NamespaceSummary>
 ) -> ParsedUnit {
     // Valid sealed bundle hit: DO NOT read or hash source!
     let reqs: Vec<str> = []
@@ -2342,6 +2372,10 @@ priv fn build_sealed_bundle_unit(
         if should_load_require(r) {
             push_unique(mut reqs, r.ns_name.clone())
         }
+    }
+    let (sum_reads, sum_bytes): (u64, u64) = match summary_opt {
+        .Some(s) => (1u64, s.encoded_bytes_len)
+        .None => (0u64, 0u64)
     }
     ParsedUnit {
         ns_name: ns_name.clone()
@@ -2357,7 +2391,10 @@ priv fn build_sealed_bundle_unit(
         has_bundle_fallback: entry.has_fallback()
         bundle_chunks_read: 1
         bundle_chunk_bytes: chunk_len
+        bundle_summary_reads: sum_reads
+        bundle_summary_bytes: sum_bytes
         bundle_source_avoided: 0
+        summary: move summary_opt
     }
 }
 
@@ -2365,7 +2402,9 @@ priv fn read_bundle_request_stateless(
     ns_name: str,
     bundle: jolt.comp.bundle.BundleIndex,
     bundle_idx: u64,
-    index: jolt.comp.cache.CacheIndex
+    index: jolt.comp.cache.CacheIndex,
+    cache_cfg: jolt.comp.cache.CacheConfig,
+    load_opt_summaries: bool
 ) -> ParsedUnit needs { std.sys.Fs } {
     let .Some(entry) = bundle.lookup_entry(ns_name) else {
         return ParsedUnit {
@@ -2397,12 +2436,21 @@ priv fn read_bundle_request_stateless(
             0,
             0,
             reason,
-            index
+            index,
+            cache_cfg
         )
     }
     match bundle.read_chunk_stateless(ns_name) {
         .Ok((decoded, chunk_len)) => {
-            build_sealed_bundle_unit(ns_name, file_label, entry, bundle_idx, move decoded, chunk_len)
+            let sum_opt: Option<jolt.comp.summary.NamespaceSummary> = if load_opt_summaries && entry.has_summary() {
+                match bundle.read_summary_stateless(ns_name) {
+                    .Ok(s) => .Some(move s)
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+            build_sealed_bundle_unit(ns_name, file_label, entry, bundle_idx, move decoded, chunk_len, move sum_opt)
         }
         .Err(read_err) => {
             read_bundle_fallback_unit(
@@ -2415,7 +2463,8 @@ priv fn read_bundle_request_stateless(
                 0,
                 1,
                 read_err,
-                index
+                index,
+                cache_cfg
             )
         }
     }
@@ -2425,7 +2474,9 @@ priv fn read_bundle_request_with_handle(
     mut handle: jolt.comp.bundle.BundleHandle,
     ns_name: str,
     bundle_idx: u64,
-    index: jolt.comp.cache.CacheIndex
+    index: jolt.comp.cache.CacheIndex,
+    cache_cfg: jolt.comp.cache.CacheConfig,
+    load_opt_summaries: bool
 ) -> ParsedUnit needs { std.sys.Fs } {
     let .Some(entry) = handle.index.lookup_entry(ns_name) else {
         return ParsedUnit {
@@ -2464,7 +2515,7 @@ priv fn read_bundle_request_with_handle(
                     bundle_checksum_failures: 0
                     bundle_fallbacks: 1
                 }
-                return parse_source_text_to_unit(meta, move src, index, false)
+                return parse_source_text_to_unit(meta, move src, index, cache_cfg, false, false)
             }
         }
         let reason = if entry.has_artifact() { "inconsistent bundle entry flags" } else { "uncacheable namespace" }
@@ -2478,12 +2529,21 @@ priv fn read_bundle_request_with_handle(
             0,
             0,
             reason,
-            index
+            index,
+            cache_cfg
         )
     }
     match handle.read_chunk_entry(ns_name) {
         .Ok((decoded, chunk_len)) => {
-            build_sealed_bundle_unit(ns_name, file_label, entry, bundle_idx, move decoded, chunk_len)
+            let sum_opt: Option<jolt.comp.summary.NamespaceSummary> = if load_opt_summaries && entry.has_summary() {
+                match handle.read_summary_entry(ns_name) {
+                    .Ok(s) => .Some(move s)
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+            build_sealed_bundle_unit(ns_name, file_label, entry, bundle_idx, move decoded, chunk_len, move sum_opt)
         }
         .Err(read_err) => {
             if entry.has_fallback() {
@@ -2504,7 +2564,7 @@ priv fn read_bundle_request_with_handle(
                         bundle_checksum_failures: 1
                         bundle_fallbacks: 1
                     }
-                    return parse_source_text_to_unit(meta, move src, index, false)
+                    return parse_source_text_to_unit(meta, move src, index, cache_cfg, false, false)
                 }
             }
             read_bundle_fallback_unit(
@@ -2517,7 +2577,8 @@ priv fn read_bundle_request_with_handle(
                 0,
                 1,
                 read_err,
-                index
+                index,
+                cache_cfg
             )
         }
     }
@@ -2526,7 +2587,9 @@ priv fn read_bundle_request_with_handle(
 priv fn read_sequential_batch(
     batch: [ParseRequest],
     index: jolt.comp.cache.CacheIndex,
-    bundles: [jolt.comp.bundle.BundleIndex]
+    cache_cfg: jolt.comp.cache.CacheConfig,
+    bundles: [jolt.comp.bundle.BundleIndex],
+    load_opt_summaries: bool
 ) -> Vec<ParsedUnit> needs { std.sys.Fs } {
     // Reuse a single generation-verified BundleHandle when all bundle hits target one bundle.
     let single_bidx: Option<u64> = .None
@@ -2551,10 +2614,12 @@ priv fn read_sequential_batch(
                                     mut handle,
                                     batch[i].ns_name,
                                     bundle_idx,
-                                    index
+                                    index,
+                                    cache_cfg,
+                                    load_opt_summaries
                                 ))
                             }
-                            _ => out.push(read_and_parse_request(batch[i], index, bundles))
+                            _ => out.push(read_and_parse_request(batch[i], index, cache_cfg, bundles, load_opt_summaries))
                         }
                     }
                     jolt.comp.bundle.BundleHandle.close(move handle)
@@ -2565,7 +2630,7 @@ priv fn read_sequential_batch(
     }
     let seq_out: Vec<ParsedUnit> = Vec.with_capacity(batch.len())
     for i in 0..batch.len() {
-        seq_out.push(read_and_parse_request(batch[i], index, bundles))
+        seq_out.push(read_and_parse_request(batch[i], index, cache_cfg, bundles, load_opt_summaries))
     }
     move seq_out
 }
@@ -2573,7 +2638,9 @@ priv fn read_sequential_batch(
 priv fn read_and_parse_request(
     req: ParseRequest,
     index: jolt.comp.cache.CacheIndex,
-    bundles: [jolt.comp.bundle.BundleIndex]
+    cache_cfg: jolt.comp.cache.CacheConfig,
+    bundles: [jolt.comp.bundle.BundleIndex],
+    load_opt_summaries: bool
 ) -> ParsedUnit needs { std.sys.Fs } {
     match req.source {
         .LocalFile { path, rel } => {
@@ -2616,7 +2683,7 @@ priv fn read_and_parse_request(
                 bundle_checksum_failures: 0
                 bundle_fallbacks: 0
             }
-            parse_source_text_to_unit(meta, move source, index, true)
+            parse_source_text_to_unit(meta, move source, index, cache_cfg, true, load_opt_summaries)
         }
         .Bundle { bundle_idx } => {
             if bundle_idx >= bundles.len() {
@@ -2632,7 +2699,7 @@ priv fn read_and_parse_request(
                     bundle_idx
                 }
             }
-            read_bundle_request_stateless(req.ns_name, bundles[bundle_idx], bundle_idx, index)
+            read_bundle_request_stateless(req.ns_name, bundles[bundle_idx], bundle_idx, index, cache_cfg, load_opt_summaries)
         }
         .Embedded(rel) => {
             let source = match jolt.comp.embedded_stdlib.lookup_embedded_resource(rel) {
@@ -2663,7 +2730,7 @@ priv fn read_and_parse_request(
                 bundle_checksum_failures: 0
                 bundle_fallbacks: 0
             }
-            parse_source_text_to_unit(meta, move source, index, true)
+            parse_source_text_to_unit(meta, move source, index, cache_cfg, true, load_opt_summaries)
         }
     }
 }
@@ -2750,10 +2817,12 @@ priv fn discover_transitive(
 
         let t_parse = std.time.Timer.start()
         let bundles_view = loader.bundles.view_of()
+        let load_summaries = loader.opt_summaries_enabled
+        let cache_cfg = loader.cache
         let units: Vec<ParsedUnit> = if loader.parallel_enabled && batch.len() >= loader.parallel_threshold {
-            std.tasks.par_map(batch.view_of()) { req => read_and_parse_request(req, index, bundles_view) }
+            std.tasks.par_map(batch.view_of()) { req => read_and_parse_request(req, index, cache_cfg, bundles_view, load_summaries) }
         } else {
-            read_sequential_batch(batch.view_of(), index, bundles_view)
+            read_sequential_batch(batch.view_of(), index, cache_cfg, bundles_view, load_summaries)
         }
         loader.stats.parse_ms += t_parse.elapsed_ms()
 
@@ -3492,6 +3561,7 @@ priv fn compile_and_exec_tree(
         && vm.env.types.len() == type_start
         && vm.env.protocols.len() == proto_start
     let captured_encoded: Option<Vec<u8>> = .None
+    let captured_summary: Vec<u8> = []
 
     if artifact_eligible && (want_disk_cache || capturing) {
         let t_wc = std.perf.now_ns()
@@ -3502,21 +3572,63 @@ priv fn compile_and_exec_tree(
                 def_var_ids.push(vid)
             }
         }
-        if jolt.comp.cache.encode_cached_ns(
+        if loader.write_opt_summaries || capturing {
+            if jolt.comp.cache.encode_cached_ns_with_summary(
+                vm,
+                spec,
+                st.entry_proto_ids.view_of(),
+                def_var_ids.view_of(),
+                source_hash,
+                dep_macro_hash
+            ) is .Ok(encoded) {
+                if want_disk_cache {
+                    if jolt.comp.cache.write_cache_entry(
+                        loader.cache,
+                        ns_name,
+                        source_hash,
+                        dep_macro_hash,
+                        encoded.artifact_bytes.view_of()
+                    ) is .Err(msg) {
+                        loader.stats.cache_write_errors += 1
+                        if loader.verbose {
+                            let diag_msg = "jolt cache write failed ($ns_name): $msg"
+                            loader.cache_write_diagnostics.push(diag_msg)
+                        }
+                    } else if loader.write_opt_summaries && !encoded.summary_bytes.is_empty() {
+                        if jolt.comp.summary.write_summary_entry(
+                            loader.cache,
+                            ns_name,
+                            source_hash,
+                            dep_macro_hash,
+                            encoded.summary_bytes.view_of()
+                        ) is .Err(smsg) {
+                            if loader.verbose {
+                                let diag_msg = "jolt summary write failed ($ns_name): $smsg"
+                                loader.cache_write_diagnostics.push(diag_msg)
+                            }
+                        }
+                    }
+                }
+                if capturing {
+                    captured_encoded = .Some(move encoded.artifact_bytes)
+                    captured_summary = move encoded.summary_bytes
+                }
+            }
+        } else if jolt.comp.cache.encode_cached_ns(
             vm,
             spec,
             st.entry_proto_ids.view_of(),
             def_var_ids.view_of(),
             source_hash,
             dep_macro_hash
-        ) is .Ok(encoded) {
+        ) is .Ok(encoded_bytes) {
             if want_disk_cache {
                 if jolt.comp.cache.write_cache_entry(
                     loader.cache,
                     ns_name,
                     source_hash,
                     dep_macro_hash,
-                    encoded.view_of()
+                    encoded_bytes.view_of()
                 ) is .Err(msg) {
                     loader.stats.cache_write_errors += 1
                     if loader.verbose {
@@ -3524,9 +3636,6 @@ priv fn compile_and_exec_tree(
                         loader.cache_write_diagnostics.push(diag_msg)
                     }
                 }
-            }
-            if capturing {
-                captured_encoded = .Some(move encoded)
             }
         }
         loader.stats.write_cache_ns += (std.perf.now_ns() - t_wc)
@@ -3544,6 +3653,7 @@ priv fn compile_and_exec_tree(
                 .Some(b) => b.clone()
                 .None => []
             }
+            let sum_copy: Vec<u8> = captured_summary.clone()
             vm.load_state.record_bundle_capture(jolt.vm.load_state.CapturedBundleRecord {
                 ns_name: ns_name.clone()
                 origin
@@ -3553,7 +3663,7 @@ priv fn compile_and_exec_tree(
                 source_fingerprint: my_src_fp
                 dep_macro_hash
                 artifact_bytes: move art_copy
-                summary_bytes: []
+                summary_bytes: move sum_copy
                 fallback_source: .Some(source.clone())
             })
         }
@@ -3576,7 +3686,7 @@ priv fn compile_and_exec_tree(
                 source_fingerprint: my_src_fp
                 dep_macro_hash
                 artifact_bytes: move art_bytes
-                summary_bytes: []
+                summary_bytes: move captured_summary
                 fallback_source: .Some(source.clone())
             })
         }
@@ -3591,12 +3701,13 @@ priv fn load_cached_entry_after_deps(
     file: str,
     source_hash: u64,
     entry: jolt.comp.cache.CachedNsEntry,
+    move summary_opt: Option<jolt.comp.summary.NamespaceSummary>,
     origin: jolt.vm.load_state.LoadedOrigin,
     host_dispatch_gc: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
 ) -> Result<bool, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let tx = jolt.comp.cache.begin_install_tx(mut vm, entry)
-    let entry_pids = match jolt.comp.cache.install_cached_ns(mut vm, entry) {
-        .Ok(pids) => move pids
+    let installed_res = match jolt.comp.cache.install_cached_ns(mut vm, entry) {
+        .Ok(r) => move r
         .Err(_) => {
             jolt.comp.cache.rollback_install_tx(mut vm, move tx)
             return .Ok(false)
@@ -3611,7 +3722,7 @@ priv fn load_cached_entry_after_deps(
     init_default_jvm_imports_loader(mut vm.env, cur_ns_id)
     vm.load_state.record_init(ns_name, origin)
     let warn_v = current_warn_on_reflection(vm)
-    for pid in entry_pids {
+    for pid in installed_res.entry_proto_ids {
         let exec_res = exec_init_proto(mut loader, mut vm, pid, cur_ns_id, file, mut warn_v, host_dispatch_gc)
         match exec_res {
             .Ok(_) => ()
@@ -3625,6 +3736,9 @@ priv fn load_cached_entry_after_deps(
     loader.stats.cache_hits += 1
     loader.stats.ns_count += 1
     loader.stats.form_count += entry.ns_spec.form_count
+    let decoded_n = installed_res.proto_count.to_u64()
+    loader.stats.vm_decoded_bodies += decoded_n
+    vm.load_state.vm_decoded_bodies += decoded_n
     let dep_src_hash = compute_dep_source_hash(loader, vm, entry.ns_spec)
     let my_src_fp = compute_ns_source_fingerprint(ns_name, source_hash, dep_src_hash)
     let my_fp = compute_ns_macro_fingerprint(
@@ -3636,6 +3750,17 @@ priv fn load_cached_entry_after_deps(
         entry.ns_spec.has_defmacro
     )
     record_ns_loaded(mut loader, mut vm, ns_name, origin, file, source_hash, my_src_fp, my_fp, entry.dep_macro_hash)
+    if move summary_opt is .Some(ns_summary) {
+        let sbytes = ns_summary.encoded_bytes_len
+        if vm.load_state.register_ns_summary(
+            ns_name,
+            installed_res.base_proto_id,
+            move installed_res.local_to_live_protos,
+            move ns_summary
+        ) {
+            loader.stats.summary_bytes += sbytes
+        }
+    }
     .Ok(true)
 }
 
@@ -3765,6 +3890,7 @@ priv fn load_ns_claimed(
                 let actual_dep_hash = compute_dep_macro_hash(loader, vm, entry.ns_spec)
                 let installed = false
                 if actual_dep_hash == entry.dep_macro_hash {
+                    let unit_summary = std.mem.take(mut unit.summary)
                     installed = load_cached_entry_after_deps(
                         mut loader,
                         mut vm,
@@ -3772,6 +3898,7 @@ priv fn load_ns_claimed(
                         unit.file,
                         unit.source_hash,
                         entry,
+                        move unit_summary,
                         cached_origin,
                         host_dispatch_gc
                     )?
@@ -3805,6 +3932,14 @@ priv fn load_ns_claimed(
                     }
                 } else {
                     if jolt.comp.cache.read_cache_entry(loader.cache, ns_name, unit.source_hash, actual_dep_hash) is .Ok(alt_entry) {
+                        let alt_summary: Option<jolt.comp.summary.NamespaceSummary> = if loader.opt_summaries_enabled {
+                            match jolt.comp.summary.read_summary_entry(loader.cache, ns_name, unit.source_hash, actual_dep_hash) {
+                                .Ok(s) => .Some(move s)
+                                .Err(_) => .None
+                            }
+                        } else {
+                            .None
+                        }
                         installed = load_cached_entry_after_deps(
                             mut loader,
                             mut vm,
@@ -3812,6 +3947,7 @@ priv fn load_ns_claimed(
                             unit.file,
                             unit.source_hash,
                             alt_entry,
+                            move alt_summary,
                             .Cache,
                             host_dispatch_gc
                         )?
@@ -3907,6 +4043,7 @@ priv fn load_ns_internal(
                     return .Ok(())
                 }
                 let _ = loader.parsed.remove(ns_name)
+                vm.load_state.clear_ns_summary(ns_name)
                 set_claim_state(mut loader, mut vm, ns_name, .Unloaded)
             }
             .Loading(claim_owner) => {

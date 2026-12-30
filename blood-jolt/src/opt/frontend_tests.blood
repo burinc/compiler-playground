@@ -1427,3 +1427,120 @@ test "opt_frontend_closure_capture_prescreen_and_precise_ssa" {
     g_bad_vc.snapshots[0u64].entry_count = 1u16
     assert jolt.opt.verify.verify_graph(g_bad_vc).is_err()
 }
+
+test "opt_summary_prescreen_parity_shared_tail_and_var_revalidation" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+
+    let ns = "opt.sum.front"
+    let _nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns)
+    let src = """
+    (defn helper [x] (+ x 1))
+    (defn caller [x] (helper x))
+    (defn cold-leaf [x] x)
+    (defn multi-tail
+      ([x] (multi-tail x 0))
+      ([x acc] (if (= x 0) acc (recur (dec x) (+ acc x)))))
+    (defn cap-user [k x]
+      (let [f (fn [y] (+ y k))]
+        (f x)))
+    """
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, "(ns opt.sum.front)\n$src")
+    let _ = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+
+    let names: [str] = ["helper", "caller", "cold-leaf", "multi-tail", "cap-user"]
+    let captured_pids: Vec<u32> = []
+    let live_to_local: Map<u32, u32> = Map.new()
+    let spans: Vec<jolt.comp.summary.ProtoBodySpan> = []
+    for nm in names {
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns, nm) else { assert false; return }
+        let .Some(pid) = jolt.opt.module.closure_proto_if_no_upvals(vm, vm.env.vars[vid.to_u64()].root) else { assert false; return }
+        let lidx = captured_pids.len().to_u32()
+        captured_pids.push(pid)
+        live_to_local.insert(pid, lidx)
+        spans.push(jolt.comp.summary.ProtoBodySpan { local_proto_idx: lidx, body_offset: lidx.to_u64() * 64u64, body_len: 64u64 })
+        // Also capture any nested child closure protos (e.g. cap-user's inner fn).
+        let code = vm.protos[pid.to_u64()].code.view_of()
+        let pc: u64 = 0u64
+        while pc < code.len() {
+            let w = code[pc]
+            let op = jolt.vm.bytecode.dec_op(w)
+            if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+                let cpid = jolt.vm.bytecode.dec_bx(w).to_u32()
+                if !live_to_local.contains(cpid) {
+                    let clidx = captured_pids.len().to_u32()
+                    captured_pids.push(cpid)
+                    live_to_local.insert(cpid, clidx)
+                    spans.push(jolt.comp.summary.ProtoBodySpan { local_proto_idx: clidx, body_offset: clidx.to_u64() * 64u64, body_len: 64u64 })
+                }
+            }
+            let step = jolt.vm.bytecode.instr_word_len(w).to_u64()
+            pc += if step == 0u64 { 1u64 } else { step }
+        }
+    }
+
+    let .Ok(summary) = jolt.comp.summary.build_namespace_summary(vm, ns, 42u64, 0u64, captured_pids.view_of(), live_to_local, spans.view_of()) else {
+        assert false
+        return
+    }
+    let .Ok(encoded) = jolt.comp.summary.encode_namespace_summary(summary) else { assert false; return }
+    let .Ok(decoded) = jolt.comp.summary.decode_namespace_summary(encoded.view_of(), .Some(ns.clone()), .Some(42u64), .Some(0u64)) else {
+        assert false
+        return
+    }
+
+    vm.load_state.record_loaded(ns, .Cache, "front.clj", 42u64, 42u64, 1u64, 0u64)
+    assert vm.load_state.register_ns_summary(ns, captured_pids[0], captured_pids.clone(), move decoded)
+
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+    let counters = jolt.opt.decode.SummaryScreenCounters.zero()
+    let opts_on = jolt.opt.decode.PrescreenOpts { require_profitable: true, use_summaries: true, min_direct_proto_id: 1u32 }
+    let opts_off = jolt.opt.decode.PrescreenOpts { require_profitable: true, use_summaries: false, min_direct_proto_id: 1u32 }
+
+    // 1. Exact parity across every proto & arity + inline-linear + loop checks!
+    for pid in captured_pids {
+        let p = vm.protos[pid.to_u64()]
+        let lp_off = jolt.opt.decode.proto_has_possible_loop(p)
+        let lp_on = jolt.opt.decode.proto_has_possible_loop_with_summaries(p, vm, true, mut counters)
+        if !lp_off { assert !lp_on }
+        for ai in 0u64..p.arities.len() {
+            let c_off: Map<u64, bool> = Map.new()
+            let c_on: Map<u64, bool> = Map.new()
+            let cnt_off = jolt.opt.decode.SummaryScreenCounters.zero()
+            let r_off = jolt.opt.decode.prescreen_arity_with_summaries(p, ai.to_u16(), m, vm, opts_off, mut c_off, mut cnt_off)
+            let r_on = jolt.opt.decode.prescreen_arity_with_summaries(p, ai.to_u16(), m, vm, opts_on, mut c_on, mut counters)
+            assert r_on == r_off
+
+            let inl_off = jolt.opt.decode.prescreen_inline_linear_candidate(p, ai.to_u16(), vm.protos.view_of(), 64u32)
+            let inl_on = jolt.opt.decode.prescreen_inline_linear_with_summaries(p, ai.to_u16(), vm, 64u32, true, mut counters)
+            assert inl_on == inl_off
+        }
+    }
+    assert counters.summary_hits > 0u64
+
+    // 2. Var redefinition revalidation: marking `helper` dynamic invalidates `caller`'s direct linkability!
+    let .Some(caller_vid) = jolt.vm.var_ns.find_var(vm.env, ns, "caller") else { assert false; return }
+    let .Some(caller_pid) = jolt.opt.module.closure_proto_if_no_upvals(vm, vm.env.vars[caller_vid.to_u64()].root) else { assert false; return }
+    let caller_proto = vm.protos[caller_pid.to_u64()]
+    let c1: Map<u64, bool> = Map.new()
+    let cnt1 = jolt.opt.decode.SummaryScreenCounters.zero()
+    assert jolt.opt.decode.prescreen_arity_with_summaries(caller_proto, 0u16, m, vm, opts_on, mut c1, mut cnt1)
+    assert cnt1.summary_hits > 0u64 && cnt1.opt_examined_bodies == 0u64
+
+    let .Some(helper_vid) = jolt.vm.var_ns.find_var(vm.env, ns, "helper") else { assert false; return }
+    vm.env.vars[helper_vid.to_u64()].is_dynamic = true
+    let m2 = jolt.opt.module.ModuleIndex.build(vm)
+    let c2: Map<u64, bool> = Map.new()
+    let c2_off: Map<u64, bool> = Map.new()
+    let cnt2 = jolt.opt.decode.SummaryScreenCounters.zero()
+    let cnt2_off = jolt.opt.decode.SummaryScreenCounters.zero()
+    let r2_on = jolt.opt.decode.prescreen_arity_with_summaries(caller_proto, 0u16, m2, vm, opts_on, mut c2, mut cnt2)
+    let r2_off = jolt.opt.decode.prescreen_arity_with_summaries(caller_proto, 0u16, m2, vm, opts_off, mut c2_off, mut cnt2_off)
+    assert !r2_on && !r2_off
+    assert cnt2.summary_hits > 0u64 && cnt2.opt_examined_bodies == 0u64
+}

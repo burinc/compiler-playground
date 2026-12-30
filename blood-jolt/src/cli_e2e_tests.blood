@@ -1785,3 +1785,126 @@ test "jolt_cli_e2e_bundle_nested_require_and_partial_fixture" {
     }
     } }
 }
+
+test "jolt_cli_e2e_opt_summaries_parity_flags_sidecar_and_bundle" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_sum_")?
+        let src_dir = std.path.join(tmp.path(), "src")
+        let pkg_dir = std.path.join(src_dir, "csum")
+        let empty_dir = std.path.join(tmp.path(), "empty")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let _ = try std.sys.Fs.make_dir_all(pkg_dir)
+        let _ = try std.sys.Fs.make_dir_all(empty_dir)
+
+        write_text_checked(
+            std.path.join(pkg_dir, "util.clj"),
+            """
+            (ns csum.util)
+            (defn step [i] (+ i 1))
+            (defn cold-label [x] (str "val=" x))
+            (defn cold-map [a b] {:a a :b b})
+            """
+        )
+        write_text_checked(
+            std.path.join(pkg_dir, "main.clj"),
+            """
+            (ns csum.main (:require [csum.util :as u]))
+            (defn sum-sq
+              ([n] (sum-sq n 0))
+              ([n init]
+                (loop [i 0 acc init]
+                  (if (< i n)
+                    (recur (u/step i) (+ acc (* i i)))
+                    acc))))
+            (defn cold-wrap [x] (u/cold-label x))
+            (defn -main [& _args]
+              (println (str "SUM|" (sum-sq 50) "|" (cold-wrap 7))))
+            """
+        )
+
+        // 1. Help advertises --summary / --no-summary and JOLT_OPT_SUMMARIES=0.
+        let base_cfg = mk_env_cfg(cache_dir, true, false, false)
+        let (ch, oh, _eh) = run_captured(["--help"], tmp.path(), base_cfg, "")
+        assert_msg(ch == 0, "help failed")
+        assert_msg(oh.contains("--summary") && oh.contains("--no-summary") && oh.contains("JOLT_OPT_SUMMARIES"), "help missing summary flags")
+
+        // 2. Cold compile populates .jbc1 + .jos1 sidecars.
+        let prof_on = mk_env_cfg(cache_dir, true, false, true)
+        prof_on.opt_summaries_enabled = true
+        let (c0, o0, e0) = run_captured(
+            ["--no-deps", "--source-paths", src_dir.clone(), "compile", "--stats", "-m", "csum.main"],
+            tmp.path(),
+            prof_on,
+            ""
+        )
+        assert_msg(c0 == 0, "cold compile failed: '$e0'")
+        assert_msg(o0.contains("SUM|40425|val=7\n"), "cold stdout mismatch: '$o0'")
+
+        // 3. Warm compile with summaries enabled vs disabled (--no-summary / env off): exact parity + fewer examined bodies!
+        let (c_on, o_on, e_on) = run_captured(
+            ["--no-deps", "--source-paths", src_dir.clone(), "compile", "--stats", "--summary", "-m", "csum.main"],
+            tmp.path(),
+            prof_on,
+            ""
+        )
+        assert_msg(c_on == 0, "warm compile --summary failed: '$e_on'")
+        assert_msg(o_on == o0, "warm --summary stdout mismatch: '$o_on'")
+
+        let prof_off = mk_env_cfg(cache_dir, true, false, true)
+        prof_off.opt_summaries_enabled = false
+        let (c_off, o_off, e_off) = run_captured(
+            ["--no-deps", "--source-paths", src_dir.clone(), "compile", "--stats", "--no-summary", "-m", "csum.main"],
+            tmp.path(),
+            prof_off,
+            ""
+        )
+        assert_msg(c_off == 0, "warm compile --no-summary failed: '$e_off'")
+        assert_msg(o_off == o0, "warm --no-summary stdout mismatch: '$o_off'")
+
+        let hits_on = extract_profile_u64(e_on, "summary_hits") ?? 0u64
+        let hits_off = extract_profile_u64(e_off, "summary_hits") ?? 0u64
+        let sbytes_on = extract_profile_u64(e_on, "summary_bytes") ?? 0u64
+        let sbytes_off = extract_profile_u64(e_off, "summary_bytes") ?? 0u64
+        let exam_on = extract_profile_u64(e_on, "opt_examined_bodies") ?? 0u64
+        let exam_off = extract_profile_u64(e_off, "opt_examined_bodies") ?? 0u64
+        let lifts_on = extract_profile_u64(e_on, "opt_ssa_lifts") ?? 0u64
+        let lifts_off = extract_profile_u64(e_off, "opt_ssa_lifts") ?? 0u64
+        let vmdec_on = extract_profile_u64(e_on, "vm_decoded_bodies") ?? 0u64
+        let vmdec_off = extract_profile_u64(e_off, "vm_decoded_bodies") ?? 0u64
+        assert_msg(hits_on > 0u64 && hits_off == 0u64, "summary_hits mismatch on=$hits_on off=$hits_off")
+        assert_msg(sbytes_on > 0u64 && sbytes_off == 0u64, "summary_bytes mismatch on=$sbytes_on off=$sbytes_off")
+        assert_msg(vmdec_on == vmdec_off && vmdec_on > 0u64, "vm_decoded_bodies mismatch on=$vmdec_on off=$vmdec_off")
+        assert_msg(lifts_on == lifts_off && lifts_on > 0u64, "opt_ssa_lifts mismatch on=$lifts_on off=$lifts_off")
+        assert_msg(exam_on < exam_off, "expected opt_examined_bodies ($exam_on) < disabled ($exam_off)")
+        assert_msg(e_on.contains("bodies(vm_decoded=") && e_on.contains("summary(hits="), "missing opt stats summary counters in '$e_on'")
+
+        // 4. Bundle packages indexed JOS1 summary slices and `compile --bundle` uses them!
+        let bpath = std.path.join(tmp.path(), "csum.jbl1")
+        let bcfg = mk_env_cfg(std.path.join(tmp.path(), "bcache"), false, false, false)
+        let (cb, _ob, eb) = run_captured(
+            ["--no-deps", "--source-paths", src_dir.clone(), "bundle", "--stats", "-o", bpath.clone(), "-m", "csum.main"],
+            tmp.path(),
+            bcfg,
+            ""
+        )
+        assert_msg(cb == 0, "bundle build failed: '$eb'")
+        assert_msg(eb.contains("summaries=2") && eb.contains("summary_bytes="), "expected bundle summary stats in '$eb'")
+
+        let bprof = mk_env_cfg(std.path.join(tmp.path(), "bcache2"), false, false, true)
+        let (cbr, obr, ebr) = run_captured(
+            ["--no-deps", "--source-paths", empty_dir, "--bundle", bpath, "compile", "--stats", "-m", "csum.main"],
+            tmp.path(),
+            bprof,
+            ""
+        )
+        assert_msg(cbr == 0, "compile --bundle failed: '$ebr'")
+        assert_msg(obr == o0, "compile --bundle stdout mismatch: '$obr'")
+        assert_msg((extract_profile_u64(ebr, "summary_hits") ?? 0u64) > 0u64, "expected bundle summary hits in '$ebr'")
+        assert_msg((extract_profile_u64(ebr, "summary_bytes") ?? 0u64) > 0u64, "expected bundle summary bytes in '$ebr'")
+        assert_msg((extract_profile_u64(ebr, "opt_examined_bodies") ?? 999u64) == exam_on, "expected bundle examined bodies == sidecar examined bodies")
+
+        tmp.close()?
+    }
+    } }
+}

@@ -710,6 +710,7 @@ pub fn Vm.invalidate_proto_caches(mut vm: Vm) {
     vm.proto_roots.invalidate()
     vm.numeric_reducer = jolt.vm.chunk_math.Program.new()
     vm.macro_call_protos.clear()
+    vm.load_state.prune_proto_provenance(vm.protos.len())
     vm.proto_cache_epoch += 1u64
 }
 

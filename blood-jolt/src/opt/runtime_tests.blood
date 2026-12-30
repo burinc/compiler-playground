@@ -1793,3 +1793,156 @@ test "opt_runtime_closure_review_regressions_s1_s2_s3" {
     }
     }
 }
+
+priv fn opt_summary_loader_host_gc(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    is_gc: bool,
+    hid: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if is_gc {
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+        .Ok(jolt.vm.value.JVal.nil())
+    } else {
+        jolt.rt.core_natives.dispatch_host(mut vm, mut rt, hid, args)
+    }
+}
+
+test "opt_summary_differential_parity_sidecar_bundle_and_revalidation" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("opt_sum_rt_")?
+        let src_dir = std.path.join(tmp.path(), "src")
+        let pkg_dir = std.path.join(src_dir, "sumrt")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let empty_dir = std.path.join(tmp.path(), "empty")
+        let _ = try std.sys.Fs.make_dir_all(pkg_dir)
+        let _ = try std.sys.Fs.make_dir_all(cache_dir)
+        let _ = try std.sys.Fs.make_dir_all(empty_dir)
+
+        let helper_src = """
+        (ns sumrt.helper)
+        (defn add-one [x] (+ x 1))
+        (defn cold-a [x] (str "a:" x))
+        (defn cold-b [x y] {:k x :v y})
+        (defn cold-c [x] [x x])
+        """
+        let main_src = """
+        (ns sumrt.main (:require [sumrt.helper :as h]))
+        (defn sum-to
+          ([n] (sum-to n 0))
+          ([n init]
+            (loop [i 0 acc init]
+              (if (< i n)
+                (recur (h/add-one i) (+ acc (* i i)))
+                acc))))
+        (defn cap-loop [k n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (let [f (fn [x] (+ x k))]
+                (recur (inc i) (+ acc (f i))))
+              acc)))
+        (defn cold-d [x] (h/cold-a x))
+        (defn cold-e [x] (h/cold-b x 1))
+        (defn run-all [n]
+          (+ (sum-to n) (cap-loop 3 n)))
+        """
+        std.sys.Fs.write(std.path.join(pkg_dir, "helper.clj"), std.bytes.of_str(helper_src)) catch { _ => assert false }
+        std.sys.Fs.write(std.path.join(pkg_dir, "main.clj"), std.bytes.of_str(main_src)) catch { _ => assert false }
+
+        let cache_cfg = jolt.comp.cache.CacheConfig.at(cache_dir)
+
+        // 1. Cold load to populate JBC1 + JOS1 disk cache AND capture a JBL1 bundle with summaries.
+        let (vm_cold, rt_cold) = boot_vm()
+        let l_cold = jolt.comp.loader.Loader.new([src_dir.clone()], cache_cfg)
+        let .Ok(()) = jolt.comp.loader.load_ns_with_gc(mut l_cold, mut vm_cold, "sumrt.main") { mut vm2, is_gc, hid, hargs =>
+            opt_summary_loader_host_gc(mut vm2, mut rt_cold, is_gc, hid, hargs)
+        } else { assert false; tmp.close()?; return }
+
+        let (vm_cap, rt_cap) = boot_vm()
+        let l_cap = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.disabled())
+        l_cap.enable_bundle_capture()
+        let .Ok(()) = jolt.comp.loader.load_ns_with_gc(mut l_cap, mut vm_cap, "sumrt.main") { mut vm2, is_gc, hid, hargs =>
+            opt_summary_loader_host_gc(mut vm2, mut rt_cap, is_gc, hid, hargs)
+        } else { assert false; tmp.close()?; return }
+        let bpath = std.path.join(tmp.path(), "sumrt.jbl1")
+        let .Ok(_) = jolt.comp.bundle.write_bundle(
+            bpath,
+            jolt.comp.bundle.BUNDLE_FLAG_APP | jolt.comp.bundle.BUNDLE_FLAG_SEALED,
+            l_cap.captured_bundle_items.view_of()
+        ) else { assert false; tmp.close()?; return }
+
+        // 2. Warm disk cache with summaries OFF vs ON.
+        let (vm_off, rt_off) = boot_vm()
+        let first_off = vm_off.protos.len().to_u32()
+        let l_off = jolt.comp.loader.Loader.new([src_dir.clone()], cache_cfg)
+        l_off.opt_summaries_enabled = false
+        let .Ok(()) = jolt.comp.loader.load_ns_with_gc(mut l_off, mut vm_off, "sumrt.main") { mut vm2, is_gc, hid, hargs =>
+            opt_summary_loader_host_gc(mut vm2, mut rt_off, is_gc, hid, hargs)
+        } else { assert false; tmp.close()?; return }
+        let opts_off = jolt.opt.runtime.OptCompileOpts.default_opts(first_off)
+        opts_off.profitability_gate = true
+        opts_off.use_summaries = false
+        let .Ok(opt_off) = jolt.opt.runtime.OptEngine.new(opts_off) else { assert false; tmp.close()?; return }
+        defer opt_off.destroy()
+        let .Ok(n_off) = jolt.opt.runtime.compile_all_reachable(mut opt_off, vm_off) else { assert false; tmp.close()?; return }
+
+        let (vm_on, rt_on) = boot_vm()
+        let first_on = vm_on.protos.len().to_u32()
+        let l_on = jolt.comp.loader.Loader.new([src_dir.clone()], cache_cfg)
+        let .Ok(()) = jolt.comp.loader.load_ns_with_gc(mut l_on, mut vm_on, "sumrt.main") { mut vm2, is_gc, hid, hargs =>
+            opt_summary_loader_host_gc(mut vm2, mut rt_on, is_gc, hid, hargs)
+        } else { assert false; tmp.close()?; return }
+        let opts_on = jolt.opt.runtime.OptCompileOpts.default_opts(first_on)
+        opts_on.profitability_gate = true
+        opts_on.use_summaries = true
+        let .Ok(opt_on) = jolt.opt.runtime.OptEngine.new(opts_on) else { assert false; tmp.close()?; return }
+        defer opt_on.destroy()
+        let .Ok(n_on) = jolt.opt.runtime.compile_all_reachable(mut opt_on, vm_on) else { assert false; tmp.close()?; return }
+
+        // Exact differential parity of compilation decisions + strictly fewer examined bodies!
+        assert n_on == n_off && n_on > 0u64
+        assert opt_on.stats.compiled_regions == opt_off.stats.compiled_regions
+        assert opt_on.stats.func_regions == opt_off.stats.func_regions
+        assert opt_on.stats.loop_regions == opt_off.stats.loop_regions
+        assert opt_on.stats.skipped_regions == opt_off.stats.skipped_regions
+        assert opt_on.stats.opt_ssa_lifts == opt_off.stats.opt_ssa_lifts
+        assert opt_on.stats.vm_decoded_bodies == opt_off.stats.vm_decoded_bodies && opt_on.stats.vm_decoded_bodies > 0u64
+        assert opt_on.stats.summary_hits > 0u64 && opt_off.stats.summary_hits == 0u64
+        assert opt_on.stats.summary_bytes > 0u64 && opt_off.stats.summary_bytes == 0u64
+        assert opt_on.stats.opt_examined_bodies < opt_off.stats.opt_examined_bodies
+
+        let arg20 = jolt.vm.value.JVal.fixnum(20i64)
+        let (res_off, _) = run_var_with_opt(mut opt_off, mut vm_off, mut rt_off, "sumrt.main", "run-all", [arg20], 100_000u64)
+        let (res_on, _) = run_var_with_opt(mut opt_on, mut vm_on, mut rt_on, "sumrt.main", "run-all", [arg20], 100_000u64)
+        assert res_off.is_fixnum() && res_on.is_fixnum() && res_off.as_fixnum() == res_on.as_fixnum()
+        assert opt_on.stats.entries > 0u64
+
+        // 3. JBL1 bundle summary slice gives exact same compilation decisions & execution result!
+        let .Ok(bidx) = jolt.comp.bundle.BundleIndex.open(bpath) else { assert false; tmp.close()?; return }
+        let (vm_bun, rt_bun) = boot_vm()
+        let first_bun = vm_bun.protos.len().to_u32()
+        let l_bun = jolt.comp.loader.Loader.new([empty_dir], jolt.comp.cache.CacheConfig.disabled())
+        l_bun.add_bundle(move bidx)
+        let .Ok(()) = jolt.comp.loader.load_ns_with_gc(mut l_bun, mut vm_bun, "sumrt.main") { mut vm2, is_gc, hid, hargs =>
+            opt_summary_loader_host_gc(mut vm2, mut rt_bun, is_gc, hid, hargs)
+        } else { assert false; tmp.close()?; return }
+        let opts_bun = jolt.opt.runtime.OptCompileOpts.default_opts(first_bun)
+        opts_bun.profitability_gate = true
+        opts_bun.use_summaries = true
+        let .Ok(opt_bun) = jolt.opt.runtime.OptEngine.new(opts_bun) else { assert false; tmp.close()?; return }
+        defer opt_bun.destroy()
+        let .Ok(n_bun) = jolt.opt.runtime.compile_all_reachable(mut opt_bun, vm_bun) else { assert false; tmp.close()?; return }
+        assert n_bun == n_off
+        assert opt_bun.stats.compiled_regions == opt_off.stats.compiled_regions
+        assert opt_bun.stats.skipped_regions == opt_off.stats.skipped_regions
+        assert opt_bun.stats.summary_hits == opt_on.stats.summary_hits
+        assert opt_bun.stats.summary_bytes > 0u64
+        let (res_bun, _) = run_var_with_opt(mut opt_bun, mut vm_bun, mut rt_bun, "sumrt.main", "run-all", [arg20], 100_000u64)
+        assert res_bun.is_fixnum() && res_bun.as_fixnum() == res_off.as_fixnum()
+
+        tmp.close()?
+    }
+    } }
+}
