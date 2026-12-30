@@ -876,6 +876,7 @@ priv fn host_fn_needs_io(vm: jolt.vm.eval.Vm, host_fn_id: u32) -> bool {
         || nm.starts_with("clojure.stacktrace/")
         || nm.starts_with("clojure.repl/")
         || nm == "jolt.host/delete-file!"
+        || nm == "jolt.png/write"
 }
 
 pub fn dispatch_cli_host_leaf(

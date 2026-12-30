@@ -3228,7 +3228,7 @@ priv fn classify_list_head(
                 "set!" => 13u8
                 "try" => 14u8
                 "case*" => 15u8
-                "binding*" => 16u8
+                "binding*" => if is_unshadowed_in_cur_ns_cached(env, cur_ns_id, entry.name) { 16u8 } else { 0u8 }
                 "." => 17u8
                 "new" => 18u8
                 "defprotocol*" => 19u8
@@ -3254,6 +3254,9 @@ priv fn classify_list_head(
             (0u8, is_int)
         }
         .Some(ns) => {
+            // The compiler's own binding form must still work in namespaces
+            // such as hiccup.compiler that define a private binding* function.
+            if ns == "jolt.comp" && entry.name == "binding*" { return (16u8, false) }
             let is_int = ns == "clojure.core" && is_core_intrinsic_name(entry.name)
             (0u8, is_int)
         }

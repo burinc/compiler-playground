@@ -1589,7 +1589,7 @@ priv fn expand_binding(
         pairs.push(b[i + 1])
         i += 2
     }
-    let out: Vec<jolt.vm.value.JVal> = [mk_sym(mut heap, "binding*"), mk_vec(mut heap, pairs)]
+    let out: Vec<jolt.vm.value.JVal> = [mk_qsym(mut heap, "jolt.comp", "binding*"), mk_vec(mut heap, pairs)]
     for j in 1..args.len() {
         out.push(args[j])
     }
@@ -2076,7 +2076,7 @@ priv fn expand_core_fast_path(
                 dyn_binds.push(b[i + 1])
                 i += 2
             }
-            let bind_call: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, "binding*"), mk_vec(mut vm.heap, dyn_binds)]
+            let bind_call: Vec<jolt.vm.value.JVal> = [mk_qsym(mut vm.heap, "jolt.comp", "binding*"), mk_vec(mut vm.heap, dyn_binds)]
             for j in 1..args.len() {
                 bind_call.push(args[j])
             }

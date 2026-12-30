@@ -1431,3 +1431,43 @@ test "jolt_cli_e2e_ffi_native_declarations_and_struct_pointer" {
     }
     } }
 }
+
+test "jolt_cli_e2e_headless_check_alias" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_headless_")?
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, true, false)
+        let path = std.path.join(tmp.path(), "out.png")
+        let dir = std.path.join(tmp.path(), "test")
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), """
+            {:aliases {:check {:extra-paths ["test"] :main-opts ["-m" "check"]}}}
+            """)
+        // Hiccup defines a private binding* while still using core binding.
+        write_text_checked(std.path.join(dir, "check.clj"), """
+            (ns check (:require [jolt.png :as png]) (:import java.net.URLEncoder))
+            (def ^:dynamic *value* 0)
+            (defn- binding* [i] (unchecked-inc-int i))
+            (defn -main [path]
+              (binding [*value* (binding* 2147483647)]
+                (println *value* (URLEncoder/encode "a b~*é!" "UTF-8")))
+              (let [img (png/image 1 2)]
+                (png/put! img 256 -1 0)
+                (png/put! img 0 255.0 0)
+                (png/write img 1 2 path)))
+            """)
+        let (code, out, err) = run_captured(["-M:check", path.clone()], tmp.path(), cfg, "")
+        assert_msg(code == 0 && out == "-2147483648 a+b%7E*%C3%A9%21\n", "headless check: $code $out $err")
+        let png = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+        // Signature + IHDR + IDAT header precede the two filtered RGB scanlines.
+        assert png.len() > 57
+        let raw: Vec<u8> = []
+        let opts = std.compress.deflate.Options { max_out: 64, max_blocks: 8, size_hint: 0 }
+        assert (try std.compress.deflate.inflate_zlib_consumed_into(png[41..png.len() - 16], opts, mut raw)).is_ok()
+        let expected = [0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8]
+        assert raw.len() == expected.len()
+        for i in 0..expected.len() { assert raw[i] == expected[i] }
+        tmp.close()?
+    }
+    } }
+}

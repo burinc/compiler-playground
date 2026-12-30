@@ -6535,6 +6535,8 @@ pub fn dispatch_host(
         return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
     }
     let full = vm.host_fns[hu].name.clone()
+    if full == "jolt.png/image" { return map_str_err(mut vm, jolt.rt.png.image(mut vm.heap, mut rt.jvm, args)) }
+    if full == "jolt.png/put!" { return map_str_err(mut vm, jolt.rt.png.put(vm.heap, mut rt.jvm, args)) }
     // 10. Direct `System/*` static bindings (pure subset)
     if full.starts_with("System/") {
         let sub: view str = full[7..full.len()]
@@ -6816,6 +6818,7 @@ pub fn dispatch_host_io(
         let nr = jolt.rt.jvm_time_io.dispatch_jvm_new_io(mut vm.heap, mut rt.jvm, rt.classes, cname, rest)
         return map_str_err_rt(mut vm, mut rt, nr)
     }
+    if full == "jolt.png/write" { return map_str_err(mut vm, jolt.rt.png.write(vm.heap, rt.jvm, args)) }
     if full == "jolt.host/delete-file!" {
         if !args.is_empty() {
             if jolt.rt.jvm_io_zip_net.path_zip_fs_idx(vm.heap, rt.jvm, args[0]).is_some()
@@ -9143,6 +9146,12 @@ priv fn dispatch_clojure_core(
     if name == "unchecked-subtract" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_sub(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0, jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0))) }
     if name == "unchecked-multiply" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_mul(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0, jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0))) }
     if name == "unchecked-negate" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_neg(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
+    if name == "unchecked-inc-int" && args.len() == 1 {
+        let .Some(n) = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) else {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected integer"))
+        }
+        return .Ok(jolt.vm.value.JVal.fixnum(jolt.vm.ops.unchecked_inc(n).to_i32().to_i64()))
+    }
     if name == "unchecked-inc" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_inc(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
     if name == "unchecked-dec" { return .Ok(jolt.vm.ops.make_long(mut vm.heap, jolt.vm.ops.unchecked_dec(jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0))) }
     if name == "max-key" || name == "min-key" {
@@ -12358,7 +12367,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     // 7. Install `clojure.core` natives
     let core_names: Vec<str> = [
         "+", "-", "*", "/", "+'", "-'", "*'",
-        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-dec",
+        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-inc-int", "unchecked-dec",
         "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs", "max-key", "min-key",
         "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
         "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
@@ -12669,6 +12678,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         "offload-sleep", "offload-hash", "find-var", "thread-id"
     ]
     for nm in jhost_names { let _ = reg_ns_fn(mut vm, "jolt.host", nm) }
+    for nm in ["image", "put!", "write"] { let _ = reg_ns_fn(mut vm, "jolt.png", nm) }
     for nm in jolt.rt.ffi.host_names() { let _ = reg_ns_fn(mut vm, "jolt.ffi", nm) }
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.ffi", "null", jolt.vm.value.JVal.fixnum(0))
     init_default_java_lang_imports(mut vm.env, vm.env.user_ns_id)
@@ -12741,7 +12751,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     // 5. `clojure.core/*`
     let core_names: [str] = [
         "+", "-", "*", "/", "+'", "-'", "*'",
-        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-dec",
+        "unchecked-add", "unchecked-subtract", "unchecked-multiply", "unchecked-negate", "unchecked-inc", "unchecked-inc-int", "unchecked-dec",
         "inc", "dec", "inc'", "dec'", "quot", "rem", "mod", "max", "min", "abs", "max-key", "min-key",
         "=", "not=", "==", "<", "<=", ">", ">=", "compare", "identical?", "not", "hash",
         "nil?", "some?", "true?", "false?", "boolean?", "number?", "integer?", "int?", "pos-int?", "neg-int?", "nat-int?",
@@ -12817,6 +12827,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "offload-sleep", "offload-hash", "find-var", "thread-id"
     ]
     for nm in jhost_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.host/$nm") }
+    for nm in ["image", "put!", "write"] { let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.png/$nm") }
     for nm in jolt.rt.ffi.host_names() { let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.ffi/$nm") }
     // 8. Compiler / interop host fns (exact 35 registered by `ensure_compiler_runtime`)
     let comp_names: [str] = [

@@ -1753,6 +1753,16 @@ pub fn dispatch_jvm_static_pure(
     if cid == jolt.rt.jvm_classes.CLS_DEFLATER && args.is_empty() {
         return jolt.rt.jvm_io_zip_net.dispatch_deflater_static(member)
     }
+    if cid == jolt.rt.jvm_classes.CLS_URL_ENCODER && member == "encode" && (args.len() == 1 || args.len() == 2) {
+        let input = arg_str(heap, args[0])?
+        if args.len() == 2 {
+            let encoding = arg_str(heap, args[1])?.lower()
+            if encoding != "utf-8" && encoding != "utf8" { return .Err("UnsupportedEncodingException: $encoding") }
+        }
+        let encoded = ""
+        std.url.encode_form(mut encoded, input)
+        return .Ok(jolt.vm.heap.alloc_string(mut heap, encoded))
+    }
     if cid == jolt.rt.jvm_classes.CLS_URI {
         return jolt.rt.jvm_io_zip_net.dispatch_uri_static(mut heap, mut store, member, args)
     }
