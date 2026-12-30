@@ -238,3 +238,99 @@ test "jolt_jit_a3_opt_live_index_kinds_transitions_and_sparkplug_invalidation" {
         }
     }
 }
+
+test "jolt_jit_a1_prescheduler_sparkplug_epoch_invalidation" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) && !(target.arch is .X86_64) {
+                return
+            }
+            let vm = jolt.vm.eval.Vm.new()
+            let p_old = jolt.vm.bytecode.FnProto {
+                id: 0u32
+                name: "a1_pre_old"
+                ns_name: "jolt.jit.test"
+                arities: [jolt.vm.bytecode.FnArity {
+                    param_count: 0u16
+                    is_variadic: false
+                    entry_pc: 0u32
+                    max_regs: 2u16
+                }]
+                max_regs: 2u16
+                code: [
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 33i16),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+                ]
+                consts: []
+                upvalues: []
+                switches: []
+                handlers: []
+                line_table: []
+                call_count: 1u64
+                backedge_count: 0u64
+                jit_entry: 0u64
+                jit_disabled: false
+            }
+            let pid = jolt.vm.eval.register_proto(mut vm, move p_old).ok() ?? 0u32
+            let pu = pid.to_u64()
+            let eng = JitEngine.new()
+            defer { eng.destroy() }
+            eng.sparkplug_enabled = true
+            eng.immutable_protos = true
+            eng.hot_threshold = 1u64
+            assert compile_vm_sparkplug(mut eng, mut vm, pu)
+            assert sp_has_proto(eng, pid)
+            let p_new = jolt.vm.bytecode.FnProto {
+                id: pid
+                name: "a1_pre_new"
+                ns_name: "jolt.jit.test"
+                arities: [jolt.vm.bytecode.FnArity {
+                    param_count: 0u16
+                    is_variadic: false
+                    entry_pc: 0u32
+                    max_regs: 2u16
+                }]
+                max_regs: 2u16
+                code: [
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0u8, 77i16),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+                ]
+                consts: []
+                upvalues: []
+                switches: []
+                handlers: []
+                line_table: []
+                call_count: 1u64
+                backedge_count: 0u64
+                jit_entry: 0u64
+                jit_disabled: false
+            }
+            vm.protos[pu] = move p_new
+            vm.proto_cache_epoch += 1u64
+            let (slot, _fid, _h) = jolt.vm.fiber.alloc_fiber_slot(
+                mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true
+            )
+            let su = slot.to_u64()
+            vm.fibers[su].regs = [jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.nil()]
+            vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+                proto_id: pid
+                closure_val: jolt.vm.value.JVal.nil()
+                pc: 0u32
+                base: 0u32
+                ret_reg: 0u16
+                argc: 0u16
+                extent_base: 0u32
+                flags: jolt.vm.stack.FRAME_NONE
+            }]
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[su].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+            jit_run_scheduler_with_opt_ex(mut eng, mut vm, [], [], [], [], false) { _vm2, _ev, _hid, _hargs, _ri =>
+                .Return(jolt.vm.value.JVal.nil())
+            }
+            assert vm.fibers[su].state is .Done
+            assert vm.fibers[su].result.as_fixnum() == 77i64
+        }
+    }
+}

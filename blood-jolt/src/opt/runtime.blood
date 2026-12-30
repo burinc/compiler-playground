@@ -1620,7 +1620,7 @@ priv fn prepare_required_internal_callees_for_parts(
         if pending_keys.contains(tkey) {
             continue
         }
-        if opt.stats.compiled_regions + pending.len() + 1u64 > max_regions {
+        if opt.stats.compiled_regions + pending.len() + 1u64 >= max_regions {
             return .None
         }
         let cproto = vm.protos[tp.to_u64()]

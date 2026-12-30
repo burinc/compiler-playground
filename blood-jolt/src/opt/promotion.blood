@@ -361,6 +361,80 @@ pub fn sync_epoch_invalidations(
     }
 }
 
+priv fn collect_arity_reachable_pcs(
+    insns: [jolt.opt.decode.DecodedInsn],
+    proto: jolt.vm.bytecode.FnProto,
+    start_pc: u32
+) -> Set<u32> {
+    let pc_to_idx: Map<u32, u64> = Map.new()
+    for i in 0u64..insns.len() {
+        pc_to_idx.insert(insns[i].pc, i)
+    }
+    let reach: Set<u32> = Set.new()
+    let work: Vec<u32> = []
+    if pc_to_idx.contains(start_pc) {
+        let _ = reach.insert(start_pc)
+        work.push(start_pc)
+    }
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let pc = work[wi]
+        wi += 1u64
+        let .Some(idx) = pc_to_idx.lookup(pc) else {
+            continue
+        }
+        let insn = insns[idx]
+        if jolt.opt.decode.branch_target_pc(insn) is .Some(tpc) {
+            if pc_to_idx.contains(tpc) && reach.insert(tpc) {
+                work.push(tpc)
+            }
+        } else if insn.op == jolt.vm.bytecode.OP_SWITCH_TABLE {
+            if insn.bx.to_u64() < proto.switches.len() {
+                let sw = proto.switches[insn.bx.to_u64()]
+                if pc_to_idx.contains(sw.default_pc) && reach.insert(sw.default_pc) {
+                    work.push(sw.default_pc)
+                }
+                for k in 0u64..sw.targets.len() {
+                    let tp = sw.targets[k]
+                    if pc_to_idx.contains(tp) && reach.insert(tp) {
+                        work.push(tp)
+                    }
+                }
+                for k in 0u64..sw.dense_targets.len() {
+                    let tp = sw.dense_targets[k]
+                    if pc_to_idx.contains(tp) && reach.insert(tp) {
+                        work.push(tp)
+                    }
+                }
+            }
+        } else if insn.op == jolt.vm.bytecode.OP_RECUR {
+            if insn.c.to_u64() < proto.arities.len() {
+                let tp = proto.arities[insn.c.to_u64()].entry_pc
+                if pc_to_idx.contains(tp) && reach.insert(tp) {
+                    work.push(tp)
+                }
+            }
+        } else if insn.op == jolt.vm.bytecode.OP_PUSH_HANDLER {
+            if insn.bx.to_u64() < proto.handlers.len() {
+                let h = proto.handlers[insn.bx.to_u64()]
+                if h.has_catch && pc_to_idx.contains(h.catch_pc) && reach.insert(h.catch_pc) {
+                    work.push(h.catch_pc)
+                }
+                if h.has_finally && pc_to_idx.contains(h.finally_pc) && reach.insert(h.finally_pc) {
+                    work.push(h.finally_pc)
+                }
+            }
+        }
+        if !jolt.opt.decode.is_fallthrough_terminator(insn.op) && idx + 1u64 < insns.len() {
+            let npc = insns[idx + 1u64].pc
+            if reach.insert(npc) {
+                work.push(npc)
+            }
+        }
+    }
+    reach
+}
+
 priv fn resolve_loop_header_pc(proto: jolt.vm.bytecode.FnProto, cur_pc: u32) -> Option<u32> {
     if !jolt.opt.decode.proto_has_possible_loop(proto) {
         return .None
@@ -598,8 +672,17 @@ pub fn handle_promote_request(
             tried_all_loops = true
             if jolt.opt.decode.decode_proto(proto) is .Ok(insns) {
                 let loops = jolt.opt.decode.find_natural_loops(insns, proto)
+                let multi_arity = proto.arities.len() > 1u64
+                let reach: Set<u32> = if multi_arity {
+                    collect_arity_reachable_pcs(insns, proto, cur_pc)
+                } else {
+                    Set.new()
+                }
                 for li in 0u64..loops.len() {
                     let hdr_pc = loops[li].header_pc
+                    if multi_arity && !reach.contains(hdr_pc) {
+                        continue
+                    }
                     if state_of(mgr, RegionKey { proto_id, entry_pc: hdr_pc, kind: .Function }) is .Ready { .. } {
                         loop_already_ready = true
                         continue

@@ -3080,6 +3080,33 @@ test "opt_a1_nested_helpers_and_mixed_arities" {
         }
         let r_ms_1 = run_var_with_lazy_promo(mut promo, mut opt, mut jit_engine, mut vm, mut rt, "user", "a1-mix-second", [v7], 100_000u64)
         assert (r_ms_1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == exp_ms_1.as_fixnum()
+
+        // 4. Fallback loop scan MUST stay within the matched arity (never promoting unused arity 1's loop).
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn a1-mix-loop-iso
+          ([n]
+            (loop [i 0 acc 0]
+              (if (< i n) (recur (+ i 1) (+ acc (* i 2) 1)) acc)))
+          ([a b]
+            (let [box (atom a)]
+              (loop [i 0 acc @box]
+                (if (< i b) (recur (+ i 1) (+ acc i 3)) acc)))))
+        """)
+        let pid_iso = find_var_proto_id(vm, "user", "a1-mix-loop-iso")
+        let iso_p = vm.protos[pid_iso.to_u64()]
+        assert iso_p.arities.len() == 2u64
+        let iso_epc1 = iso_p.arities[0u64].entry_pc
+        let iso_epc2 = iso_p.arities[1u64].entry_pc
+        let _ = jolt.opt.promotion.handle_promote_request(
+            mut promo, mut opt, mut vm, pid_iso, iso_epc2, 2u32,
+            jolt.opt.promotion.PROMOTE_FLAG_BACKEDGE | jolt.opt.promotion.PROMOTE_FLAG_CALL
+        )
+        for u in opt.units {
+            if u.proto_id == pid_iso && !u.disabled {
+                assert u.entry_pc >= iso_epc2
+                assert u.entry_pc != iso_epc1
+            }
+        }
     } } }
 }
 

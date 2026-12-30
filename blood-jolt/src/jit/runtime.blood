@@ -15486,20 +15486,12 @@ priv fn opt_live_retire(
     opt_live_retire_entry(mut idx, mut engine, mut vm, pid, pc, jolt.vm.value.NO_ID)
 }
 
-priv fn invalidate_all_sparkplug_for_proto_epoch(
+priv fn invalidate_sparkplug_entries_only(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
     mut cache_epoch: u64
 ) {
-    if vm.proto_cache_epoch == engine.synced_proto_cache_epoch {
-        return
-    }
-    if engine.synced_proto_cache_epoch == 0u64 {
-        engine.synced_proto_cache_epoch = vm.proto_cache_epoch
-        return
-    }
-    engine.synced_proto_cache_epoch = vm.proto_cache_epoch
-    if engine.sparkplug_protos.is_empty() && engine.compiled.is_empty() && engine.proto_tbl_len == 0u64 {
+    if engine.sparkplug_protos.is_empty() && engine.proto_tbl_len == 0u64 {
         return
     }
     for pu in 0u64..engine.proto_tbl_len {
@@ -15530,11 +15522,11 @@ priv fn invalidate_all_sparkplug_for_proto_epoch(
     for wi in 0u64..engine.sparkplug_compiled_bits.len() {
         engine.sparkplug_compiled_bits[wi] = 0u64
     }
-    engine.compiled.clear()
-    engine.pc_backoff.clear()
-    engine.disabled_pcs.clear()
     for pu in 0u64..vm.protos.len() {
-        vm.protos[pu].jit_entry = 0u64
+        let entry = vm.protos[pu].jit_entry
+        if entry != 0u64 && !engine.compiled.contains(entry) {
+            vm.protos[pu].jit_entry = 0u64
+        }
     }
     for wi in 0u64..engine.tier2_unsettled_sp_bits.len() {
         engine.tier2_unsettled_sp_bits[wi] = 0u64
@@ -15542,6 +15534,33 @@ priv fn invalidate_all_sparkplug_for_proto_epoch(
     engine.tier2_unsettled_sp_count = 0u64
     cache_epoch += 1u64
     engine.opt_state_gen += 1u64
+}
+
+priv fn invalidate_all_sparkplug_for_proto_epoch(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut cache_epoch: u64
+) {
+    if vm.proto_cache_epoch == engine.synced_proto_cache_epoch {
+        return
+    }
+    if engine.synced_proto_cache_epoch == 0u64 {
+        engine.synced_proto_cache_epoch = vm.proto_cache_epoch
+        invalidate_sparkplug_entries_only(mut engine, mut vm, mut cache_epoch)
+        return
+    }
+    engine.synced_proto_cache_epoch = vm.proto_cache_epoch
+    invalidate_sparkplug_entries_only(mut engine, mut vm, mut cache_epoch)
+    if !engine.compiled.is_empty() || !engine.pc_backoff.is_empty() || !engine.disabled_pcs.is_empty() {
+        engine.compiled.clear()
+        engine.pc_backoff.clear()
+        engine.disabled_pcs.clear()
+        for pu in 0u64..vm.protos.len() {
+            vm.protos[pu].jit_entry = 0u64
+        }
+        cache_epoch += 1u64
+        engine.opt_state_gen += 1u64
+    }
 }
 
 priv fn opt_live_clear_all(
