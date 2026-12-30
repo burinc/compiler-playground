@@ -1,20 +1,19 @@
 namespace jolt.vm.mapped_image
 
-// Staged `#20b` public API surface & comprehensive tests for the experimental
+// Test-only public helpers & comprehensive tests for the experimental
 // "JIMG" v2 memory-mapped core image codec (`jolt.vm.mapped_image`).
 //
-// Staging convention (matching `blood-jolt/src/jit/x64_asm_tests.blood` / `f38f9a30d`):
-//   `ci/blood-lint.sh` runs `blood --frozen --json lint src/` and fails on ANY
-//   `warning [unwired_export]` for a `pub fn` in a non-test file with no reachable
-//   production caller from `jolt.cli.main`. Until Wave 6 issue #20b wires mapped
-//   core image loading into `src/jolt_cli.blood`, the public entrypoints below are
-//   staged in `mapped_image_tests.blood` (same `jolt.vm.mapped_image` namespace)
-//   and delegate directly to the `priv fn` implementations in `mapped_image.blood`.
-//   When #20b wires `jolt_cli.blood`, move the staged `pub fn`s below verbatim
-//   into `mapped_image.blood`.
+// Production `#20b` entrypoints (`write_mapped_image_file`,
+// `MappedImageHandle.open`, `MappedImageHandle.close`,
+// `MappedImageHandle.thaw_builtin`, `MappedThawStats.format_summary`) live in
+// `mapped_image.blood` and are wired in `jolt_cli.blood`.
+//
+// Test-only helpers (not called by production `jolt.cli.main`) remain staged
+// here in the same `jolt.vm.mapped_image` namespace so `ci/blood-lint.sh` stays
+// at 0 `unwired_export` findings.
 
 // ============================================================================
-// Staged `#20b` Public Entrypoints (move into `mapped_image.blood` in #20b)
+// Test-Only Public Helpers (unwired in production CLI)
 // ============================================================================
 
 pub fn current_host_arch() -> u32 {
@@ -25,30 +24,11 @@ pub fn freeze_mapped_vm(vm: jolt.vm.eval.Vm, build_fingerprint: u64) -> Result<V
     freeze_mapped_vm_impl(vm, build_fingerprint)
 }
 
-pub fn write_mapped_image_file(
-    path: str,
-    vm: jolt.vm.eval.Vm,
-    build_fingerprint: u64
-) -> Result<u64, str> needs { std.sys.Fs } {
-    write_mapped_image_file_impl(path, vm, build_fingerprint)
-}
-
-pub fn MappedImageHandle.open(
-    path: str,
-    expected_fingerprint: u64
-) -> Result<MappedImageHandle, str> needs { std.sys.Fs } {
-    open_mapped_image_impl(path, expected_fingerprint)
-}
-
 pub fn MappedImageHandle.open_read_map(
     move map: std.ReadMap,
     expected_fingerprint: u64
 ) -> Result<MappedImageHandle, str> {
     open_mapped_from_read_map_impl(move map, expected_fingerprint)
-}
-
-pub fn MappedImageHandle.close(move h: MappedImageHandle) -> Result<(), str> {
-    close_mapped_image_impl(move h)
 }
 
 pub fn MappedImageHandle.mapped_len(h: MappedImageHandle) -> u64 {
@@ -78,20 +58,9 @@ pub fn MappedImageHandle.thaw(
     thaw_mapped_image_impl(h, host_lookup, false)
 }
 
-pub fn MappedImageHandle.thaw_builtin(
-    h: MappedImageHandle,
-    host_lookup: Map<str, u32>
-) -> Result<(jolt.vm.eval.Vm, MappedThawStats), str> {
-    thaw_mapped_image_impl(h, host_lookup, true)
-}
-
 pub fn thaw_mapped_default(h: MappedImageHandle) -> Result<(jolt.vm.eval.Vm, MappedThawStats), str> {
     let fresh = jolt.vm.eval.Vm.new()
     thaw_mapped_image_impl(h, fresh.host_fn_by_name, true)
-}
-
-pub fn MappedThawStats.format_summary(s: MappedThawStats) -> str {
-    format_thaw_stats_impl(s)
 }
 
 // ============================================================================

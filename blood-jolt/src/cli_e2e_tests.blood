@@ -2079,3 +2079,251 @@ test "jolt_cli_e2e_a1_lazy_tier2_promotion_flags_env_and_dynamic_load" {
     }
     } }
 }
+
+test "jolt_cli_e2e_mapped_image_lifecycle_gc_and_fallback" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_mapped_")?
+        let src_dir = std.path.join(tmp.path(), "src")
+        let pkg_dir = std.path.join(src_dir, "mapped_demo")
+        let _ = try std.sys.Fs.make_dir_all(pkg_dir)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}\n")
+        write_text_checked(
+            std.path.join(pkg_dir, "helper.clj"),
+            """
+            (ns mapped-demo.helper)
+            (defmacro twice [x] `(+ ~x ~x))
+            (defn compute [n]
+              (let [v (vec (range n))]
+                (reduce + 0 v)))
+            """
+        )
+
+        // 1. Help documents JOLT_MAPPED_IMAGE=FILE and CliEnvConfig.from_env parses it.
+        let base_cfg = mk_env_cfg(std.path.join(tmp.path(), "cache_base"), false, false, false)
+        let (ch, oh, _) = run_captured(["--help"], tmp.path(), base_cfg, "")
+        assert_msg(ch == 0, "help failed")
+        assert_msg(oh.contains("JOLT_MAPPED_IMAGE=FILE"), "help missing JOLT_MAPPED_IMAGE=FILE: '$oh'")
+
+        let em_set = try std.sys.EnvMap.from([("JOLT_MAPPED_IMAGE", "/tmp/demo_v2.jimg")])
+        if em_set is .Ok(m) {
+            provide { std.sys.Env.Fixed(move m) } {
+                let parsed_env = jolt.jolt_cli.CliEnvConfig.from_env()
+                assert_msg(parsed_env.mapped_image_path == .Some("/tmp/demo_v2.jimg"), "expected parsed mapped_image_path")
+            }
+        } else {
+            assert_msg(false, "EnvMap.from failed for JOLT_MAPPED_IMAGE")
+        }
+        let em_empty = try std.sys.EnvMap.from([("JOLT_MAPPED_IMAGE", "")])
+        if em_empty is .Ok(m) {
+            provide { std.sys.Env.Fixed(move m) } {
+                let parsed_empty = jolt.jolt_cli.CliEnvConfig.from_env()
+                assert_msg(parsed_empty.mapped_image_path.is_none(), "empty JOLT_MAPPED_IMAGE must parse as None")
+            }
+        } else {
+            assert_msg(false, "EnvMap.from failed for empty JOLT_MAPPED_IMAGE")
+        }
+
+        // 2. Cold miss populates mapped image (creating missing parent dir) and executes accurately.
+        let mapped_path = std.path.join(tmp.path(), "mapped_sub/core_v2.jimg")
+        let cfg_mapped = mk_env_cfg(std.path.join(tmp.path(), "cache_m"), false, false, true)
+        cfg_mapped.mapped_image_path = .Some(mapped_path.clone())
+
+        let (c_cold, o_cold, e_cold) = run_captured(["-e", "(+ 20 22)"], tmp.path(), cfg_mapped, "")
+        assert_msg(c_cold == 0, "cold mapped stderr='$e_cold'")
+        assert_msg(o_cold == "42\n", "cold mapped stdout='$o_cold' stderr='$e_cold'")
+        assert_msg(e_cold.contains("core_img=mapped_miss"), "expected core_img=mapped_miss in '$e_cold'")
+
+        let raw_mapped = (try std.sys.Fs.read(mapped_path)).unwrap_or(Vec.new())
+        assert_msg(!raw_mapped.is_empty(), "expected non-empty populated JIMG v2 file")
+
+        // Verify boot_vm warm hit stats & RuntimeHost rehydration parity with fresh boot.
+        let b_fresh = jolt.jolt_cli.boot_vm(base_cfg)
+        assert_msg(b_fresh.core_img_status == "off", "expected off for base_cfg")
+        assert_msg(b_fresh.mapped_thaw_stats.is_none(), "fresh boot should have no mapped_thaw_stats")
+
+        let b_warm = jolt.jolt_cli.boot_vm(cfg_mapped)
+        assert_msg(b_warm.core_img_status == "mapped_hit", "expected mapped_hit on warm boot")
+        assert_msg(b_warm.rt.eduction_type_id == b_fresh.rt.eduction_type_id, "eduction_type_id mismatch")
+        assert_msg(b_warm.rt.async_buf_type_id == b_fresh.rt.async_buf_type_id, "async_buf_type_id mismatch")
+        assert_msg(b_warm.rt.matcher_type_id == b_fresh.rt.matcher_type_id, "matcher_type_id mismatch")
+        assert_msg(b_warm.rt.ns_type_id == b_fresh.rt.ns_type_id, "ns_type_id mismatch")
+        assert_msg(b_warm.rt.hierarchy_var_id == b_fresh.rt.hierarchy_var_id, "hierarchy_var_id mismatch")
+        assert_msg(b_warm.rt.tramp_proto_id == b_fresh.rt.tramp_proto_id, "tramp_proto_id mismatch")
+        assert_msg(b_warm.rt.mm_call_proto_id == b_fresh.rt.mm_call_proto_id, "mm_call_proto_id mismatch")
+        assert_msg(b_warm.rt.scheme_lambda_proto_id == b_fresh.rt.scheme_lambda_proto_id, "scheme_lambda_proto_id mismatch")
+        match b_warm.mapped_thaw_stats {
+            .Some(ms) => {
+                assert_msg(ms.mapped_total_bytes == raw_mapped.len(), "mapped_total_bytes mismatch")
+                assert_msg(ms.immutable_section_bytes > 0u64, "expected immutable_section_bytes > 0")
+                assert_msg(ms.writable_section_bytes > 0u64, "expected writable_section_bytes > 0")
+                assert_msg(ms.copied_code_bytes > 0u64, "expected copied_code_bytes > 0")
+                assert_msg(ms.copied_string_bytes > 0u64, "expected copied_string_bytes > 0")
+                assert_msg(ms.copied_object_count > 100u64, "expected copied_object_count > 100")
+                assert_msg(ms.copied_proto_count > 50u64, "expected copied_proto_count > 50")
+                assert_msg(ms.host_rewritten_protos == 0u64, "expected host_rewritten_protos == 0")
+            }
+            .None => assert_msg(false, "expected Some(MappedThawStats) on mapped_hit")
+        }
+
+        // 3. Warm hit executes require + runtime macros + GC + allocating loops + protocols/records/scheme cleanly.
+        let warm_expr = """
+            (do
+              (require '[mapped-demo.helper :as h])
+              (defmacro local-inc2 [v] `(+ ~v 2))
+              (defprotocol MP (mp-f [x]))
+              (defrecord MR [v] MP (mp-f [x] (+ (:v x) 1)))
+              (dotimes [_ 150] (vec (range 64)))
+              (System/gc)
+              (let [tot (loop [i 0 acc 0]
+                          (if (< i 120)
+                            (recur (inc i) (+ acc (count (vec (range 32)))))
+                            acc))]
+                (System/gc)
+                [(h/twice 21)
+                 (local-inc2 40)
+                 (h/compute 10)
+                 tot
+                 (mp-f (->MR 41))
+                 (clojure.string/upper-case "ok")
+                 (re-find #"\\d+" "x99y")
+                 (jolt.scheme/eval-string "(+ 20 22)")]))
+            """
+        let (c_warm, o_warm, e_warm) = run_captured(["-e", warm_expr], tmp.path(), cfg_mapped, "")
+        assert_msg(c_warm == 0, "warm mapped stderr='$e_warm'")
+        assert_msg(o_warm == "[42 42 45 3840 42 \"OK\" \"99\" 42]\n", "warm mapped stdout='$o_warm' stderr='$e_warm'")
+        assert_msg(e_warm.contains("core_img=mapped_hit"), "expected core_img=mapped_hit in '$e_warm'")
+        assert_msg((extract_profile_u64(e_warm, "mapped_total_bytes") ?? 0u64) == raw_mapped.len(), "missing mapped_total_bytes in '$e_warm'")
+        assert_msg((extract_profile_u64(e_warm, "immutable_section_bytes") ?? 0u64) > 0u64, "missing immutable_section_bytes in '$e_warm'")
+        assert_msg((extract_profile_u64(e_warm, "writable_section_bytes") ?? 0u64) > 0u64, "missing writable_section_bytes in '$e_warm'")
+        assert_msg((extract_profile_u64(e_warm, "copied_code_bytes") ?? 0u64) > 0u64, "missing copied_code_bytes in '$e_warm'")
+        assert_msg((extract_profile_u64(e_warm, "copied_string_bytes") ?? 0u64) > 0u64, "missing copied_string_bytes in '$e_warm'")
+        assert_msg((extract_profile_u64(e_warm, "copied_object_count") ?? 0u64) > 100u64, "missing copied_object_count in '$e_warm'")
+        assert_msg((extract_profile_u64(e_warm, "copied_proto_count") ?? 0u64) > 50u64, "missing copied_proto_count in '$e_warm'")
+        assert_msg(extract_profile_u64(e_warm, "host_rewritten_protos") == .Some(0u64), "missing host_rewritten_protos in '$e_warm'")
+
+        // 4. Cold mapped miss falls back to warm JIMG v1 and still writes mapped image for next hit.
+        let v1_cache = std.path.join(tmp.path(), "cache_v1")
+        let cfg_v1 = mk_env_cfg(v1_cache, false, true, true)
+        let b_v1_cold = jolt.jolt_cli.boot_vm(cfg_v1)
+        assert_msg(b_v1_cold.core_img_status == "miss", "expected v1 cold miss")
+
+        let mapped_from_v1 = std.path.join(tmp.path(), "from_v1.jimg")
+        let cfg_v1_mapped = mk_env_cfg(v1_cache, false, true, true)
+        cfg_v1_mapped.mapped_image_path = .Some(mapped_from_v1)
+        let (cv1, ov1, ev1) = run_captured(["-e", "(* 6 7)"], tmp.path(), cfg_v1_mapped, "")
+        assert_msg(cv1 == 0 && ov1 == "42\n", "v1 fallback failed o='$ov1' e='$ev1'")
+        assert_msg(ev1.contains("core_img=mapped_miss"), "expected mapped_miss on cold v1 fallback: '$ev1'")
+        let (cv2, ov2, ev2) = run_captured(["-e", "(* 6 7)"], tmp.path(), cfg_v1_mapped, "")
+        assert_msg(cv2 == 0 && ov2 == "42\n", "post-v1 warm hit failed o='$ov2' e='$ev2'")
+        assert_msg(ev2.contains("core_img=mapped_hit"), "expected mapped_hit after v1 fallback write: '$ev2'")
+
+        // 5. Corrupted, truncated, non-JIMG, and stale-fingerprint mapped images fall back safely.
+        // 5a. Truncated image (40 bytes) -> safe fallback without crashing or clobbering.
+        let trunc_path = std.path.join(tmp.path(), "trunc.jimg")
+        let trunc_bytes = raw_mapped.slice(0u64, 40u64)
+        try {
+            std.sys.Fs.write_atomic(trunc_path, trunc_bytes.view_of())?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+        let cfg_trunc = mk_env_cfg(std.path.join(tmp.path(), "cache_fb"), false, false, true)
+        cfg_trunc.mapped_image_path = .Some(trunc_path.clone())
+        let (ct, ot, et) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_trunc, "")
+        assert_msg(ct == 0 && ot == "42\n", "truncated fallback failed o='$ot' e='$et'")
+        assert_msg(et.contains("core_img=mapped_miss"), "expected mapped_miss for truncated image: '$et'")
+        let trunc_after = (try std.sys.Fs.read(trunc_path)).unwrap_or(Vec.new())
+        assert_msg(trunc_after.len() == 40u64, "truncated file should not be overwritten")
+
+        // 5a2. Empty 0-byte file -> safe fallback without crashing or clobbering.
+        let empty_path = std.path.join(tmp.path(), "empty.jimg")
+        write_text_checked(empty_path, "")
+        let cfg_empty = mk_env_cfg(std.path.join(tmp.path(), "cache_fb"), false, false, true)
+        cfg_empty.mapped_image_path = .Some(empty_path.clone())
+        let (ce0, oe0, ee0) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_empty, "")
+        assert_msg(ce0 == 0 && oe0 == "42\n", "empty file fallback failed o='$oe0' e='$ee0'")
+        assert_msg(ee0.contains("core_img=mapped_miss"), "expected mapped_miss for empty file: '$ee0'")
+        let empty_after = (try std.sys.Fs.read(empty_path)).unwrap_or([1u8])
+        assert_msg(empty_after.is_empty(), "empty file should not be overwritten")
+
+        // 5b. Corrupted payload byte -> safe fallback without crashing.
+        let corrupt_path = std.path.join(tmp.path(), "corrupt.jimg")
+        let corrupt_bytes = raw_mapped.clone()
+        let mid = corrupt_bytes.len() / 2u64
+        corrupt_bytes[mid] = corrupt_bytes[mid] ^ 0xffu8
+        try {
+            std.sys.Fs.write_atomic(corrupt_path, corrupt_bytes.view_of())?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+        let cfg_corrupt = mk_env_cfg(std.path.join(tmp.path(), "cache_fb"), false, false, true)
+        cfg_corrupt.mapped_image_path = .Some(corrupt_path)
+        let (cc, oc, ec) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_corrupt, "")
+        assert_msg(cc == 0 && oc == "42\n", "corrupt fallback failed o='$oc' e='$ec'")
+        assert_msg(ec.contains("core_img=mapped_miss"), "expected mapped_miss for corrupt image: '$ec'")
+
+        // 5c. Non-JIMG unrelated file -> safe fallback AND file is NOT clobbered.
+        let non_jimg_path = std.path.join(tmp.path(), "notes.txt")
+        write_text_checked(non_jimg_path, "do not overwrite me")
+        let cfg_non = mk_env_cfg(std.path.join(tmp.path(), "cache_fb"), false, false, true)
+        cfg_non.mapped_image_path = .Some(non_jimg_path.clone())
+        let (cnj, onj, enj) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_non, "")
+        assert_msg(cnj == 0 && onj == "42\n", "non-jimg fallback failed o='$onj' e='$enj'")
+        assert_msg(enj.contains("core_img=mapped_miss"), "expected mapped_miss for non-jimg file: '$enj'")
+        let kept_txt_opt: Option<str> = try std.sys.Fs.read_text(non_jimg_path)
+        let kept_txt = kept_txt_opt.unwrap_or("read-failed")
+        assert_msg(kept_txt == "do not overwrite me", "unrelated file must not be clobbered")
+
+        // 5d. Stale fingerprint JIMG v2 -> safe fallback + atomic refresh -> next run is mapped_hit!
+        let stale_path = std.path.join(tmp.path(), "stale.jimg")
+        let wrote_stale = jolt.vm.mapped_image.write_mapped_image_file(stale_path, b_warm.vm, 0x1111_2222_3333_4444u64)
+        assert_msg(wrote_stale.is_ok(), "failed to write stale-fingerprint JIMG v2 fixture")
+        let cfg_stale = mk_env_cfg(std.path.join(tmp.path(), "cache_fb"), false, false, true)
+        cfg_stale.mapped_image_path = .Some(stale_path)
+        let (cs1, os1, es1) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_stale, "")
+        assert_msg(cs1 == 0 && os1 == "42\n", "stale fallback failed o='$os1' e='$es1'")
+        assert_msg(es1.contains("core_img=mapped_miss"), "expected mapped_miss on stale fingerprint: '$es1'")
+        let (cs2, os2, es2) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_stale, "")
+        assert_msg(cs2 == 0 && os2 == "42\n", "post-stale warm hit failed o='$os2' e='$es2'")
+        assert_msg(es2.contains("core_img=mapped_hit"), "expected mapped_hit after stale refresh: '$es2'")
+
+        // 6. Read-only / non-writable path fallbacks -> execute accurately without crashing.
+        // 6a. Path beneath a regular file (ENOTDIR, fails even as root).
+        let reg_file = std.path.join(tmp.path(), "regular_blocker")
+        write_text_checked(reg_file, "blocker")
+        let cfg_unwritable = mk_env_cfg(std.path.join(tmp.path(), "cache_fb"), false, false, true)
+        cfg_unwritable.mapped_image_path = .Some(std.path.join(reg_file, "core_v2.jimg"))
+        let (cu1, ou1, eu1) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_unwritable, "")
+        assert_msg(cu1 == 0 && ou1 == "42\n", "unwritable path fallback failed o='$ou1' e='$eu1'")
+        assert_msg(eu1.contains("core_img=mapped_miss"), "expected mapped_miss for unwritable path: '$eu1'")
+
+        // 6b. Existing directory path as JOLT_MAPPED_IMAGE.
+        let dir_target = std.path.join(tmp.path(), "existing_dir")
+        let _ = try std.sys.Fs.make_dir_all(dir_target)
+        let cfg_dir = mk_env_cfg(std.path.join(tmp.path(), "cache_fb"), false, false, true)
+        cfg_dir.mapped_image_path = .Some(dir_target)
+        let (cd1, od1, ed1) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_dir, "")
+        assert_msg(cd1 == 0 && od1 == "42\n", "directory path fallback failed o='$od1' e='$ed1'")
+        assert_msg(ed1.contains("core_img=mapped_miss"), "expected mapped_miss for directory path: '$ed1'")
+
+        // 6c. Read-only directory (chmod 0555) -> safe fallback, then restore permissions for TempDir cleanup.
+        let ro_dir = std.path.join(tmp.path(), "ro_dir")
+        let _ = try std.sys.Fs.make_dir_all(ro_dir)
+        let chmod_ro = std.sys.command("/bin/chmod")
+        chmod_ro.args.push("0555")
+        chmod_ro.args.push(ro_dir.clone())
+        let _ro_res: Option<std.sys.Output> = try std.sys.Process.run(chmod_ro)
+        let cfg_ro = mk_env_cfg(std.path.join(tmp.path(), "cache_fb"), false, false, true)
+        cfg_ro.mapped_image_path = .Some(std.path.join(ro_dir, "core_v2.jimg"))
+        let (cro, oro, ero) = run_captured(["-e", "(+ 10 32)"], tmp.path(), cfg_ro, "")
+        let chmod_rw = std.sys.command("/bin/chmod")
+        chmod_rw.args.push("0755")
+        chmod_rw.args.push(ro_dir)
+        let _rw_res: Option<std.sys.Output> = try std.sys.Process.run(chmod_rw)
+        assert_msg(cro == 0 && oro == "42\n", "read-only dir fallback failed o='$oro' e='$ero'")
+        assert_msg(ero.contains("core_img=mapped_miss"), "expected mapped_miss for read-only dir: '$ero'")
+
+        tmp.close()?
+    }
+    } }
+}

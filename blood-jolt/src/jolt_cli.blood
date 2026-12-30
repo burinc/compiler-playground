@@ -9,6 +9,7 @@ pub struct CliEnvConfig {
     pub cache_dir: str
     pub aot_cache_enabled: bool
     pub core_image_enabled: bool
+    pub mapped_image_path: Option<str> = .None
     pub no_jit: bool
     pub profile_boot: bool
     pub bundle_path: Option<str> = .None
@@ -32,6 +33,10 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
     let core_image_enabled = match std.sys.Env.var("JOLT_CORE_IMAGE") {
         .Some(v) => !env_is_falsy(v)
         .None => true
+    }
+    let mapped_image_path: Option<str> = match std.sys.Env.var("JOLT_MAPPED_IMAGE") {
+        .Some(v) => if !v.is_empty() { .Some(move v) } else { .None }
+        .None => .None
     }
     let no_jit = match std.sys.Env.var("JOLT_NO_JIT") {
         .Some(v) => env_is_truthy(v)
@@ -78,6 +83,7 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         aot_cache_enabled: cache.enabled
         cache_dir: move cache.dir
         core_image_enabled
+        mapped_image_path: move mapped_image_path
         no_jit
         profile_boot
         bundle_path: move bundle_path
@@ -832,6 +838,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  JOLT_CACHE_DIR          Cache directory for JIMG/JBC1 files\n")
     text.push("  JOLT_AOT_CACHE=0        Disable JBC1 namespace cache\n")
     text.push("  JOLT_CORE_IMAGE=0       Disable JIMG v1 core boot image cache\n")
+    text.push("  JOLT_MAPPED_IMAGE=FILE  Use experimental JIMG v2 mmap core boot image\n")
     text.push("  JOLT_BUNDLE=FILE        Select a JBL1 bundle file explicitly\n")
     text.push("  JOLT_TRACE_INIT=1       Emit deterministic namespace init trace events to stderr\n")
     text.push("  JOLT_NO_JIT=1           Disable JIT engine flag\n")
@@ -1004,33 +1011,114 @@ pub struct BootResult {
     pub rt: jolt.rt.core_natives.RuntimeHost
     pub core_img_status: str
     pub boot_ms: u64
+    pub mapped_thaw_stats: Option<jolt.vm.mapped_image.MappedThawStats> = .None
 }
 
 pub fn core_image_path(env_cfg: CliEnvConfig) -> str {
     std.path.join(env_cfg.cache_dir, "jolt_core_v1.jimg")
 }
 
+priv fn init_core_host_meta() -> (u64, Map<str, u32>) {
+    let scratch = jolt.vm.eval.Vm.new()
+    jolt.rt.core_natives.register_core_host_fns(mut scratch)
+    let fp = compute_core_fingerprint(scratch.host_fns.view_of())
+    let lookup = build_host_lookup(scratch)
+    (fp, move lookup)
+}
+
+priv fn is_stale_mapped_image_err(msg: str) -> bool {
+    msg.contains("build_fingerprint mismatch")
+        || msg.contains("value_layout_version mismatch")
+        || msg.contains("opcode_version mismatch")
+        || msg.contains("heap_schema_version mismatch")
+        || msg.contains("host_abi_version mismatch")
+}
+
+priv fn try_write_mapped_image(
+    path: str,
+    vm: jolt.vm.eval.Vm,
+    fp: u64
+) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "." }
+    if !parent.is_empty() && parent != "." {
+        let has_parent = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+        if !has_parent {
+            let _mk: bool = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let _ = jolt.vm.mapped_image.write_mapped_image_file(path, vm, fp)
+}
+
 pub fn boot_vm(env_cfg: CliEnvConfig) -> BootResult needs { std.sys.Fs, std.sys.Clock } {
     let t_boot = std.time.Timer.start()
     let img_path = core_image_path(env_cfg)
+    let host_meta: Option<(u64, Map<str, u32>)> = .None
+    let should_write_mapped = false
+
+    if env_cfg.mapped_image_path is .Some(mapped_path) {
+        let mapped_exists = std.sys.Fs.exists(mapped_path) catch { std.sys.IoError { .. } => false }
+        if !mapped_exists {
+            should_write_mapped = true
+        } else {
+            let (fp, lookup) = init_core_host_meta()
+            match jolt.vm.mapped_image.MappedImageHandle.open(mapped_path, fp) {
+                .Ok(h) => {
+                    let thaw_res = h.thaw_builtin(lookup)
+                    if thaw_res is .Ok((thawed, stats)) {
+                        let rt = jolt.rt.core_natives.RuntimeHost.new()
+                        let rehyd_ok = jolt.rt.core_natives.rehydrate_runtime_host(thawed, mut rt).is_ok()
+                        let _ = jolt.vm.mapped_image.MappedImageHandle.close(move h)
+                        if rehyd_ok {
+                            return BootResult {
+                                vm: move thawed
+                                rt: move rt
+                                core_img_status: "mapped_hit"
+                                boot_ms: t_boot.elapsed_ms()
+                                mapped_thaw_stats: .Some(move stats)
+                            }
+                        }
+                    } else {
+                        let _ = jolt.vm.mapped_image.MappedImageHandle.close(move h)
+                    }
+                }
+                .Err(err_msg) => {
+                    if is_stale_mapped_image_err(err_msg) {
+                        should_write_mapped = true
+                    }
+                }
+            }
+            host_meta = .Some((fp, move lookup))
+        }
+    }
 
     if env_cfg.core_image_enabled {
         let read_res = try {
             std.sys.Fs.read(img_path)?
         } catch { std.sys.IoError { .. } => Vec.new() }
         if !read_res.is_empty() {
-            let scratch = jolt.vm.eval.Vm.new()
-            jolt.rt.core_natives.register_core_host_fns(mut scratch)
-            let fp = compute_core_fingerprint(scratch.host_fns.view_of())
-            let lookup = build_host_lookup(scratch)
+            let (fp, lookup) = match move host_meta {
+                .Some(meta) => move meta
+                .None => init_core_host_meta()
+            }
             let thaw_res = jolt.vm.image.thaw_vm(read_res.view_of(), fp, lookup)
             if thaw_res is .Ok(thawed) {
                 let rt = jolt.rt.core_natives.RuntimeHost.new()
                 if jolt.rt.core_natives.rehydrate_runtime_host(thawed, mut rt).is_ok() {
+                    let status = if env_cfg.mapped_image_path is .Some(mapped_path) {
+                        if should_write_mapped {
+                            try_write_mapped_image(mapped_path, thawed, fp)
+                        }
+                        "mapped_miss"
+                    } else {
+                        "hit"
+                    }
                     return BootResult {
                         vm: move thawed
                         rt: move rt
-                        core_img_status: "hit"
+                        core_img_status: status
                         boot_ms: t_boot.elapsed_ms()
                     }
                 }
@@ -1043,11 +1131,26 @@ pub fn boot_vm(env_cfg: CliEnvConfig) -> BootResult needs { std.sys.Fs, std.sys.
     jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
     jolt.comp.compiler.ensure_compiler_runtime(mut vm)
 
-    let status = if env_cfg.core_image_enabled {
-        let fp = compute_core_fingerprint(vm.host_fns.view_of())
+    let need_fp = env_cfg.core_image_enabled || should_write_mapped
+    let fp = if need_fp {
+        compute_core_fingerprint(vm.host_fns.view_of())
+    } else {
+        0u64
+    }
+    if env_cfg.core_image_enabled {
         if jolt.vm.image.freeze_vm(vm, fp) is .Ok(img_bytes) {
             let _ = jolt.comp.cache.write_artifact(env_cfg.cache_dir, img_path, img_bytes.view_of())
         }
+    }
+    if should_write_mapped {
+        if env_cfg.mapped_image_path is .Some(mapped_path) {
+            try_write_mapped_image(mapped_path, vm, fp)
+        }
+    }
+
+    let status = if env_cfg.mapped_image_path.is_some() {
+        "mapped_miss"
+    } else if env_cfg.core_image_enabled {
         "miss"
     } else {
         "off"
@@ -3769,6 +3872,7 @@ priv fn print_profile_boot(
     promo_stats: jolt.opt.promotion.PromotionStats,
     use_summaries: bool,
     core_img_status: str,
+    mapped_thaw_stats: Option<jolt.vm.mapped_image.MappedThawStats>,
     heap: jolt.vm.heap.Heap,
     jit_stats: jolt.jit.runtime.JitStats,
     gc_prof: jolt.vm.gc.GcProfileStats
@@ -3785,9 +3889,12 @@ priv fn print_profile_boot(
     let sum_bytes = if use_summaries { load_state.summary_bytes } else { 0u64 }
     let opt_lazy_inited: u64 = if promo_stats.lazy_inited { 1u64 } else { 0u64 }
     let promo_med_ns = jolt.opt.promotion.median_region_compile_ns(promo_stats)
-    std.sys.Stdio.eprintln(
-        "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} vm_decoded_bodies=$vm_decoded opt_examined_bodies=${opt_stats.opt_examined_bodies} opt_ssa_lifts=${opt_stats.opt_ssa_lifts} summary_hits=${opt_stats.summary_hits} summary_misses=${opt_stats.summary_misses} summary_bytes=$sum_bytes ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns} sp_opt_header_handoffs=${jit_stats.sp_opt_header_handoffs} sp_loop_only_entries=${jit_stats.sp_loop_only_entries} sp_loop_only_steps=${jit_stats.sp_loop_only_steps} opt_lazy_inited=$opt_lazy_inited opt_engine_init_ns=${promo_stats.engine_init_ns} promote_attempts=${promo_stats.promote_attempts} promote_compiled=${promo_stats.promote_compiled} promote_rejected=${promo_stats.promote_rejected} promote_already_rejected_skips=${promo_stats.promote_already_rejected_skips} promote_screen_ns=${promo_stats.promote_screen_ns} promote_compile_ns=${promo_stats.promote_compile_ns} promote_median_region_ns=$promo_med_ns opt_entries=${opt_stats.entries} opt_loop_entries=${opt_stats.loop_entries}"
-    )
+    let boot_line = "boot_ms=$boot_ms discover_ms=${stats.discover_ms} parse_ms=${stats.parse_ms} convert_ms=$conv_ms expand_ms=$exp_ms compile_ms=$comp_ms init_ms=$init_ms init_ns=${stats.init_ns} write_cache_ms=$wc_ms gc_collections=${heap.gc_collections} total_allocs=${heap.total_allocs} live=$live thresh=${heap.next_gc_threshold} cache_hits=${stats.cache_hits} cache_misses=${stats.cache_misses} bundle_hits=${bundle_counters.bundle_hits} bundle_chunks_read=${bundle_counters.chunks_read} bundle_bytes_read=$bundle_bytes bundle_source_avoided=${bundle_counters.source_reads_avoided} bundle_fallbacks=${bundle_counters.bundle_fallbacks} vm_decoded_bodies=$vm_decoded opt_examined_bodies=${opt_stats.opt_examined_bodies} opt_ssa_lifts=${opt_stats.opt_ssa_lifts} summary_hits=${opt_stats.summary_hits} summary_misses=${opt_stats.summary_misses} summary_bytes=$sum_bytes ns_count=${stats.ns_count} form_count=${stats.form_count} core_img=$core_img_status jit_compiled=${jit_stats.compiled} jit_entries=${jit_stats.entries} jit_osr=${jit_stats.osr_entries} jit_bailouts=${jit_stats.bailouts} jit_ns=${jit_stats.jit_ns} sp_opt_header_handoffs=${jit_stats.sp_opt_header_handoffs} sp_loop_only_entries=${jit_stats.sp_loop_only_entries} sp_loop_only_steps=${jit_stats.sp_loop_only_steps} opt_lazy_inited=$opt_lazy_inited opt_engine_init_ns=${promo_stats.engine_init_ns} promote_attempts=${promo_stats.promote_attempts} promote_compiled=${promo_stats.promote_compiled} promote_rejected=${promo_stats.promote_rejected} promote_already_rejected_skips=${promo_stats.promote_already_rejected_skips} promote_screen_ns=${promo_stats.promote_screen_ns} promote_compile_ns=${promo_stats.promote_compile_ns} promote_median_region_ns=$promo_med_ns opt_entries=${opt_stats.entries} opt_loop_entries=${opt_stats.loop_entries}"
+    if mapped_thaw_stats is .Some(ms) {
+        boot_line.push(" ")
+        boot_line.push(ms.format_summary())
+    }
+    std.sys.Stdio.eprintln(boot_line)
     if heap.gc_collections > 0u64 || gc_prof.total_gc_ns > 0u64 {
         let pre_us = gc_prof.pre_telemetry_ns / 1_000u64
         let ic_us = gc_prof.ic_inval_ns / 1_000u64
@@ -4523,7 +4630,7 @@ pub fn run_jolt_cli_in_dir(
         std.sys.Stdio.eprintln(jolt.jit.runtime.format_jit_stats(jit_engine.stats))
     }
     if env_cfg.profile_boot {
-        print_profile_boot(boot.boot_ms, loader.stats, vm.load_state, opt.stats, promo.stats, effective_opt_summaries, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)
+        print_profile_boot(boot.boot_ms, loader.stats, vm.load_state, opt.stats, promo.stats, effective_opt_summaries, boot.core_img_status, boot.mapped_thaw_stats, vm.heap, jit_engine.stats, vm.gc_profile)
     }
     if rt.exit_code is .Some(code) { return code }
     exit_code

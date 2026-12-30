@@ -54,8 +54,11 @@ namespace jolt.vm.mapped_image
 //   - `FnProto.code` currently owns `Vec<u32>`; thaw reconstructs owned `Vec<u32>` and
 //     owned VM heap/intern tables while accounting exact copied vs mapped bytes in
 //     `MappedThawStats` so #20b can measure whether copying dominates mmap benefits.
-//   - Public `#20b` entrypoints are staged in `mapped_image_tests.blood` (same namespace)
-//     to satisfy Blood 0.0.26 `unwired_export` lint until #20b wires `jolt_cli.blood`.
+//   - Production `#20b` entrypoints (`write_mapped_image_file`, `MappedImageHandle.open`,
+//     `MappedImageHandle.close`, `MappedImageHandle.thaw_builtin`,
+//     `MappedThawStats.format_summary`) are exported here and wired in `jolt_cli.blood`.
+//   - Test-only inspection/freeze/default-thaw helpers stay in `mapped_image_tests.blood`
+//     (same namespace) to keep Blood 0.0.26 `unwired_export` lint at 0 warnings.
 
 pub const MAPPED_FORMAT_VERSION: u32 = 2
 pub const MAPPED_HEADER_SIZE: u64 = 96
@@ -5692,4 +5695,38 @@ priv fn verify_thawed_proto_in_vm(
 
 priv fn format_thaw_stats_impl(s: MappedThawStats) -> str {
     "mapped_total_bytes=${s.mapped_total_bytes} immutable_section_bytes=${s.immutable_section_bytes} writable_section_bytes=${s.writable_section_bytes} bytecode_section_bytes=${s.bytecode_section_bytes} string_pool_section_bytes=${s.string_pool_section_bytes} copied_code_bytes=${s.copied_code_bytes} copied_string_bytes=${s.copied_string_bytes} copied_object_count=${s.copied_object_count} copied_immutable_object_count=${s.copied_immutable_object_count} copied_mutable_object_count=${s.copied_mutable_object_count} copied_proto_count=${s.copied_proto_count} host_call_protos=${s.host_call_protos} host_rewritten_protos=${s.host_rewritten_protos} host_rewritten_sites=${s.host_rewritten_sites} zero_copy_inspected_bytes=${s.zero_copy_inspected_bytes}"
+}
+
+// ============================================================================
+// Public `#20b` Production API (wired in `jolt.jolt_cli`)
+// ============================================================================
+
+pub fn write_mapped_image_file(
+    path: str,
+    vm: jolt.vm.eval.Vm,
+    build_fingerprint: u64
+) -> Result<u64, str> needs { std.sys.Fs } {
+    write_mapped_image_file_impl(path, vm, build_fingerprint)
+}
+
+pub fn MappedImageHandle.open(
+    path: str,
+    expected_fingerprint: u64
+) -> Result<MappedImageHandle, str> needs { std.sys.Fs } {
+    open_mapped_image_impl(path, expected_fingerprint)
+}
+
+pub fn MappedImageHandle.close(move h: MappedImageHandle) -> Result<(), str> {
+    close_mapped_image_impl(move h)
+}
+
+pub fn MappedImageHandle.thaw_builtin(
+    h: MappedImageHandle,
+    host_lookup: Map<str, u32>
+) -> Result<(jolt.vm.eval.Vm, MappedThawStats), str> {
+    thaw_mapped_image_impl(h, host_lookup, true)
+}
+
+pub fn MappedThawStats.format_summary(s: MappedThawStats) -> str {
+    format_thaw_stats_impl(s)
 }
