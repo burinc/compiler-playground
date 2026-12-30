@@ -866,6 +866,55 @@ pub fn verify_graph(g: jolt.opt.ir.Graph) -> Result<(), str> {
         }
     }
 
+    // Validate CallSiteSig annotations for internal unboxed CallDirectNative sites.
+    for si in 0u64..g.call_site_sigs.len() {
+        let cs = g.call_site_sigs[si]
+        if cs.node_id.to_u64() >= nn {
+            return .Err("verify_graph: call_site_sigs[$si] node v${cs.node_id} out of bounds ($nn)")
+        }
+        let cn = g.nodes[cs.node_id.to_u64()]
+        if (cn.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 || !(cn.op is .CallDirectNative) {
+            return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} is not a live CallDirectNative")
+        }
+        if !jolt.opt.ir.sig_is_valid_for_abi(cs.sig_bits) {
+            return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} has invalid ABI signature")
+        }
+        let ret_rep = jolt.opt.ir.sig_ret_rep(cs.sig_bits)
+        if cn.rep != ret_rep {
+            return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} return rep mismatch")
+        }
+        let sig_ac = jolt.opt.ir.sig_argc(cs.sig_bits).to_u64()
+        if (cn.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
+            if cn.b.to_u64() != sig_ac {
+                return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} argc mismatch (${cn.b} != $sig_ac)")
+            }
+            for k in 0u64..sig_ac {
+                let arg_nid = g.operands[cn.a.to_u64() + k]
+                let want_r = jolt.opt.ir.sig_arg_rep(cs.sig_bits, k)
+                if g.nodes[arg_nid.to_u64()].rep != want_r {
+                    return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} arg $k rep mismatch")
+                }
+            }
+        } else {
+            let actual_ac: u64 = (if cn.a != no_id { 1u64 } else { 0u64 }) + (if cn.b != no_id { 1u64 } else { 0u64 })
+            if actual_ac != sig_ac {
+                return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} argc mismatch ($actual_ac != $sig_ac)")
+            }
+            let arg_i: u64 = 0u64
+            if cn.a != no_id {
+                if g.nodes[cn.a.to_u64()].rep != jolt.opt.ir.sig_arg_rep(cs.sig_bits, arg_i) {
+                    return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} arg 0 rep mismatch")
+                }
+                arg_i += 1u64
+            }
+            if cn.b != no_id {
+                if g.nodes[cn.b.to_u64()].rep != jolt.opt.ir.sig_arg_rep(cs.sig_bits, arg_i) {
+                    return .Err("verify_graph: call_site_sigs[$si] v${cs.node_id} arg $arg_i rep mismatch")
+                }
+            }
+        }
+    }
+
     // Verify no Address/ArrayPtr node is live across any call/safepoint.
     verify_no_ptr_across_safepoints(g)
 }

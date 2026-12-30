@@ -268,6 +268,8 @@ pub struct LirCallArgOrigin {
 pub struct LirCallEdge {
     pub target_proto: u32
     pub target_argc: u16
+    pub target_sig: u64
+    pub target_slot: u32
     pub arg_start: u32
     pub arg_count: u16
 }
@@ -315,6 +317,7 @@ pub struct LirGraph {
     pub call_args: Vec<u32>
     pub call_target_protos: Vec<u32>
     pub call_target_argcs: Vec<u16>
+    pub call_target_sigs: Vec<u64>
     pub call_target_global_slots: Vec<u32>
     pub call_edges: Vec<LirCallEdge>
     pub call_arg_origins: Vec<LirCallArgOrigin>
@@ -356,6 +359,7 @@ pub fn LirGraph.empty(
         call_args: []
         call_target_protos: []
         call_target_argcs: []
+        call_target_sigs: []
         call_target_global_slots: []
         call_edges: []
         call_arg_origins: []
@@ -392,6 +396,7 @@ pub fn LirGraph.duplicate(lir: LirGraph) -> LirGraph {
         call_args: lir.call_args.clone()
         call_target_protos: lir.call_target_protos.clone()
         call_target_argcs: lir.call_target_argcs.clone()
+        call_target_sigs: lir.call_target_sigs.clone()
         call_target_global_slots: lir.call_target_global_slots.clone()
         call_edges: lir.call_edges.clone()
         call_arg_origins: lir.call_arg_origins.clone()
@@ -932,6 +937,21 @@ priv fn lookup_call_site_closure(g: jolt.opt.ir.Graph, nid: u32, target_proto: u
     }
 }
 
+priv fn lookup_call_site_sig(
+    g: jolt.opt.ir.Graph,
+    nid: u32,
+    arg_reps: [jolt.opt.ir.Rep],
+    ret_rep: jolt.opt.ir.Rep
+) -> u64 {
+    for i in 0u64..g.call_site_sigs.len() {
+        let cs = g.call_site_sigs[i]
+        if cs.node_id == nid {
+            return cs.sig_bits
+        }
+    }
+    jolt.opt.ir.encode_sig_bits(arg_reps, ret_rep)
+}
+
 priv fn cmp_cond_i64(op: jolt.opt.ir.Opcode) -> Option<u32> {
     match op {
         .I64Eq => .Some(COND_EQ)
@@ -1210,11 +1230,22 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
     let node_to_vreg: Vec<u32> = Vec.filled(num_nodes, NO_ID)
     let block_param_start: Vec<u32> = Vec.filled(num_blocks, 0u32)
     let entry_param_vregs: Vec<u32> = []
+    let gp_param_cnt: u32 = 0u32
+    let fp_param_cnt: u32 = 0u32
+    for pi in 0u64..g.param_reps.len() {
+        let pr = g.param_reps[pi]
+        if pr.is_fp() {
+            fp_param_cnt += 1u32
+        } else if !(pr is .Void) {
+            gp_param_cnt += 1u32
+        }
+    }
     let use_entry_abi_params = (g.kind is .Function)
         && g.param_count > 0u16
         && g.blocks[0].param_count == 0u16
         && g.param_reps.len() == g.param_count.to_u64()
-        && g.param_count.to_u64() <= jolt.opt.abi.MAX_GP_ARGS
+        && gp_param_cnt <= jolt.opt.abi.MAX_GP_ARGS
+        && fp_param_cnt <= jolt.opt.abi.MAX_FP_ARGS
 
     // Pass 1: allocate vregs for all block parameters and record entry param_vregs.
     for bi in 0..num_blocks {
@@ -1625,6 +1656,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                     let fp_idx: u32 = 0u32
                     let target_argc: u16 = 0u16
                     let arg_origin_start = lir.call_arg_origins.len().to_u32()
+                    let call_arg_reps: Vec<jolt.opt.ir.Rep> = []
                     if (n.flags & jolt.opt.ir.NODE_FLAG_VARARGS) != 0u8 {
                         for k in 0..n.b.to_u64() {
                             let oi = n.a.to_u64() + k
@@ -1635,6 +1667,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                             lir.call_arg_origins.push(classify_call_arg_origin(g, arg_nid))
                             let av = node_vreg(node_to_vreg, arg_nid)?
                             let ac = lir.vreg_class[av.to_u64()]
+                            call_arg_reps.push(lir.vreg_rep[av.to_u64()])
                             let r: u8 = if ac is .Gp {
                                 if gp_idx >= jolt.opt.abi.MAX_GP_ARGS {
                                     return .Err("lir: CallDirectNative exceeds MAX_GP_ARGS")
@@ -1660,6 +1693,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                             lir.call_arg_origins.push(classify_call_arg_origin(g, n.a))
                             let av = node_vreg(node_to_vreg, n.a)?
                             let ac = lir.vreg_class[av.to_u64()]
+                            call_arg_reps.push(lir.vreg_rep[av.to_u64()])
                             let r: u8 = 0u8
                             if ac is .Gp {
                                 gp_idx = 1u32
@@ -1675,6 +1709,7 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                             lir.call_arg_origins.push(classify_call_arg_origin(g, n.b))
                             let av = node_vreg(node_to_vreg, n.b)?
                             let ac = lir.vreg_class[av.to_u64()]
+                            call_arg_reps.push(lir.vreg_rep[av.to_u64()])
                             let r: u8 = if ac is .Gp {
                                 let rr = gp_idx.to_u8()
                                 gp_idx = gp_idx + 1u32
@@ -1691,21 +1726,19 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                         }
                     }
                     let target_proto = n.aux
+                    let call_sig = lookup_call_site_sig(g, nid, call_arg_reps.view_of(), n.rep)
                     let (ckind, cid0, cid1) = lookup_call_site_closure(g, nid, target_proto)
                     lir.exits[ex.to_u64()].callee_proto_id = target_proto
                     lir.exits[ex.to_u64()].callee_argc = target_argc
                     lir.exits[ex.to_u64()].callee_closure_kind = ckind
                     lir.exits[ex.to_u64()].callee_closure_id0 = cid0
                     lir.exits[ex.to_u64()].callee_closure_id1 = cid1
-                    lir.call_edges.push(LirCallEdge {
-                        target_proto
-                        target_argc
-                        arg_start: arg_origin_start
-                        arg_count: target_argc
-                    })
                     let call_slot: u64 = lir.call_target_protos.len()
                     for ci in 0..lir.call_target_protos.len() {
-                        if lir.call_target_protos[ci] == target_proto && lir.call_target_argcs[ci] == target_argc {
+                        if lir.call_target_protos[ci] == target_proto
+                            && lir.call_target_argcs[ci] == target_argc
+                            && ci < lir.call_target_sigs.len()
+                            && lir.call_target_sigs[ci] == call_sig {
                             call_slot = ci
                             break
                         }
@@ -1713,7 +1746,16 @@ pub fn lower_to_lir_arm64(g: jolt.opt.ir.Graph) -> Result<LirGraph, str> {
                     if call_slot == lir.call_target_protos.len() {
                         lir.call_target_protos.push(target_proto)
                         lir.call_target_argcs.push(target_argc)
+                        lir.call_target_sigs.push(call_sig)
                     }
+                    lir.call_edges.push(LirCallEdge {
+                        target_proto
+                        target_argc
+                        target_sig: call_sig
+                        target_slot: call_slot.to_u32()
+                        arg_start: arg_origin_start
+                        arg_count: target_argc
+                    })
                     let packed_aux = (target_argc.to_u64() << 32u64) | call_slot
                     let _ = emit_inst(
                         mut lir

@@ -133,6 +133,19 @@ pub const CALLEE_SAVED_FP_MASK: u32 = 0x0000_FF00u32
 pub const MAX_GP_ARGS: u32 = 8u32
 pub const MAX_FP_ARGS: u32 = 8u32
 
+// Internal unboxed call-signature packing layout (fits in 56 bits of a u64):
+//   bits 0..3         : return Rep code (0=JVal, 1=I64, 2=F64, 3=F32, 4=Bool, 5=Void)
+//   bits 3..8         : param count (0..=16)
+//   bits 8+3*i..+3    : param i Rep code (i in 0..16)
+pub const MAX_SIG_PARAMS: u64 = 16u64
+pub const SIG_REP_BITS: u64 = 3u64
+pub const SIG_REP_MASK: u64 = 7u64
+pub const SIG_ARGC_SHIFT: u64 = 3u64
+pub const SIG_ARGC_MASK: u64 = 0x1Fu64
+pub const SIG_ARGS_SHIFT: u64 = 8u64
+
+pub const GROUP_ID_NONE: u32 = 0xFFFF_FFFFu32
+
 // Outer adapter saves 12 GP regs (x19..x30 = 96 bytes) + 8 FP regs (d8..d15 = 64 bytes) = 160 bytes (16B aligned).
 pub const OUTER_FRAME_BYTES: i64 = 160
 

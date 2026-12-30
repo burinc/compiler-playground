@@ -3822,3 +3822,348 @@ test "opt_a4_s2_box_after_aset_no_replay" {
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
     } } }
 }
+
+test "opt_groups_runtime_shared_spec_polymorphic_and_generic_external" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        // Multi-block helpers (containing `if`) stay as CallDirectNative rather than being
+        // single-block inlined, exercising shared unboxed internal calls and retained generic entries.
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn grp-step [x y]
+          (if (> x y)
+            (+ (* x 3) y)
+            (+ (* y 2) x)))
+        (defn grp-caller-a [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (grp-step i 5)))
+              acc)))
+        (defn grp-caller-b [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (grp-step (* i 2) 3)))
+              acc)))
+        (defn poly-step [x]
+          (if (> x 0)
+            (+ x x)
+            (- 0 x)))
+        (defn poly-caller-i [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (poly-step i)))
+              acc)))
+        (defn poly-caller-d [n]
+          (loop [i 0 acc 0.0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (poly-step (+ (double i) 0.5))))
+              acc)))
+        """)
+        let pid_helper = find_var_proto_id(vm, "user", "grp-step")
+        let pid_poly = find_var_proto_id(vm, "user", "poly-step")
+
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        opts.profitability_gate = true
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+        assert opt.stats.groups_compiled >= 1u64
+        assert opt.stats.group_specializations >= 1u64
+        assert opt.stats.group_shared_specs >= 1u64
+        assert opt.stats.unboxed_internal_calls >= 2u64
+
+        let stats_txt = jolt.opt.runtime.format_stats(opt.stats)
+        assert stats_txt.contains("groups(compiled=")
+        assert stats_txt.contains("specs=")
+        assert stats_txt.contains("shared=")
+        assert stats_txt.contains("unboxed_calls=")
+
+        // Verify grp-step has BOTH a retained generic entry AND exactly 1 shared unboxed spec.
+        let helper_generic_cnt: u64 = 0u64
+        let helper_spec_cnt: u64 = 0u64
+        let poly_spec_cnt: u64 = 0u64
+        for ui in 0u64..opt.units.len() {
+            let u = opt.units[ui]
+            if u.disabled || !(u.kind is .Function) { continue }
+            if u.proto_id == pid_helper {
+                if jolt.opt.ir.sig_is_generic(u.sig_bits) {
+                    helper_generic_cnt += 1u64
+                } else {
+                    helper_spec_cnt += 1u64
+                }
+            }
+            if u.proto_id == pid_poly && !jolt.opt.ir.sig_is_generic(u.sig_bits) {
+                poly_spec_cnt += 1u64
+            }
+        }
+        assert helper_generic_cnt == 1u64
+        assert helper_spec_cnt == 1u64
+        assert poly_spec_cnt >= 1u64 && poly_spec_cnt <= jolt.opt.groups.MAX_SPECS_PER_HELPER
+
+        let saved = jolt.vm.heap.root_mark(vm.heap)
+        let n20 = jolt.vm.value.JVal.fixnum(20i64)
+        let d25 = jolt.vm.ops.make_double(mut vm.heap, 2.5f64)
+        let d10 = jolt.vm.ops.make_double(mut vm.heap, 1.0f64)
+        jolt.vm.heap.push_root(mut vm.heap, d25)
+        jolt.vm.heap.push_root(mut vm.heap, d10)
+
+        let exp_a = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "grp-caller-a", [n20]).ok() ?? jolt.vm.value.JVal.nil()
+        let exp_b = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "grp-caller-b", [n20]).ok() ?? jolt.vm.value.JVal.nil()
+        let exp_pi = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "poly-caller-i", [n20]).ok() ?? jolt.vm.value.JVal.nil()
+        let exp_pd = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "poly-caller-d", [n20]).ok() ?? jolt.vm.value.JVal.nil()
+        // External generic call into grp-step with doubles (non-matching I64 spec -> hits retained generic entry!).
+        let exp_ext_d = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "grp-step", [d25, d10]).ok() ?? jolt.vm.value.JVal.nil()
+        let exp_ext_i = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "grp-step", [n20, jolt.vm.value.JVal.fixnum(7i64)]).ok() ?? jolt.vm.value.JVal.nil()
+        jolt.vm.heap.push_root(mut vm.heap, exp_pd)
+        jolt.vm.heap.push_root(mut vm.heap, exp_ext_d)
+
+        let e0 = opt.stats.entries
+        let (got_a, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "grp-caller-a", [n20], 100_000u64)
+        let (got_b, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "grp-caller-b", [n20], 100_000u64)
+        let (got_pi, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "poly-caller-i", [n20], 100_000u64)
+        let (got_pd, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "poly-caller-d", [n20], 100_000u64)
+        let (got_ext_d, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "grp-step", [d25, d10], 100_000u64)
+        let (got_ext_i, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "grp-step", [n20, jolt.vm.value.JVal.fixnum(7i64)], 100_000u64)
+        assert opt.stats.entries > e0
+        assert jolt.vm.ops.equiv(vm.heap, got_a, exp_a)
+        assert jolt.vm.ops.equiv(vm.heap, got_b, exp_b)
+        assert jolt.vm.ops.equiv(vm.heap, got_pi, exp_pi)
+        assert jolt.vm.ops.equiv(vm.heap, got_pd, exp_pd)
+        assert jolt.vm.ops.equiv(vm.heap, got_ext_d, exp_ext_d)
+        assert jolt.vm.ops.equiv(vm.heap, got_ext_i, exp_ext_i)
+
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    } } }
+}
+
+test "opt_groups_runtime_code_budget_atomic_fallback" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn bud-helper [x y]
+          (if (> x y) (+ x (* y 2)) (- y x)))
+        (defn bud-caller [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (bud-helper i 4)))
+              acc)))
+        """)
+
+        // Force tiny group code budget (64 bytes) so group staging exceeds budget and MUST
+        // roll back atomically to generic entries with zero half-published slots.
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        opts.group_cfg.max_group_code_bytes = 64u64
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+        assert n_comp >= 2u64
+        assert opt.stats.groups_compiled == 0u64
+        assert opt.stats.group_specializations == 0u64
+        assert opt.stats.unboxed_internal_calls == 0u64
+        for ui in 0u64..opt.units.len() {
+            if !opt.units[ui].disabled && (opt.units[ui].kind is .Function) {
+                assert jolt.opt.ir.sig_is_generic(opt.units[ui].sig_bits)
+                assert opt.units[ui].group_id == jolt.opt.abi.GROUP_ID_NONE
+            }
+        }
+
+        let n15 = jolt.vm.value.JVal.fixnum(15i64)
+        let exp = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "bud-caller", [n15]).ok() ?? jolt.vm.value.JVal.nil()
+        let e0 = opt.stats.entries
+        let (got, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "bud-caller", [n15], 100_000u64)
+        assert opt.stats.entries > e0
+        assert jolt.vm.ops.equiv(vm.heap, got, exp)
+    } } }
+}
+
+test "opt_groups_runtime_compile_region_and_cross_region_sharing" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn reg-h [x y]
+          (if (< x y) (+ x (* y 3)) (+ (* x 2) y)))
+        (defn reg-c1 [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (reg-h i 10)))
+              acc)))
+        (defn reg-c2 [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (reg-h (* i 2) 7)))
+              acc)))
+        """)
+        let pid_h = find_var_proto_id(vm, "user", "reg-h")
+        let pid_c1 = find_var_proto_id(vm, "user", "reg-c1")
+        let pid_c2 = find_var_proto_id(vm, "user", "reg-c2")
+
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let opt = jolt.opt.runtime.OptEngine.disabled()
+        opt.opts = opts
+        defer opt.destroy()
+
+        // First lazy compile_region on reg-c1 materializes OptEngine and compiles group [reg-c1, reg-h].
+        let req1 = jolt.opt.runtime.RegionRequest {
+            proto_id: pid_c1
+            entry_pc: vm.protos[pid_c1.to_u64()].arities[0u64].entry_pc
+            arity_idx: 0u16
+            param_count: 1u16
+            kind: .Function
+        }
+        let out1 = jolt.opt.runtime.compile_region(mut opt, vm, req1, true)
+        assert out1 is .Compiled { .. }
+        assert opt.stats.groups_compiled == 1u64
+        assert opt.stats.group_specializations >= 1u64
+        assert opt.stats.unboxed_internal_calls >= 1u64
+        let specs_after_c1 = opt.stats.group_specializations
+
+        // Second compile_region on reg-c2 reuses reg-h's existing live specialization without duplicating it!
+        let req2 = jolt.opt.runtime.RegionRequest {
+            proto_id: pid_c2
+            entry_pc: vm.protos[pid_c2.to_u64()].arities[0u64].entry_pc
+            arity_idx: 0u16
+            param_count: 1u16
+            kind: .Function
+        }
+        let out2 = jolt.opt.runtime.compile_region(mut opt, vm, req2, true)
+        assert out2 is .Compiled { .. }
+        assert opt.stats.groups_compiled == 2u64
+        assert opt.stats.group_specializations == specs_after_c1
+        assert opt.stats.group_shared_specs >= 1u64
+
+        // Confirm reg-h has ONLY 1 live specialized unit across both callers.
+        let h_specs: u64 = 0u64
+        for ui in 0u64..opt.units.len() {
+            let u = opt.units[ui]
+            if !u.disabled && (u.kind is .Function) && u.proto_id == pid_h && !jolt.opt.ir.sig_is_generic(u.sig_bits) {
+                h_specs += 1u64
+            }
+        }
+        assert h_specs == 1u64
+
+        let n16 = jolt.vm.value.JVal.fixnum(16i64)
+        let exp1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "reg-c1", [n16]).ok() ?? jolt.vm.value.JVal.nil()
+        let exp2 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "reg-c2", [n16]).ok() ?? jolt.vm.value.JVal.nil()
+        let (got1, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "reg-c1", [n16], 100_000u64)
+        let (got2, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "reg-c2", [n16], 100_000u64)
+        assert jolt.vm.ops.equiv(vm.heap, got1, exp1)
+        assert jolt.vm.ops.equiv(vm.heap, got2, exp2)
+    } } }
+}
+
+test "opt_groups_runtime_var_and_protocol_invalidation" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let _ = eval_clj(mut vm, mut rt, """
+        (defn inv-h [x y]
+          (if (> x y) (+ x y) (- y x)))
+        (defn inv-c [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (inv-h i 5)))
+              acc)))
+
+        (defprotocol PGrpInv
+          (p-grp-step [this x]))
+        (defrecord RGrpInv [k]
+          PGrpInv
+          (p-grp-step [this x]
+            (if (> x 0) (+ x k) (- k x))))
+        (defn pinv-run [r n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (p-grp-step r i)))
+              acc)))
+        (def pinv-rec (RGrpInv. 3))
+        (pinv-run pinv-rec 4)
+        """)
+        let pid_c = find_var_proto_id(vm, "user", "inv-c")
+        let pid_prun = find_var_proto_id(vm, "user", "pinv-run")
+
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert opt.stats.groups_compiled >= 2u64
+
+        // Capture group_ids for both groups.
+        let gid_var = jolt.opt.abi.GROUP_ID_NONE
+        let gid_proto = jolt.opt.abi.GROUP_ID_NONE
+        for ui in 0u64..opt.units.len() {
+            let u = opt.units[ui]
+            if !u.disabled && (u.kind is .Function) {
+                if u.proto_id == pid_c { gid_var = u.group_id }
+                if u.proto_id == pid_prun { gid_proto = u.group_id }
+            }
+        }
+        assert gid_var != jolt.opt.abi.GROUP_ID_NONE
+        assert gid_proto != jolt.opt.abi.GROUP_ID_NONE
+        assert gid_var != gid_proto
+
+        let saved = jolt.vm.heap.root_mark(vm.heap)
+        let rec_v = eval_clj(mut vm, mut rt, "pinv-rec")
+        jolt.vm.heap.push_root(mut vm.heap, rec_v)
+        let n10 = jolt.vm.value.JVal.fixnum(10i64)
+
+        // Baseline native runs match interpreter.
+        let exp_v0 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "inv-c", [n10]).ok() ?? jolt.vm.value.JVal.nil()
+        let (got_v0, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "inv-c", [n10], 100_000u64)
+        assert jolt.vm.ops.equiv(vm.heap, got_v0, exp_v0)
+
+        let exp_p0 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "pinv-run", [rec_v, n10]).ok() ?? jolt.vm.value.JVal.nil()
+        let (got_p0, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "pinv-run", [rec_v, n10], 100_000u64)
+        assert jolt.vm.ops.equiv(vm.heap, got_p0, exp_p0)
+
+        // 1. Redefine Var `inv-h` -> entire `gid_var` group retires cleanly; `gid_proto` stays alive!
+        let _ = eval_clj(mut vm, mut rt, "(defn inv-h [x y] (+ (* x 10) y))")
+        let retired1 = jolt.opt.runtime.invalidate_stale_units_for_epochs(mut opt, vm)
+        assert !retired1.is_empty()
+        let proto_group_still_alive = false
+        for ui in 0u64..opt.units.len() {
+            if opt.units[ui].group_id == gid_var {
+                assert opt.units[ui].disabled
+            }
+            if opt.units[ui].group_id == gid_proto && !opt.units[ui].disabled {
+                proto_group_still_alive = true
+            }
+        }
+        assert proto_group_still_alive
+        let exp_v1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "inv-c", [n10]).ok() ?? jolt.vm.value.JVal.nil()
+        assert !jolt.vm.ops.equiv(vm.heap, exp_v1, exp_v0)
+        let (got_v1, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "inv-c", [n10], 100_000u64)
+        assert jolt.vm.ops.equiv(vm.heap, got_v1, exp_v1)
+
+        // 2. Extend protocol `PGrpInv` on `RGrpInv` -> entire `gid_proto` group retires cleanly!
+        let _ = eval_clj(mut vm, mut rt, "(extend-type RGrpInv PGrpInv (p-grp-step [this x] (+ x (* 100 (:k this)))))")
+        let retired2 = jolt.opt.runtime.invalidate_stale_units_for_epochs(mut opt, vm)
+        assert !retired2.is_empty()
+        for ui in 0u64..opt.units.len() {
+            if opt.units[ui].group_id == gid_proto {
+                assert opt.units[ui].disabled
+            }
+        }
+        let exp_p1 = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "pinv-run", [rec_v, n10]).ok() ?? jolt.vm.value.JVal.nil()
+        assert !jolt.vm.ops.equiv(vm.heap, exp_p1, exp_p0)
+        let (got_p1, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "pinv-run", [rec_v, n10], 100_000u64)
+        assert jolt.vm.ops.equiv(vm.heap, got_p1, exp_p1)
+
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    } } }
+}

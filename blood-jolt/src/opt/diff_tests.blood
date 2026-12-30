@@ -3100,3 +3100,284 @@ test "opt_a4_s5_diff_record_field_cache_includes_type_id" {
     }
     }
 }
+
+test "opt_groups_diff_recursion_mutual_and_multi_helper_numeric" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn g-fib [n]
+  (if (< n 2)
+    n
+    (+ (g-fib (- n 1)) (g-fib (- n 2)))))
+
+(defn g-tak [x y z]
+  (if (<= x y)
+    z
+    (g-tak (g-tak (- x 1) y z)
+           (g-tak (- y 1) z x)
+           (g-tak (- z 1) x y))))
+
+(declare g-pong)
+(defn g-ping [n acc]
+  (if (<= n 0)
+    acc
+    (g-pong (- n 1) (+ acc n))))
+(defn g-pong [n acc]
+  (if (<= n 0)
+    acc
+    (g-ping (- n 1) (+ acc (* n 2)))))
+
+(declare g-fpong)
+(defn g-fping [n acc]
+  (if (<= n 0)
+    acc
+    (g-fpong (- n 1) (+ (double acc) 0.5))))
+(defn g-fpong [n acc]
+  (if (<= n 0)
+    acc
+    (g-fping (- n 1) (+ (double acc) 1.25))))
+
+(defn g-is-even-flag [x]
+  (if (== (mod x 2) 0) true false))
+(defn g-step-i [a b even?]
+  (if even?
+    (+ (* a 3) b)
+    (- (* b 2) a)))
+(defn g-step-d [x y]
+  (if (> x y)
+    (+ (* x 1.25) (* y 0.5))
+    (- (* y 1.5) (* x 0.25))))
+(defn g-step-f32 [x y]
+  (if (> (double x) (double y))
+    (float (+ (double x) (double y)))
+    (float (- (double y) (double x)))))
+(defn g-multi-loop [n]
+  (loop [i 0 si 0 sd 0.0]
+    (if (< i n)
+      (let [ev (g-is-even-flag i)
+            ni (g-step-i i si ev)
+            nd (g-step-d (+ (double i) 0.5) sd)
+            f3 (g-step-f32 (float i) (float 3.5))]
+        (recur (+ i 1) (+ si (mod ni 97)) (+ sd (* nd 0.01) (double f3))))
+      (+ (double si) sd))))
+
+(defn g-big-step [x]
+  (if (> x 0) (+ x 7) (- x 7)))
+(defn g-big-loop [start n]
+  (loop [i 0 acc start]
+    (if (< i n)
+      (recur (+ i 1) (g-big-step acc))
+      acc)))
+(defn g-big-driver [a b n]
+  (+ (g-big-loop (* a b) n) 0))
+
+(defn g-nan-step [x]
+  (if (> x 0.0) (+ x 1.0) (+ x -0.0)))
+(defn g-nan-caller [x]
+  (let [r (g-nan-step (+ (double x) -0.0))]
+    (if (> r 1000.0) 1.0 r)))
+""")
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+            assert opt.stats.groups_compiled >= 4u64
+            assert opt.stats.group_specializations >= 4u64
+            assert opt.stats.unboxed_internal_calls >= 6u64
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let i15 = mk_i(mut vm, 15i64)
+            let i12 = mk_i(mut vm, 12i64)
+            let i6 = mk_i(mut vm, 6i64)
+            let i0 = mk_i(mut vm, 0i64)
+            let i40 = mk_i(mut vm, 40i64)
+            let d0 = mk_d(mut vm, 0.0f64.to_bits())
+            let big = mk_i(mut vm, 1_000_000_000_000_000i64)
+            let neg_big = mk_i(mut vm, -1_000_000_000_000_000i64)
+            let qnan = mk_d(mut vm, 0x7FF8_0000_0000_0000u64)
+            let neg0 = mk_d(mut vm, 0x8000_0000_0000_0000u64)
+            jolt.vm.heap.push_root(mut vm.heap, d0)
+            jolt.vm.heap.push_root(mut vm.heap, big)
+            jolt.vm.heap.push_root(mut vm.heap, neg_big)
+            jolt.vm.heap.push_root(mut vm.heap, qnan)
+            jolt.vm.heap.push_root(mut vm.heap, neg0)
+
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-fib", [i15], 2_000_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-tak", [i15, i12, i6], 2_000_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-ping", [i40, i0], 200_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-fping", [i40, d0], 200_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-multi-loop", [i40], 200_000u64)
+            // Long64 (outside 48-bit fixnum) passed into and returned from unboxed I64 group!
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-big-loop", [big, i12], 200_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-big-loop", [neg_big, i12], 200_000u64)
+            let m1 = mk_i(mut vm, 1_000_000i64)
+            let m2 = mk_i(mut vm, 1_000_000_000i64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-big-driver", [m1, m2, i12], 200_000u64)
+            // RawDouble quiet NaN and -0.0 passed through unboxed F64 group!
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-nan-caller", [qnan], 200_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "g-nan-caller", [neg0], 200_000u64)
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}
+
+test "opt_groups_diff_nested_deopt_and_zero_replay" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn nd-leaf [^longs cnt ^doubles out mode x]
+  (aset cnt 2 (+ (aget cnt 2) 1))
+  (aset out 2 (+ (aget out 2) (double x)))
+  (if (== mode 1)
+    (+ x 9223372036854775800)
+    (if (== mode 2)
+      (long (aget out 9))
+      (if (== mode 3)
+        (quot x 0)
+        (+ x 10)))))
+
+(defn nd-mid [^longs cnt ^doubles out mode x]
+  (aset cnt 1 (+ (aget cnt 1) 1))
+  (aset out 1 (+ (aget out 1) (* (double x) 2.0)))
+  (if (> x -1000000)
+    (+ (nd-leaf cnt out mode (+ x 1)) 5)
+    0))
+
+(defn nd-outer [^longs cnt ^doubles out mode x]
+  (aset cnt 0 (+ (aget cnt 0) 1))
+  (let [lx (+ x 0)
+        lm (+ mode 0)]
+    (aset out 0 (+ (aget out 0) (* (double lx) 3.0)))
+    (+ (nd-mid cnt out lm (+ lx 2)) 7)))
+
+(defn nd-nan-leaf [^longs cnt x]
+  (aset cnt 1 (+ (aget cnt 1) 1))
+  (if (> x 0.0) (/ 0.0 0.0) (+ x 1.5)))
+
+(defn nd-nan-outer [^longs cnt x]
+  (aset cnt 0 (+ (aget cnt 0) 1))
+  (let [r (nd-nan-leaf cnt (+ (double x) 1.0))]
+    (+ r 2.0)))
+
+(defn nd-rec-deep [^longs cnt n]
+  (aset cnt 0 (+ (aget cnt 0) 1))
+  (if (<= n 0)
+    0
+    (+ 1 (nd-rec-deep cnt (- n 1)))))
+
+(defn nd-preempt-leaf [^longs cnt n]
+  (aset cnt 1 (+ (aget cnt 1) 1))
+  (loop [i 0 s 0]
+    (if (< i n)
+      (recur (+ i 1) (+ s i))
+      s)))
+
+(defn nd-preempt-outer [^longs cnt n]
+  (aset cnt 0 (+ (aget cnt 0) 1))
+  (+ (nd-preempt-leaf cnt n) (nd-preempt-leaf cnt (+ n 1))))
+
+(defn nd-lget [^longs a i] (aget a i))
+(defn nd-dget [^doubles a i] (aget a i))
+""")
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+
+            assert opt.stats.groups_compiled >= 3u64
+            assert opt.stats.unboxed_internal_calls >= 4u64
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let i0 = mk_i(mut vm, 0i64)
+            let i1 = mk_i(mut vm, 1i64)
+            let i2 = mk_i(mut vm, 2i64)
+            let i3 = mk_i(mut vm, 3i64)
+            let i10 = mk_i(mut vm, 10i64)
+            let i280 = mk_i(mut vm, 280i64)
+            let i25 = mk_i(mut vm, 25i64)
+            let d5 = mk_d(mut vm, 5.0f64.to_bits())
+            jolt.vm.heap.push_root(mut vm.heap, d5)
+
+            // 1. Normal, Overflow (mode=1), Bounds (mode=2), Div0 (mode=3) across 3-level unboxed chain.
+            //    Every mode MUST match interpreter (Ok value OR exact Throwable class) AND execute
+            //    each `aset` store EXACTLY ONCE (`cnt == [1, 1, 1]`).
+            let modes: Vec<jolt.vm.value.JVal> = [i0, i1, i2, i3]
+            for mi in 0u64..modes.len() {
+                let c_exp = eval_clj(mut vm, mut rt, "(long-array [0 0 0])")
+                let o_exp = eval_clj(mut vm, mut rt, "(double-array [0.0 0.0 0.0])")
+                let c_got = eval_clj(mut vm, mut rt, "(long-array [0 0 0])")
+                let o_got = eval_clj(mut vm, mut rt, "(double-array [0.0 0.0 0.0])")
+                jolt.vm.heap.push_root(mut vm.heap, c_exp)
+                jolt.vm.heap.push_root(mut vm.heap, o_exp)
+                jolt.vm.heap.push_root(mut vm.heap, c_got)
+                jolt.vm.heap.push_root(mut vm.heap, o_got)
+
+                let exp = run_interp(mut vm, mut rt, "user", "nd-outer", [c_exp, o_exp, modes[mi], i10])
+                let (got, _) = run_opt(mut opt, mut vm, mut rt, "user", "nd-outer", [c_got, o_got, modes[mi], i10], 100_000u64)
+                assert_same_out(vm, rt, "nd-outer-mode", exp, got)
+
+                for k in 0u64..3u64 {
+                    let ki = mk_i(mut vm, k.to_i64())
+                    let ce = run_interp(mut vm, mut rt, "user", "nd-lget", [c_exp, ki])
+                    let cg = run_interp(mut vm, mut rt, "user", "nd-lget", [c_got, ki])
+                    assert_same_out(vm, rt, "nd-cnt", ce, cg)
+                    assert cg is .Ok(jolt.vm.value.JVal { word: w }) && w == jolt.vm.value.JVal.fixnum(1i64).word
+                    let oe = run_interp(mut vm, mut rt, "user", "nd-dget", [o_exp, ki])
+                    let og = run_interp(mut vm, mut rt, "user", "nd-dget", [o_got, ki])
+                    assert_same_out(vm, rt, "nd-out", oe, og)
+                }
+            }
+
+            // 2. NaN-box nested exit across unboxed F64 chain with zero replayed stores.
+            let nc_exp = eval_clj(mut vm, mut rt, "(long-array [0 0])")
+            let nc_got = eval_clj(mut vm, mut rt, "(long-array [0 0])")
+            jolt.vm.heap.push_root(mut vm.heap, nc_exp)
+            jolt.vm.heap.push_root(mut vm.heap, nc_got)
+            let exp_nan = run_interp(mut vm, mut rt, "user", "nd-nan-outer", [nc_exp, d5])
+            let (got_nan, _) = run_opt(mut opt, mut vm, mut rt, "user", "nd-nan-outer", [nc_got, d5], 100_000u64)
+            assert_same_out(vm, rt, "nd-nan-outer", exp_nan, got_nan)
+            assert_same_out(vm, rt, "nd-nan-c0", run_interp(mut vm, mut rt, "user", "nd-lget", [nc_exp, i0]), run_interp(mut vm, mut rt, "user", "nd-lget", [nc_got, i0]))
+            assert_same_out(vm, rt, "nd-nan-c1", run_interp(mut vm, mut rt, "user", "nd-lget", [nc_exp, i1]), run_interp(mut vm, mut rt, "user", "nd-lget", [nc_got, i1]))
+
+            // 3. Preemption (tiny quantum = 3) across unboxed internal calls with zero replayed stores.
+            let pc_exp = eval_clj(mut vm, mut rt, "(long-array [0 0])")
+            let pc_got = eval_clj(mut vm, mut rt, "(long-array [0 0])")
+            jolt.vm.heap.push_root(mut vm.heap, pc_exp)
+            jolt.vm.heap.push_root(mut vm.heap, pc_got)
+            let exp_pr = run_interp(mut vm, mut rt, "user", "nd-preempt-outer", [pc_exp, i25])
+            let (got_pr, preempts) = run_opt(mut opt, mut vm, mut rt, "user", "nd-preempt-outer", [pc_got, i25], 3u64)
+            assert preempts > 0u64
+            assert_same_out(vm, rt, "nd-preempt-outer", exp_pr, got_pr)
+            assert_same_out(vm, rt, "nd-preempt-c0", run_interp(mut vm, mut rt, "user", "nd-lget", [pc_exp, i0]), run_interp(mut vm, mut rt, "user", "nd-lget", [pc_got, i0]))
+            assert_same_out(vm, rt, "nd-preempt-c1", run_interp(mut vm, mut rt, "user", "nd-lget", [pc_exp, i1]), run_interp(mut vm, mut rt, "user", "nd-lget", [pc_got, i1]))
+
+            // 4. Depth-limit nested recovery (>256 frames) in unboxed recursive fn with zero replayed stores.
+            let dc_exp = eval_clj(mut vm, mut rt, "(long-array [0])")
+            let dc_got = eval_clj(mut vm, mut rt, "(long-array [0])")
+            jolt.vm.heap.push_root(mut vm.heap, dc_exp)
+            jolt.vm.heap.push_root(mut vm.heap, dc_got)
+            let exp_dp = run_interp(mut vm, mut rt, "user", "nd-rec-deep", [dc_exp, i280])
+            let (got_dp, _) = run_opt(mut opt, mut vm, mut rt, "user", "nd-rec-deep", [dc_got, i280], 200_000u64)
+            assert_same_out(vm, rt, "nd-rec-deep", exp_dp, got_dp)
+            assert_same_out(vm, rt, "nd-rec-deep-cnt", run_interp(mut vm, mut rt, "user", "nd-lget", [dc_exp, i0]), run_interp(mut vm, mut rt, "user", "nd-lget", [dc_got, i0]))
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}

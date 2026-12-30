@@ -57,18 +57,99 @@ pub fn OptPassTimings.empty() -> OptPassTimings {
     }
 }
 
-pub fn optimize_graph_with_inliner(
+@derive(Copy, Eq, Hash, Show)
+pub struct CallSigQuery {
+    pub proto_id: u32
+    pub arg_sig_bits: u64
+}
+
+pub struct GroupOptContext {
+    pub seeded_param_reps: Vec<jolt.opt.ir.Rep>
+    pub target_return_rep: jolt.opt.ir.Rep
+    pub use_target_return_rep: bool
+    pub agreed_ret_tags: Map<CallSigQuery, jolt.opt.ir.TypeTag>
+    pub agreed_sigs: Map<CallSigQuery, u64>
+    pub optimistic_group_protos: Set<u32>
+    pub suppress_call_speculation: bool
+}
+
+pub fn GroupOptContext.empty() -> GroupOptContext {
+    GroupOptContext {
+        seeded_param_reps: []
+        target_return_rep: .JVal
+        use_target_return_rep: false
+        agreed_ret_tags: Map.new()
+        agreed_sigs: Map.new()
+        optimistic_group_protos: Set.new()
+        suppress_call_speculation: false
+    }
+}
+
+pub fn count_live_nodes(g: jolt.opt.ir.Graph) -> u32 {
+    let cnt: u32 = 0u32
+    for bi in 0u64..g.blocks.len() {
+        let blk = g.blocks[bi]
+        let start = blk.first_node.to_u64()
+        let end = start + blk.node_count.to_u64()
+        for ni in start..end {
+            if ni < g.nodes.len() && (g.nodes[ni].flags & jolt.opt.ir.NODE_FLAG_DEAD) == 0u8 {
+                cnt += 1u32
+            }
+        }
+    }
+    cnt
+}
+
+priv fn fact_for_sig_rep(r: jolt.opt.ir.Rep) -> jolt.opt.ir.Fact {
+    match r {
+        .I64 => fact_int()
+        .F64 => fact_f64()
+        .F32 => fact_f32()
+        .Bool => fact_bool()
+        _ => jolt.opt.ir.Fact.top()
+    }
+}
+
+priv fn seed_entry_param_reps(mut w: WorkIr, reps: [jolt.opt.ir.Rep]) {
+    if reps.is_empty() || w.blk_nodes.is_empty() {
+        return
+    }
+    w.param_reps = Vec.with_capacity(reps.len())
+    for i in 0u64..reps.len() {
+        w.param_reps.push(reps[i])
+    }
+    for ni in 0u64..w.blk_nodes[0u64].len() {
+        let nid = w.blk_nodes[0u64][ni]
+        let n = w.nodes[nid.to_u64()]
+        if is_dead(n) || !(n.op is .EntryReg) {
+            continue
+        }
+        let ridx = n.aux.to_u64()
+        if ridx < reps.len() {
+            let rr = reps[ridx]
+            if !(rr is .JVal) && rr.is_sig_rep() {
+                w.nodes[nid.to_u64()].rep = rr
+                w.facts[nid.to_u64()] = fact_for_sig_rep(rr)
+            }
+        }
+    }
+}
+
+priv fn run_pre_rep_passes(
     m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm,
-    move g: jolt.opt.ir.Graph,
+    mut w: WorkIr,
     cfg: OptConfig,
+    gctx: GroupOptContext,
     mut timings: OptPassTimings,
     lift_callee: (u32, u16) -> Option<jolt.opt.ir.Graph>
-) -> Result<jolt.opt.ir.Graph, str> {
-    if g.blocks.is_empty() {
-        return .Ok(move g)
+) {
+    if !gctx.seeded_param_reps.is_empty() {
+        seed_entry_param_reps(mut w, gctx.seeded_param_reps.view_of())
     }
-    let w = work_from_graph_owned(move g)
+    if gctx.use_target_return_rep {
+        w.return_rep = gctx.target_return_rep
+    }
     ensure_cfg(mut w, mut timings)
 
     // Pass 1: canonicalization, constant folding, VarDep & intrinsic recognition
@@ -108,15 +189,29 @@ pub fn optimize_graph_with_inliner(
         timings.canon_ns += (std.perf.now_ns() - t_c3)
     }
 
-    // Pass 3b: speculative fixnum guards for untyped int params & direct-native call results
+    // Pass 3b: speculative fixnum guards for untyped int params & direct-native call results.
+    // When group signatures are present, seed CallDirectNative return facts after Rule A so
+    // Rule B never speculates Fixnum on a known-F64 / known-unboxed group call.
     let t_sp = std.perf.now_ns()
-    pass_speculate_int_params(mut w)
+    pass_speculate_int_params_rule_a(mut w)
     ensure_apply_fwd(mut w)
     timings.canon_ns += (std.perf.now_ns() - t_sp)
 
+    let has_group_info = !gctx.agreed_sigs.is_empty() || !gctx.agreed_ret_tags.is_empty() || !gctx.optimistic_group_protos.is_empty()
+    if has_group_info {
+        let t_abs0 = std.perf.now_ns()
+        pass_abs_interp(m, vm, mut w, cfg, gctx)
+        timings.abs_ns += (std.perf.now_ns() - t_abs0)
+    }
+
+    let t_spb = std.perf.now_ns()
+    pass_speculate_int_params_rule_b(mut w, gctx.suppress_call_speculation)
+    ensure_apply_fwd(mut w)
+    timings.canon_ns += (std.perf.now_ns() - t_spb)
+
     // Pass 4: worklist abstract interpretation + array kind seeding
     let t_abs1 = std.perf.now_ns()
-    pass_abs_interp(m, vm, mut w, cfg)
+    pass_abs_interp(m, vm, mut w, cfg, gctx)
     timings.abs_ns += (std.perf.now_ns() - t_abs1)
 
     // Pass 5: dominator-scoped GVN, guard simplification, DCE
@@ -133,15 +228,50 @@ pub fn optimize_graph_with_inliner(
     if did_loop {
         ensure_cfg(mut w, mut timings)
         let t_abs2 = std.perf.now_ns()
-        pass_abs_interp(m, vm, mut w, cfg)
+        pass_abs_interp(m, vm, mut w, cfg, gctx)
         timings.abs_ns += (std.perf.now_ns() - t_abs2)
     }
+}
+
+pub fn analyze_graph_for_group(
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    move g: jolt.opt.ir.Graph,
+    cfg: OptConfig,
+    gctx: GroupOptContext,
+    mut timings: OptPassTimings,
+    lift_callee: (u32, u16) -> Option<jolt.opt.ir.Graph>
+) -> Result<jolt.opt.ir.Graph, str> {
+    if g.blocks.is_empty() {
+        return .Ok(move g)
+    }
+    let w = work_from_graph_owned(move g)
+    run_pre_rep_passes(m, vm, mut w, cfg, gctx, mut timings, lift_callee)
+    ensure_cfg(mut w, mut timings)
+    .Ok(work_to_graph(move w))
+}
+
+pub fn optimize_graph_for_group(
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    move g: jolt.opt.ir.Graph,
+    cfg: OptConfig,
+    gctx: GroupOptContext,
+    mut timings: OptPassTimings,
+    lift_callee: (u32, u16) -> Option<jolt.opt.ir.Graph>
+) -> Result<jolt.opt.ir.Graph, str> {
+    if g.blocks.is_empty() {
+        return .Ok(move g)
+    }
+    let w = work_from_graph_owned(move g)
+    run_pre_rep_passes(m, vm, mut w, cfg, gctx, mut timings, lift_callee)
 
     // Pass 7: deferred representation selection (PhiUntagging) + final cleanup
     let t_rep = std.perf.now_ns()
-    pass_rep_select(mut w)
+    let rep_res = pass_rep_select(mut w, gctx)
     ensure_apply_fwd(mut w)
     timings.rep_ns += (std.perf.now_ns() - t_rep)
+    rep_res?
 
     let t_dce1 = std.perf.now_ns()
     pass_dce(vm, mut w, false)
@@ -178,6 +308,18 @@ pub fn optimize_graph_with_inliner(
     }
 
     .Ok(work_to_graph(move w))
+}
+
+pub fn optimize_graph_with_inliner(
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    move g: jolt.opt.ir.Graph,
+    cfg: OptConfig,
+    mut timings: OptPassTimings,
+    lift_callee: (u32, u16) -> Option<jolt.opt.ir.Graph>
+) -> Result<jolt.opt.ir.Graph, str> {
+    let empty_gctx = GroupOptContext.empty()
+    optimize_graph_for_group(m, vm, move g, cfg, empty_gctx, mut timings, lift_callee)
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +389,7 @@ struct WorkIr {
     pub coll_val_node: Map<u32, u32>
     pub coll_found_node: Map<u32, u32>
     pub call_site_closures: Map<u32, jolt.opt.ir.CallSiteClosure>
+    pub call_site_sigs: Map<u32, u64>
     pub next_vclosure_id: u32
     pub cfg_dirty: bool
     pub fwd_dirty: bool
@@ -350,6 +493,11 @@ priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
         let cc = g.call_site_closures[ci]
         call_site_closures.insert(cc.node_id, cc)
     }
+    let call_site_sigs: Map<u32, u64> = Map.new()
+    for si in 0..g.call_site_sigs.len() {
+        let cs = g.call_site_sigs[si]
+        call_site_sigs.insert(cs.node_id, cs.sig_bits)
+    }
 
     WorkIr {
         kind: g.kind
@@ -401,6 +549,7 @@ priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
         coll_val_node: Map.new()
         coll_found_node: Map.new()
         call_site_closures: move call_site_closures
+        call_site_sigs: move call_site_sigs
         next_vclosure_id: max_vc_id + 1u32
         cfg_dirty: true
         fwd_dirty: false
@@ -1196,6 +1345,31 @@ priv fn work_to_graph(move w: WorkIr) -> jolt.opt.ir.Graph {
                         kind: cc.kind
                         id0: cc.id0
                         id1: cc.id1
+                    })
+                }
+            }
+        }
+    }
+
+    for k in w.call_site_sigs.keys_view() {
+        if w.call_site_sigs.lookup(k) is .Some(sbits) {
+            let ck = k
+            let steps: u32 = 0u32
+            while ck != jolt.opt.ir.NO_ID && ck.to_u64() < w.fwd.len() && steps < 128u32 {
+                let nxt = w.fwd[ck.to_u64()]
+                if nxt == jolt.opt.ir.NO_ID || nxt == ck || nxt.to_u64() >= w.fwd.len() {
+                    break
+                }
+                ck = nxt
+                steps += 1u32
+            }
+            if ck.to_u64() < old_to_new_node.len() {
+                let new_nid = old_to_new_node[ck.to_u64()]
+                if new_nid != jolt.opt.ir.NO_ID && new_nid.to_u64() < g.nodes.len()
+                    && (g.nodes[new_nid.to_u64()].op is .CallDirectNative) {
+                    g.call_site_sigs.push(jolt.opt.ir.CallSiteSig {
+                        node_id: new_nid
+                        sig_bits: sbits
                     })
                 }
             }
@@ -4265,7 +4439,7 @@ priv fn is_dyn_cmp_op(op: jolt.opt.ir.Opcode) -> bool {
     }
 }
 
-priv fn pass_speculate_int_params(mut w: WorkIr) {
+priv fn pass_speculate_int_params_rule_a(mut w: WorkIr) {
     if w.blk_nodes.is_empty() { return }
 
     // Rule A: guard untyped EntryReg params (and EntryRecordField/EntryCollectionVal nodes) whose uses are all integer-compatible.
@@ -4425,14 +4599,24 @@ priv fn pass_speculate_int_params(mut w: WorkIr) {
             }
         }
     }
+}
 
+priv fn is_speculatable_rule_b_src(op: jolt.opt.ir.Opcode, skip_calls: bool) -> bool {
+    if skip_calls && (op is .CallDirectNative) {
+        return false
+    }
+    is_speculatable_jval_src(op)
+}
+
+priv fn pass_speculate_int_params_rule_b(mut w: WorkIr, skip_calls: bool) {
+    if w.blk_nodes.is_empty() { return }
     // Rule B: guard untyped CallDirectNative / collection-load results feeding numeric Dyn* ops.
     let has_spec_src = false
     for bi in 0..w.blk_nodes.len() {
         for ni in 0..w.blk_nodes[bi].len() {
             let nid = w.blk_nodes[bi][ni]
             let n = w.nodes[nid.to_u64()]
-            if !is_dead(n) && is_speculatable_jval_src(n.op) && (w.facts[nid.to_u64()].tag is .Any) {
+            if !is_dead(n) && is_speculatable_rule_b_src(n.op, skip_calls) && (w.facts[nid.to_u64()].tag is .Any) {
                 has_spec_src = true
                 break
             }
@@ -4455,8 +4639,8 @@ priv fn pass_speculate_int_params(mut w: WorkIr) {
             if snap != jolt.opt.ir.NO_ID && (is_int_spec_binop(n.op) || is_f64_spec_binop(n.op)) {
                 let ca = w_canon(w, n.a)
                 let cb = w_canon(w, n.b)
-                let a_src = ca != jolt.opt.ir.NO_ID && is_speculatable_jval_src(w.nodes[ca.to_u64()].op) && (w.facts[ca.to_u64()].tag is .Any)
-                let b_src = cb != jolt.opt.ir.NO_ID && is_speculatable_jval_src(w.nodes[cb.to_u64()].op) && (w.facts[cb.to_u64()].tag is .Any)
+                let a_src = ca != jolt.opt.ir.NO_ID && is_speculatable_rule_b_src(w.nodes[ca.to_u64()].op, skip_calls) && (w.facts[ca.to_u64()].tag is .Any)
+                let b_src = cb != jolt.opt.ir.NO_ID && is_speculatable_rule_b_src(w.nodes[cb.to_u64()].op, skip_calls) && (w.facts[cb.to_u64()].tag is .Any)
                 if a_src || b_src {
                     let ta = seeded_block_param_tag(w, ca, def_blk.view_of(), spec_tags)
                     let tb = seeded_block_param_tag(w, cb, def_blk.view_of(), spec_tags)
@@ -4520,7 +4704,7 @@ priv fn pass_speculate_int_params(mut w: WorkIr) {
                 }
             } else if snap != jolt.opt.ir.NO_ID && is_int_spec_unop(n.op) {
                 let ca = w_canon(w, n.a)
-                if ca != jolt.opt.ir.NO_ID && is_speculatable_jval_src(w.nodes[ca.to_u64()].op) && (w.facts[ca.to_u64()].tag is .Any) {
+                if ca != jolt.opt.ir.NO_ID && is_speculatable_rule_b_src(w.nodes[ca.to_u64()].op, skip_calls) && (w.facts[ca.to_u64()].tag is .Any) {
                     let orig = w.node_origin[nid.to_u64()]
                     let gs = clone_snap_as_type_guard(mut w, snap)
                     let ga = w_new_node(
@@ -4631,8 +4815,101 @@ priv fn range_mod(b: jolt.opt.ir.IntRange) -> jolt.opt.ir.IntRange {
     jolt.opt.ir.IntRange.unknown()
 }
 
-priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
+priv fn rep_from_fact_or_node(w: WorkIr, raw_id: u32) -> jolt.opt.ir.Rep {
+    let cid = w_canon(w, raw_id)
+    if cid == jolt.opt.ir.NO_ID || cid.to_u64() >= w.nodes.len() {
+        return .JVal
+    }
+    let r = w.nodes[cid.to_u64()].rep
+    if !(r is .JVal) && r.is_sig_rep() {
+        return r
+    }
+    match w.facts[cid.to_u64()].tag {
+        .Int => .I64
+        .F64 => .F64
+        .F32 => .F32
+        .Bool => .Bool
+        _ => .JVal
+    }
+}
+
+priv fn call_arg_sig_from_facts(w: WorkIr, n: jolt.opt.ir.Node) -> Option<u64> {
+    let reps: Vec<jolt.opt.ir.Rep> = []
+    if is_varargs(n) {
+        let cnt = n.b.to_u64()
+        if cnt > jolt.opt.abi.MAX_SIG_PARAMS || n.a.to_u64() + cnt > w.operands.len() {
+            return .None
+        }
+        for k in 0u64..cnt {
+            reps.push(rep_from_fact_or_node(w, w.operands[n.a.to_u64() + k]))
+        }
+    } else {
+        if n.a != jolt.opt.ir.NO_ID {
+            reps.push(rep_from_fact_or_node(w, n.a))
+        }
+        if n.b != jolt.opt.ir.NO_ID {
+            reps.push(rep_from_fact_or_node(w, n.b))
+        }
+    }
+    let sbits = jolt.opt.ir.encode_sig_bits(reps.view_of(), .JVal)
+    if !jolt.opt.ir.sig_is_valid_for_abi(sbits) {
+        return .None
+    }
+    .Some(sbits)
+}
+
+priv fn call_has_bottom_arg(w: WorkIr, n: jolt.opt.ir.Node) -> bool {
+    if is_varargs(n) {
+        let cnt = n.b.to_u64()
+        if n.a.to_u64() + cnt > w.operands.len() { return false }
+        for k in 0u64..cnt {
+            let aid = w_canon(w, w.operands[n.a.to_u64() + k])
+            if aid != jolt.opt.ir.NO_ID && aid.to_u64() < w.facts.len() && (w.facts[aid.to_u64()].tag is .Bottom) {
+                return true
+            }
+        }
+    } else {
+        if n.a != jolt.opt.ir.NO_ID {
+            let aid = w_canon(w, n.a)
+            if aid.to_u64() < w.facts.len() && (w.facts[aid.to_u64()].tag is .Bottom) { return true }
+        }
+        if n.b != jolt.opt.ir.NO_ID {
+            let bid = w_canon(w, n.b)
+            if bid.to_u64() < w.facts.len() && (w.facts[bid.to_u64()].tag is .Bottom) { return true }
+        }
+    }
+    false
+}
+
+priv fn eval_node_fact(w: WorkIr, nid: u32, gctx: GroupOptContext) -> jolt.opt.ir.Fact {
     let n = w.nodes[nid.to_u64()]
+    if (n.op is .CallDirectNative) && (!gctx.agreed_sigs.is_empty() || !gctx.agreed_ret_tags.is_empty() || !gctx.optimistic_group_protos.is_empty()) {
+        if (!gctx.agreed_ret_tags.is_empty() || !gctx.optimistic_group_protos.is_empty()) && call_has_bottom_arg(w, n) {
+            return jolt.opt.ir.Fact.bottom()
+        }
+        if call_arg_sig_from_facts(w, n) is .Some(asig) {
+            let q = CallSigQuery { proto_id: n.aux, arg_sig_bits: asig }
+            if gctx.agreed_sigs.get_view(q) is .Some(full_sig) {
+                let rr = jolt.opt.ir.sig_ret_rep(full_sig)
+                if !(rr is .JVal) && rr.is_sig_rep() {
+                    return fact_for_sig_rep(rr)
+                }
+            }
+            if gctx.agreed_ret_tags.get_view(q) is .Some(rtag) {
+                return match rtag {
+                    .Bottom => jolt.opt.ir.Fact.bottom()
+                    .Int => fact_int()
+                    .F64 => fact_f64()
+                    .F32 => fact_f32()
+                    .Bool => fact_bool()
+                    _ => jolt.opt.ir.Fact.top()
+                }
+            }
+        }
+        if gctx.optimistic_group_protos.contains(n.aux) {
+            return jolt.opt.ir.Fact.bottom()
+        }
+    }
     match n.op {
         .ConstI64 => {
             if n.aux.to_u64() < w.constants.len() {
@@ -4702,6 +4979,13 @@ priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
         .DynAdd | .DynAddPromote | .DynUncheckedAdd | .I64Add | .I64AddChecked | .I64AddPromote => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
+            if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
+                if (fa.tag is .F64) || (fb.tag is .F64) { return fact_f64() }
+                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int || fb.tag is .F32))
+                    || (fb.tag is .Bottom && (fa.tag is .Int || fa.tag is .F32)) {
+                    return jolt.opt.ir.Fact.bottom()
+                }
+            }
             if fa.tag is .Int && fb.tag is .Int {
                 return jolt.opt.ir.Fact {
                     tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: range_add(fa.range, fb.range)
@@ -4717,6 +5001,13 @@ priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
         .DynSub | .DynSubPromote | .DynUncheckedSub | .I64Sub | .I64SubChecked | .I64SubPromote => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
+            if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
+                if (fa.tag is .F64) || (fb.tag is .F64) { return fact_f64() }
+                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int || fb.tag is .F32))
+                    || (fb.tag is .Bottom && (fa.tag is .Int || fa.tag is .F32)) {
+                    return jolt.opt.ir.Fact.bottom()
+                }
+            }
             if fa.tag is .Int && fb.tag is .Int {
                 return jolt.opt.ir.Fact {
                     tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: range_sub(fa.range, fb.range)
@@ -4732,6 +5023,13 @@ priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
         .DynMul | .DynMulPromote | .DynUncheckedMul | .I64Mul | .I64MulChecked | .I64MulPromote => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
+            if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
+                if (fa.tag is .F64) || (fb.tag is .F64) { return fact_f64() }
+                if (fa.tag is .Bottom && (fb.tag is .Bottom || fb.tag is .Int || fb.tag is .F32))
+                    || (fb.tag is .Bottom && (fa.tag is .Int || fa.tag is .F32)) {
+                    return jolt.opt.ir.Fact.bottom()
+                }
+            }
             if fa.tag is .Int && fb.tag is .Int {
                 return jolt.opt.ir.Fact {
                     tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: range_mul(fa.range, fb.range)
@@ -4747,6 +5045,10 @@ priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
         .DynDiv => {
             let fa = w.facts[n.a.to_u64()]
             let fb = w.facts[n.b.to_u64()]
+            if (fa.tag is .Bottom) || (fb.tag is .Bottom) {
+                if (fa.tag is .F64) || (fb.tag is .F64) { return fact_f64() }
+                if (fa.tag is .Bottom) && (fb.tag is .Bottom) { return jolt.opt.ir.Fact.bottom() }
+            }
             if (fa.tag is .F64 && (fb.tag is .F64 || fb.tag is .Int || fb.tag is .F32)) || (fb.tag is .F64 && (fa.tag is .Int || fa.tag is .F32)) {
                 return fact_f64()
             }
@@ -4772,6 +5074,7 @@ priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
         }
         .DynInc | .I64Inc | .I64IncChecked => {
             let fa = w.facts[n.a.to_u64()]
+            if fa.tag is .Bottom { return jolt.opt.ir.Fact.bottom() }
             if fa.tag is .Int {
                 return jolt.opt.ir.Fact {
                     tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: range_add(fa.range, jolt.opt.ir.IntRange.exact(1i64))
@@ -4783,6 +5086,7 @@ priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
         }
         .DynDec | .I64Dec | .I64DecChecked => {
             let fa = w.facts[n.a.to_u64()]
+            if fa.tag is .Bottom { return jolt.opt.ir.Fact.bottom() }
             if fa.tag is .Int {
                 return jolt.opt.ir.Fact {
                     tag: .Int, shape_id: jolt.opt.ir.NO_ID, range: range_sub(fa.range, jolt.opt.ir.IntRange.exact(1i64))
@@ -4794,6 +5098,7 @@ priv fn eval_node_fact(w: WorkIr, nid: u32) -> jolt.opt.ir.Fact {
         }
         .DynNeg | .I64Neg | .I64NegChecked => {
             let fa = w.facts[n.a.to_u64()]
+            if fa.tag is .Bottom { return jolt.opt.ir.Fact.bottom() }
             if fa.tag is .Int { return fact_int() }
             if fa.tag is .F64 { return fact_f64() }
             jolt.opt.ir.Fact.top()
@@ -4887,7 +5192,8 @@ priv fn pass_abs_interp(
     _m: jolt.opt.module.ModuleIndex,
     _vm: jolt.vm.eval.Vm,
     mut w: WorkIr,
-    cfg: OptConfig
+    cfg: OptConfig,
+    gctx: GroupOptContext
 ) {
     // Initialize BlockParams to Bottom so join computes tight fixed-point facts from incoming edges.
     for bi in 0..w.blk_params.len() {
@@ -4931,8 +5237,8 @@ priv fn pass_abs_interp(
         for ni in 0..w.blk_nodes[bu].len() {
             let nid = w.blk_nodes[bu][ni]
             if is_dead(w.nodes[nid.to_u64()]) { continue }
-            let nf = eval_node_fact(w, nid)
-            if nf.tag is .Bottom { continue }
+            let nf = eval_node_fact(w, nid, gctx)
+            if (nf.tag is .Bottom) && gctx.agreed_ret_tags.is_empty() && gctx.optimistic_group_protos.is_empty() { continue }
             w.facts[nid.to_u64()] = nf
         }
 
@@ -5233,27 +5539,31 @@ priv fn gvn_dfs_block(
         // Guard simplification & Box/Unbox cancellation.
         match n.op {
             .GuardFixnum => {
-                let f = w.facts[w_canon(w, n.a).to_u64()]
-                if f.tag is .Int && f.range.fits_fixnum() {
-                    w_replace(mut w, nid, n.a)
+                let src = w_canon(w, n.a)
+                let f = w.facts[src.to_u64()]
+                if (w.nodes[src.to_u64()].rep is .I64) || (f.tag is .Int && f.range.fits_fixnum()) {
+                    w_replace(mut w, nid, src)
                     continue
                 }
             }
             .GuardF64 => {
-                if w.facts[w_canon(w, n.a).to_u64()].tag is .F64 {
-                    w_replace(mut w, nid, n.a)
+                let src = w_canon(w, n.a)
+                if (w.nodes[src.to_u64()].rep is .F64) || (w.facts[src.to_u64()].tag is .F64) {
+                    w_replace(mut w, nid, src)
                     continue
                 }
             }
             .GuardF32 => {
-                if w.facts[w_canon(w, n.a).to_u64()].tag is .F32 {
-                    w_replace(mut w, nid, n.a)
+                let src = w_canon(w, n.a)
+                if (w.nodes[src.to_u64()].rep is .F32) || (w.facts[src.to_u64()].tag is .F32) {
+                    w_replace(mut w, nid, src)
                     continue
                 }
             }
             .GuardBool => {
-                if w.facts[w_canon(w, n.a).to_u64()].tag is .Bool {
-                    w_replace(mut w, nid, n.a)
+                let src = w_canon(w, n.a)
+                if (w.nodes[src.to_u64()].rep is .Bool) || (w.facts[src.to_u64()].tag is .Bool) {
+                    w_replace(mut w, nid, src)
                     continue
                 }
             }
@@ -5278,6 +5588,10 @@ priv fn gvn_dfs_block(
             }
             .UnboxF64 | .ToF64Checked => {
                 let src = w_canon(w, n.a)
+                if w.nodes[src.to_u64()].rep is .F64 {
+                    w_replace(mut w, nid, src)
+                    continue
+                }
                 if w.nodes[src.to_u64()].op is .BoxF64Checked {
                     w_replace(mut w, nid, w.nodes[src.to_u64()].a)
                     continue
@@ -5285,6 +5599,10 @@ priv fn gvn_dfs_block(
             }
             .UnboxI64 => {
                 let src = w_canon(w, n.a)
+                if w.nodes[src.to_u64()].rep is .I64 {
+                    w_replace(mut w, nid, src)
+                    continue
+                }
                 let sop = w.nodes[src.to_u64()].op
                 if sop is .BoxI64Checked || sop is .BoxI64Infallible {
                     w_replace(mut w, nid, w.nodes[src.to_u64()].a)
@@ -5293,6 +5611,10 @@ priv fn gvn_dfs_block(
             }
             .UnboxF32 => {
                 let src = w_canon(w, n.a)
+                if w.nodes[src.to_u64()].rep is .F32 {
+                    w_replace(mut w, nid, src)
+                    continue
+                }
                 if w.nodes[src.to_u64()].op is .BoxF32 {
                     w_replace(mut w, nid, w.nodes[src.to_u64()].a)
                     continue
@@ -6624,7 +6946,146 @@ priv fn is_always_nil(w: WorkIr, cond: u32) -> bool {
     w.facts[cond.to_u64()].tag is .Nil
 }
 
-priv fn pass_rep_select(mut w: WorkIr) {
+priv fn rep_infallibly_converts(src: jolt.opt.ir.Rep, dst: jolt.opt.ir.Rep) -> bool {
+    if src == dst { return true }
+    match dst {
+        .JVal => (src is .F32) || (src is .Bool)
+        .F64 => (src is .I64) || (src is .F32)
+        .F32 => src is .F64
+        _ => false
+    }
+}
+
+priv fn is_tail_call_snap(w: WorkIr, snap: u32) -> bool {
+    snap != jolt.opt.ir.NO_ID
+        && snap.to_u64() < w.snapshots.len()
+        && (w.snapshots[snap.to_u64()].flags & jolt.opt.ir.SNAP_FLAG_TAIL_CALL) != 0u8
+}
+
+priv fn val_strictly_matches_rep(w: WorkIr, raw_id: u32, target: jolt.opt.ir.Rep) -> bool {
+    let cid = w_canon(w, raw_id)
+    if cid == jolt.opt.ir.NO_ID || cid.to_u64() >= w.nodes.len() { return false }
+    let r = w.nodes[cid.to_u64()].rep
+    let t = w.facts[cid.to_u64()].tag
+    match target {
+        .JVal | .Void => true
+        .I64 => (r is .I64) || (t is .Int)
+        .F64 => (r is .F64) || (t is .F64)
+        .F32 => (r is .F32) || (t is .F32)
+        .Bool => (r is .Bool) || (t is .Bool)
+        _ => r == target
+    }
+}
+
+priv fn infer_exact_rep_with_want(w: WorkIr, want_rep: [jolt.opt.ir.Rep], raw_id: u32) -> jolt.opt.ir.Rep {
+    if is_int_like(w, want_rep, raw_id) { return .I64 }
+    if is_f64_like(w, want_rep, raw_id) { return .F64 }
+    if is_f32_like(w, want_rep, raw_id) { return .F32 }
+    if is_bool_like(w, want_rep, raw_id) { return .Bool }
+    .JVal
+}
+
+priv fn call_result_needs_unsnapped_box(
+    w: WorkIr,
+    want_rep: [jolt.opt.ir.Rep],
+    term_snaps: [u32],
+    term_ret_vals: [u32],
+    call_nid: u32,
+    ret_r: jolt.opt.ir.Rep
+) -> bool {
+    if !(ret_r is .I64) && !(ret_r is .F64) {
+        return false
+    }
+    for bi in 0u64..term_snaps.len() {
+        let term_snap = term_snaps[bi]
+        let ret_val = term_ret_vals[bi]
+        if ret_val != jolt.opt.ir.NO_ID && w_canon(w, ret_val) == call_nid {
+            if (w.return_rep is .JVal) && (term_snap == jolt.opt.ir.NO_ID || is_tail_call_snap(w, term_snap)) {
+                return true
+            }
+        }
+        if term_snap == jolt.opt.ir.NO_ID && bi < w.blk_edges.len() {
+            for ei in 0u64..w.blk_edges[bi].len() {
+                let tgt = w.blk_edges[bi][ei].target.to_u64()
+                if tgt >= w.blk_params.len() { continue }
+                let eargs = w.blk_edges[bi][ei].args.view_of()
+                for ai in 0u64..eargs.len() {
+                    if ai < w.blk_params[tgt].len() && w_canon(w, eargs[ai]) == call_nid {
+                        let p_nid = w.blk_params[tgt][ai]
+                        if want_rep[p_nid.to_u64()] is .JVal {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn lookup_call_agreed_sig(
+    w: WorkIr,
+    want_rep: [jolt.opt.ir.Rep],
+    term_snaps: [u32],
+    term_ret_vals: [u32],
+    call_nid: u32,
+    n: jolt.opt.ir.Node,
+    snap: u32,
+    gctx: GroupOptContext,
+    use_want: bool
+) -> Option<u64> {
+    if gctx.agreed_sigs.is_empty() || !(n.op is .CallDirectNative) {
+        return .None
+    }
+    let arg_reps: Vec<jolt.opt.ir.Rep> = []
+    if is_varargs(n) {
+        let cnt = n.b.to_u64()
+        if cnt > jolt.opt.abi.MAX_SIG_PARAMS || n.a.to_u64() + cnt > w.operands.len() {
+            return .None
+        }
+        for k in 0u64..cnt {
+            let aid = w.operands[n.a.to_u64() + k]
+            let ar = if use_want {
+                infer_exact_rep_with_want(w, want_rep, aid)
+            } else {
+                rep_from_fact_or_node(w, aid)
+            }
+            arg_reps.push(ar)
+        }
+    } else {
+        if n.a != jolt.opt.ir.NO_ID {
+            let ar = if use_want { infer_exact_rep_with_want(w, want_rep, n.a) } else { rep_from_fact_or_node(w, n.a) }
+            arg_reps.push(ar)
+        }
+        if n.b != jolt.opt.ir.NO_ID {
+            let ar = if use_want { infer_exact_rep_with_want(w, want_rep, n.b) } else { rep_from_fact_or_node(w, n.b) }
+            arg_reps.push(ar)
+        }
+    }
+    let asig = jolt.opt.ir.encode_sig_bits(arg_reps.view_of(), .JVal)
+    let q = CallSigQuery { proto_id: n.aux, arg_sig_bits: asig }
+    let .Some(full_sig) = gctx.agreed_sigs.get_view(q) else {
+        return .None
+    }
+    if jolt.opt.ir.sig_is_generic(full_sig) || !jolt.opt.ir.sig_is_valid_for_abi(full_sig) {
+        return .None
+    }
+    if jolt.opt.ir.sig_argc(full_sig).to_u64() != arg_reps.len() {
+        return .None
+    }
+    let rr = jolt.opt.ir.sig_ret_rep(full_sig)
+    if is_tail_call_snap(w, snap) {
+        if !rep_infallibly_converts(rr, w.return_rep) {
+            return .None
+        }
+    }
+    if !use_want && call_result_needs_unsnapped_box(w, want_rep, term_snaps, term_ret_vals, call_nid, rr) {
+        return .None
+    }
+    .Some(full_sig)
+}
+
+priv fn pass_rep_select(mut w: WorkIr, gctx: GroupOptContext) -> Result<(), str> {
     let n_nodes = w.nodes.len()
     let want_rep: Vec<jolt.opt.ir.Rep> = Vec.with_capacity(n_nodes)
     for i in 0..n_nodes {
@@ -6648,6 +7109,27 @@ priv fn pass_rep_select(mut w: WorkIr) {
         }
     }
 
+    // Precompute per-block terminator snapshots & Return operands before Phase 7b mutates blk_nodes.
+    let term_snaps: Vec<u32> = Vec.filled(w.blk_nodes.len(), jolt.opt.ir.NO_ID)
+    let term_ret_vals: Vec<u32> = Vec.filled(w.blk_nodes.len(), jolt.opt.ir.NO_ID)
+    for bi in 0u64..w.blk_nodes.len() {
+        let blen = w.blk_nodes[bi].len()
+        if blen == 0u64 { continue }
+        let ti = blen
+        while ti > 0u64 {
+            ti -= 1u64
+            let tid = w.blk_nodes[bi][ti]
+            let tn = w.nodes[tid.to_u64()]
+            if !is_dead(tn) && jolt.opt.ir.Opcode.is_terminator(tn.op) {
+                term_snaps[bi] = w.node_snapshot[tid.to_u64()]
+                if tn.op is .Return {
+                    term_ret_vals[bi] = tn.a
+                }
+                break
+            }
+        }
+    }
+
     // Verify BlockParam promotion stays consistent across all incoming edges (only demote to JVal on conflict).
     let param_changed = true
     let prounds: u32 = 0u32
@@ -6659,7 +7141,16 @@ priv fn pass_rep_select(mut w: WorkIr) {
                 let nid = w.blk_nodes[bi][ni]
                 let n = w.nodes[nid.to_u64()]
                 if is_dead(n) { continue }
-                if is_dyn_arith(n.op) {
+                if (n.op is .CallDirectNative) && !gctx.agreed_sigs.is_empty() {
+                    let snap = w.node_snapshot[nid.to_u64()]
+                    if lookup_call_agreed_sig(w, want_rep.view_of(), term_snaps.view_of(), term_ret_vals.view_of(), nid, n, snap, gctx, true) is .Some(full_sig) {
+                        let rr = jolt.opt.ir.sig_ret_rep(full_sig)
+                        if !(want_rep[nid.to_u64()] == rr) {
+                            want_rep[nid.to_u64()] = rr
+                            param_changed = true
+                        }
+                    }
+                } else if is_dyn_arith(n.op) {
                     if specialize_dyn_op(w, want_rep, n) is .Some((_sop, res_rep, _op_rep)) {
                         if !(want_rep[nid.to_u64()] == res_rep) {
                             want_rep[nid.to_u64()] = res_rep
@@ -6738,6 +7229,36 @@ priv fn pass_rep_select(mut w: WorkIr) {
                 w.nodes[nid.to_u64()].rep = w.nodes[src.to_u64()].rep
                 out_list.push(nid)
                 continue
+            }
+
+            // Cancel redundant JVal guards on values already unboxed via group signatures.
+            if n.op is .GuardFixnum {
+                let src = w_canon(w, n.a)
+                if w.nodes[src.to_u64()].rep is .I64 {
+                    w_replace(mut w, nid, src)
+                    continue
+                }
+            }
+            if n.op is .GuardF64 {
+                let src = w_canon(w, n.a)
+                if w.nodes[src.to_u64()].rep is .F64 {
+                    w_replace(mut w, nid, src)
+                    continue
+                }
+            }
+            if n.op is .GuardF32 {
+                let src = w_canon(w, n.a)
+                if w.nodes[src.to_u64()].rep is .F32 {
+                    w_replace(mut w, nid, src)
+                    continue
+                }
+            }
+            if n.op is .GuardBool {
+                let src = w_canon(w, n.a)
+                if w.nodes[src.to_u64()].rep is .Bool {
+                    w_replace(mut w, nid, src)
+                    continue
+                }
             }
 
             // Cancel redundant Unbox / ToF64Checked wrappers around already-unboxed values.
@@ -6913,7 +7434,16 @@ priv fn pass_rep_select(mut w: WorkIr) {
             if jolt.opt.ir.Opcode.is_terminator(n.op) {
                 if n.op is .Return && n.a != jolt.opt.ir.NO_ID {
                     let cav = w_canon(w, n.a)
-                    let (a_orig, a_snap) = if snap != jolt.opt.ir.NO_ID {
+                    if !(w.return_rep is .JVal) && !(w.return_rep is .Void) {
+                        if !val_strictly_matches_rep(w, cav, w.return_rep) {
+                            w.blk_nodes[bi] = move out_list
+                            return .Err("opt: return value incompatible with specialized return_rep")
+                        }
+                    }
+                    let tc_snap = is_tail_call_snap(w, snap) && (w.nodes[cav.to_u64()].op is .CallDirectNative)
+                    let (a_orig, a_snap) = if tc_snap {
+                        (orig, jolt.opt.ir.NO_ID)
+                    } else if snap != jolt.opt.ir.NO_ID {
                         (orig, snap)
                     } else if safe_since_effect.contains(cav) {
                         (w.node_origin[cav.to_u64()], w.node_snapshot[cav.to_u64()])
@@ -6972,6 +7502,68 @@ priv fn pass_rep_select(mut w: WorkIr) {
                 }
             }
 
+            // Specialize internal CallDirectNative sites matching agreed group signatures.
+            if (n.op is .CallDirectNative) && !gctx.agreed_sigs.is_empty() {
+                if lookup_call_agreed_sig(w, want_rep.view_of(), term_snaps.view_of(), term_ret_vals.view_of(), nid, n, snap, gctx, false) is .Some(full_sig) {
+                    let ret_r = jolt.opt.ir.sig_ret_rep(full_sig)
+                    let all_ok = true
+                    if is_varargs(n) {
+                        for k in 0u64..n.b.to_u64() {
+                            let oi = n.a.to_u64() + k
+                            let wr = jolt.opt.ir.sig_arg_rep(full_sig, k)
+                            if !val_strictly_matches_rep(w, w.operands[oi], wr) {
+                                all_ok = false
+                                break
+                            }
+                        }
+                        if all_ok {
+                            for k in 0u64..n.b.to_u64() {
+                                let oi = n.a.to_u64() + k
+                                let wr = jolt.opt.ir.sig_arg_rep(full_sig, k)
+                                w.operands[oi] = ensure_value_rep(mut w, w.operands[oi], wr, orig, snap, mut out_list, mut unbox_cache, mut box_cache)
+                            }
+                            w.nodes[nid.to_u64()].rep = ret_r
+                            if !(ret_r is .JVal) && (w.facts[nid.to_u64()].tag is .Any) {
+                                w.facts[nid.to_u64()] = fact_for_sig_rep(ret_r)
+                            }
+                            w.call_site_sigs.insert(nid, full_sig)
+                            out_list.push(nid)
+                            continue
+                        }
+                    } else {
+                        let a_idx: u64 = 0u64
+                        if n.a != jolt.opt.ir.NO_ID {
+                            if !val_strictly_matches_rep(w, n.a, jolt.opt.ir.sig_arg_rep(full_sig, a_idx)) {
+                                all_ok = false
+                            }
+                            a_idx += 1u64
+                        }
+                        if all_ok && n.b != jolt.opt.ir.NO_ID {
+                            if !val_strictly_matches_rep(w, n.b, jolt.opt.ir.sig_arg_rep(full_sig, a_idx)) {
+                                all_ok = false
+                            }
+                        }
+                        if all_ok {
+                            let b_idx: u64 = 0u64
+                            if n.a != jolt.opt.ir.NO_ID {
+                                w.nodes[nid.to_u64()].a = ensure_value_rep(mut w, n.a, jolt.opt.ir.sig_arg_rep(full_sig, b_idx), orig, snap, mut out_list, mut unbox_cache, mut box_cache)
+                                b_idx += 1u64
+                            }
+                            if n.b != jolt.opt.ir.NO_ID {
+                                w.nodes[nid.to_u64()].b = ensure_value_rep(mut w, n.b, jolt.opt.ir.sig_arg_rep(full_sig, b_idx), orig, snap, mut out_list, mut unbox_cache, mut box_cache)
+                            }
+                            w.nodes[nid.to_u64()].rep = ret_r
+                            if !(ret_r is .JVal) && (w.facts[nid.to_u64()].tag is .Any) {
+                                w.facts[nid.to_u64()] = fact_for_sig_rep(ret_r)
+                            }
+                            w.call_site_sigs.insert(nid, full_sig)
+                            out_list.push(nid)
+                            continue
+                        }
+                    }
+                }
+            }
+
             // Ensure operands of specialized or JVal-consuming ops match required reps.
             if is_varargs(n) {
                 let is_store = match n.op {
@@ -7019,6 +7611,7 @@ priv fn pass_rep_select(mut w: WorkIr) {
         }
         w.blk_nodes[bi] = move out_list
     }
+    .Ok(())
 }
 
 // ---------------------------------------------------------------------------
