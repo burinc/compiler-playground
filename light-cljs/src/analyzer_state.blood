@@ -2084,6 +2084,10 @@ priv fn an_remove_record_constructor(mut a: Analyzer, g: light_cljs.ir.GlobalId)
     }
 }
 
+priv fn an_is_late_binding(a: Analyzer, g: light_cljs.ir.GlobalId) -> bool {
+    a.allow_late_bindings && g.index >= a.base_globals && a.late_bindings.contains(g.index - a.base_globals)
+}
+
 priv fn an_late_binding(mut a: Analyzer, g: light_cljs.ir.GlobalId) {
     let i = g.index - a.base_globals
     if !a.late_bindings.insert(i) { return }

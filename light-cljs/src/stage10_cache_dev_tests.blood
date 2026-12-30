@@ -295,6 +295,23 @@ priv fn run_data_view_case(base: str) -> Result<(), str> needs { std.sys.Fs, std
         assert find_miss_kind(counts, "app.data").is_some()
         assert find_miss_kind(counts, "app.consumer").is_none() == hit
     }
+    // app.consumer only requires the macro. Its protocol dispatch can
+    // still reach app.data through a method installed in app.bundle.
+    let dispatch_cache = std.path.join_in(flavor, base, "dispatch-cache")
+    write_text_err(std.path.join_in(flavor, dir, "macros.cljs"),
+        "(ns app.macros) (defprotocol P (p [this])) (defmacro value [] (p \"test\"))")?
+    write_text_err(std.path.join_in(flavor, dir, "bundle.cljs"),
+        "(ns app.bundle (:require [app.macros :as m] [app.data :as d])) (extend-type string m/P (p [_] (:x d/opts)))")?
+    write_text_err(std.path.join_in(flavor, dir, "consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m])) (def v (m/value))")?
+    write_text_err(std.path.join_in(flavor, dir, "main.cljs"),
+        "(ns app.main (:require [app.bundle] [app.consumer :as c])) (js/console.log c/v)")?
+    write_text_err(data, "(ns app.data) (def opts {:x 1})")?
+    let _ = compile_cached(root, dispatch_cache, "app.main", 4)?
+    write_text_err(data, "(ns app.data) (def opts {:x 2})")?
+    let (_, counts) = compile_cached(root, dispatch_cache, "app.main", 4)?
+    let reason = find_miss_kind(counts, "app.consumer") ?? "hit"
+    if reason != "view" { return .Err("expected a view miss after editing a method dependency, got $reason") }
     .Ok(())
 }
 

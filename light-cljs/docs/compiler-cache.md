@@ -693,8 +693,10 @@ nested string then changes the defining namespace's implementation key
 without invalidating unrelated source macro users. The entire initializer
 must be literal data. Metadata, symbols, lists, reader forms and automatically
 resolved keywords keep the full form. Macro providers, global patches and
-two-file namespaces retain their full source. Declaration bundles also retain
-the data in their prefix key because a method can read it during expansion.
+two-file namespaces retain their full source. A method called during macro
+expansion can read data from its own file or from a required namespace.
+The declaration chain therefore includes both the local data the method
+uses and the implementation keys of the bundle's dependencies.
 
 `cache_key::emission_key` is separate: the front-end key, the compiler, and
 every `ApplicationOptions` field (`--optimize`, defines, exports,

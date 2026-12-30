@@ -651,6 +651,29 @@ test "parallel rta preserves record instantiation after benign instanceof read" 
     }
 }
 
+test "parallel workers respect metadata, constants and macros of referred Vars" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Each use must invalidate the speculative worker on its own.
+        for expr in ["(:tagged (meta #'x))", "(:tagged (meta (resolve 'x)))", "(case i answer :yes :no)", "(greeting)"] {
+            let files: Vec<(str, str)> = [
+                ("app/mac.cljs", "(ns app.mac) (defmacro defgreeting [] '(defmacro greeting [] \"expanded\"))"),
+                ("app/data.cljs", """
+                    (ns app.data (:require [app.mac :as m]))
+                    (def ^{:tagged "hello"} x 24)
+                    (def ^:const answer 42)
+                    (defn greeting [] "runtime")
+                    (m/defgreeting)
+                """),
+                ("app/use.cljs", "(ns app.use (:require [app.data :refer [x answer greeting]])) (defn f [i] $expr)"),
+                ("app/main.cljs", "(ns app.main (:require [app.use :as u])) (js/console.log (u/f 42))")
+            ]
+            let .Ok((_, one)) = compile_mem("app.main", files.view_of(), 1, false) else { assert false; return }
+            let .Ok((_, eight)) = compile_mem("app.main", files.view_of(), 8, false) else { assert false; return }
+            assert eight == one
+        }
+    }
+}
+
 test "parallel workers invalidate dotted namespace lookups when target publishes earlier" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let files: Vec<(str, str)> = [

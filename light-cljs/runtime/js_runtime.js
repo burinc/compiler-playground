@@ -7121,17 +7121,17 @@
   //@ countSlot requires: transientCountSlot, TransientHashSetType
   TransientHashSetType.prototype.cljs$core$ICounted$_count$arity$1$LKEY = transientCountSlot;
   //@unit TransientArrayMapType.nth effect: TransientArrayMapType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientArrayMapType, transientNthSlots
   TransientArrayMapType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientArrayMapType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
   //@unit TransientHashMapType.nth effect: TransientHashMapType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientHashMapType, transientNthSlots
   TransientHashMapType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientHashMapType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
   //@unit TransientHashSetType.nth effect: TransientHashSetType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientHashSetType, transientNthSlots
   TransientHashSetType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientHashSetType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
@@ -9165,7 +9165,9 @@
     ? value.cljs$core$IIndexed$_nth$arity$3$LKEY(value, index, notFound) : nth(value, index, notFound);
   //@unit nthProtocolSite2 requires: nthProtocol, slotFirst
   function nthProtocolSite2(value, index) {
-    if (typeof index === "number" && value != null && slotFirst.on && value.cljs$lang$kind$$LKEY !== undefined) {
+    // Transient maps and sets have nth slots but do not implement IIndexed.
+    if (typeof index === "number" && value != null && slotFirst.on && value.cljs$lang$kind$$LKEY !== undefined
+        && (value.cljs$lang$protocol_mask$partition0$$LKEY & 16)) {
       const method = value.cljs$core$IIndexed$_nth$arity$2$LKEY;
       if (method) return method.call(value, value, index);
     }

@@ -335,6 +335,7 @@ pub fn NamespaceAnalysis.refers_available(na: NamespaceAnalysis, publication: Na
     for k in publication.analyzer.late_bindings.items_view() {
         let missing = publication.program.globals[k]
         if missing.declared || missing.metadata.is_some() { return false }
+        if na.macro_host.has_macro(missing.ns, missing.name) { return false }
         let .Some(g) = na.store.get_str(na.globals, missing.ns, missing.name) else { return false }
         let b = na.program.globals[g.index]
         if !b.declared || b.boolean_tag != missing.boolean_tag || b.unbound || (b.constant && publication.analyzer.late_writes.contains(k)) { return false }
