@@ -4305,10 +4305,125 @@ priv fn bumps_mem_epoch(op: jolt.opt.ir.Opcode) -> bool {
     }
 }
 
+priv fn op_may_box_on_recovery(w: WorkIr, nid: u32) -> bool {
+    let n = w.nodes[nid.to_u64()]
+    let f = w.facts[nid.to_u64()]
+    match n.op {
+        .ConstI64 => !(f.tag is .Int && f.range.fits_fixnum())
+        .ConstF64 => !(f.known_const && f.const_bits < jolt.vm.value.TAG_NAN_BOX_MIN)
+        .I64Add | .I64Sub | .I64Mul
+        | .I64AddChecked | .I64SubChecked | .I64MulChecked
+        | .I64Mod | .I64Quot | .I64Rem
+        | .F64ToI64 | .ArrayLoadI64
+        | .DynAdd | .DynSub | .DynMul | .DynMod => {
+            !(f.tag is .Int && f.range.fits_fixnum())
+        }
+        .F64Add | .F64Sub | .F64Mul | .F64Div
+        | .F64Neg | .F64Abs | .F64Sqrt
+        | .F64Floor | .F64Ceil | .F64Trunc | .F64Rint
+        | .MathCall1 | .MathCall2
+        | .ToF64Checked | .I64ToF64 | .F32ToF64 | .ArrayLoadF64 => {
+            !(f.known_const && f.const_bits < jolt.vm.value.TAG_NAN_BOX_MIN)
+        }
+        _ => false
+    }
+}
+
+priv fn mark_recovery_val(w: WorkIr, raw_id: u32, mut in_recovery: Vec<bool>) -> bool {
+    let changed = false
+    let n_nodes = in_recovery.len()
+    let v = w_canon(w, raw_id)
+    if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes && !in_recovery[v.to_u64()] {
+        in_recovery[v.to_u64()] = true
+        changed = true
+    }
+    if v != jolt.opt.ir.NO_ID && v.to_u64() < w.nodes.len() {
+        let u = unwrap_box_node(w, v)
+        if u != jolt.opt.ir.NO_ID && u.to_u64() < n_nodes && !in_recovery[u.to_u64()] {
+            in_recovery[u.to_u64()] = true
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn mark_recovery_vclosure(
+    w: WorkIr,
+    start: u64,
+    cnt: u64,
+    mut in_recovery: Vec<bool>,
+    depth: u32
+) {
+    if depth > 16u32 || start + 3u64 + cnt > w.operands.len() { return }
+    for k in 0..cnt {
+        let entry = w.operands[start + 3u64 + k]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= w.operands.len() {
+                let child_cnt = w.operands[child_sp + 2u64].to_u64()
+                mark_recovery_vclosure(w, child_sp, child_cnt, mut in_recovery, depth + 1u32)
+            }
+        } else {
+            let _ = mark_recovery_val(w, entry, mut in_recovery)
+        }
+    }
+}
+
+priv fn collect_recovery_nodes(w: WorkIr) -> Vec<bool> {
+    let n_nodes = w.nodes.len()
+    let in_recovery: Vec<bool> = Vec.with_capacity(n_nodes)
+    for _ in 0..n_nodes { in_recovery.push(false) }
+    for ri in 0..w.recovery.len() {
+        let rec = w.recovery[ri]
+        if rec.kind is .NodeVal {
+            let _ = mark_recovery_val(w, rec.value_id, mut in_recovery)
+        } else if rec.kind is .VirtualVec3 {
+            let start = rec.value_id.to_u64()
+            for k in 0..rec.aux.to_u64() {
+                if start + k < w.operands.len() {
+                    let _ = mark_recovery_val(w, w.operands[start + k], mut in_recovery)
+                }
+            }
+        } else if rec.kind is .VirtualRecord {
+            let start = rec.value_id.to_u64()
+            for k in 0..rec.aux.to_u64() {
+                if start + 1u64 + k < w.operands.len() {
+                    let _ = mark_recovery_val(w, w.operands[start + 1u64 + k], mut in_recovery)
+                }
+            }
+        } else if rec.kind is .VirtualClosure {
+            mark_recovery_vclosure(w, rec.value_id.to_u64(), rec.aux.to_u64(), mut in_recovery, 0u32)
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0..w.blk_edges.len() {
+            for ei in 0..w.blk_edges[bi].len() {
+                let tgt = w.blk_edges[bi][ei].target.to_u64()
+                if tgt >= w.blk_params.len() { continue }
+                let n_args = w.blk_edges[bi][ei].args.len()
+                let n_params = w.blk_params[tgt].len()
+                let lim = if n_args < n_params { n_args } else { n_params }
+                for ai in 0..lim {
+                    let pid = w.blk_params[tgt][ai].to_u64()
+                    if pid < n_nodes && in_recovery[pid] {
+                        if mark_recovery_val(w, w.blk_edges[bi][ei].args[ai], mut in_recovery) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move in_recovery
+}
+
 priv fn gvn_dfs_block(
     mut w: WorkIr,
     b: u32,
     dom_children: [Vec<u32>],
+    in_recovery: [bool],
     mut table: Map<GvnKey, u32>,
     mut undo_keys: Vec<GvnKey>,
     epoch_in: u16
@@ -4404,6 +4519,10 @@ priv fn gvn_dfs_block(
             continue
         }
 
+        if nid.to_u64() < in_recovery.len() && in_recovery[nid.to_u64()] && op_may_box_on_recovery(w, nid) {
+            continue
+        }
+
         let opid = opcode_gvn_id(n.op)
         if opid == 0u16 { continue }
         let is_mem = opid >= 81u16 && opid <= 86u16
@@ -4422,7 +4541,7 @@ priv fn gvn_dfs_block(
     }
 
     for ci in 0..dom_children[bu].len() {
-        gvn_dfs_block(mut w, dom_children[bu][ci], dom_children, mut table, mut undo_keys, epoch)
+        gvn_dfs_block(mut w, dom_children[bu][ci], dom_children, in_recovery, mut table, mut undo_keys, epoch)
     }
 
     if b != 0u32 {
@@ -4992,9 +5111,10 @@ priv fn pass_gvn_dce(vm: jolt.vm.eval.Vm, mut w: WorkIr) {
             dom_children[p.to_u64()].push(b)
         }
     }
+    let in_recovery = collect_recovery_nodes(w)
     let table: Map<GvnKey, u32> = Map.new()
     let undo_keys: Vec<GvnKey> = []
-    gvn_dfs_block(mut w, 0u32, dom_children, mut table, mut undo_keys, 0u16)
+    gvn_dfs_block(mut w, 0u32, dom_children, in_recovery.view_of(), mut table, mut undo_keys, 0u16)
     ensure_apply_fwd(mut w)
     pass_dce(vm, mut w, true)
 }

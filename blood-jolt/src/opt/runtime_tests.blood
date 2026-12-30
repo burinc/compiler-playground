@@ -1629,6 +1629,15 @@ test "opt_runtime_closure_review_regressions_s1_s2_s3" {
     (if flag
       (+ (f) 1.0)
       (try (identical? d (f)) (catch Exception _ false)))))
+
+(defn s6-distinct-boxes [b flag]
+  (let [x (* b b)
+        y (* b b)
+        f (fn [] x)]
+    (if flag
+      (+ (f) 0)
+      (try [(identical? x (f)) (identical? y (f))]
+           (catch Exception _ [false true])))))
 """)
             let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
             opts.profitability_gate = true
@@ -1739,6 +1748,21 @@ test "opt_runtime_closure_review_regressions_s1_s2_s3" {
             assert opt.stats.entries > e_s3d
             assert jolt.vm.ops.is_double_val(vm.heap, s3d_t)
             assert s3d_f.is_bool() && s3d_f.as_bool()
+
+            // S6: Distinct potentially heap-boxed arithmetic expressions must not be merged by GVN across recovery identity checks.
+            let pid_s6 = find_var_proto_id(vm, "user", "s6-distinct-boxes")
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_s6)
+            let e_s6 = opt.stats.entries
+            let (s6_big, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s6-distinct-boxes", [vbig, f_false], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, s6_big)
+            assert opt.stats.entries > e_s6
+            let (s6_small, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "s6-distinct-boxes", [v10, f_false], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, s6_small)
+            let exp_s6_big = eval_clj(mut vm, mut rt, "[true false]")
+            jolt.vm.heap.push_root(mut vm.heap, exp_s6_big)
+            let exp_s6_small = eval_clj(mut vm, mut rt, "[true true]")
+            assert jolt.vm.ops.equiv(vm.heap, s6_big, exp_s6_big)
+            assert jolt.vm.ops.equiv(vm.heap, s6_small, exp_s6_small)
 
             jolt.vm.heap.pop_roots(mut vm.heap, saved)
         }
