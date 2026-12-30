@@ -525,6 +525,9 @@ priv fn an_object_methods(
                 match an_resolve(mut a, arg, name)? {
                     .Global(g) => {
                         if !an_has_protocol(a, g.index) {
+                            if a.allow_late_bindings {
+                                a.needs_coordinator_bail = true
+                            }
                             fail an_error(a, arg, .InvalidForm("method requires a declared protocol"))
                         }
                         has_proto = true

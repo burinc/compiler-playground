@@ -99,7 +99,7 @@
   (let [p (plan/compute-plan {:event "pull_request"
                               :ref "refs/pull/19/merge"
                               :labels []
-                              :files ["benchmarks/compiler.md"]})]
+                              :files ["benchmarks/README.md"]})]
     (is (false? (:full p)))
     (is (false? (:blood p)))
     (is (false? (:wasm p)))

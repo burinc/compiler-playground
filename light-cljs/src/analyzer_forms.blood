@@ -73,6 +73,9 @@ priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId)
     let found = false
     while !pending.is_empty() {
         let value = pending.pop() catch { std.NotFound { .. } => break }
+        // A Var can point at metadata from the shared program. Only this
+        // overlay's own forms can introduce a new definition group.
+        if value.index < a.base_exprs { continue }
         let kind = a.program.exprs[an_expr_idx(a, value)].kind
         match kind {
             .Fn(_) | .Reify(_) | .DefType(_) | .ExtendType(_) => continue
@@ -84,9 +87,7 @@ priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId)
             }
             _ => ()
         }
-        light_cljs.program_fragment.visit_children(a.program, kind, { child =>
-            pending.push(child)
-        })
+        light_cljs.program_fragment.push_children_fast(a.program, kind, mut pending)
     }
     if found {
         let _ = a.reader_gen.next_binding()
@@ -4894,6 +4895,13 @@ priv fn an_resolve(
                         }
                         .None => ()
                     }
+                    if a.allow_late_bindings && r.ns != a.ns {
+                        let g = an_reserve_global(mut a, r.ns, r.original, id)
+                        if g.index >= a.base_globals {
+                            an_late_binding(mut a, g)
+                            return .Global(g)
+                        }
+                    }
                     fail an_error(a, id, .UnresolvedSymbol(name.clone()))
                 }
                 (a.ns.clone(), name.clone())
@@ -4915,7 +4923,7 @@ priv fn an_resolve(
     if qualified.is_none() && name.contains(".") {
         if an_rsplit_once_byte(name, '.') is .Some((prefix, member)) {
             if member.len() > 0 {
-                let loaded = prefix == a.ns || an_has_loaded_namespace(mut a, prefix)
+                let loaded = prefix == a.ns || (a.allow_late_bindings && an_required(a, prefix)) || an_has_loaded_namespace(mut a, prefix)
                 if loaded {
                     return an_resolve(mut a, id, "$prefix/$member")?
                 }
@@ -4928,6 +4936,13 @@ priv fn an_resolve(
     }
     if an_metadata_is(a, id, "cljs.analyzer/no-resolve", "true") {
         return .Global(an_reserve_global(mut a, target_ns, target_sym, id))
+    }
+    if a.allow_late_bindings && target_ns != a.ns && an_required(a, target_ns) {
+        let g = an_reserve_global(mut a, target_ns, target_sym, id)
+        if g.index >= a.base_globals {
+            an_late_binding(mut a, g)
+            return .Global(g)
+        }
     }
     an_warn(mut a, id, "undeclared-var", "Use of undeclared Var $target_ns/$target_sym")
     if a.options.warning_mode {
@@ -5371,6 +5386,8 @@ priv fn an_case_build(
                 let nm = an_spelling(a, tnid)
                 match try an_resolve(mut a, tnid, nm) {
                     .Ok(.Global(g)) => {
+                        // A pending ^:const must not become a literal symbol.
+                        if an_is_late_binding(a, g) { a.needs_coordinator_bail = true }
                         let val = an_push(mut a, .Global(g), a.syntax.nodes[tnid.index].span, .Value)
                         if an_case_constant(a, val) {
                             constants.insert(tnid, val)
@@ -6106,6 +6123,13 @@ priv fn an_reflected_macro(a: Analyzer, requested: str) -> Option<(str, str)> ne
     .None
 }
 
+// Relocation can patch an ordinary reference but cannot reconstruct the
+// metadata captured by var and resolve before the provider was published.
+priv fn an_var_metadata(mut a: Analyzer, g: light_cljs.ir.GlobalId) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase } {
+    if an_is_late_binding(a, g) { a.needs_coordinator_bail = true }
+    an_global_meta(a, g.index)
+}
+
 priv fn an_var_form(
     mut a: Analyzer,
     id: katamari.syntax.NodeId,
@@ -6141,7 +6165,7 @@ priv fn an_var_form(
     let (ns_s, bname, meta_opt): (str, str, Option<light_cljs.ir.ExprId>) = match resolved {
         .Global(g) => {
             let (b_ns, b_name) = an_global_ns_name(a, g.index)
-            let b_meta = an_global_meta(a, g.index)
+            let b_meta = an_var_metadata(mut a, g)
             match an_rsplit_once_byte(b_name, '.') {
                 .Some((hns, hnm)) => {
                     for _ in 0..2 {
@@ -6241,7 +6265,7 @@ priv fn an_resolve_form(
         }
         .Global(g) => {
             let (b_ns, b_name) = an_global_ns_name(a, g.index)
-            let b_meta = an_global_meta(a, g.index)
+            let b_meta = an_var_metadata(mut a, g)
             let v = an_push(mut a, .Global(g), a.syntax.nodes[sym_nid.index].span, .Value)
             let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
             a.program.named_literals.push(light_cljs.ir.NamedLiteral {
@@ -6386,6 +6410,9 @@ priv fn an_assignment_target(
     }
     match a.program.exprs[an_expr_idx(a, target)].kind {
         .Global(g) => {
+            if an_is_late_binding(a, g) {
+                let _ = a.late_writes.insert(g.index - a.base_globals)
+            }
             if an_global_flags(a, g.index).constant {
                 fail an_error(a, node, .InvalidForm("Can't set! a constant"))
             }

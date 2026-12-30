@@ -67,6 +67,7 @@
   (or (str/starts-with? f "site/")
       (str/starts-with? f "docs/")
       (= f "README.md")
+      (= f "benchmarks/oss-apps/README.md")
       (= f "benchmarks/three-way-comparison.md")))
 
 (defn compute-plan

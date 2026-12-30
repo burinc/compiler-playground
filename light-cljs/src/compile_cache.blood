@@ -5,7 +5,7 @@ namespace light_cljs.compile_cache
 // `compile_stats` (port of the core serial path of `src/compile_cache.rs`).
 
 // Blood's semantic key format is distinct from the shared wire schema.
-priv const FORMAT_VERSION: u64 = 3
+priv const FORMAT_VERSION: u64 = 4
 pub const DEFAULT_DIR: str = ".light-cljs/cache"
 pub const LOOKUP_WINDOW_MAX_NS: u64 = 1024
 pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 134217728
@@ -925,18 +925,18 @@ priv fn fingerprint_bundle_forms(
     let retained = std.bytes.Bytes.new()
     for i in 0..headers.len() {
         let sp = forms[i]
-        // Other forms are already retained in full by the interface.
-        let text: view str = src.text[sp.start..sp.end]
-        if !text.starts_with("(defn ") && !text.starts_with("(defn- ") { continue }
-        let stop = if keep.contains(i) { sp.end } else { headers[i] }
-        retained.push_byte(if keep.contains(i) { 1 } else { 0 })
+        // Methods may read ordinary data Vars whose initializers are
+        // opaque to runtime callers. Retain them in the bundle key.
+        let full = keep.contains(i)
+        let stop = if full { sp.end } else { headers[i] }
+        retained.push_byte(if full { 1 } else { 0 })
         append_form(mut retained, src.text[sp.start..stop])
     }
     fp.digest(light_cljs.cache_key.fast_digest(retained.view_of()))
 }
 
 // Retain token boundaries while ignoring comments. The parser has already
-// excluded ordinary defn bodies and supplied every arity's argument vector.
+// excluded ordinary defn bodies and closed collection initializers.
 priv fn append_form(mut data: std.bytes.Bytes, text: str) {
     let tok = katamari.tokenizer.Tokenizer.new()
     while tok.next(text) is .Some(t) {
