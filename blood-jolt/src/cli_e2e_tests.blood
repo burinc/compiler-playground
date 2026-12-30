@@ -1240,3 +1240,32 @@ test "cli_compile_require_native_failure_modes" {
     }
     } }
 }
+
+test "jolt_cli_e2e_main_aliases" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_alias_")?
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        assert (try std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "extra/app"))).is_ok()
+        assert (try std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "lib/src"))).is_ok()
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), """
+            {:aliases {:deps {:extra-deps {demo/lib {:local/root "lib"}} :main-opts ["-e" ":old"]}
+                       :check {:extra-paths ["extra"] :main-opts ["-m" "app.check" "first"]}
+                       :expr {:main-opts ["-e" "(vec *command-line-args*)"]}}}
+            """)
+        write_text_checked(std.path.join(tmp.path(), "extra/app/check.clj"),
+            "(ns app.check (:require [helper :as h])) (defn -main [& xs] (println h/answer (vec xs)))")
+        write_text_checked(std.path.join(tmp.path(), "lib/src/helper.clj"), "(ns helper) (def answer 42)")
+        let cases: Vec<Vec<str>> = [["-M:deps:check", "--help", "x"], ["-A:deps", "-M:check", "--help", "x"]]
+        for args in cases {
+            let (code, out, err) = run_captured(args, tmp.path(), cfg, "")
+            assert_msg(code == 0 && out == "42 [first --help x]\n", "alias: $code $out $err")
+        }
+        let (code, out, err) = run_captured(["-M:expr", "arg"], tmp.path(), cfg, "")
+        assert_msg(code == 0 && out == "[\"arg\"]\n", "expression: $out $err")
+        let (bad, _, msg) = run_captured(["-M:missing"], tmp.path(), cfg, "")
+        assert_msg(bad != 0 && msg.contains("unknown alias :missing"), "missing alias: $msg")
+        tmp.close()?
+    }
+    } }
+}

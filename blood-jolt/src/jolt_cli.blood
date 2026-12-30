@@ -73,6 +73,7 @@ pub enum CliMode {
 pub struct ParsedCli {
     pub mode: CliMode
     pub aliases: Vec<str>
+    pub main_args: Option<Vec<str>>
     pub sdeps: Option<str>
     pub source_paths: Vec<str>
     pub deps_file: Option<str>
@@ -138,6 +139,7 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
     let parsed = ParsedCli {
         mode: .Repl
         aliases: []
+        main_args: .None
         sdeps: .None
         source_paths: []
         deps_file: .None
@@ -357,7 +359,17 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                 i += 1
                 continue
             }
-            if tok == "-A" || tok == "--deps-alias" || tok == "-M" {
+            if tok == "-M" || tok.starts_with("-M:") {
+                // Defer interpretation of the remaining argv until :main-opts
+                // are known. Even flags like --help may belong to the program.
+                if tok != "-M" {
+                    let tail: view str = tok[3..tok.len()]
+                    push_aliases(mut parsed.aliases, tail.to_owned())
+                }
+                parsed.main_args = .Some(rest_args(args, i + 1))
+                return move parsed
+            }
+            if tok == "-A" || tok == "--deps-alias" {
                 if i + 1 >= args.len() {
                     parsed.mode = .Error { message: "missing alias argument after '$tok'" }
                     return move parsed
@@ -367,12 +379,6 @@ pub fn parse_cli_args(args: [str]) -> ParsedCli {
                 continue
             }
             if tok.starts_with("-A:") {
-                let tail: view str = tok[3..tok.len()]
-                push_aliases(mut parsed.aliases, tail.to_owned())
-                i += 1
-                continue
-            }
-            if tok.starts_with("-M:") {
                 let tail: view str = tok[3..tok.len()]
                 push_aliases(mut parsed.aliases, tail.to_owned())
                 i += 1
@@ -513,6 +519,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     text.push("  --version, -V           Print version information\n")
     text.push("  --help, -h              Print this help message\n\n")
     text.push("Options:\n")
+    text.push("  -M:alias[:alias...]     Run alias :main-opts with trailing arguments\n")
     text.push("  -A:alias, --deps-alias  Activate deps.edn alias(es)\n")
     text.push("  -Sdeps EDN              Inline deps.edn override map\n")
     text.push("  --source-paths PATHS    Override source roots (colon-separated)\n")
@@ -544,83 +551,14 @@ priv fn push_unique_root(mut out: Vec<str>, root: str) {
     out.push(root.clone())
 }
 
-priv fn join_root_path(base_dir: str, rel: str) -> str {
-    if rel.starts_with("/") || base_dir.is_empty() || base_dir == "." {
-        if rel.starts_with("/") || rel.starts_with("./") {
-            return rel.clone()
-        }
-        return "./$rel"
+priv fn resolve_cli_project(project_dir: str, parsed: ParsedCli) -> Result<jolt.comp.deps.ResolvedProject, str> needs { std.sys.Fs } {
+    if parsed.has_source_paths_flag || parsed.no_deps {
+        let roots: Vec<str> = []
+        for p in parsed.source_paths { push_unique_root(mut roots, p) }
+        if roots.is_empty() { roots.push(project_dir.clone()) }
+        return .Ok(jolt.comp.deps.ResolvedProject { roots: move roots, main_opts: [] })
     }
-    std.path.join(base_dir, rel)
-}
-
-priv fn resolve_roots_from_deps_file(deps_path: str, aliases: [str]) -> Vec<str> needs { std.sys.Fs } {
-    let base_dir = std.path.parent(deps_path) catch { NotFound { .. } => "." }
-    let src = std.sys.Fs.read_text(deps_path) catch {
-        std.sys.IoError { .. } => return [base_dir],
-        std.Malformed { .. } => return [base_dir]
-    }
-    let cfg = match jolt.comp.deps.parse_deps_edn(src) {
-        .Ok(c) => move c
-        .Err(_) => return [base_dir]
-    }
-    let active_paths: Vec<str> = []
-    for p in cfg.paths {
-        active_paths.push(p.clone())
-    }
-    for ep in cfg.extra_paths {
-        push_unique_root(mut active_paths, ep)
-    }
-    for al in aliases {
-        let key = if al.starts_with(":") {
-            let t: view str = al[1..al.len()]
-            t.to_owned()
-        } else {
-            al.clone()
-        }
-        if cfg.aliases.get_view(key) is .Some(ac) {
-            if ac.replace_paths is .Some(rps) {
-                active_paths.clear()
-                for rp in rps {
-                    active_paths.push(rp.clone())
-                }
-            }
-            for ep in ac.extra_paths {
-                push_unique_root(mut active_paths, ep.clone())
-            }
-        }
-    }
-    let out: Vec<str> = []
-    for p in active_paths {
-        push_unique_root(mut out, join_root_path(base_dir, p))
-    }
-    for lr in cfg.local_roots {
-        push_unique_root(mut out, join_root_path(base_dir, lr))
-    }
-    if out.is_empty() {
-        out.push(base_dir)
-    }
-    move out
-}
-
-pub fn resolve_roots_for_cli(project_dir: str, parsed: ParsedCli) -> Vec<str> needs { std.sys.Fs } {
-    if parsed.has_source_paths_flag {
-        if parsed.source_paths.is_empty() {
-            return [project_dir.clone()]
-        }
-        let out: Vec<str> = []
-        for p in parsed.source_paths {
-            push_unique_root(mut out, p)
-        }
-        return move out
-    }
-    if parsed.no_deps {
-        return [project_dir.clone()]
-    }
-    if parsed.deps_file is .Some(df) {
-        return resolve_roots_from_deps_file(df, parsed.aliases.view_of())
-    }
-    jolt.comp.deps.resolve_source_roots(project_dir, parsed.aliases.view_of(), parsed.sdeps)
+    jolt.comp.deps.resolve_project(project_dir, parsed.deps_file, parsed.aliases.view_of(), parsed.sdeps)
 }
 
 pub fn format_path_output(roots: [str]) -> str {
@@ -3412,28 +3350,32 @@ pub fn run_jolt_cli_in_dir(
     env_cfg: CliEnvConfig
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath, std.Unsafe } {
     let parsed = parse_cli_args(args.view_of())
-    match parsed.mode {
-        .Help => {
-            print_help()
-            return 0
-        }
-        .Version => {
-            write_stdout_line(JOLT_VERSION)
-            return 0
-        }
-        .Error { message } => {
-            std.sys.Stdio.eprintln("error: $message")
+    if parsed.mode is .Help { print_help(); return 0 }
+    if parsed.mode is .Version { write_stdout_line(JOLT_VERSION); return 0 }
+    if parsed.mode is .Error { message } { std.sys.Stdio.eprintln("error: $message"); return 2 }
+    let project = match resolve_cli_project(project_dir, parsed) {
+        .Ok(p) => move p
+        .Err(message) => { std.sys.Stdio.eprintln("error: $message"); return 2 }
+    }
+    if parsed.main_args is .Some(tail) {
+        let opts = move project.main_opts
+        for arg in tail { opts.push(arg.clone()) }
+        let expanded = parse_cli_args(opts.view_of())
+        if expanded.main_args.is_some() {
+            std.sys.Stdio.eprintln("error: nested -M in :main-opts")
             return 2
         }
-        .PrintPath => {
-            let roots = resolve_roots_for_cli(project_dir, parsed)
-            write_stdout_line(format_path_output(roots.view_of()))
-            return 0
-        }
+        parsed.mode = move expanded.mode
+    }
+    let roots = move project.roots
+    match parsed.mode {
+        .Help => { print_help(); return 0 }
+        .Version => { write_stdout_line(JOLT_VERSION); return 0 }
+        .Error { message } => { std.sys.Stdio.eprintln("error: $message"); return 2 }
+        .PrintPath => { write_stdout_line(format_path_output(roots.view_of())); return 0 }
         _ => ()
     }
 
-    let roots = resolve_roots_for_cli(project_dir, parsed)
     let cache_cfg = make_cache_cfg(env_cfg)
     let env_map = std.sys.Env.snapshot()
     let cfg = CliLoaderConfig {

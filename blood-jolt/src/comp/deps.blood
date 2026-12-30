@@ -9,6 +9,7 @@ pub struct AliasConfig {
     pub extra_paths: Vec<str>
     pub replace_paths: Option<Vec<str>>
     pub main_opts: Vec<str>
+    pub has_main_opts: bool
     pub exec_fn: Option<str>
 }
 
@@ -17,6 +18,7 @@ priv fn empty_alias_config() -> AliasConfig {
         extra_paths: []
         replace_paths: .None
         main_opts: []
+        has_main_opts: false
         exec_fn: .None
     }
 }
@@ -418,6 +420,7 @@ priv fn parse_alias_entry(
                 cfg.replace_paths = .Some(move ps)
             } else if k == "main-opts" {
                 let opts = parse_string_vec(tree, bytes, val_id, ":main-opts")?
+                cfg.has_main_opts = true
                 cfg.main_opts = move opts
             } else if k == "exec-fn" {
                 if symbol_text(tree, bytes, val_id) is .Some(sym) {
@@ -642,6 +645,7 @@ priv fn clone_alias_config(a: AliasConfig) -> AliasConfig {
         extra_paths: move ep
         replace_paths: move rp
         main_opts: move mo
+        has_main_opts: a.has_main_opts
         exec_fn: move ef
     }
 }
@@ -681,6 +685,22 @@ priv fn collect_local_root_paths(
     }
 }
 
+pub struct ResolvedProject {
+    pub roots: Vec<str>
+    pub main_opts: Vec<str>
+}
+
+pub fn resolve_source_roots(
+    project_dir: str,
+    aliases: [str],
+    sdeps_override: Option<str>
+) -> Vec<str> needs { std.sys.Fs } {
+    match resolve_project(project_dir, .None, aliases, sdeps_override) {
+        .Ok(project) => move project.roots
+        .Err(_) => []
+    }
+}
+
 /// Resolve ordered, normalized source roots for `project_dir`, applying
 /// `aliases` and an optional `-Sdeps` EDN override string.
 ///
@@ -689,41 +709,50 @@ priv fn collect_local_root_paths(
 /// 2. Top-level `:extra-paths`
 /// 3. Combined alias `:replace-paths` if present, else `:paths` (default `["src"]`)
 /// 4. Transitive `:local/root` dependency `:paths` (default `["src"]` per local root)
-pub fn resolve_source_roots(
+pub fn resolve_project(
     project_dir: str,
+    deps_file: Option<str>,
     aliases: [str],
     sdeps_override: Option<str>
-) -> Vec<str> needs { std.sys.Fs } {
-    let merged = match read_deps_file_if_present(project_dir) {
-        .Some(p) => move p
-        .None => ParsedDeps.empty()
+) -> Result<ResolvedProject, str> needs { std.sys.Fs } {
+    let file = match deps_file {
+        .Some(path) => resolve_against(project_dir, path)
+        .None => resolve_against(project_dir, "deps.edn")
     }
+    let base = std.path.parent(file) catch { NotFound { .. } => "." }
+    let merged = if deps_file.is_some() || fs_exists(file) {
+        let text = std.sys.Fs.read_text(file) catch {
+            std.sys.IoError { .. } => return .Err("cannot read $file")
+            std.Malformed { .. } => return .Err("invalid UTF-8 in $file")
+        }
+        parse_deps_edn_raw(text)?
+    } else { ParsedDeps.empty() }
 
     if sdeps_override is .Some(sdeps_src) {
-        if parse_deps_edn_raw(sdeps_src) is .Ok(ov) {
-            if ov.has_paths {
-                merged.config.paths = move ov.config.paths
-                merged.has_paths = true
+        let ov = parse_deps_edn_raw(sdeps_src)?
+        if ov.has_paths {
+            merged.config.paths = move ov.config.paths
+            merged.has_paths = true
+        }
+        extend_unique(mut merged.config.extra_paths, ov.config.extra_paths.view_of())
+        extend_unique(mut merged.config.local_roots, ov.config.local_roots.view_of())
+        let akeys = ov.config.aliases.keys_view()
+        for i in 0..akeys.len() {
+            let k = akeys[i].clone()
+            if ov.config.aliases.get_view(k) is .Some(ac) {
+                merged.config.aliases.insert(k.clone(), clone_alias_config(ac))
             }
-            extend_unique(mut merged.config.extra_paths, ov.config.extra_paths.view_of())
-            extend_unique(mut merged.config.local_roots, ov.config.local_roots.view_of())
-            let akeys = ov.config.aliases.keys_view()
-            for i in 0..akeys.len() {
-                let k = akeys[i].clone()
-                if ov.config.aliases.get_view(k) is .Some(ac) {
-                    merged.config.aliases.insert(k.clone(), clone_alias_config(ac))
+            if ov.alias_local_roots.get_view(k) is .Some(alr) {
+                let copy: Vec<str> = Vec.with_capacity(alr.len())
+                for j in 0..alr.len() {
+                    copy.push(alr[j].clone())
                 }
-                if ov.alias_local_roots.get_view(k) is .Some(alr) {
-                    let copy: Vec<str> = Vec.with_capacity(alr.len())
-                    for j in 0..alr.len() {
-                        copy.push(alr[j].clone())
-                    }
-                    merged.alias_local_roots.insert(move k, move copy)
-                }
+                merged.alias_local_roots.insert(move k, move copy)
             }
         }
     }
 
+    let main_opts: Vec<str> = []
     let alias_extra_paths: Vec<str> = []
     let alias_replace_paths: Option<Vec<str>> = .None
     let active_local_roots: Vec<str> = []
@@ -732,6 +761,11 @@ pub fn resolve_source_roots(
     for i in 0..aliases.len() {
         let key = strip_leading_colon(aliases[i])
         if merged.config.aliases.get_view(key) is .Some(ac) {
+            // Paths accumulate, but the last alias that specifies :main-opts wins.
+            if ac.has_main_opts {
+                main_opts.clear()
+                for opt in ac.main_opts { main_opts.push(opt.clone()) }
+            }
             extend_unique(mut alias_extra_paths, ac.extra_paths.view_of())
             if ac.replace_paths is .Some(rp) {
                 match alias_replace_paths {
@@ -748,7 +782,7 @@ pub fn resolve_source_roots(
                     }
                 }
             }
-        }
+        } else { return .Err("unknown alias :$key") }
         if merged.alias_local_roots.get_view(key) is .Some(alr) {
             extend_unique(mut active_local_roots, alr.view_of())
         }
@@ -756,36 +790,36 @@ pub fn resolve_source_roots(
 
     let roots: Vec<str> = []
     for i in 0..alias_extra_paths.len() {
-        push_unique(mut roots, resolve_against(project_dir, alias_extra_paths[i]))
+        push_unique(mut roots, resolve_against(base, alias_extra_paths[i]))
     }
     for i in 0..merged.config.extra_paths.len() {
-        push_unique(mut roots, resolve_against(project_dir, merged.config.extra_paths[i]))
+        push_unique(mut roots, resolve_against(base, merged.config.extra_paths[i]))
     }
     match alias_replace_paths {
         .Some(rp) => {
             for i in 0..rp.len() {
-                push_unique(mut roots, resolve_against(project_dir, rp[i]))
+                push_unique(mut roots, resolve_against(base, rp[i]))
             }
         }
         .None => {
             if merged.has_paths {
                 for i in 0..merged.config.paths.len() {
-                    push_unique(mut roots, resolve_against(project_dir, merged.config.paths[i]))
+                    push_unique(mut roots, resolve_against(base, merged.config.paths[i]))
                 }
             } else {
-                push_unique(mut roots, resolve_against(project_dir, "src"))
+                push_unique(mut roots, resolve_against(base, "src"))
             }
         }
     }
 
     let visited: Set<str> = Set.new()
-    let _ = visited.insert(normalize_path(project_dir))
+    let _ = visited.insert(normalize_path(base))
     for i in 0..active_local_roots.len() {
-        let local_dir = resolve_against(project_dir, active_local_roots[i])
+        let local_dir = resolve_against(base, active_local_roots[i])
         collect_local_root_paths(local_dir, mut visited, mut roots)
     }
 
-    roots
+    .Ok(ResolvedProject { roots: move roots, main_opts: move main_opts })
 }
 
 // ---------------------------------------------------------------------------
