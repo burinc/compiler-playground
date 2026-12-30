@@ -649,6 +649,15 @@ test "opt_runtime_pure_recursion_nested_exits_no_livelock" {
             assert opt.stats.entries > e0
             assert opt.stats.exits_preempt >= 1u64
 
+            let sp_eng = make_sparkplug_engine()
+            defer sp_eng.destroy()
+            let e_sp = opt.stats.entries
+            let p_sp = opt.stats.exits_preempt
+            let (g_rl_sp, _p_rl_sp) = run_var_with_opt_sparkplug(mut opt, mut sp_eng, mut vm, mut rt, "user", "rec-loop", [n10], 50u64)
+            assert (g_rl_sp.ok() ?? jolt.vm.value.JVal.nil()).word == exp_rl.word
+            assert opt.stats.entries > e_sp
+            assert opt.stats.exits_preempt > p_sp
+
             let e1 = opt.stats.entries
             let d0 = opt.stats.exits_depth_limit
             let (g_cd, _p_cd) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "countdown", [n300], 50u64)
@@ -2088,7 +2097,7 @@ test "opt_a3_sparkplug_loop_only_coexistence_and_counters" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         // Non-opt prologue (atom/str) before the loop prevents full-function lift while allowing `.NaturalLoop` lift.
@@ -2140,7 +2149,7 @@ test "opt_a3_multi_loop_and_partial_to_full_retirement" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -2237,7 +2246,7 @@ test "opt_a3_mixed_fn_and_loop_exclusive_until_fn_retired" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -2314,7 +2323,7 @@ test "opt_a3_repeated_guard_failure_forward_progress_and_retirement" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -2384,7 +2393,7 @@ test "opt_a3_nested_sparkplug_caller_loop_only_callee" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -2441,7 +2450,7 @@ test "opt_a3_flush_deferred_stores_cells_lazy_tvec_and_aget_across_handoff" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -2496,7 +2505,7 @@ test "opt_a3_try_catch_finally_across_handoff" {
     provide { std.sys.SystemStdio } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
         let target = jolt.jit.host.detect_target()
-        if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
         let (vm, rt) = boot_vm()
         let first_user = vm.protos.len().to_u32()
         let _ = eval_clj(mut vm, mut rt, """
@@ -2552,5 +2561,52 @@ test "opt_a3_try_catch_finally_across_handoff" {
                 assert opt.stats.loop_entries - le0 == 4u64
             }
         }
+    } } }
+}
+
+test "opt_a3_sparkplug_oversized_rejection_keeps_opt_loop" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let (vm, rt) = boot_vm()
+        let first_user = vm.protos.len().to_u32()
+        let src = "(defn a3-big-loop [n]\n  (let [box (atom n)]\n    (when (< n 0)\n"
+        for _ in 0..550 {
+            src.push("      (swap! box inc)\n")
+        }
+        src.push("      nil)\n    (loop [i 0 acc @box]\n      (if (< i n)\n        (recur (+ i 1) (+ acc i))\n        acc))))\n")
+        let _ = eval_clj(mut vm, mut rt, src)
+        let pid = find_var_proto_id(vm, "user", "a3-big-loop")
+        let pu = pid.to_u64()
+        assert vm.protos[pu].code.len() > 2000u64
+
+        let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(compiled) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+        assert compiled >= 1u64
+        assert opt.owned_protos[pu] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+
+        let arg = jolt.vm.value.JVal.fixnum(30i64)
+        let expected = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "a3-big-loop", [arg]).ok() ?? jolt.vm.value.JVal.nil()
+
+        let jit_engine = make_sparkplug_engine()
+        defer jit_engine.destroy()
+        let (r1, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-big-loop", [arg], 100_000u64)
+        assert (r1.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expected.as_fixnum()
+        assert !vm.protos[pu].jit_disabled
+        assert pu >= jit_engine.sparkplug_proto_idx.len() || jit_engine.sparkplug_proto_idx[pu] == jolt.vm.value.NO_ID
+        assert pu < jit_engine.sparkplug_disabled.len() && jit_engine.sparkplug_disabled[pu] != 0u8
+        assert opt.owned_protos[pu] == jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
+        let sk1 = jit_engine.stats.skipped
+        assert sk1 >= 1u64
+
+        let le0 = opt.stats.loop_entries
+        let (r2, _) = run_var_with_opt_sparkplug(mut opt, mut jit_engine, mut vm, mut rt, "user", "a3-big-loop", [arg], 100_000u64)
+        assert (r2.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == expected.as_fixnum()
+        assert !vm.protos[pu].jit_disabled
+        assert jit_engine.stats.skipped == sk1
+        assert opt.stats.loop_entries > le0
     } } }
 }

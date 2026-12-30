@@ -4352,7 +4352,6 @@ pub fn compile_sparkplug_x64_full(
                 let resume_lbl = a.new_label()
                 let can_tail_fuse = (i + 1u64 < insn_count)
                     && !is_jump_target[i + 1u64]
-                    && !plan.opt_header_flags[i + 1u64]
                     && match plan.insns[i + 1u64].op {
                         .Return { src } => src == base_reg
                         _ => false

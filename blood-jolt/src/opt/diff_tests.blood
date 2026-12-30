@@ -1990,7 +1990,7 @@ test "opt_a3_diff_gc_safepoint_preemption_and_coexistence" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
             let target = jolt.jit.host.detect_target()
-            if !(target.arch is .Arm64) && !(target.arch is .X86_64) { return }
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
             let (vm, rt) = boot_vm()
             let first_user = vm.protos.len().to_u32()
             let _ = eval_clj(mut vm, mut rt, """

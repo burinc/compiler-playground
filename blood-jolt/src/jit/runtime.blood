@@ -268,6 +268,7 @@ pub struct JitEngine {
     pub synced_var_gen: u64
     pub sparkplug_protos: Vec<SparkplugProto>
     pub sparkplug_proto_idx: Vec<u32>
+    pub sparkplug_disabled: Vec<u8>
     pub sparkplug_compiled_bits: Vec<u64>
     pub pure_host_flags: Vec<u8>
     pub sparkplug_helper_yields: u64
@@ -604,6 +605,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         synced_var_gen: 0u64
         sparkplug_protos: []
         sparkplug_proto_idx: []
+        sparkplug_disabled: []
         sparkplug_compiled_bits: []
         pure_host_flags: []
         sparkplug_helper_yields: 0u64
@@ -756,6 +758,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         synced_var_gen: 0u64
         sparkplug_protos: []
         sparkplug_proto_idx: []
+        sparkplug_disabled: []
         sparkplug_compiled_bits: []
         pure_host_flags: []
         sparkplug_helper_yields: 0u64
@@ -770,6 +773,7 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.compiled.clear()
     engine.sparkplug_protos.clear()
     engine.sparkplug_proto_idx.clear()
+    engine.sparkplug_disabled.clear()
     engine.sparkplug_compiled_bits.clear()
     engine.pure_host_flags.clear()
     engine.opt_owned_protos.clear()
@@ -6967,6 +6971,30 @@ pub fn jit_compile_sparkplug_proto_with_ics(
     finish_compile(mut proto, status)
 }
 
+priv fn sp_is_disabled(engine: JitEngine, pid: u32) -> bool {
+    let pu = pid.to_u64()
+    pu < engine.sparkplug_disabled.len() && engine.sparkplug_disabled[pu] != 0u8
+}
+
+priv fn sp_mark_disabled(mut engine: JitEngine, pid: u32) {
+    let pu = pid.to_u64()
+    let len = engine.sparkplug_disabled.len()
+    if pu >= len {
+        engine.sparkplug_disabled.reserve(pu + 1u64 - len)
+        for _ in len..=pu { engine.sparkplug_disabled.push(0u8) }
+    }
+    engine.sparkplug_disabled[pu] = 1u8
+}
+
+priv fn sp_reject_status(mut engine: JitEngine, pid: u32) -> Install {
+    if opt_proto_kind(engine.opt_owned_protos.view_of(), pid) == OPT_OWNED_LOOP {
+        sp_mark_disabled(mut engine, pid)
+        .Skipped
+    } else {
+        .Disable
+    }
+}
+
 priv fn compile_sparkplug(
     mut engine: JitEngine,
     proto: jolt.vm.bytecode.FnProto,
@@ -6977,12 +7005,12 @@ priv fn compile_sparkplug(
     if opt_blocks_sparkplug(engine.opt_owned_protos.view_of(), proto.id) {
         return .Skipped
     }
-    if !engine.enabled || !engine.sparkplug_enabled || (!(engine.target.arch is .Arm64) && !(engine.target.arch is .X86_64)) || proto.jit_disabled {
+    if !engine.enabled || !engine.sparkplug_enabled || (!(engine.target.arch is .Arm64) && !(engine.target.arch is .X86_64)) || proto.jit_disabled || sp_is_disabled(engine, proto.id) {
         return .Skipped
     }
     if proto.code.len() > 2000u64 {
         engine.stats.skipped += 1
-        return .Disable
+        return sp_reject_status(mut engine, proto.id)
     }
     if !ensure_sparkplug_stubs(mut engine) {
         return .Skipped
@@ -7007,13 +7035,13 @@ priv fn compile_sparkplug(
     let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan_with_opt_headers(proto, opt_headers.view_of()) else {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return .Disable
+        return sp_reject_status(mut engine, proto.id)
     }
     let prof = jolt.jit.plan.compute_sparkplug_profitable_entry_pcs(plan)
     if prof.is_empty() {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return .Disable
+        return sp_reject_status(mut engine, proto.id)
     }
     let has_opt_headers = !plan.opt_loop_headers.is_empty()
     let local_pc = if has_opt_headers { jolt.vm.value.NO_ID } else { jolt.jit.local_state.candidate(plan) }
@@ -7040,7 +7068,7 @@ priv fn compile_sparkplug(
             .Err(_) => {
                 engine.stats.skipped += 1
                 engine.stats.jit_ns += (std.perf.now_ns() - t0)
-                return .Disable
+                return sp_reject_status(mut engine, proto.id)
             }
         }
     } else if engine.target.arch is .X86_64 {
@@ -7055,13 +7083,13 @@ priv fn compile_sparkplug(
             .Err(_) => {
                 engine.stats.skipped += 1
                 engine.stats.jit_ns += (std.perf.now_ns() - t0)
-                return .Disable
+                return sp_reject_status(mut engine, proto.id)
             }
         }
     } else {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return .Disable
+        return sp_reject_status(mut engine, proto.id)
     }
     engine.next_sp_field_ic_seq = next_fic_seq
     let code_bytes = code.len()
@@ -7069,7 +7097,7 @@ priv fn compile_sparkplug(
     if base_addr == 0u64 || chunk_id == 0u64 {
         engine.stats.skipped += 1
         engine.stats.jit_ns += (std.perf.now_ns() - t0)
-        return .Disable
+        return sp_reject_status(mut engine, proto.id)
     }
     let fresh_abs: Vec<(u16, bool, u32, u64)> = Vec.with_capacity(fresh_rel.len())
     for i in 0..fresh_rel.len() {
@@ -8066,6 +8094,7 @@ priv fn prepare_sparkplug_closure_call_from_regs(
     let ar = vm.protos[callee_pu].arities[ai]
     if !sp_has_proto(engine, callee_pid)
         && !vm.protos[callee_pu].jit_disabled
+        && !sp_is_disabled(engine, callee_pid)
         && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
     {
         let _ = compile_vm_sparkplug(mut engine, mut vm, callee_pu)
@@ -11265,6 +11294,7 @@ priv fn prepare_sparkplug_closure_call(
     let ar = vm.protos[callee_pu].arities[ai]
     if !sp_has_proto(engine, callee_pid)
         && !vm.protos[callee_pu].jit_disabled
+        && !sp_is_disabled(engine, callee_pid)
         && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
     {
         let _ = compile_vm_sparkplug(mut engine, mut vm, callee_pu)
@@ -11502,6 +11532,7 @@ priv fn sp_enter_call_cc_oneshot(
         let ar = vm.protos[callee_pu].arities[ai]
         if !sp_has_proto(engine, callee_pid)
             && !vm.protos[callee_pu].jit_disabled
+            && !sp_is_disabled(engine, callee_pid)
             && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
         {
             let _ = compile_vm_sparkplug(mut engine, mut vm, callee_pu)
@@ -11644,6 +11675,7 @@ priv fn sp_enter_call_cc_multishot(
     let ar = vm.protos[callee_pu].arities[ai]
     if !sp_has_proto(engine, callee_pid)
         && !vm.protos[callee_pu].jit_disabled
+        && !sp_is_disabled(engine, callee_pid)
         && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
     {
         let _ = compile_vm_sparkplug(mut engine, mut vm, callee_pu)
@@ -13620,7 +13652,6 @@ priv fn sparkplug_run_seeded_burst(
             let frame_count = ((cur_fp - frame_base_ptr) / NF_BYTES) + 1u64
             last_fc = frame_count
             let top_off = (frame_count - 1u64) * NF_WORDS
-            let top_pid = (engine.burst_frames[top_off + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
             let bail_pc = engine.sp_ctx[jolt.jit.host.CTX_BAIL_PC].to_u32()
             let argc_hi = engine.burst_frames[top_off + NF_PC_ARGC] & 0xFFFF_FFFF_0000_0000u64
             engine.burst_frames[top_off + NF_PC_ARGC] = argc_hi | bail_pc.to_u64()
@@ -13634,8 +13665,6 @@ priv fn sparkplug_run_seeded_burst(
             engine.stats.native_steps += steps_used
             if entry_was_loop_only {
                 engine.stats.sp_loop_only_steps += steps_used
-            } else if opt_proto_kind(engine.opt_owned_protos.view_of(), top_pid) == OPT_OWNED_LOOP {
-                engine.stats.sp_loop_only_entries += 1u64
             }
             engine.stats.native_backedges += backedges
             engine.stats.sp_opt_header_handoffs += 1u64
@@ -14340,6 +14369,10 @@ priv fn invalidate_sparkplug_proto_for_opt(
 ) -> bool {
     let pu = pid.to_u64()
     let changed = false
+    if pu < engine.sparkplug_disabled.len() && engine.sparkplug_disabled[pu] != 0u8 {
+        engine.sparkplug_disabled[pu] = 0u8
+        changed = true
+    }
     let has_sp = pu < engine.sparkplug_proto_idx.len() && engine.sparkplug_proto_idx[pu] != jolt.vm.value.NO_ID
     let has_pt = pu < engine.proto_tbl_len && engine.proto_tbl[pu * PT_WORDS + PT_FLAGS] != 0u64
     let has_jit_entry = pu < vm.protos.len() && vm.protos[pu].jit_entry != 0u64
@@ -14925,7 +14958,7 @@ pub fn jit_run_scheduler_with_opt_ex(
                         let pu = proto_id.to_u64()
                         let sp_mode = engine.sparkplug_enabled && engine.immutable_protos && ((engine.target.arch is .Arm64) || (engine.target.arch is .X86_64))
                         let blocked = if sp_mode {
-                            opt_blocks_sparkplug(live.owned.view_of(), proto_id)
+                            opt_blocks_sparkplug(live.owned.view_of(), proto_id) || sp_is_disabled(engine, proto_id)
                         } else {
                             opt_owns_proto(live.owned.view_of(), proto_id)
                         }
@@ -15149,13 +15182,6 @@ pub fn jit_run_scheduler_with_opt_ex(
                         break
                     }
                     if opt_code == OPT_RES_FALLBACK_ONE {
-                        if opt_steps > 0u64 && slice_budget == 0u64 {
-                            poll_gc_driver(mut vm, slot, su, engine.immutable_protos, mut next_gc_poll_step, mut fast_cache.cache_epoch, driver)
-                            if jolt.vm.fiber.can_resume_fiber(vm, slot) {
-                                jolt.vm.fiber.enqueue_preempted(mut vm, slot)
-                            }
-                            break
-                        }
                         pending_res = jolt.vm.eval.step_current_fiber_one(mut vm, engine.hot_threshold)
                         if slice_budget > 0u64 { slice_budget -= 1u64 }
                         skip_jit_once = false
@@ -15175,6 +15201,7 @@ pub fn jit_run_scheduler_with_opt_ex(
                 let pu = pid.to_u64()
                 if pu < vm.protos.len() && !vm.protos[pu].jit_disabled && !opt_blocks_sparkplug(live.owned.view_of(), pid) {
                     if !sp_has_proto(engine, pid)
+                        && !sp_is_disabled(engine, pid)
                         && (vm.protos[pu].call_count >= engine.hot_threshold
                             || vm.protos[pu].backedge_count >= engine.hot_threshold)
                     {
