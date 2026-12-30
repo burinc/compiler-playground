@@ -768,6 +768,12 @@ priv fn check_snapshot_saveable_impl(
     let reasons: Vec<SnapshotRejectReason> = []
 
     // 1. Training side-effects marker var (`jolt.snapshot/*training-active*`).
+    if !rt.ffi.callbacks.is_empty() {
+        push_reason(mut reasons, .LiveHostResource {
+            slot_idx: 0u64
+            resource_name: "jolt.ffi callbacks (${rt.ffi.callbacks.len()})"
+        })
+    }
     if jolt.vm.var_ns.find_var(vm.env, RESTORE_HOOKS_NS, TRAINING_ACTIVE_VAR) is .Some(tvid) {
         let cell = vm.env.vars[tvid.to_u64()]
         if cell.is_bound

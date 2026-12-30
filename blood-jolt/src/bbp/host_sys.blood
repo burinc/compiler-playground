@@ -25,6 +25,26 @@ pub shareable extern service BbpHostSys {
     @indirect fn ptr_of_i32_mut(fp: u64, @ptr mut xs: [i32]) -> u64;
     @indirect fn ptr_of_i16_mut(fp: u64, @ptr mut xs: [i16]) -> u64;
     @indirect fn ptr_of_u8_mut(fp: u64, @ptr mut xs: [u8]) -> u64;
+    // jolt.ffi's libffi/dlopen bridge. Slices cross this boundary as (ptr, len).
+    fn ffi_open(path: [u8]) -> u64 = "jolt_ffi_open"
+    fn ffi_lookup(path: [u8], name: [u8], native_only: i32) -> u64 = "jolt_ffi_lookup"
+    fn ffi_write_text(dst: u64, text: [u8]) = "jolt_ffi_write_text"
+    fn ffi_string(text: [u8]) -> u64 = "jolt_ffi_string"
+    fn ffi_allocate(n: u64) -> u64 = "jolt_ffi_allocate"
+    fn ffi_free(p: u64) = "jolt_ffi_free"
+    fn ffi_copy(src: u64, dst: u64, n: u64) = "jolt_ffi_copy"
+    fn ffi_length(p: u64, limit: u64) -> u64 = "jolt_ffi_length"
+    fn ffi_read(p: u64, n: u64) -> u64 = "jolt_ffi_read"
+    fn ffi_write(p: u64, n: u64, value: u64) = "jolt_ffi_write"
+    fn ffi_invoke(token: u64, address: u64, sig: [u8], fixed: i32, args: [u64], mut result: u64, mut native_error: i32) -> i32 = "jolt_ffi_invoke"
+    fn ffi_callback(sig: [u8], mut storage: u64) -> u64 = "jolt_ffi_callback"
+    fn ffi_release(storage: u64) = "jolt_ffi_release"
+    fn ffi_transfer_u8(p: u64, mut a: [u8], start: u64, n: u64, into: i32) = "jolt_ffi_transfer_u8"
+    fn ffi_transfer_i16(p: u64, mut a: [i16], start: u64, n: u64, into: i32) = "jolt_ffi_transfer_i16"
+    fn ffi_transfer_i32(p: u64, mut a: [i32], start: u64, n: u64, into: i32) = "jolt_ffi_transfer_i32"
+    fn ffi_transfer_i64(p: u64, mut a: [i64], start: u64, n: u64, into: i32) = "jolt_ffi_transfer_i64"
+    fn ffi_transfer_u32(p: u64, mut a: [u32], start: u64, n: u64, into: i32) = "jolt_ffi_transfer_u32"
+    fn ffi_transfer_u64(p: u64, mut a: [u64], start: u64, n: u64, into: i32) = "jolt_ffi_transfer_u64"
 }
 
 pub const PROT_READ: i32 = 1

@@ -8,8 +8,9 @@ slowdown against Blood.
 ## Running it
 
 Use Babashka, Blood 0.0.26 with its standard library and native build tools,
-an installed Chez Jolt, Git, tar and `/usr/bin/time`. The reference host is
-macOS arm64. Run from a checkout containing the pinned commit and tree in
+libffi headers and library, an installed Chez Jolt, Git, tar and
+`/usr/bin/time`. The reference host is macOS arm64. Run from a checkout
+containing the pinned commit and tree in
 [`ci/blood-gate.edn`](../../ci/blood-gate.edn). Shallow CI checkouts need
 that history. Use `--chez /path/to/jolt` or `CHEZ_JOLT` to select Chez.
 
@@ -88,8 +89,9 @@ triggers a fresh paired measurement.
 
 - Both Blood builds use `blood build jolt.cli.main --opt 3 --lto thin` in
   separate temporary directories and stores. The baseline comes from
-  `git archive`. The candidate includes local edits in `blood-jolt/src`,
-  `package.blood` and `package.lock`. The usual `BLOOD_JOLT` binary override
+  `git archive`. The candidate uses the working tree's Blood Jolt and Katamari
+  sources and manifests, the root lockfile and the workspace toolchain pin.
+  Its temporary workspace excludes light-cljs. The usual `BLOOD_JOLT` binary override
   is ignored. Local JIT, profiling and cache overrides are cleared.
 - The gate generates each project once using the current checkout. All three
   runtimes run serially on those same files. Their order rotates and reverses.

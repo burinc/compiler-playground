@@ -2,8 +2,15 @@ Package {
     name: "blood_jolt"
     src: "src"
     entry: "jolt.cli.main"
+    deps: [
+        Dep { name: "katamari.syntax", source: .Path { path: "../katamari/syntax" }, caps: [] }
+        Dep { name: "katamari.prims", source: .Path { path: "../katamari/prims" }, caps: [] }
+    ]
     ffi: Ffi {
+        common: Link { c_sources: ["native/ffi.c"], libs: ["ffi"] }
+        linux: Link { libs: ["dl"] }
         symbols: [
+            "jolt_ffi_*"
             "_NSGetArgv"
             "setenv"
             "unsetenv"
@@ -65,5 +72,4 @@ Package {
         ]
     }
     test_deps: [Dep { name: "verify", source: .Blood }]
-    toolchain: "0.0.26"
 }

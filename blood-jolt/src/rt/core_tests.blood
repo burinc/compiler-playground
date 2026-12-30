@@ -4909,3 +4909,48 @@ test "jolt_rt_core_zero_copy_chunked_seq_identity_and_offset" {
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_rt_compat_array_constructors_realize_seqables" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (deftype Source [xs] clojure.lang.Seqable (seq [_] (seq xs)))
+    (let [check (fn [ctor xs]
+                  (let [a (ctor (concat (take 2 xs) (drop 2 xs)))
+                        b (ctor 3 (map identity xs))]
+                    (and (= 4 (alength a)) (= 3 (alength b))
+                         (= xs (vec a)) (= (vec (take 3 xs)) (vec b)))))]
+      (and (every? #(check % [1 2 3 4]) [int-array long-array byte-array short-array object-array])
+           (every? #(check % [1.0 2.0 3.0 4.0]) [float-array double-array])
+           (check boolean-array [true false false true])
+           (check char-array (vec "abcd"))
+           (= [1 2 3 4] (vec (int-array (concat [1 2] [3 4]))))
+           (= [0 1 2] (vec (int-array 3 (range))))
+           (= [9 8 0] (vec (int-array 3 (cons 9 (list 8)))))
+           (= [7 7] (vec (int-array 2 7)))
+           (= [0 0] (vec (int-array 2 (seq []))))
+           (= [1 2 3] (vec (int-array (Source. [1 2 3]))))
+           (= #{1 2} (set (int-array #{1 2})))
+           (= [0 1 2 3] (vec (short-array (range 4))))
+           (= [1 2 3] (vec (into-array (map inc (range 3)))))))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
+test "jolt_rt_compat_areduce_and_key_extrema" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [a (int-array [1 2 3])
+          hits (atom 0)
+          sum (fn [a] (clojure.core/areduce a i acc 0.0 (+ acc (aget a i))))]
+      [(areduce (do (swap! hits inc) a) i acc 10 (+ acc (* i (aget a i))))
+       @hits (sum (double-array [1.5 2.5])) (sum (float-array [1.0 2.0]))
+       (areduce (int-array 0) i m :empty (throw (ex-info "empty array" {})))
+       (min-key nil :one) (max-key nil :one)
+       (min-key identity -3 2) (max-key identity -4 -2)
+       (min-key second [:a -1] [:b -2] [:c -2])
+       (apply max-key second [[:a -2] [:b -1] [:c -1]])])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[18 1 4.0 3.0 :empty :one :one -3 -2 [:c -2] [:c -1]]")
+}

@@ -568,6 +568,7 @@ test "japp_v1_live_resource_rejection_matrix_and_zero_file_written" {
                 class_id: jolt.rt.jvm_classes.CLS_FILE_INPUT_STREAM
                 kind: jolt.rt.jvm_nio_util.JVM_KIND_FILE_INPUT_STREAM
                 payload_idx: 0u32
+                shared_array: 0u64
             })
             let vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "live-fis")
             jolt.vm.var_ns.set_var_root(mut vm.env, vid, fis_val)

@@ -418,16 +418,20 @@ priv fn set_chunk_active(mut pool: CodePool, chunk_id: u64, active: u8) {
 }
 
 priv fn copy_into_macos_jit_locked(dst_addr: u64, bytes: [u8], ptr_stub_addr: u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // The pointer stub lives in MAP_JIT memory, which is not executable on
+    // this thread while write protection is off. Call it before the window.
+    let src_addr = if ptr_stub_addr != 0u64 && !bytes.is_empty() {
+        bbp.host.sys.BbpHostSys.ptr_of_u8(ptr_stub_addr, bytes)
+    } else {
+        0u64
+    }
     bbp.host.sys.BbpHostSys.jit_write_protect(0)
     defer {
         bbp.host.sys.BbpHostSys.jit_write_protect(1)
     }
-    if ptr_stub_addr != 0u64 && !bytes.is_empty() {
-        let src_addr = bbp.host.sys.BbpHostSys.ptr_of_u8(ptr_stub_addr, bytes)
-        if src_addr != 0u64 {
-            let _ = bbp.host.sys.BbpHostSys.memcpy(dst_addr, src_addr, bytes.len())
-            return
-        }
+    if src_addr != 0u64 {
+        let _ = bbp.host.sys.BbpHostSys.memcpy(dst_addr, src_addr, bytes.len())
+        return
     }
     let dst = std.ffi.MutPtr.from_raw<u8>(dst_addr)
     for i in 0..bytes.len() {

@@ -8,6 +8,11 @@
 
 (def root (-> *file* fs/absolutize fs/parent fs/parent fs/parent))
 (def source "blood-jolt")
+(def candidate-packages [source "katamari/prims" "katamari/syntax"])
+(def candidate-sources
+  (into ["package.lock" (str source "/native/ffi.c")]
+        (for [pkg candidate-packages file ["package.blood" "src"]] (str pkg "/" file))))
+(def candidate-inputs (into ["workspace.blood"] candidate-sources))
 (def flags ["build" "jolt.cli.main" "--opt" "3" "--lto" "thin"])
 
 (defn command!
@@ -47,6 +52,22 @@
                          (= tree (git (str baseline "^{tree}"))))
                     "Baseline tree does not match the pinned commit" {:baseline baseline :tree tree})))
 
+(defn stage-candidate! [candidate]
+  ;; Keep local path dependencies intact without bringing the JS compiler,
+  ;; its native links or the developer's store into the measured build.
+  (let [workspace (slurp (fs/file root "workspace.blood"))
+        [_ pin] (re-find #"(?m)^\s*toolchain:\s*\"([0-9.]+)\"" workspace)]
+    (policy/ensure! pin "Missing Blood workspace toolchain pin" {})
+    (spit (fs/file candidate "workspace.blood")
+          (str "Workspace { toolchain: " (pr-str pin)
+               ", members: " (json/generate-string candidate-packages) " }\n")))
+  (doseq [path candidate-sources
+          :let [from (fs/path root path) to (fs/path candidate path)]]
+    (fs/create-dirs (fs/parent to))
+    (if (fs/directory? from)
+      (fs/copy-tree from to)
+      (fs/copy from to))))
+
 (defn prepare! [tmp config]
   (verify-pin! config)
   (let [tar (str (fs/path tmp "baseline.tar"))
@@ -55,14 +76,12 @@
     ;; No Git worktree, reused VM store, or modifications to the developer's checkout.
     (command! root ["git" "archive" "--format=tar" "-o" tar (str (:baseline config) ":" source)])
     (command! base ["tar" "-xf" tar])
-    (doseq [file ["package.blood" "package.lock"]]
-      (fs/copy (fs/path root source file) (fs/path candidate file)))
-    (fs/copy-tree (fs/path root source "src") (fs/path candidate "src"))
+    (stage-candidate! candidate)
     {:baseline base :candidate candidate}))
 
 (defn compiler! [dir role config]
   ;; The archived package predates toolchain pins and needs its original compiler.
-  ;; The candidate selects its own toolchain through package.blood.
+  ;; The candidate selects its own toolchain through workspace.blood.
   (let [baseline? (= role :baseline)
         expected (if baseline? (:baseline-compiler config) (:compiler config))
         _ (policy/ensure! (re-matches #"\d+\.\d+\.\d+" (str expected))
@@ -120,7 +139,6 @@
        {:compiler (:version compiler) :baseline-compiler (:version baseline-compiler)
         :flags flags :chez version :os (output root "uname" "-smr")
         :head (output root "git" "rev-parse" "HEAD")
-        :changes (output root "git" "status" "--porcelain" "--"
-                         (str source "/src") (str source "/package.blood") (str source "/package.lock"))
+        :changes (apply output root "git" "status" "--porcelain" "--" candidate-inputs)
         :sha256 (update-vals bins sha256)
         :guard-tests (when guards? (test-paths! candidate))}})))

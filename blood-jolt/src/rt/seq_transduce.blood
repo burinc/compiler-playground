@@ -317,7 +317,7 @@ pub fn is_seqable_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
         let u = v.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
             if heap.objs[u].obj is .JvmObj { kind, .. } {
-                return (kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY)
+                return (jolt.rt.jvm_nio_util.is_array_kind(kind))
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE
                     || kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP
@@ -614,7 +614,7 @@ priv fn seq_items_with_jvm(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives
                 return move out
             }
             if vm.heap.objs[u].obj is .JvmObj { kind, payload_idx, .. } {
-                if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+                if jolt.rt.jvm_nio_util.is_array_kind(kind) {
                     let n = jolt.rt.jvm_nio_util.array_length(vm.heap, rt.jvm, v).ok() ?? 0
                     let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n.to_u64())
                     for i in 0..n {
@@ -910,7 +910,7 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
                 }
                 return seq_step(mut vm, mut rt, s)
             }
-            if !((kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY)
+            if !((jolt.rt.jvm_nio_util.is_array_kind(kind))
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_DEQUE
                 || kind == jolt.rt.jvm_nio_util.JVM_KIND_HASH_MAP
@@ -1862,7 +1862,7 @@ pub fn dispatch_seq_host(
         let index = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1
         let lookup: Option<Result<jolt.vm.value.JVal, str>> = .None
         if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, c) is .Some((_, kind, payload)) {
-            if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+            if jolt.rt.jvm_nio_util.is_array_kind(kind) {
                 lookup = .Some(jolt.rt.jvm_nio_util.array_get(mut vm.heap, rt.jvm, c, index))
             } else if kind == jolt.rt.jvm_nio_util.JVM_KIND_ARRAY_LIST {
                 lookup = .Some(jolt.rt.jvm_nio_util.array_list_get(vm.heap, rt.jvm, c, index))
@@ -2025,6 +2025,11 @@ pub fn dispatch_seq_host(
     }
 
     // --- Collection predicates ---
+    if fn_name == "array?" {
+        let is_array = args.len() == 1 && jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, kind, _))
+            && jolt.rt.jvm_nio_util.is_array_kind(kind)
+        return .Some(.Ok(jolt.vm.value.JVal.bool_val(is_array)))
+    }
     if fn_name == "seqable?" {
         let ok = !args.is_empty() && (is_seqable_val(vm.heap, args[0])
             || jolt.rt.core_natives.val_implements_iface(vm, args[0], "clojure.lang.Seqable")
@@ -4929,6 +4934,35 @@ priv fn build_folds_and_preds(
     // Helper vars already registered
     let _ = reduce_vid
     let _ = h_is_reduced
+
+    // min-key / max-key. Invoke the key function on the caller's fiber, so
+    // it can use native functions or suspend. Keep the later value on ties.
+    for name in ["min-key", "max-key"] {
+        let pb = ProtoBuilder.new(name, "clojure.core", 8u16)
+        pb.add_arity(2u16, false)
+        pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+        // r0 = key fn, r1 = best, r2 = remaining args, r3 = best key
+        pb.add_arity(2u16, true)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 0, 1)
+        let next = pb.pc()
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6, first_vid.to_u16())
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 2, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 4, 6, 1)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 0, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 4, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 5, 6, 1)
+        pb.emit_abc(if name == "min-key" { jolt.vm.bytecode.OP_LT } else { jolt.vm.bytecode.OP_GT }, 6, 3, 5)
+        let keep = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 6)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 1, 4, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 5, 0)
+        pb.patch_jump(keep, pb.pc())
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6, next_vid.to_u16())
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 2, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 2, 6, 1)
+        pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2, next)
+        pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+        let _ = bind_var(mut vm, "clojure.core", name, make_proto_closure(mut vm, pb.finish(mut vm)))
+    }
 
     // mapv(f, coll) / mapv(f, c1, c2) / mapv(f, c1, c2, & more)
     // C3-SAFE: builds immutable persistent Vector with OP_CONJ!
@@ -10418,6 +10452,7 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let h_vec_concat = reg_st(mut vm, "vec-concat")
 
     // Pure predicates & collection primitives bound in clojure.core
+    let _ = bind_st(mut vm, "array?")
     let _ = bind_st(mut vm, "seqable?")
     let _ = bind_st(mut vm, "counted?")
     let _ = bind_st(mut vm, "sequential?")

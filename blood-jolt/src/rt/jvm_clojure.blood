@@ -489,7 +489,7 @@ pub fn dispatch_rt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
     }
     if member == "count" && args.len() == 1 {
         if jolt.rt.jvm_nio_util.get_jvm_obj(heap, args[0]) is .Some((_, kind, pidx)) {
-            if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+            if jolt.rt.jvm_nio_util.is_array_kind(kind) {
                 let len = jolt.rt.jvm_nio_util.array_length(heap, store, args[0])?
                 return .Ok(jolt.vm.value.JVal.fixnum(len))
             }
@@ -504,7 +504,7 @@ pub fn dispatch_rt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
         let idx = arg_i64(heap, args[1])?
         let coll = args[0]
         if jolt.rt.jvm_nio_util.get_jvm_obj(heap, coll) is .Some((_, kind, _)) {
-            if kind >= jolt.rt.jvm_nio_util.JVM_KIND_LONG_ARRAY && kind <= jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+            if jolt.rt.jvm_nio_util.is_array_kind(kind) {
                 let r = jolt.rt.jvm_nio_util.array_get(mut heap, store, coll, idx)
                 return match r {
                     .Ok(v) => .Ok(v)

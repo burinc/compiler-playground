@@ -6,5 +6,6 @@
 .calva/
 
 # Blood package downloads and local benchmark builds
+/.blood/
 /blood-jolt/.blood/
 /target/

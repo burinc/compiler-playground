@@ -31,7 +31,7 @@ pub enum NsLoadState {
 pub enum ParseOutcome {
     Cached(jolt.comp.cache.CachedNsEntry)
     Parsed {
-        tree: jolt.parser.SyntaxTree
+        tree: katamari.syntax.SyntaxTree
         header: jolt.comp.deps.NsHeader
     }
     ParseFailed(jolt.comp.compiler.CompileDiag)
@@ -183,6 +183,7 @@ priv fn default_builtin_namespaces() -> Set<str> {
         "jolt.scheme",
         "jolt.comp",
         "jolt.host",
+        "jolt.png",
         "babashka.fs",
         "babashka.process"
     ]
@@ -3465,7 +3466,7 @@ priv fn compile_and_exec_tree(
     origin: jolt.vm.load_state.LoadedOrigin,
     source: str,
     source_hash: u64,
-    mut tree: jolt.parser.SyntaxTree,
+    mut tree: katamari.syntax.SyntaxTree,
     header: jolt.comp.deps.NsHeader,
     parent_reload_all: bool,
     mut reloaded_set: Set<str>,

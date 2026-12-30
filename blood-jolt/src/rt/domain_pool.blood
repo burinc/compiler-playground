@@ -276,6 +276,7 @@ priv fn wrap_execution_exception(mut vm: jolt.vm.eval.Vm, cause: jolt.vm.value.J
 // Collect active dynamic bindings from the current fiber, stripping `*txn*` (Astra H2).
 priv fn export_conveyed_bindings(
     mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
     w: jolt.vm.shared_world.SharedWorld,
     ref_type_id: u32
 ) -> Vec<(u32, jolt.vm.shared_world.SharedVal)> {
@@ -324,7 +325,7 @@ priv fn export_conveyed_bindings(
         walk = if parent_v.is_obj() { parent_v.as_obj_id() } else { jolt.vm.value.NO_ID }
     }
     for p in pairs_local {
-        let sv = jolt.vm.shared_world.export_jval(mut vm.heap, w, p.1, ref_type_id)
+        let sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, w, p.1, ref_type_id)
         out.push((p.0, sv))
     }
     move out
@@ -335,11 +336,12 @@ priv fn export_conveyed_bindings(
 // ============================================================================
 
 priv fn reject_unsupported_task(
-    mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, cell_id: u64, sv: jolt.vm.shared_world.SharedVal
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost, h: DomainPoolHandle, cell_id: u64, sv: jolt.vm.shared_world.SharedVal
 ) -> bool {
     if jolt.vm.shared_world.shared_val_unsupported_reason(h.world, sv) is .Some(reason) {
         let err = mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "Cannot share $reason across domains")
-        let payload = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err, h.ref_type_id)
+        let payload = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err, h.ref_type_id)
         jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, payload)
         return true
     }
@@ -348,11 +350,12 @@ priv fn reject_unsupported_task(
 
 pub fn submit_shared_future(
     mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
     h: DomainPoolHandle,
     thunk: jolt.vm.value.JVal,
     convey_bindings: bool
 ) -> jolt.vm.value.JVal {
-    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, mut rt.jvm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
     let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
     let nil_v = jolt.vm.value.JVal.nil()
     let saved = jolt.vm.heap.root_mark(vm.heap)
@@ -369,18 +372,18 @@ pub fn submit_shared_future(
     jolt.vm.heap.push_root(mut vm.heap, fval)
     let _ = jolt.vm.shared_world.register_local_shared_future(mut vm.heap, h.world, fval.as_obj_id(), cell_id)
 
-    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, thunk, h.ref_type_id)
-    if reject_unsupported_task(mut vm, h, cell_id, thunk_sv) {
+    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, thunk, h.ref_type_id)
+    if reject_unsupported_task(mut vm, mut rt, h, cell_id, thunk_sv) {
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
         return fval
     }
     let bindings = if convey_bindings {
-        export_conveyed_bindings(mut vm, h.world, h.ref_type_id)
+        export_conveyed_bindings(mut vm, mut rt, h.world, h.ref_type_id)
     } else {
         []
     }
     for b in bindings {
-        if reject_unsupported_task(mut vm, h, cell_id, b.1) {
+        if reject_unsupported_task(mut vm, mut rt, h, cell_id, b.1) {
             jolt.vm.heap.pop_roots(mut vm.heap, saved)
             return fval
         }
@@ -400,7 +403,7 @@ pub fn submit_shared_future(
     let _ = h.tasks_submitted.with { a => a.fetch_add(1u64, .AcqRel) }
     if h.task_sink.try_send(move task) is .Err(_) {
         let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "DomainPool is shutting down")
-        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err_v, h.ref_type_id)
         jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
         let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
         h.world.wait_notify.with { wf => wf.notify_all() }
@@ -419,7 +422,7 @@ pub fn submit_shared_exec_task(
     exec_id: u64,
     max_conc: u32
 ) -> jolt.vm.value.JVal {
-    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, mut rt.jvm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
     let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
     let nil_v = jolt.vm.value.JVal.nil()
     let saved = jolt.vm.heap.root_mark(vm.heap)
@@ -438,13 +441,13 @@ pub fn submit_shared_exec_task(
     jolt.vm.heap.push_root(mut vm.heap, ftv)
     let _ = jolt.vm.shared_world.register_local_shared_future(mut vm.heap, h.world, ftv.as_obj_id(), cell_id)
 
-    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, callable, h.ref_type_id)
+    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, callable, h.ref_type_id)
     let fixed_sv = if has_fixed_res {
-        jolt.vm.shared_world.export_jval(mut vm.heap, h.world, fixed_res_local, h.ref_type_id)
+        jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, fixed_res_local, h.ref_type_id)
     } else {
         jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
     }
-    if reject_unsupported_task(mut vm, h, cell_id, thunk_sv) || reject_unsupported_task(mut vm, h, cell_id, fixed_sv) {
+    if reject_unsupported_task(mut vm, mut rt, h, cell_id, thunk_sv) || reject_unsupported_task(mut vm, mut rt, h, cell_id, fixed_sv) {
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
         return ftv
     }
@@ -464,7 +467,7 @@ pub fn submit_shared_exec_task(
     let _ = h.tasks_submitted.with { a => a.fetch_add(1u64, .AcqRel) }
     if !dispatch_executor(h, exec_id, max_conc, move task) {
         let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "DomainPool is shutting down")
-        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err_v, h.ref_type_id)
         jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
         let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
         h.world.wait_notify.with { wf => wf.notify_all() }
@@ -475,15 +478,16 @@ pub fn submit_shared_exec_task(
 
 pub fn submit_shared_exec_run(
     mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
     h: DomainPoolHandle,
     runnable: jolt.vm.value.JVal,
     exec_id: u64,
     max_conc: u32
 ) {
-    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, mut rt.jvm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
     let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
-    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, runnable, h.ref_type_id)
-    if reject_unsupported_task(mut vm, h, cell_id, thunk_sv) { return }
+    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, runnable, h.ref_type_id)
+    if reject_unsupported_task(mut vm, mut rt, h, cell_id, thunk_sv) { return }
     let ns_id = if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
         vm.fibers[vm.cur_fiber_slot.to_u64()].current_ns_id
     } else {
@@ -499,7 +503,7 @@ pub fn submit_shared_exec_run(
     let _ = h.tasks_submitted.with { a => a.fetch_add(1u64, .AcqRel) }
     if !dispatch_executor(h, exec_id, max_conc, move task) {
         let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "DomainPool is shutting down")
-        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err_v, h.ref_type_id)
         jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
         let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
         h.world.wait_notify.with { wf => wf.notify_all() }
@@ -520,11 +524,11 @@ pub fn submit_shared_thread(
     rt.jvm.threads[tu].state = 1u8
     let target = rt.jvm.threads[tu].target
     let tname = rt.jvm.threads[tu].name.clone()
-    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, mut rt.jvm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
     let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
     let _ = jolt.vm.shared_world.register_local_shared_future(mut vm.heap, h.world, thread_val.as_obj_id(), cell_id)
-    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, target, h.ref_type_id)
-    if reject_unsupported_task(mut vm, h, cell_id, thunk_sv) {
+    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, target, h.ref_type_id)
+    if reject_unsupported_task(mut vm, mut rt, h, cell_id, thunk_sv) {
         rt.jvm.threads[tu].alive = false
         rt.jvm.threads[tu].state = 5u8
         return
@@ -545,7 +549,7 @@ pub fn submit_shared_thread(
     let _ = h.tasks_submitted.with { a => a.fetch_add(1u64, .AcqRel) }
     if h.task_sink.try_send(move task) is .Err(_) {
         let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "DomainPool is shutting down")
-        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err_v, h.ref_type_id)
         jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
         rt.jvm.threads[tu].alive = false
         rt.jvm.threads[tu].state = 5u8
@@ -737,12 +741,12 @@ priv fn step_one_ready_sibling_fiber(
     true
 }
 
-priv fn publish_pending(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+priv fn publish_pending(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, h: DomainPoolHandle) {
     if vm.protos.len() > vm.heap.code_ids.protos.local_to_shared.len()
         || vm.env.vars.len() > vm.heap.published_vars
         || vm.env.multimethod_version != vm.heap.published_mm_ver
         || vm.env.protocol_version != vm.heap.published_proto_ver {
-        let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+        let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, mut rt.jvm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
     }
 }
 
@@ -1341,10 +1345,10 @@ priv fn stm_commit_shared(
             let new_v = nv.to_owned()
             let ref_v = if tx.ref_vals.get_view(wid) is .Some(rv) { rv.to_owned() } else { jolt.vm.value.JVal.obj_id(wid) }
             // Ensure ref is exported to SharedWorld if it participated in a shared txn.
-            let _ = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, ref_v, h.ref_type_id)
+            let _ = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, ref_v, h.ref_type_id)
             if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, wid) is .Some((_, ck, cid)) {
                 if ck == jolt.vm.shared_world.CELL_KIND_REF {
-                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, new_v, h.ref_type_id) {
+                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, new_v, h.ref_type_id) {
                         .Ok(exported) => exported
                         .Err(reason) => return mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)
                     }
@@ -1358,10 +1362,10 @@ priv fn stm_commit_shared(
         if tx.commute_vals.get_view(cid) is .Some(nv) {
             let new_v = nv.to_owned()
             let ref_v = if tx.ref_vals.get_view(cid) is .Some(rv) { rv.to_owned() } else { jolt.vm.value.JVal.obj_id(cid) }
-            let _ = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, ref_v, h.ref_type_id)
+            let _ = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, ref_v, h.ref_type_id)
             if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, cid) is .Some((_, ck, cell_id)) {
                 if ck == jolt.vm.shared_world.CELL_KIND_REF {
-                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, new_v, h.ref_type_id) {
+                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, new_v, h.ref_type_id) {
                         .Ok(exported) => exported
                         .Err(reason) => return mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)
                     }
@@ -1431,9 +1435,9 @@ pub fn migrate_stm_clock_to_shared(rt: jolt.rt.core_natives.RuntimeHost, w: jolt
 // lazily from single-threaded mode (`multicore_active == false`) to multi-core mode (C16).
 // Transfers held ownership for all non-nil keys into `held_shared_monitors`
 // and re-enqueues live waiters to re-execute `monitor-enter` through `HFN_MC_MONITOR_ENTER`.
-priv fn monitor_key(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, key: jolt.vm.value.JVal) -> u64 {
+priv fn monitor_key(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, h: DomainPoolHandle, key: jolt.vm.value.JVal) -> u64 {
     // Preserve JVal tag separation. Canonical IDs replace only the local payload.
-    match jolt.vm.shared_world.export_jval(mut vm.heap, h.world, key, h.ref_type_id) {
+    match jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, key, h.ref_type_id) {
         .Imm(word) => word
         .Obj(id) => jolt.vm.value.JVal.obj_id(id.to_u32()).word
         .Keyword(id) => jolt.vm.value.JVal.keyword_id(id.to_u32()).word
@@ -1443,7 +1447,7 @@ priv fn monitor_key(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, key: jolt.vm.v
     }
 }
 
-pub fn transfer_active_local_monitors(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+pub fn transfer_active_local_monitors(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, h: DomainPoolHandle) {
     if vm.monitors.is_empty() { return }
     let obj_keys: Vec<u64> = []
     for m in vm.monitors.values_view() {
@@ -1460,7 +1464,7 @@ pub fn transfer_active_local_monitors(mut vm: jolt.vm.eval.Vm, h: DomainPoolHand
             let owner_slot = m.owner_slot
             let hcnt = m.hold_count
             if hcnt > 0u32 {
-                let sid = monitor_key(mut vm, h, kv)
+                let sid = monitor_key(mut vm, mut rt, h, kv)
                 let ltid = ((h.domain_id.to_u64() + 1u64) << 32u64) | (fid & 0xffff_ffffu64)
                 let osu = owner_slot.to_u64()
                 let owner_valid = osu < vm.fibers.len() && vm.fibers[osu].alive && vm.fibers[osu].id == fid
@@ -1552,23 +1556,26 @@ priv fn try_intercept_multicore_host_inner(
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
 ) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if host_fn_id.to_u64() < vm.host_fns.len() && vm.host_fns[host_fn_id.to_u64()].name.starts_with("jolt.ffi/") {
+        return .Some(jolt.rt.core_natives.res_to_step(jolt.rt.ffi.dispatch(mut vm, mut rt, host_fn_id, args)))
+    }
     let nil_v = jolt.vm.value.JVal.nil()
     reap_dead_fiber_shared_monitors(mut vm, h)
 
     // Avoid publishing a partially initialized namespace while its top-level
     // definitions are still being evaluated before the first submission.
     if !vm.heap.code_ids.protos.local_to_shared.is_empty() || host_fn_id == jolt.vm.eval.HFN_MC_MONITOR_ENTER {
-        publish_pending(mut vm, h)
+        publish_pending(mut vm, mut rt, h)
         sync_worker_if_needed(mut vm, h, mut synced_epoch)
     }
     if host_fn_id == jolt.vm.eval.HFN_MC_FORCE_DONE && args.len() == 3 {
         let .Some((_, _, cid)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) else { return .None }
         let failed = jolt.vm.value.is_truthy(args[2])
-        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
             .Ok(exported) => exported
             .Err(reason) => {
                 let err = mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)
-                let payload = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err, h.ref_type_id)
+                let payload = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err, h.ref_type_id)
                 let _ = jolt.vm.shared_world.shared_delay_complete(h.world, cid, true, payload)
                 return .Some(.Throw(err))
             }
@@ -1662,9 +1669,9 @@ priv fn try_intercept_multicore_host_inner(
         if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
             if ck == jolt.vm.shared_world.CELL_KIND_PROMISE {
                 if args[1].is_obj() {
-                    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+                    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, mut rt.jvm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
                 }
-                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
                     .Ok(exported) => exported
                     .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
                 }
@@ -1702,7 +1709,7 @@ priv fn try_intercept_multicore_host_inner(
         let oid = args[0].as_obj_id()
         if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
             if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
-                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
                     .Ok(exported) => exported
                     .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
                 }
@@ -1718,7 +1725,7 @@ priv fn try_intercept_multicore_host_inner(
         let oid = args[0].as_obj_id()
         if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
             if ck == jolt.vm.shared_world.CELL_KIND_VOLATILE {
-                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
                     .Ok(exported) => exported
                     .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
                 }
@@ -1734,7 +1741,7 @@ priv fn try_intercept_multicore_host_inner(
         let oid = args[0].as_obj_id()
         if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
             if ck == jolt.vm.shared_world.CELL_KIND_MUT_CELL {
-                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
                     .Ok(exported) => exported
                     .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
                 }
@@ -1750,7 +1757,7 @@ priv fn try_intercept_multicore_host_inner(
         if args[0].is_nil() {
             return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException: monitor-enter on nil")))
         }
-        let sid = monitor_key(mut vm, h, args[0])
+        let sid = monitor_key(mut vm, mut rt, h, args[0])
         let ltid = current_logical_tid(vm, h.domain_id)
         let last_tick_ns = std.sys.Clock.now()
         loop {
@@ -1802,7 +1809,7 @@ priv fn try_intercept_multicore_host_inner(
         if args[0].is_nil() {
             return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException: monitor-exit on nil")))
         }
-        let sid = monitor_key(mut vm, h, args[0])
+        let sid = monitor_key(mut vm, mut rt, h, args[0])
         let ltid = current_logical_tid(vm, h.domain_id)
         if jolt.vm.shared_world.shared_monitor_exit(h.world, sid, ltid) {
             if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
@@ -1840,7 +1847,7 @@ priv fn try_intercept_multicore_host_inner(
         if args.len() == 2 && args[0].is_obj() {
             if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
                 if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
-                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
                         .Ok(exported) => exported
                         .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
                     }
@@ -1855,7 +1862,7 @@ priv fn try_intercept_multicore_host_inner(
         if args.len() == 2 && args[0].is_obj() {
             if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
                 if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
-                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
                         .Ok(exported) => exported
                         .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
                     }
@@ -1899,7 +1906,7 @@ priv fn try_intercept_multicore_host_inner(
             }
             let sv = if jolt.vm.ops.map_count(vm.heap, next) == 0u32 {
                 jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
-            } else { match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, next, h.ref_type_id) {
+            } else { match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, next, h.ref_type_id) {
                 .Ok(exported) => exported
                 .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
             } }
@@ -1939,7 +1946,7 @@ priv fn try_intercept_multicore_host_inner(
         }
         if args[1].is_nil() || args.len() == 3 {
             let checked = if args[1].is_nil() { std.u64.MAX } else { (jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64).to_u64() }
-            let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+            let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
                 .Ok(exported) => exported
                 .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
             }
@@ -1966,11 +1973,11 @@ priv fn try_intercept_multicore_host_inner(
         if args.len() == 3 && args[0].is_obj() {
             if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
                 if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
-                    let old_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                    let old_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[1], h.ref_type_id) {
                         .Ok(exported) => exported
                         .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
                     }
-                    let new_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[2], h.ref_type_id) {
+                    let new_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, mut rt.jvm, h.world, args[2], h.ref_type_id) {
                         .Ok(exported) => exported
                         .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
                     }
@@ -1988,7 +1995,7 @@ priv fn try_intercept_multicore_host_inner(
             return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ARITY, "future-call expects thunk")))
         }
         DomainPoolHandle.ensure_workers_started(h)
-        let fval = submit_shared_future(mut vm, h, args[0], true)
+        let fval = submit_shared_future(mut vm, mut rt, h, args[0], true)
         return .Some(.Return(fval))
     }
     if fname == "clojure.core/future-done?" {
@@ -2186,7 +2193,7 @@ priv fn try_intercept_multicore_host_inner(
                         let exec_id = ((h.domain_id.to_u64() + 1u64) << 24u64) | (pidx.to_u64() & 0xff_ffffu64)
                         let ps = rt.jvm.executors[u].pool_size
                         let max_conc = if ps > 0i32 { ps.to_u32() } else { 0u32 }
-                        submit_shared_exec_run(mut vm, h, args[2], exec_id, max_conc)
+                        submit_shared_exec_run(mut vm, mut rt, h, args[2], exec_id, max_conc)
                         return .Some(.Return(nil_v))
                     }
                 }
@@ -2367,29 +2374,29 @@ priv fn finalize_domain_task_slot(
     saved_head: u64
 ) {
     let su = slot.to_u64()
-    publish_pending(mut vm, h)
+    publish_pending(mut vm, mut rt, h)
     // Export return value / error to SharedWorld BEFORE discarding scratch arena!
     match vm.fibers[su].state {
         .Done => {
             let out_sv = if has_fixed_res {
                 fixed_sv
             } else {
-                jolt.vm.shared_world.export_jval(mut vm.heap, h.world, vm.fibers[su].result, h.ref_type_id)
+                jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, vm.fibers[su].result, h.ref_type_id)
             }
-            if !reject_unsupported_task(mut vm, h, cell_id, out_sv) {
+            if !reject_unsupported_task(mut vm, mut rt, h, cell_id, out_sv) {
                 jolt.vm.shared_world.shared_future_complete(h.world, cell_id, false, out_sv)
             }
         }
         .Dead => {
-            let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, vm.fibers[su].error, h.ref_type_id)
-            if !reject_unsupported_task(mut vm, h, cell_id, err_sv) {
+            let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, vm.fibers[su].error, h.ref_type_id)
+            if !reject_unsupported_task(mut vm, mut rt, h, cell_id, err_sv) {
                 jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
             }
         }
         _ => {
             let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "worker fiber terminated without completing")
             jolt.vm.fiber.finish_fiber(mut vm, slot, true, err_v)
-            let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+            let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, mut rt.jvm, h.world, err_v, h.ref_type_id)
             jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
         }
     }
@@ -2676,6 +2683,7 @@ pub fn worker_domain_loop(
     jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
     jolt.comp.compiler.ensure_compiler_runtime(mut vm)
     jolt.vm.shared_world.bind_worker_runtime(mut vm)
+    rt.ffi.sizes = h.world.imm.with_mutex { st => st.ffi_sizes }
     vm.heap.domain_id = h.domain_id
     vm.multicore_active = true
     vm.auto_advance_manual_clock = true
@@ -2699,6 +2707,7 @@ pub fn worker_domain_loop(
     }
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    jolt.rt.ffi.release(mut rt.ffi)
     jit_engine.destroy()
     DomainPoolHandle.release(move h)
 }

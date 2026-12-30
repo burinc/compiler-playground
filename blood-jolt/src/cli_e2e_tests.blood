@@ -1513,6 +1513,35 @@ test "jolt_cli_e2e_bundle_app_delayed_requiring_resolve_override_and_trace_init"
     } }
 }
 
+test "jolt_cli_e2e_main_aliases" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_alias_")?
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        assert (try std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "extra/app"))).is_ok()
+        assert (try std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "lib/src"))).is_ok()
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), """
+            {:aliases {:deps {:extra-deps {demo/lib {:local/root "lib"}} :main-opts ["-e" ":old"]}
+                       :check {:extra-paths ["extra"] :main-opts ["-m" "app.check" "first"]}
+                       :expr {:main-opts ["-e" "(vec *command-line-args*)"]}}}
+            """)
+        write_text_checked(std.path.join(tmp.path(), "extra/app/check.clj"),
+            "(ns app.check (:require [helper :as h])) (defn -main [& xs] (println h/answer (vec xs)))")
+        write_text_checked(std.path.join(tmp.path(), "lib/src/helper.clj"), "(ns helper) (def answer 42)")
+        let cases: Vec<Vec<str>> = [["-M:deps:check", "--help", "x"], ["-A:deps", "-M:check", "--help", "x"]]
+        for args in cases {
+            let (code, out, err) = run_captured(args, tmp.path(), cfg, "")
+            assert_msg(code == 0 && out == "42 [first --help x]\n", "alias: $code $out $err")
+        }
+        let (code, out, err) = run_captured(["-M:expr", "arg"], tmp.path(), cfg, "")
+        assert_msg(code == 0 && out == "[\"arg\"]\n", "expression: $out $err")
+        let (bad, _, msg) = run_captured(["-M:missing"], tmp.path(), cfg, "")
+        assert_msg(bad != 0 && msg.contains("unknown alias :missing"), "missing alias: $msg")
+        tmp.close()?
+    }
+    } }
+}
+
 test "jolt_cli_e2e_bundle_stdlib_on_demand_hit" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
@@ -1559,6 +1588,54 @@ test "jolt_cli_e2e_bundle_stdlib_on_demand_hit" {
         assert_msg(ef.contains("INIT_TRACE|jolt.parser.position|bundle-fallback\n"), "expected fallback trace: '$ef'")
         assert_msg(extract_profile_u64(ef, "bundle_fallbacks") == .Some(1u64), "expected bundle_fallbacks=1: '$ef'")
 
+        tmp.close()?
+    }
+    } }
+}
+
+priv fn git_fixture(dir: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.args = move args
+    let out = try std.sys.Process.run_status(cmd)
+    let .Ok(result) = move out else { assert false; return "" }
+    assert_msg(result.status == std.sys.Exit.Code { code: 0u8 }, result.stderr)
+    result.stdout.trim()
+}
+
+test "jolt_cli_e2e_git_deps_pinned_cache_and_errors" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_git_")?
+        let base = tmp.path()
+        let cfg = mk_env_cfg("$base/cache", false, false, false)
+        std.sys.Env.Test.set("HOME", base)
+        let repo = "$base/test repo"
+        assert (try std.sys.Fs.make_dir_all("$repo/mod/code")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("$repo/other/src")).is_ok()
+        write_text_checked("$repo/mod/deps.edn", "{:paths [\"code\"] :deps {demo/other {:local/root \"../other\"}}}")
+        write_text_checked("$repo/mod/code/lib.clj", "(ns lib (:require [other :as o])) (def result (inc o/n))")
+        write_text_checked("$repo/other/src/other.clj", "(ns other) (def n 41)")
+        let _ = git_fixture(repo, ["init", "--quiet"])
+        let _ = git_fixture(repo, ["add", "."])
+        let _ = git_fixture(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "fixture"])
+        let sha = git_fixture(repo, ["rev-parse", "HEAD"])
+        let _ = git_fixture(repo, ["tag", "v1"])
+        let short = sha[0..10]
+        write_text_checked("$base/deps.edn", """
+            {:aliases {:demo {:extra-deps {demo/lib {:git/url "$repo" :git/tag "v1" :git/sha "$short" :deps/root "mod"}}
+                              :main-opts ["-e" "(require 'lib) lib/result"]}}}
+            """)
+        let (first, out, err) = run_captured(["-M:demo"], base, cfg, "")
+        assert_msg(first == 0 && out == "42\n", "git load: $first $out $err")
+        assert (try std.sys.Fs.rename(repo, "$base/offline")).is_ok()
+        let (again, cached, err2) = run_captured(["-M:demo"], base, cfg, "")
+        assert_msg(again == 0 && cached == out, "offline git load: $again $cached $err2")
+        for bad in ["", ":git/sha \"invalid\"", ":git/sha \"0000000\" :git/tag \"v1\""] {
+            write_text_checked("$base/deps.edn", "{:deps {demo/lib {:git/url \"$repo\" $bad}}}")
+            let (code, _, msg) = run_captured(["-Spath"], base, cfg, "")
+            assert_msg(code != 0 && msg.contains(":git/sha"), "bad pin: $msg")
+        }
         tmp.close()?
     }
     } }
@@ -2533,6 +2610,72 @@ test "jolt_cli_e2e_native_cache_fresh_process_restore_deopt_and_stats" {
     } }
 }
 
+test "jolt_cli_e2e_ffi_libc_libm_buffers_and_callbacks" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_ffi_")?
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, true, false)
+        let src = std.path.join(tmp.path(), "src")
+        assert (try std.sys.Fs.make_dir_all(src)).is_ok()
+        write_text_checked(std.path.join(src, "foreign.clj"), """
+            (ns foreign (:require [jolt.ffi :as ffi]))
+            (ffi/defcfn c-len "strlen" [:string] :size_t)
+            (ffi/defcfn c-find "strchr" [:string :int] :string)
+            (ffi/defcfn c-sort "qsort" [:pointer :size_t :size_t :pointer] :void)
+            (def lengths (int-array 2 (map c-len ["a" "é" "skip"])))
+            (defn -main []
+              (let [lib (ffi/load-library {:darwin ["missing-compat-lib" "libSystem.B.dylib"]
+                                           :linux ["missing-compat-lib" "libm.so.6"]})
+                    cosine (ffi/foreign-fn "cos" [:double] :double)]
+                (prn [(some? (ffi/find-symbol lib "cos")) (vec (double-array (map cosine [0.0])))
+                      (vec lengths) (c-len "héllo") (c-find "abc" 98) (c-find "abc" 122)]))
+              (let [a (ffi/shared-arena) p (ffi/alloc a :int) q (ffi/alloc a :int)]
+                (ffi/write p :int 23)
+                @(future (ffi/copy p q))
+                (let [result (ffi/read q :int)]
+                  @(future (.close a))
+                  (prn [result (ffi/size p)])))
+              (ffi/with-alloc [p 64]
+                (ffi/with-alloc [q 64]
+                  (ffi/write p :int -42 1)
+                  (ffi/write p :double 1.25 8)
+                  (ffi/copy p q 16)
+                  (prn [(ffi/read q :int 1) (ffi/read q :double 8) (ffi/read q :int 24)])
+                  (ffi/write-array p (byte-array [0 1 -1 4]))
+                  (prn (vec (ffi/read-array p 4)))
+                  (let [a (int-array [0 2 7 1 9]) b (int-array 5)]
+                    (ffi/write-array p :int a 1 1 3)
+                    (ffi/read-into! p :int b 1 2 3)
+                    (prn (vec b)))
+                  (let [compare-ptr (ffi/foreign-callable
+                                      (fn [a b]
+                                        (System/gc)
+                                        (compare (ffi/read a :int) (ffi/read b :int)))
+                                      [:pointer :pointer] :int)]
+                    (try
+                      (ffi/write-array p :int (int-array [7 2 4 -4 99 0 -2 8]))
+                      (System/gc)
+                      (c-sort p 8 (ffi/sizeof :int) compare-ptr)
+                      (prn (vec (ffi/read-array p :int 8)))
+                      (finally (ffi/free-callable compare-ptr))))
+                  (let [fail (ffi/foreign-callable
+                               (fn [_ _] (throw (ex-info "inside" {:source :callback})))
+                               [:pointer :pointer] :int)]
+                    (try
+                      (c-sort p 8 4 fail)
+                      (catch Exception e (prn (:source (ex-data e))))
+                      (finally (ffi/free-callable fail)))))))
+            """)
+        for _ in 0..2 {
+            let (code, out, err) = run_captured(["-m", "foreign"], tmp.path(), cfg, "")
+            let expected = "[true [1.0] [1 2] 6 \"bc\" nil]\n[23 0]\n[-42 1.25 0]\n[0 1 -1 4]\n[0 0 2 7 1]\n[-4 -2 0 2 4 7 8 99]\n:callback\n"
+            assert_msg(code == 0 && out == expected, "native calls: $code $out $err")
+        }
+        tmp.close()?
+    }
+    } }
+}
+
 test "jolt_cli_e2e_s3_directive_gc_preserves_opt_roots" {
     if !opt_host_supported() { return }
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
@@ -2600,6 +2743,61 @@ test "jolt_cli_e2e_s3_directive_gc_preserves_opt_roots" {
         assert_msg((extract_ncache_u64(err2, "hits") ?? 0u64) >= 2u64, "s3 warm run expected hits>=2: '$err2'")
         assert_msg((extract_ncache_u64(err2, "writes") ?? 1u64) == 0u64, "s3 warm run expected writes=0: '$err2'")
         assert_msg(err2.contains("ra=0 emit=0"), "s3 warm run expected zero regalloc/emit on restored units: '$err2'")
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_cli_e2e_ffi_native_declarations_and_struct_pointer" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_native_")?
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+        let manifest = std.path.join(tmp.path(), "deps.edn")
+        let dep = std.path.join(tmp.path(), "dep")
+        assert (try std.sys.Fs.make_dir_all(std.path.join(dep, "native"))).is_ok()
+        write_text_checked(std.path.join(dep, "point.c"), """
+            #include <stdint.h>
+            struct point { int32_t id; double x; int16_t samples[3]; };
+            double blood_jolt_read_point(const struct point *p) {
+                return p->id + p->x + p->samples[2];
+            }
+            """)
+        let cmd = std.sys.command("cc")
+        cmd.args = ["-shared", "-fPIC", "-o", "native/point.so", "point.c"]
+        cmd.cwd = dep.clone()
+        let cc = try std.sys.Process.run_status(cmd)
+        assert cc.is_ok()
+        if cc is .Ok(result) { assert_msg(result.status == std.sys.Exit.Code { code: 0u8 }, result.stderr) }
+        let spec = """
+            {:jolt/native [{:name "point"
+                            :darwin ["native/missing.dylib" "native/point.so"]
+                            :linux "native/point.so"}
+                           {:name "optional" :optional true :darwin "missing" :linux "missing"}
+                           {:name "libc" :process true}]}
+            """
+        let expr = """
+            (require '[jolt.ffi :as f])
+            (f/defcfn point-sum "blood_jolt_read_point" [:pointer] :double)
+            (def point (f/layout [:struct [[:id :int] [:x :double] [:samples [:array :short 3]]]]))
+            (with-open [a (f/confined-arena)]
+              (let [p (f/alloc a point)]
+                (f/write p point {:id 10 :x 3.5 :samples [5 6 7]})
+                [(f/size p) (f/field-offset point [:samples 2]) (point-sum p)]))
+            """
+        write_text_checked(std.path.join(dep, "deps.edn"), spec)
+        write_text_checked(manifest, "{:deps {local/point {:local/root \"dep\"}}}")
+        for dir in [tmp.path(), dep] {
+            let (code, out, err) = run_captured(["-e", expr.clone()], dir, cfg, "")
+            assert_msg(code == 0 && out == "[24 20 20.5]\n", "native spec: $code $out $err")
+        }
+        write_text_checked(manifest, """
+            {:jolt/native [{:name "required" :darwin ["./missing.dylib"] :linux ["./missing.so"]}]}
+            """)
+        let (bad, _, err) = run_captured(["-e", "42"], tmp.path(), cfg, "")
+        assert_msg(bad != 0 && err.contains(":jolt/native") && err.contains("required"), err)
+        let (info, _, _) = run_captured(["-Spath"], tmp.path(), cfg, "")
+        assert info == 0
         tmp.close()?
     }
     } }
@@ -3128,6 +3326,46 @@ test "jolt_cli_e2e_training_isolation_pgo_cache_and_corrupt_snapshot" {
         let (cmiss, _, emiss) = run_captured(["run", "--app-image", std.path.join(tmp.path(), "missing.japp"), "-m", "pgoapp.core", "serve"], tmp.path(), base_cfg, "")
         assert_msg(cmiss == 1 && emiss.contains("NotFound"), "expected NotFound diagnostic: c=$cmiss e='$emiss'")
 
+        tmp.close()?
+    }
+    } }
+}
+
+test "jolt_cli_e2e_headless_check_alias" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_cli_headless_")?
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), true, true, false)
+        let path = std.path.join(tmp.path(), "out.png")
+        let dir = std.path.join(tmp.path(), "test")
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), """
+            {:aliases {:check {:extra-paths ["test"] :main-opts ["-m" "check"]}}}
+            """)
+        // Hiccup defines a private binding* while still using core binding.
+        write_text_checked(std.path.join(dir, "check.clj"), """
+            (ns check (:require [jolt.png :as png]) (:import java.net.URLEncoder))
+            (def ^:dynamic *value* 0)
+            (defn- binding* [i] (unchecked-inc-int i))
+            (defn -main [path]
+              (binding [*value* (binding* 2147483647)]
+                (println *value* (URLEncoder/encode "a b~*é!" "UTF-8")))
+              (let [img (png/image 1 2)]
+                (png/put! img 256 -1 0)
+                (png/put! img 0 255.0 0)
+                (png/write img 1 2 path)))
+            """)
+        let (code, out, err) = run_captured(["-M:check", path.clone()], tmp.path(), cfg, "")
+        assert_msg(code == 0 && out == "-2147483648 a+b%7E*%C3%A9%21\n", "headless check: $code $out $err")
+        let png = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+        // Signature + IHDR + IDAT header precede the two filtered RGB scanlines.
+        assert png.len() > 57
+        let raw: Vec<u8> = []
+        let opts = std.compress.deflate.Options { max_out: 64, max_blocks: 8, size_hint: 0 }
+        assert (try std.compress.deflate.inflate_zlib_consumed_into(png[41..png.len() - 16], opts, mut raw)).is_ok()
+        let expected = [0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8]
+        assert raw.len() == expected.len()
+        for i in 0..expected.len() { assert raw[i] == expected[i] }
         tmp.close()?
     }
     } }

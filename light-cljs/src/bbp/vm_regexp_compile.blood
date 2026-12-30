@@ -1,0 +1,124 @@
+namespace bbp.vm.regexp_compile
+
+// Encode Katamari regex programs in the BBP instruction image.
+pub struct PatternOutput {
+    pub patterns: Vec<u32>
+    pub pattern_ops: Vec<u32>
+    pub pattern_units: Vec<u16>
+}
+
+pub fn PatternOutput.new() -> PatternOutput {
+    PatternOutput { patterns: [], pattern_ops: [], pattern_units: [] }
+}
+
+priv fn compile_into_vecs(
+    mut patterns: Vec<u32>
+    mut pattern_ops: Vec<u32>
+    mut pattern_units: Vec<u16>
+    input: [u16]
+    flags: [u16]
+    instruction_row: i64
+    allowance: i64
+) -> (i64, i64) {
+    let op_start = pattern_ops.len() / 5
+    let unit_start = pattern_units.len()
+    let e = katamari.regex.emit(input, flags, allowance, op_start, unit_start)
+    pattern_ops.reserve(e.len() * 5)
+    for i in 0..e.len() {
+        let op = e.op(i)
+        pattern_ops.push(op.kind.to_u32() | (op.flags.to_u32() << 8))
+        pattern_ops.push(op.a)
+        pattern_ops.push(op.b)
+        pattern_ops.push(op.c)
+        pattern_ops.push(op.d)
+    }
+    pattern_units.append_copy(e.units)
+    patterns.push(instruction_row.to_u32())
+    patterns.push(e.pattern.flags.to_u32())
+    patterns.push(e.pattern.failure.to_u32())
+    patterns.push(e.pattern.captures)
+    patterns.push(e.pattern.repeats)
+    patterns.push(op_start.to_u32())
+    patterns.push(e.pattern.instructions)
+    patterns.push(e.pattern.members)
+    patterns.push(e.pattern.names)
+    patterns.push(unit_start.to_u32())
+    patterns.push(e.units.len().to_u32())
+    (e.pattern.failure.to_i64(), e.work)
+}
+
+pub fn compile_budgeted(mut out: bbp.vm.js_image.Output, input: [u16], flags: [u16], instruction_row: i64, allowance: i64) -> (i64, i64) {
+    compile_into_vecs(mut out.patterns, mut out.pattern_ops, mut out.pattern_units, input, flags, instruction_row, allowance)
+}
+
+pub fn compile(mut out: bbp.vm.js_image.Output, input: [u16], flags: [u16], instruction_row: i64) -> i64 {
+    let (failure, _) = compile_budgeted(mut out, input, flags, instruction_row, katamari.regex.parser.max_compile_steps())
+    failure
+}
+
+priv fn push_u32_le(mut bytes: Vec<u8>, value: i64) {
+    bytes.push((value & 255).to_u8())
+    bytes.push(((value >> 8) & 255).to_u8())
+    bytes.push(((value >> 16) & 255).to_u8())
+    bytes.push(((value >> 24) & 255).to_u8())
+}
+
+pub fn write_pattern_output(mut bytes: Vec<u8>, o: PatternOutput) {
+    push_u32_le(mut bytes, (o.patterns.len() / 11).to_i64())
+    push_u32_le(mut bytes, (o.pattern_ops.len() / 5).to_i64())
+    push_u32_le(mut bytes, o.pattern_units.len().to_i64())
+    bbp.vm.js_image.words(mut bytes, o.patterns.view_of())
+    bbp.vm.js_image.words(mut bytes, o.pattern_ops.view_of())
+    bbp.vm.js_image.write_units(mut bytes, o.pattern_units.view_of())
+}
+
+pub fn compile_runtime_budgeted(mut bytes: Vec<u8>, input: [u16], flags: [u16], allowance: i64) -> i64 {
+    let out = PatternOutput.new()
+    let (_, spent) = compile_into_vecs(mut out.patterns, mut out.pattern_ops, mut out.pattern_units, input, flags, 4294967295, allowance)
+    write_pattern_output(mut bytes, out)
+    spent
+}
+
+pub fn compile_direct_budgeted(input: [u16], flags: [u16], allowance: i64) -> (katamari.regex.Pattern, Vec<katamari.regex.PatternOp>, i64) {
+    let program = katamari.regex.compile(input, flags, allowance)
+    (program.pattern, std.mem.take(mut program.ops), program.work)
+}
+
+pub fn literal(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, t: bbp.vm.js_lexer.Token) {
+    let flags: Vec<u16> = []
+    let pattern: Vec<u16> = []
+    let missing_slash = false
+    {
+        let source = bbp.vm.js_syntax.text(p, t)
+        let slash: u64 = source.len() - 1
+        while slash > 0 && source[slash] != 47 {
+            slash -= 1
+        }
+        if slash == 0 {
+            missing_slash = true
+        } else {
+            let _ = bbp.vm.js_lexer.decode(mut flags, source[slash + 1..source.len()], .Raw)
+            let _ = bbp.vm.js_lexer.decode(mut pattern, source[1..slash], .Raw)
+        }
+    }
+    if missing_slash {
+        bbp.vm.js_syntax.fail_at(mut p, t, "Unterminated regular expression", false)
+        return
+    }
+    let failure = compile(mut o, pattern.view_of(), flags.view_of(), o.ops.len().to_i64())
+    if failure == 1 {
+        bbp.vm.js_syntax.fail_at(mut p, t, "Invalid regular expression", false)
+        return
+    }
+    let start = o.units.len().to_i64()
+    o.units.reserve(flags.len() + 1 + pattern.len())
+    for u in flags {
+        o.units.push(u)
+    }
+    o.units.push(0)
+    for u in pattern {
+        o.units.push(u)
+    }
+    let k = bbp.vm.js_image.finish_string(mut o, start)
+    let _ = bbp.vm.js_image.emit(mut o, 115, k)
+}
