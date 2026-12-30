@@ -3250,32 +3250,53 @@ priv fn apply_default_data_readers(
     }
 }
 
-priv fn fill_or_copy_array(
+priv fn construct_array(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
-    arr: jolt.vm.value.JVal,
-    n: i64,
-    init_v: jolt.vm.value.JVal
-) {
-    if n <= 0 { return }
-    let is_seq = init_v.is_obj() && {
-        let u = init_v.as_obj_id().to_u64()
-        u < vm.heap.objs.len() && vm.heap.objs[u].alive && match vm.heap.objs[u].obj {
-            .Vector { .. } | .SubVec { .. } | .List { .. } | .Cons { .. } | .EmptyList { .. } | .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .HashSet { .. } | .SortedSet { .. } => true
-            _ => false
-        }
+    name: str,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if args.is_empty() || args.len() > 2 {
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects a collection or a size and optional initializer"))
     }
-    if is_seq {
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, init_v)
-        let lim = if items.len() < n.to_u64() { items.len() } else { n.to_u64() }
-        for i in 0..lim {
-            let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i])
+    let items: Vec<jolt.vm.value.JVal> = []
+    let fill = false
+    let n = if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(size) {
+        if size > 0 && args.len() == 2 {
+            let init = args[1]
+            if !init.is_nil() && (jolt.rt.seq_transduce.is_seqable_val(vm.heap, init) || val_implements_iface(vm, init, "clojure.lang.Seqable")) {
+                // Bound realization before copying. The initializer may be infinite.
+                let prefix = eval_var_call(mut vm, mut rt, "clojure.core", "take", [args[0], init])?
+                items = realize_seq_items(mut vm, mut rt, prefix)?
+            } else {
+                fill = true
+            }
         }
+        size
     } else {
-        for i in 0..n {
-            let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i, init_v)
+        if args.len() != 1 {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "$name requires an integer size"))
         }
+        items = realize_seq_items(mut vm, mut rt, args[0])?
+        items.len().to_i64()
     }
+    let arr = map_str_err(mut vm, match name {
+        "long-array" => jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, n)
+        "int-array" => jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, n)
+        "short-array" => jolt.rt.jvm_nio_util.make_short_array(mut vm.heap, mut rt.jvm, n)
+        "byte-array" => jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, n)
+        "double-array" => jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, n)
+        "float-array" => jolt.rt.jvm_nio_util.make_float_array(mut vm.heap, mut rt.jvm, n)
+        "char-array" => jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, n)
+        "boolean-array" => jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n)
+        _ => jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, jolt.rt.jvm_classes.CLS_OBJECT)
+    })?
+    let count = if fill { n.to_u64() } else { items.len() }
+    for i in 0..count {
+        let v = if fill { args[1] } else { items[i] }
+        let _ = map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), v))?
+    }
+    .Ok(arr)
 }
 
 priv fn is_special_symbol_name(s: str) -> bool {
@@ -10587,97 +10608,16 @@ priv fn dispatch_clojure_core(
         return .Ok(jolt.vm.value.JVal.fixnum(len))
     }
     if name == "aclone" { return map_str_err(mut vm, jolt.rt.jvm_nio_util.array_clone(mut vm.heap, mut rt.jvm, args[0])) }
-    if name == "object-array" || name == "to-array" {
-        if args.len() == 1 || (name == "object-array" && args.len() == 2) {
-            if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-                if name == "object-array" {
-                    let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, jolt.rt.jvm_classes.CLS_OBJECT))?
-                    if args.len() == 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-                    return .Ok(arr)
-                }
-            }
-            let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-            return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT))
+    if name == "to-array" || name == "into-array" {
+        if args.len() != 1 && !(name == "into-array" && args.len() == 2) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects a collection"))
         }
-        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects 1 arg"))
-    }
-    if name == "into-array" {
-        let coll = if args.len() == 1 { args[0] } else { args[1] }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, coll)
+        let items = realize_seq_items(mut vm, mut rt, args[args.len() - 1])?
         return .Ok(jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, items, jolt.rt.jvm_classes.CLS_OBJECT))
     }
-    if name == "long-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "int-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_int_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "short-array" {
-        let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_short_array(mut vm.heap, mut rt.jvm, n))?
-        if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-        return .Ok(arr)
-    }
-    if name == "double-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_double_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "float-array" {
-        let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_float_array(mut vm.heap, mut rt.jvm, n))?
-        if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-        return .Ok(arr)
-    }
-    if name == "byte-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_byte_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "char-array" {
-        if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(n) {
-            let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, n))?
-            if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-            return .Ok(arr)
-        }
-        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[0])
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_char_array(mut vm.heap, mut rt.jvm, items.len().to_i64()))?
-        for i in 0..items.len() { let _ = jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), items[i]) }
-        return .Ok(arr)
-    }
-    if name == "boolean-array" {
-        let n = jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0
-        let arr = map_str_err(mut vm, jolt.rt.jvm_nio_util.make_bool_array(mut vm.heap, mut rt.jvm, n))?
-        if args.len() >= 2 { fill_or_copy_array(mut vm, mut rt, arr, n, args[1]) }
-        return .Ok(arr)
+    if name == "object-array" || name == "long-array" || name == "int-array" || name == "short-array"
+        || name == "double-array" || name == "float-array" || name == "byte-array" || name == "char-array" || name == "boolean-array" {
+        return construct_array(mut vm, mut rt, name, args)
     }
 
     // --- Misc ---
