@@ -135,7 +135,7 @@ Measured with 10 simultaneous `jolt` processes per mode blocked in `(do (println
 | `footprint` per-process private dirty median `[min, max]` | `2,576.9 KiB` `[2,560.9, 2,593.0]` | `2,673.0 KiB` `[2,656.9, 2,705.1]` | **`2,464.9 KiB`** `[2,464.9, 2,481.0]` | `-208.1 KiB/proc` | `-112.0 KiB/proc` |
 | `footprint` shared dirty (`1×`, excluded from private sum) | `32.0 KiB` (`0.03 MiB`) | `32.0 KiB` (`0.03 MiB`) | `32.0 KiB` (`0.03 MiB`) | `0.0 KiB` | `0.0 KiB` |
 | `footprint` shared clean `__TEXT` + `__LINKEDIT` (`1×`) | `4,384.0 KiB` (`4.28 MiB`) | `3,728.0 KiB` (`3.64 MiB`) | `3,856.0 KiB` (`3.77 MiB`) | `+128.0 KiB` | `-528.0 KiB` |
-| **Deduplicated 10-process physical RAM (`private dirty + 1× shared dirty + 1× shared clean`)** | `29.51 MiB` | `29.74 MiB` | **`27.92 MiB`** | **`-1.82 MiB (-6.1%)`** | **`-1.59 MiB (-5.4%)`** |
+| **Deduplicated 10-process physical RAM (`private dirty + 1× shared dirty + 1× shared clean`)** | `29.51 MiB` | `29.74 MiB` | **`27.92 MiB`** | **`-1.83 MiB (-6.1%)`** | **`-1.59 MiB (-5.4%)`** |
 | `footprint` per-process `MALLOC_MEDIUM` dirty median | `496.0 KiB` | `544.0 KiB` | **`352.0 KiB`** | **`-192.0 KiB/proc`** | `-144.0 KiB/proc` |
 | `footprint` per-process `MALLOC_SMALL` dirty median | `336.0 KiB` | `416.0 KiB` | `416.0 KiB` | `0.0 KiB` | `+80.0 KiB` |
 | `ps -o rss` naive sum (double-counts `__TEXT` 10×) | `71,200 KiB` (`69.53 MiB`) | `65,440 KiB` (`63.91 MiB`) | `64,800 KiB` (`63.28 MiB`) | `-640 KiB (-1.0%)` | `-6,400 KiB (-9.0%)` |

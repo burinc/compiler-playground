@@ -1159,9 +1159,10 @@ test "jolt_mapped_image_negative_corruptions_container_and_bounds" {
         for off in ver_offs {
             let bv = valid.clone()
             patch_u32_le(mut bv, off, 777u32)
+            recompute_header_checksum(mut bv)
             let pv = pjoin(tmp.path(), "bad_ver_$off.jimg")
             write_bytes_checked(pv, bv.view_of())
-            expect_open_err(pv, TEST_FP, "mismatch")
+            expect_open_err(pv, TEST_FP, "_version mismatch")
         }
 
         // 7) Wrong build fingerprint
