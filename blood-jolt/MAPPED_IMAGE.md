@@ -31,7 +31,7 @@ This report documents the CLI integration (`JOLT_MAPPED_IMAGE=FILE`), empirical 
    - **Fresh boot:** `JOLT_CORE_IMAGE=0 JOLT_AOT_CACHE=0` (`JOLT_MAPPED_IMAGE` unset).
    - **JIMG v1 warm thaw:** `JOLT_CORE_IMAGE=1 JOLT_AOT_CACHE=0` (`JOLT_MAPPED_IMAGE` unset, pre-warmed `jolt_core_v1.jimg`).
    - **JIMG v2 mapped boot:** `JOLT_CORE_IMAGE=0 JOLT_AOT_CACHE=0 JOLT_MAPPED_IMAGE=<file>` (pre-warmed `jolt_core_v2.jimg`).
-2. **Latency isolation:** All timed runs omit `JOLT_PROFILE_BOOT=1`, execute after 3 warmup runs in interleaved round-robin order across all three modes, and report exact `min`, `median`, `mean`, R-7 linear-interpolated `p95`, and `max`.
+2. **Latency isolation:** All timed runs omit `JOLT_PROFILE_BOOT=1`, execute in interleaved round-robin order across all three modes (with `3` warmups for minimal default JIT, `0` dedicated warmups for `JOLT_NO_JIT=1`, and `1` warmup for `partial`), measure complete end-to-end CLI subprocess execution, and report exact `min`, `median`, `mean`, R-7 linear-interpolated `p95`, and `max`.
 3. **Telemetry probe:** `MappedThawStats` and `core_img=` statuses were captured in separate untimed `JOLT_PROFILE_BOOT=1` invocations.
 4. **Single-process peak memory:** 10 runs per mode under `/usr/bin/time -l` recording both `maximum resident set size` and macOS `peak memory footprint`.
 5. **Simultaneous multi-process memory:** 10 concurrent `jolt` processes per mode launched with `-e '(do (println "ready") (flush) (read-line))'`, synchronized on `"ready"`, held live simultaneously, and measured with:
@@ -87,7 +87,7 @@ JIMG v2 overhead (`+6,262 B`) comes from the 96 B fixed header, 432 B section de
 
 ---
 
-## 4. Boot Latency Comparison
+## 4. End-to-End CLI Subprocess Latency Comparison
 
 | Workload & Mode | Runs (`n`) | Min (ms) | Median (ms) | Mean (ms) | p95 (ms) | Max (ms) | Median vs Fresh | Median vs JIMG v1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -121,7 +121,7 @@ JIMG v2 overhead (`+6,262 B`) comes from the 96 B fixed header, 432 B section de
 | JIMG v2 warm (`JOLT_MAPPED_IMAGE`) | **`6,416.0 KiB` (`6.27 MiB`)** | `[6,400.0, 6,416.0, 6,416.0]` KiB | **`2,544.9 KiB` (`2.49 MiB`)** | `[2,528.9, 2,561.0]` KiB |
 
 - **Why Fresh has `+624–656 KiB` higher Max RSS than JIMG v1/v2:** Fresh boot pages in ~`656 KiB` of additional **clean shared `__TEXT`** pages from the binary (`install_core_runtime` installer code) that neither JIMG v1 nor JIMG v2 executes.
-- **Why JIMG v2 has `-176 KiB` (`-6.5%`) lower Peak Memory Footprint than JIMG v1:** JIMG v1 reads the `183.6 KiB` file via `std.sys.Fs.read` into a private dirty heap `Vec<u8>`, whereas JIMG v2 reads directly from a read-only `mmap` (`std.ReadMap`) and unmaps it immediately after thaw.
+- **Why JIMG v2 has `-176 KiB` (`-6.5%`) lower Peak Memory Footprint than JIMG v1:** One plausible hypothesis is that JIMG v1 reads the `179.29 KiB` (`183,594 B`) file via `std.sys.Fs.read` into a private dirty heap `Vec<u8>`, whereas JIMG v2 validates directly from a read-only `mmap` (`std.ReadMap`) and unmaps it immediately after thaw; codec and allocation-pattern differences between the two paths may also contribute.
 
 ---
 
@@ -131,10 +131,11 @@ Measured with 10 simultaneous `jolt` processes per mode blocked in `(do (println
 
 | Metric (10 simultaneous waiting processes) | Fresh (`JOLT_CORE_IMAGE=0`) | JIMG v1 warm (`JOLT_CORE_IMAGE=1`) | JIMG v2 warm (`JOLT_MAPPED_IMAGE`) | JIMG v2 vs v1 | JIMG v2 vs Fresh |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **`footprint` aggregate private dirty (`10×` sum)** | `26,121.5 KiB` (`25.51 MiB`) | `27,017.9 KiB` (`26.38 MiB`) | **`25,017.6 KiB` (`24.43 MiB`)** | **`-2,000.3 KiB (-7.4%)`** | **`-1,103.9 KiB (-4.2%)`** |
-| `footprint` per-process dirty median `[min, max]` | `2,608.9 KiB` `[2,592.9, 2,625.0]` | `2,705.0 KiB` `[2,688.9, 2,737.1]` | **`2,496.9 KiB`** `[2,496.9, 2,513.0]` | `-208.1 KiB/proc` | `-112.0 KiB/proc` |
+| **`footprint` aggregate private dirty (`10×` sum)** | `25,801.5 KiB` (`25.20 MiB`) | `26,697.9 KiB` (`26.07 MiB`) | **`24,697.6 KiB` (`24.12 MiB`)** | **`-2,000.3 KiB (-7.5%)`** | **`-1,103.9 KiB (-4.3%)`** |
+| `footprint` per-process private dirty median `[min, max]` | `2,576.9 KiB` `[2,560.9, 2,593.0]` | `2,673.0 KiB` `[2,656.9, 2,705.1]` | **`2,464.9 KiB`** `[2,464.9, 2,481.0]` | `-208.1 KiB/proc` | `-112.0 KiB/proc` |
+| `footprint` shared dirty (`1×`, excluded from private sum) | `32.0 KiB` (`0.03 MiB`) | `32.0 KiB` (`0.03 MiB`) | `32.0 KiB` (`0.03 MiB`) | `0.0 KiB` | `0.0 KiB` |
 | `footprint` shared clean `__TEXT` + `__LINKEDIT` (`1×`) | `4,384.0 KiB` (`4.28 MiB`) | `3,728.0 KiB` (`3.64 MiB`) | `3,856.0 KiB` (`3.77 MiB`) | `+128.0 KiB` | `-528.0 KiB` |
-| **Deduplicated 10-process physical RAM (`dirty + 1× shared`)** | `29.79 MiB` | `30.02 MiB` | **`28.20 MiB`** | **`-1.82 MiB (-6.1%)`** | **`-1.59 MiB (-5.3%)`** |
+| **Deduplicated 10-process physical RAM (`private dirty + 1× shared dirty + 1× shared clean`)** | `29.51 MiB` | `29.74 MiB` | **`27.92 MiB`** | **`-1.82 MiB (-6.1%)`** | **`-1.59 MiB (-5.4%)`** |
 | `footprint` per-process `MALLOC_MEDIUM` dirty median | `496.0 KiB` | `544.0 KiB` | **`352.0 KiB`** | **`-192.0 KiB/proc`** | `-144.0 KiB/proc` |
 | `footprint` per-process `MALLOC_SMALL` dirty median | `336.0 KiB` | `416.0 KiB` | `416.0 KiB` | `0.0 KiB` | `+80.0 KiB` |
 | `ps -o rss` naive sum (double-counts `__TEXT` 10×) | `71,200 KiB` (`69.53 MiB`) | `65,440 KiB` (`63.91 MiB`) | `64,800 KiB` (`63.28 MiB`) | `-640 KiB (-1.0%)` | `-6,400 KiB (-9.0%)` |
@@ -143,7 +144,7 @@ Measured with 10 simultaneous `jolt` processes per mode blocked in `(do (println
 | `vmmap --summary` `Physical footprint` (proc 0) | `2,657 KiB` | `2,721 KiB` | **`2,529 KiB`** | `-192 KiB` | `-128 KiB` |
 | `vmmap --summary` `Writable regions` written / resident | `2,017K` / `2,241K` | `2,081K` / `2,305K` | **`1,889K` / `2,113K`** | `-192K` / `-192K` | `-128K` / `-128K` |
 
-**Representative per-process `footprint` dirty breakdown (JIMG v2, `2,497 KiB` total dirty):**
+**Representative per-process `footprint` dirty breakdown (JIMG v2, `2,464.9 KiB` private dirty + `32 KiB` shared dirty = `2,496.9 KiB` total dirty):**
 `MALLOC_SMALL` `416 KB`, `MALLOC_MEDIUM` `352 KB`, `MALLOC metadata` `272 KB`, `page table` `257–273 KB`, `MALLOC_NANO` `256 KB`, `stack` `224 KB`, `untagged (VM_ALLOCATE)` `208 KB` (+ `32 KB` shared), `__DATA` `115 KB`, `MALLOC_TINY` `80 KB`, `__DATA_DIRTY` `78 KB`, `unused dyld shared cache` `78 KB`, `MALLOC_LARGE` `64 KB`, `__TPRO_CONST` `48 KB`, `os_alloc_once` `16 KB`, `__AUTH` `776 B`.
 
 Note that `vmmap` and `footprint` confirm `mapped file` dirty/clean residency is **`0 B`** after boot: `MappedImageHandle.close(move h)` cleanly unmaps the JIMG v2 VMA before user code executes.
@@ -160,14 +161,14 @@ Note that `vmmap` and `footprint` confirm `mapped file` dirty/clean residency is
    - All four immutable sections combined total `71,944 B` (`70.3 KiB`, `37.9%` of the image).
    - Writable VM tables total **`116,106 B` (`113.4 KiB`, `61.2%` of the image)** — `4.18×` larger than `FnProto.code` — dominated by `SEC_WR_VARS_NS` (`89,179 B`, `47.0%` of the entire file) and `SEC_WR_HOST_FNS` (`21,961 B`, `11.6%`).
 2. **Against live process physical memory, `FnProto.code` is ~1.1% (`< 2` Apple Silicon pages):**
-   - A single idle `jolt` process has **`2,497 KiB`** of dirty physical footprint (`~1,440 KiB` malloc zones + metadata, `~273 KiB` page tables, `~240 KiB` VM allocations, `~224 KiB` thread stacks, `~336 KiB` `__DATA`/dyld).
-   - `27.1 KiB` of `FnProto.code` represents **`1.09%`** of one process's dirty footprint and fits in **1.69 hardware pages** on macOS arm64 (`16 KiB` page size).
-   - Across 10 concurrent processes, even a hypothetical zero-copy borrowed-code implementation could save at most **`~271 KiB` total (`~1.1%` of `24.43 MiB`)**, while keeping the `185.4 KiB` file VMA pinned for the lifetime of every process.
+   - A single idle `jolt` process has **`2,464.9 KiB`** of private dirty physical footprint (`~1,440 KiB` malloc zones + metadata, `~273 KiB` page tables, `~208 KiB` private VM allocations, `~224 KiB` thread stacks, `~336 KiB` `__DATA`/dyld), plus `32 KiB` of shared dirty VM allocations (`2,496.9 KiB` total dirty).
+   - `27.1 KiB` of `FnProto.code` represents **`1.10%`** of one process's private dirty footprint and fits in **1.69 hardware pages** on macOS arm64 (`16 KiB` page size).
+   - Across 10 concurrent processes, even a hypothetical zero-copy borrowed-code implementation could save at most **`~271 KiB` total (`~1.10%` of `24.12 MiB` private dirty)**, while keeping the `185.41 KiB` file VMA pinned for the lifetime of every process.
 3. **Hardware page size mismatch (`4 KiB` vs `16 KiB`):**
    - JIMG v2 aligns `immutable_region_end` to `DEFAULT_PAGE_ALIGNMENT = 4,096 B` (`73,728 B = 4.5 × 16,384 B`). On Apple Silicon macOS (`16 KiB` OS pages), the immutable/writable boundary lands mid-page, meaning true OS-level page protection or sharing on arm64 would also require 16 KiB section alignment (`+12 KiB` padding).
-4. **Source of the real `-192 to -208 KiB/proc` (`-7.4%`) dirty-memory win over JIMG v1:**
-   - The `footprint` breakdown shows `MALLOC_MEDIUM` drops from **`544 KiB` (JIMG v1)** to **`352 KiB` (JIMG v2)** — an exact **`-192 KiB`** (`12 × 16 KiB` pages) reduction.
-   - That win comes strictly from **avoiding JIMG v1's `183.6 KiB` `std.sys.Fs.read` heap buffer** by streaming the thaw directly from a transient `std.ReadMap` (`mmap_ro_fd`) and unmapping it immediately afterwards — **not** from zero-copy execution or the 9-section JIMG v2 container format.
+4. **Hypothesis for the `-192 to -208 KiB/proc` (`-7.5%` private dirty) win over JIMG v1:**
+   - The `footprint` breakdown shows `MALLOC_MEDIUM` drops from **`544 KiB` (JIMG v1)** to **`352 KiB` (JIMG v2)** — an exact **`-192 KiB`** (`12 × 16 KiB` pages) difference.
+   - A leading hypothesis is that this difference stems largely from **avoiding JIMG v1's `179.29 KiB` (`183,594 B`) `std.sys.Fs.read` heap buffer** by decoding directly from a transient `std.ReadMap` (`mmap_ro_fd`) and unmapping it immediately afterwards. Because the two modes also differ in codec and allocation patterns, this attribution has not yet been isolated experimentally.
 
 ---
 
@@ -179,5 +180,5 @@ Note that `vmmap` and `footprint` confirm `mapped file` dirty/clean residency is
 2. **Retain JIMG v1 (`JOLT_CORE_IMAGE`) and fresh-boot fallback as the default, keeping `JOLT_MAPPED_IMAGE=FILE` as a verified opt-in experimental path.**
    - All fallback paths (missing, stale fingerprint, corrupted, truncated, unwritable) are tested and non-fatal, and JIMG v1 / fresh boot behavior is completely unchanged when `JOLT_MAPPED_IMAGE` is unset.
 3. **Actionable follow-ups when/if scale changes:**
-   - **Immediate low-risk win for JIMG v1 (future PR):** Reading `jolt_core_v1.jimg` through a transient `std.sys.Fs.mmap_ro_fd` (`std.ReadMap`) instead of `std.sys.Fs.read` into `Vec<u8>` would capture the same **`~192 KiB/process` (`-7%`)** `MALLOC_MEDIUM` dirty-footprint reduction with zero file-format change and no double-checksum latency penalty.
+   - **Potential low-risk experiment for JIMG v1 (future PR):** Test reading `jolt_core_v1.jimg` through a transient `std.sys.Fs.mmap_ro_fd` (`std.ReadMap`) instead of `std.sys.Fs.read` into `Vec<u8>`. If the `MALLOC_MEDIUM` difference above is driven by the `179.29 KiB` read buffer, that change could recover up to **`~192 KiB/process`** with zero file-format change and no double-checksum latency penalty (to be measured directly if attempted).
    - **When to revisit borrowed-code / JIMG v2 mapped execution:** Re-evaluate only if Blood Jolt introduces **multi-megabyte pre-loaded stdlib or application snapshots** (e.g., `5–50 MiB` of frozen namespaces/bytecode/constants shared across many concurrent worker processes), where immutable bytecode and constant pools exceed several megabytes (many OS pages) and host page alignment (`16 KiB` on Apple Silicon, `4 KiB` on x86-64 Linux) is worthwhile.

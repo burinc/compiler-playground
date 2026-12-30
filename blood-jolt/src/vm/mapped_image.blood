@@ -2003,25 +2003,10 @@ priv fn validate_mapped_container(
         return .Err("arch mismatch: image=$arch, host=$host_arch")
     }
     let value_layout_version = le_u32(bytes, 16)
-    if value_layout_version != jolt.vm.image.VALUE_LAYOUT_VERSION {
-        return .Err("value_layout_version mismatch: image=$value_layout_version, expected=${jolt.vm.image.VALUE_LAYOUT_VERSION}")
-    }
     let opcode_version = le_u32(bytes, 20)
-    if opcode_version != jolt.vm.image.OPCODE_VERSION {
-        return .Err("opcode_version mismatch: image=$opcode_version, expected=${jolt.vm.image.OPCODE_VERSION}")
-    }
     let heap_schema_version = le_u32(bytes, 24)
-    if heap_schema_version != jolt.vm.image.HEAP_SCHEMA_VERSION {
-        return .Err("heap_schema_version mismatch: image=$heap_schema_version, expected=${jolt.vm.image.HEAP_SCHEMA_VERSION}")
-    }
     let host_abi_version = le_u32(bytes, 28)
-    if host_abi_version != jolt.vm.image.HOST_ABI_VERSION {
-        return .Err("host_abi_version mismatch: image=$host_abi_version, expected=${jolt.vm.image.HOST_ABI_VERSION}")
-    }
     let build_fingerprint = le_u64(bytes, 32)
-    if build_fingerprint != expected_fingerprint {
-        return .Err("build_fingerprint mismatch: image=$build_fingerprint, expected=$expected_fingerprint")
-    }
     let page_alignment = le_u64(bytes, 40)
     let section_table_offset = le_u64(bytes, 48)
     let section_count = le_u64(bytes, 56)
@@ -2168,6 +2153,24 @@ priv fn validate_mapped_container(
     let got_img_csum = jolt.vm.image.fnv1a_64(bytes[MAPPED_HEADER_SIZE..total_file_size])
     if got_img_csum != image_checksum {
         return .Err("JIMG v2 image checksum mismatch: expected=$image_checksum, got=$got_img_csum")
+    }
+
+    // Check schema/ABI versions and build fingerprint only after all container checksums pass,
+    // so bit flips in header metadata are classified as corruption rather than stale images.
+    if value_layout_version != jolt.vm.image.VALUE_LAYOUT_VERSION {
+        return .Err("value_layout_version mismatch: image=$value_layout_version, expected=${jolt.vm.image.VALUE_LAYOUT_VERSION}")
+    }
+    if opcode_version != jolt.vm.image.OPCODE_VERSION {
+        return .Err("opcode_version mismatch: image=$opcode_version, expected=${jolt.vm.image.OPCODE_VERSION}")
+    }
+    if heap_schema_version != jolt.vm.image.HEAP_SCHEMA_VERSION {
+        return .Err("heap_schema_version mismatch: image=$heap_schema_version, expected=${jolt.vm.image.HEAP_SCHEMA_VERSION}")
+    }
+    if host_abi_version != jolt.vm.image.HOST_ABI_VERSION {
+        return .Err("host_abi_version mismatch: image=$host_abi_version, expected=${jolt.vm.image.HOST_ABI_VERSION}")
+    }
+    if build_fingerprint != expected_fingerprint {
+        return .Err("build_fingerprint mismatch: image=$build_fingerprint, expected=$expected_fingerprint")
     }
 
     // Pre-validate immutable string pool index & UTF-8 bytes so mapped inspection is always safe.

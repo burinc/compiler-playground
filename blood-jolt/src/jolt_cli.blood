@@ -1059,10 +1059,14 @@ pub fn boot_vm(env_cfg: CliEnvConfig) -> BootResult needs { std.sys.Fs, std.sys.
     let should_write_mapped = false
 
     if env_cfg.mapped_image_path is .Some(mapped_path) {
-        let mapped_exists = std.sys.Fs.exists(mapped_path) catch { std.sys.IoError { .. } => false }
-        if !mapped_exists {
+        let mapped_exists_opt: Option<bool> = try {
+            .Some(std.sys.Fs.exists(mapped_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if mapped_exists_opt is .Some(false) {
             should_write_mapped = true
-        } else {
+        } else if mapped_exists_opt is .Some(true) {
             let (fp, lookup) = init_core_host_meta()
             match jolt.vm.mapped_image.MappedImageHandle.open(mapped_path, fp) {
                 .Ok(h) => {
