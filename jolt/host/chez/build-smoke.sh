@@ -53,6 +53,27 @@ if ! JOLT_PWD="$app" "$jolt" build -m app.core -o "$out" >/dev/null 2>&1; then
 fi
 [ -x "$out" ] || { echo "  FAIL: no executable produced"; exit 1; }
 
+# A single boot-time future doesn't exercise concurrent fan-out or parents
+# joining children on the same executor. Bound the whole process, including
+# shutdown, so a stuck deref fails this gate instead of hanging the job.
+echo "build smoke: flat and nested futures"
+for mode in plain closed; do
+  fanout="$(dirname "$out")/futures-$mode"
+  flags=""
+  [ "$mode" = closed ] && flags="--opt --closed-world"
+  if ! JOLT_PWD="$app" "$jolt" build -m app.futures $flags -o "$fanout" >/dev/null; then
+    echo "  FAIL: $mode futures build failed"; exit 1
+  fi
+  for pass in 1 2 3; do
+    got=$(cd / && perl -e 'alarm 30; exec @ARGV' "$fanout" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ] || [ "$got" != '57344
+[73728 90112]' ]; then
+      echo "  FAIL: $mode futures run $pass exited $rc, output: $got"; exit 1
+    fi
+  done
+done
+
 # Parallel compile workers: a built jolt compiles the app's units in copies of
 # itself, spawned directly (no /bin/sh), each logging into the build dir. A
 # worker that never starts is invisible otherwise, since the parent compiles
