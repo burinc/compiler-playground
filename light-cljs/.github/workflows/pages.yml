@@ -1,0 +1,59 @@
+name: Pages
+
+# Builds the documentation in site/ and the Blood WebAssembly browser playground,
+# and publishes them to https://isaksky.github.io/light-cljs/
+# (`bb site/build.bb serve` reproduces the result locally).
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer push waits rather than cancelling one
+# that is already publishing.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build site
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+        with:
+          wasm: 'true'
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.12.0'
+      - run: bb --version
+      - run: blood pkg fetch
+      - run: bb playground/build.bb build
+      # A playground that fails its checks must not deploy.
+      - run: bb playground/build.bb check
+      - run: bb site/build.bb build --reuse-playground
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
