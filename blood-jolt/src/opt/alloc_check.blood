@@ -41,6 +41,15 @@ priv fn bitset_clear(mut words: Vec<u64>, base: u64, bit_idx: u32) {
     words[base + w] = words[base + w] & ~(1u64 << b)
 }
 
+priv fn is_valid_home_reg(abi: jolt.opt.abi.TargetAbi, class: jolt.opt.lir.RegClass, r: u8) -> bool {
+    if r >= 32u8 { return false }
+    if class is .Gp {
+        (abi.home_gp_mask & reg_bit(r)) != 0u32
+    } else {
+        (abi.home_fp_mask & reg_bit(r)) != 0u32
+    }
+}
+
 priv fn is_valid_alloc_reg(abi: jolt.opt.abi.TargetAbi, class: jolt.opt.lir.RegClass, r: u8) -> bool {
     if r >= 32u8 { return false }
     if class is .Gp {
@@ -318,8 +327,8 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
         match alloc.vreg_home[v] {
             .Unassigned => return .Err("alloc_check: v$v has Unassigned home")
             .Reg(r) => {
-                if !is_valid_alloc_reg(abi, cls, r) {
-                    return .Err("alloc_check: v$v home uses forbidden reg $r")
+                if !is_valid_home_reg(abi, cls, r) {
+                    return .Err("alloc_check: v$v home uses non-home reg $r")
                 }
                 if cls is .Gp {
                     if (abi.callee_saved_gp_mask & reg_bit(r)) != 0u32 {

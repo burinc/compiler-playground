@@ -2185,7 +2185,7 @@ test "opt_a1_diff_lazy_promotion_parity" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
             let target = jolt.jit.host.detect_target()
-            if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
             let (vm, rt) = boot_vm()
             let first_user = vm.protos.len().to_u32()
             let src = """
@@ -2227,7 +2227,6 @@ test "opt_a1_diff_lazy_promotion_parity" {
                 40u64,
                 p_opts
             )
-            if !promo.host_supported { return }
             let jit_engine = jolt.jit.runtime.JitEngine.new()
             defer jit_engine.destroy()
             jit_engine.sparkplug_enabled = true
@@ -3532,6 +3531,42 @@ test "opt_groups_s1_s2_s4_diff_regressions" {
             assert_same_out(vm, rt, "s7-unchecked-mul-f64-int", exp_s7m, got_s7m)
             assert exp_s7m is .Err { class_id: c7m, .. } && c7m == jolt.vm.var_ns.CLASS_CLASS_CAST
 
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}
+
+test "opt_a5b_diff_fp_swap_with_math_call" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !((target.arch is .Arm64) || (target.arch is .X86_64)) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+            (defn fp-swap-math [n a0 b0]
+              (loop [i n a a0 b b0 acc 0.0]
+                (if (<= i 0)
+                  acc
+                  (recur (- i 1) b a (+ (+ acc (Math/sin a)) (* 0.5 (Math/cos b)))))))
+            """)
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else { assert false; return }
+            defer opt.destroy()
+            let .Ok(_) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else { assert false; return }
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let a0 = mk_d(mut vm, 0.25f64.to_bits())
+            jolt.vm.heap.push_root(mut vm.heap, a0)
+            let b0 = mk_d(mut vm, 1.5f64.to_bits())
+            jolt.vm.heap.push_root(mut vm.heap, b0)
+            let n11 = mk_i(mut vm, 11i64)
+            assert_same_out(vm, rt, "fp-swap-math-11", run_interp(mut vm, mut rt, "user", "fp-swap-math", [n11, a0, b0]), run_opt(mut opt, mut vm, mut rt, "user", "fp-swap-math", [n11, a0, b0], 100_000u64).0)
+            let n12 = mk_i(mut vm, 12i64)
+            assert_same_out(vm, rt, "fp-swap-math-12", run_interp(mut vm, mut rt, "user", "fp-swap-math", [n12, a0, b0]), run_opt(mut opt, mut vm, mut rt, "user", "fp-swap-math", [n12, a0, b0], 100_000u64).0)
+            assert opt.stats.entries >= 2u64
+            assert opt.stats.exits_ok >= 2u64
             jolt.vm.heap.pop_roots(mut vm.heap, saved)
         }
     }

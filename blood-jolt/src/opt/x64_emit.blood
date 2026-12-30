@@ -38,7 +38,6 @@ priv struct PendingMove {
     class: jolt.opt.lir.RegClass
     src: jolt.opt.regalloc.PhysLoc
     dst: jolt.opt.regalloc.PhysLoc
-    done: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -88,16 +87,6 @@ priv fn phys_eq(a: jolt.opt.regalloc.PhysLoc, b: jolt.opt.regalloc.PhysLoc) -> b
             .Spill(sb) => sa == sb
             _ => false
         }
-    }
-}
-
-priv fn is_scratch_phys(class: jolt.opt.lir.RegClass, loc: jolt.opt.regalloc.PhysLoc) -> bool {
-    match loc {
-        .Reg(r) => match class {
-            .Gp => r == jolt.opt.abi.REG_SCRATCH0_X64 || r == jolt.opt.abi.REG_SCRATCH1_X64
-            .Fp => r == jolt.opt.abi.REG_FP_SCRATCH_X64
-        }
-        _ => false
     }
 }
 
@@ -268,92 +257,12 @@ priv fn emit_sequential_moves(mut a: jolt.jit.x64_asm.AsmBuf, moves: [PendingMov
     .Ok(())
 }
 
-priv fn emit_move_batch_for_class(
-    mut a: jolt.jit.x64_asm.AsmBuf,
-    moves: [PendingMove],
-    class: jolt.opt.lir.RegClass
-) -> Result<(), str> {
-    let pending: Vec<PendingMove> = []
-    let uses_explicit_scratch = false
-    for i in 0..moves.len() {
-        let m = moves[i]
-        if m.class == class && !phys_eq(m.src, m.dst) {
-            if is_scratch_phys(class, m.src) || is_scratch_phys(class, m.dst) {
-                uses_explicit_scratch = true
-            }
-            pending.push(m)
-        }
-    }
-    if pending.is_empty() {
-        return .Ok(())
-    }
-    if uses_explicit_scratch {
-        for i in 0..pending.len() {
-            let m = pending[i]
-            emit_single_move(mut a, class, m.src, m.dst)?
-        }
-        return .Ok(())
-    }
-
-    let scratch_reg = if class is .Gp { jolt.opt.abi.REG_SCRATCH1_X64 } else { jolt.opt.abi.REG_FP_SCRATCH_X64 }
-    let remaining = pending.len()
-    while remaining > 0u64 {
-        let ready_idx = pending.len()
-        for i in 0..pending.len() {
-            let mi = pending[i]
-            if mi.done { continue }
-            for j in 0..pending.len() {
-                if i == j { continue }
-                let mj = pending[j]
-                if !mj.done && phys_eq(mj.src, mi.dst) {
-                    break
-                }
-            } else {
-                ready_idx = i
-                break
-            }
-        }
-        if ready_idx < pending.len() {
-            let m = pending[ready_idx]
-            emit_single_move(mut a, class, m.src, m.dst)?
-            pending[ready_idx] = PendingMove { class: m.class, src: m.src, dst: m.dst, done: true }
-            remaining -= 1u64
-        } else {
-            let cycle_idx = pending.len()
-            for i in 0..pending.len() {
-                if !pending[i].done {
-                    cycle_idx = i
-                    break
-                }
-            }
-            let cm = pending[cycle_idx]
-            let scratch_loc: jolt.opt.regalloc.PhysLoc = .Reg(scratch_reg)
-            emit_single_move(mut a, class, cm.src, scratch_loc)?
-            for i in 0..pending.len() {
-                let mi = pending[i]
-                if !mi.done && phys_eq(mi.src, cm.src) {
-                    pending[i] = PendingMove { class: mi.class, src: scratch_loc, dst: mi.dst, done: false }
-                }
-            }
-        }
-    }
-    .Ok(())
-}
-
-priv fn emit_move_batch(mut a: jolt.jit.x64_asm.AsmBuf, moves: [PendingMove]) -> Result<(), str> {
-    if moves.is_empty() {
-        return .Ok(())
-    }
-    emit_move_batch_for_class(mut a, moves, .Gp)?
-    emit_move_batch_for_class(mut a, moves, .Fp)
-}
-
 priv fn collect_edge_moves(alloc: jolt.opt.regalloc.AllocatedLir, from_blk: u32, to_blk: u32) -> Vec<PendingMove> {
     let out: Vec<PendingMove> = []
     for i in 0..alloc.edge_copies.len() {
         let ec = alloc.edge_copies[i]
         if ec.from_blk == from_blk && ec.to_blk == to_blk && !phys_eq(ec.src, ec.dst) {
-            out.push(PendingMove { class: ec.class, src: ec.src, dst: ec.dst, done: false })
+            out.push(PendingMove { class: ec.class, src: ec.src, dst: ec.dst })
         }
     }
     out
@@ -376,7 +285,7 @@ priv fn collect_slice_moves(
         if idx >= moves.len() { break }
         let m = moves[idx]
         if !phys_eq(m.src, m.dst) {
-            out.push(PendingMove { class: m.class, src: m.src, dst: m.dst, done: false })
+            out.push(PendingMove { class: m.class, src: m.src, dst: m.dst })
         }
     }
     out
@@ -539,21 +448,6 @@ priv fn emit_fp_binary(mut a: jolt.jit.x64_asm.AsmBuf, dd: u8, da: u8, db: u8, k
     if copy_back {
         if is_f32 { a.movss_rr(dd, target) } else { a.movsd_rr(dd, target) }
     }
-}
-
-priv fn emit_call_fp_args2(
-    mut a: jolt.jit.x64_asm.AsmBuf,
-    loc_a: jolt.opt.regalloc.PhysLoc,
-    loc_b: jolt.opt.regalloc.PhysLoc
-) -> Result<(), str> {
-    let moves: Vec<PendingMove> = []
-    if !phys_eq(loc_a, .Reg(jolt.jit.x64_asm.XMM0)) {
-        moves.push(PendingMove { class: .Fp, src: loc_a, dst: .Reg(jolt.jit.x64_asm.XMM0), done: false })
-    }
-    if !phys_eq(loc_b, .Reg(jolt.jit.x64_asm.XMM1)) {
-        moves.push(PendingMove { class: .Fp, src: loc_b, dst: .Reg(jolt.jit.x64_asm.XMM1), done: false })
-    }
-    emit_move_batch(mut a, moves)
 }
 
 priv fn resolve_store_gp_triple(
@@ -844,11 +738,11 @@ priv fn emit_branch_jcc(
     } else {
         let skip_taken = a.new_label()
         let _ = a.jcc((cc ^ 1u8) & 0xFu8, skip_taken)
-        emit_move_batch(mut a, taken_moves)?
+        emit_sequential_moves(mut a, taken_moves)?
         let _ = a.jmp(block_labels[taken_idx])
         a.bind_label(skip_taken)
     }
-    emit_move_batch(mut a, fall_moves)?
+    emit_sequential_moves(mut a, fall_moves)?
     if target_fall != next_blk {
         let _ = a.jmp(block_labels[fall_idx])
     }
@@ -901,10 +795,10 @@ priv fn emit_branch_f64_cmp(
             let fall_lbl = a.new_label()
             let _ = a.jp(fall_lbl)
             let _ = a.jcc(jolt.jit.x64_asm.CC_NE, fall_lbl)
-            emit_move_batch(mut a, taken_moves)?
+            emit_sequential_moves(mut a, taken_moves)?
             let _ = a.jmp(block_labels[taken_idx])
             a.bind_label(fall_lbl)
-            emit_move_batch(mut a, fall_moves)?
+            emit_sequential_moves(mut a, fall_moves)?
             if target_fall != next_blk {
                 let _ = a.jmp(block_labels[fall_idx])
             }
@@ -925,11 +819,11 @@ priv fn emit_branch_f64_cmp(
                 let _ = a.jcc(jolt.jit.x64_asm.CC_NE, taken_stub)
                 let _ = a.jmp(fall_lbl)
                 a.bind_label(taken_stub)
-                emit_move_batch(mut a, taken_moves)?
+                emit_sequential_moves(mut a, taken_moves)?
                 let _ = a.jmp(block_labels[taken_idx])
                 a.bind_label(fall_lbl)
             }
-            emit_move_batch(mut a, fall_moves)?
+            emit_sequential_moves(mut a, fall_moves)?
             if target_fall != next_blk {
                 let _ = a.jmp(block_labels[fall_idx])
             }
@@ -2155,7 +2049,9 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
                     let dst = inst_loc(alloc, inst, 0u16)?
                     let arg0 = inst_loc(alloc, inst, 1u16)?
                     let arg1 = inst_loc(alloc, inst, 2u16)?
-                    emit_call_fp_args2(mut a, arg0, arg1)?
+                    if !phys_eq(arg0, .Reg(jolt.jit.x64_asm.XMM0)) || !phys_eq(arg1, .Reg(jolt.jit.x64_asm.XMM1)) {
+                        return .Err("x64_emit: MathCall2 requires fixed XMM0/XMM1 arg locations")
+                    }
                     load_ctx_table_entry(mut a, r10, jolt.opt.abi.CTX_MATH_TABLE_PTR, inst.imm.to_u64() * 8u64)?
                     a.call_reg(r10)
                     emit_single_move(mut a, .Fp, .Reg(jolt.jit.x64_asm.XMM0), dst)?
@@ -2226,7 +2122,7 @@ pub fn emit_x64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<jolt.opt.arm64_
                         return .Err("x64_emit: jump target out of range")
                     }
                     let edge_moves = collect_edge_moves(alloc, cur_blk, inst.target0)
-                    emit_move_batch(mut a, edge_moves)?
+                    emit_sequential_moves(mut a, edge_moves)?
                     if inst.target0 != next_blk {
                         let _ = a.jmp(block_labels[t_idx])
                     }
