@@ -927,19 +927,19 @@ test "jtr1_switch_and_handler_hash_keys_classes_and_table_indices" {
         jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SWITCH_TABLE, 0u8, 1u16),
         jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     ]
-    // Switch: vary payload at fixed bx=0, AND vary bx (0 vs 1) with identical payload.
+    // Switch: vary payload at fixed bx=0, AND vary bx (0 vs 1) on identical two-entry tables.
     vm1.protos.push(jolt.vm.bytecode.FnProto {
         id: b1, name: "sw-a-0", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
         max_regs: 1u16, code: sw_code0.clone(), consts: [], upvalues: [],
-        switches: [sw_tbl_a1.clone()], handlers: [], line_table: [],
+        switches: [sw_tbl_a1.clone(), sw_tbl_a1.clone()], handlers: [], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
     vm1.protos.push(jolt.vm.bytecode.FnProto {
         id: b1 + 1u32, name: "sw-b-0", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
         max_regs: 1u16, code: sw_code0.clone(), consts: [], upvalues: [],
-        switches: [sw_tbl_b1], handlers: [], line_table: [],
+        switches: [sw_tbl_b1, sw_tbl_a1.clone()], handlers: [], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
     vm1.protos.push(jolt.vm.bytecode.FnProto {
@@ -978,14 +978,14 @@ test "jtr1_switch_and_handler_hash_keys_classes_and_table_indices" {
         id: b1 + 3u32, name: "h-arg-0", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
         max_regs: 1u16, code: h_code0.clone(), consts: [], upvalues: [],
-        switches: [], handlers: [h_exc], line_table: [],
+        switches: [], handlers: [h_exc, h_exc], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
     vm1.protos.push(jolt.vm.bytecode.FnProto {
         id: b1 + 4u32, name: "h-arith-0", ns_name: "app.s",
         arities: [jolt.vm.bytecode.FnArity { param_count: 0u16, is_variadic: false, entry_pc: 0u32, max_regs: 1u16 }],
         max_regs: 1u16, code: h_code0, consts: [], upvalues: [],
-        switches: [], handlers: [h_arith], line_table: [],
+        switches: [], handlers: [h_arith, h_exc], line_table: [],
         call_count: 10u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
     })
     vm1.protos.push(jolt.vm.bytecode.FnProto {
