@@ -1128,6 +1128,24 @@ test "jolt_multicore_shared_primitive_array_bands_survive_gc" {
     """, "[true true true [0.5 4.5]]") } } }
 }
 
+test "jolt_multicore_repeat_array_identity_gc_and_worker_ownership" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""
+        (let [build (fn [x] (clojure.core/object-array (clojure.core/repeat 7 x)))
+              job (future
+                    (let [x (atom 10)
+                          a (jolt.arena/call-with-arena build x)
+                          b (build x)]
+                      (aset a 0 nil)
+                      (System/gc)
+                      (swap! (aget a 6) inc)
+                      [(nil? (aget a 0)) (identical? x (aget a 3))
+                       (identical? x (aget b 0)) @(aget b 4)]))]
+          [@job (try @(future (build :local)) :escaped
+                     (catch java.util.concurrent.ExecutionException _ :unsupported))])
+    """, "[[true true true 11] :unsupported]") } } }
+}
+
 test "jolt_multicore_shared_primitive_array_types_and_worker_ownership" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } { check_domains("""

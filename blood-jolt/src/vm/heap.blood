@@ -447,7 +447,6 @@ pub struct ArenaFrame {
     pub str_alloc_bytes_mark: u64
     pub owner_fiber_id: u64
     pub committed: bool
-    pub has_external_alloc: bool
     pub start_ns: u64
 }
 
@@ -951,20 +950,13 @@ pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
         heap.payload_bytes_since_gc += payload
         heap.alloc_bytes_since_gc += payload
     }
-    let init_flags = if heap.arena_depth > 0u32 {
-        match obj {
-            .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_) => {
-                if !heap.arena_frames.is_empty() {
-                    let top = heap.arena_frames.len() - 1
-                    heap.arena_frames[top].has_external_alloc = true
-                }
-            }
-            _ => ()
-        }
-        SLOT_FLAG_ARENA
-    } else {
-        SLOT_FLAG_NONE
+    // External payloads cannot be rewound or relocated by arena promotion.
+    // Commit at the first such allocation so the rest of the request can
+    // reuse swept slots instead of appending until arena exit.
+    if heap.arena_depth > 0 && (obj is .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_)) {
+        jolt.vm.arena.arena_commit_all(mut heap)
     }
+    let init_flags = if heap.arena_depth > 0 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
     let id = if heap.arena_depth == 0u32 && heap.free_objs.first < heap.free_objs.limit {
         let reused = heap.free_objs.take()
         if heap.tx_recording {

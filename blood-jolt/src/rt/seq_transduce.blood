@@ -223,7 +223,7 @@ priv fn bind_st(mut vm: jolt.vm.eval.Vm, name: str) -> u32 {
     hid
 }
 
-// Keep the implementation assumed by edit-chain fusion available to both
+// Keep the implementation assumed by fast paths available to both
 // the compiler and JBC1 even if the public Var is subsequently rebound.
 priv fn bind_guarded_core(mut vm: jolt.vm.eval.Vm, name: str, root: jolt.vm.value.JVal) {
     let vid = bind_var(mut vm, "clojure.core", name, root)
@@ -4551,7 +4551,7 @@ priv fn build_reduce_and_transduce(
     pb_vec.emit_load_const(2u8, vm.heap.empty_vec_val)
     pb_vec.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_vec.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 2u8)
-    jolt.vm.var_ns.set_var_root(mut vm.env, vec_vid, make_proto_closure(mut vm, pb_vec.finish(mut vm)))
+    bind_guarded_core(mut vm, "vec", make_proto_closure(mut vm, pb_vec.finish(mut vm)))
 
     // set(coll): eager-into or (into #{} coll) (C3-safe!)
     let pb_set = ProtoBuilder.new("set", "clojure.core", 6u16)
@@ -9499,7 +9499,7 @@ priv fn build_more_seq_xforms(
     pb_rp.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
     pb_rp.emit_call_host(3u16, lfv, 1u8)
     pb_rp.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
-    jolt.vm.var_ns.set_var_root(mut vm.env, repeat_vid, make_proto_closure(mut vm, pb_rp.finish(mut vm)))
+    bind_guarded_core(mut vm, "repeat", make_proto_closure(mut vm, pb_rp.finish(mut vm)))
 
     // 16. repeatedly(f) [lazy infinite!] / repeatedly(n, f)
     let repf_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "repeatedly")

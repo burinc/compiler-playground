@@ -548,6 +548,27 @@ test "jolt_review_arena_slot_accounting_and_nested_journals" {
     assert h.arena_frames.is_empty() && h.arena_depth == 0u32
 }
 
+test "jolt_vm_arena_external_allocation_commits_nested_frames_and_reuses_slots" {
+    let h = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let nil = jolt.vm.value.JVal.nil()
+    for _ in 0..32 { let _ = jolt.vm.heap.alloc_obj(mut h, .MutCell { val: nil }) }
+    let _ = jolt.vm.gc.collect_with_roots(mut h, [])
+    let outer = jolt.vm.arena.arena_enter_id(mut h, 1)
+    let value = jolt.vm.heap.alloc_obj(mut h, .MutCell { val: nil })
+    let inner = jolt.vm.arena.arena_enter_id(mut h, 1)
+    let mark = h.objs.len()
+    let arr = jolt.rt.jvm_nio_util.make_object_array_from(mut h, mut store, [value], jolt.rt.jvm_classes.CLS_OBJECT)
+    assert h.arena_depth == 0 && h.arena_frames.len() == 2
+    assert h.objs[value.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_ARENA == 0
+    for _ in 0..16 { let _ = jolt.vm.heap.alloc_obj(mut h, .MutCell { val: nil }) }
+    assert h.objs.len() == mark
+    let (_, a) = jolt.vm.arena.arena_exit_promote_id(mut h, inner, nil)
+    let (_, b) = jolt.vm.arena.arena_exit_promote_id(mut h, outer, arr)
+    assert a.committed && b.committed && h.arena_frames.is_empty()
+    assert jolt.rt.jvm_nio_util.array_get(mut h, store, arr, 0) == .Ok(value)
+}
+
 test "jolt_vm_gc_owned_payload_credit_follows_nested_arena_promotion" {
     let h = jolt.vm.heap.Heap.new()
     let nil = jolt.vm.value.JVal.nil()

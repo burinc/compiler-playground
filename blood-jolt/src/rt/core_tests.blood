@@ -4910,6 +4910,47 @@ test "jolt_rt_core_zero_copy_chunked_seq_identity_and_offset" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_repeat_array_does_not_allocate_intermediate_collections" {
+    let (vm, rt) = boot_vm()
+    let src = "(fn [n] (alength (object-array (repeat n :item))))"
+    let run = keep(mut vm, core(mut vm, mut rt, "load-string", [sv(mut vm, src)]))
+    let start = vm.heap.total_allocs
+    let one = jolt.rt.core_natives.call_with_host(mut vm, mut rt, run, [fx(1)])
+    let middle = vm.heap.total_allocs
+    let many = jolt.rt.core_natives.call_with_host(mut vm, mut rt, run, [fx(128)])
+    assert one == .Ok(fx(1)) && many == .Ok(fx(128))
+    assert vm.heap.total_allocs - middle == middle - start
+}
+
+test "jolt_rt_repeat_array_preserves_calls_and_bindings" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [log (atom [])
+          mark (fn [x] (swap! log conj x) x)
+          build (fn [n x] (object-array (repeat (mark n) (mark x))))
+          a (build 3 :a)
+          b (with-redefs [repeat (fn [n x] [x n])] (build 2 :b))
+          c (with-redefs [object-array (fn [xs] [(list? xs) (first xs)])] (build 1 :c))
+          d (with-redefs [vec (fn [_] [:via-vec])] (build 2 :d))
+          e (build 0 :e)
+          captured (with-redefs [repeat repeat object-array object-array]
+                     (object-array
+                       (repeat (do (alter-var-root #'repeat (constantly vector)) 2)
+                               (do (alter-var-root #'object-array (constantly count)) :old))))]
+      (and (= @log [3 :a 2 :b 1 :c 2 :d 0 :e])
+           (= [:a :a :a] (vec a)) (= [:b 2] (vec b))
+           (= [true :c] c) (= [:via-vec] (vec d)) (= 0 (alength e))
+           (= [:old :old] (vec captured))
+           (= 0 (alength (to-array (repeat -2 :x))))
+           (= [nil nil] (vec (into-array (repeat 2 nil))))
+           (= 1025 (alength (object-array (repeat 1025 :large))))
+           (= [false false] (vec (object-array (repeat 2N false))))
+           (= [:local] (let [repeat (fn [_ x] [x])] (vec (object-array (repeat 2 :local)))))
+           (= 3 (let [object-array count] (object-array (repeat 3 :local))))))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_compat_array_constructors_realize_seqables" {
     let (vm, rt) = boot_vm()
     let src = """

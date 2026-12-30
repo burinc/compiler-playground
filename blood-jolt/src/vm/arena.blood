@@ -53,7 +53,6 @@ pub fn arena_enter_id(mut heap: jolt.vm.heap.Heap, owner_fiber_id: u64) -> u64 {
         str_alloc_bytes_mark: heap.intern.strings.alloc_bytes_since_gc
         owner_fiber_id
         committed: false
-        has_external_alloc: false
         start_ns: std.perf.now_ns()
     }
     heap.arena_frames.push(frame)
@@ -841,13 +840,6 @@ pub fn arena_cleanup_id(mut heap: jolt.vm.heap.Heap, expected_id: u64) {
 }
 
 pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JVal) -> (jolt.vm.value.JVal, ArenaExitSummary) {
-    // Commit before removing the frame so GC can still trace external objects.
-    if !heap.arena_frames.is_empty() {
-        let top = heap.arena_frames.len() - 1
-        if heap.arena_frames[top].has_external_alloc && !heap.arena_frames[top].committed {
-            arena_commit_all(mut heap)
-        }
-    }
     let frame = heap.arena_frames.pop() catch {
         NotFound => return (ret_val, empty_committed_summary())
     }

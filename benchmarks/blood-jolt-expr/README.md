@@ -35,6 +35,42 @@ Run `bb benchmarks/chez-gaps.bb threaded` from the repository root. Four persist
 
 The runner compares normal collection with an explicit worker-side `System/gc` every 32 requests, staggered by worker. Throughput includes worker completion, result transfer, and a final coordinator GC call. Request p99 uses the nearest rank over all 4,096 service times, including any collection inside the request interval. It excludes queueing, result transfer, and the final coordinator call. Runs use fresh processes in shuffled order and report medians across five rounds. Explicit GC has runtime-specific scope; these measurements describe application-visible behavior under each policy.
 
+### Profiling the workers
+
+Each future handles its entire batch locally. The coordinator waits on the futures, so inspect the four worker stacks separately. The CLI's `--stats` describes the coordinator's JIT. Workers have their own Sparkplug engines.
+
+On macOS, build a separate binary with symbols and sample both modes from the repository root. Use the normal release binary for timing.
+
+```sh
+mkdir -p target/blood-jolt
+blood build jolt.cli.main --opt 3 --lto thin --symbols -o target/blood-jolt/profile
+for mode in plain arena; do
+  target/blood-jolt/profile --stats benchmarks/blood-jolt-expr/threaded-gc.clj rps "$mode" &
+  pid=$!
+  sample "$pid" 3 1 -file "target/blood-jolt/$mode.sample"
+  wait "$pid"
+done
+```
+
+At `980ea44e4`, automatic GC accounted for 48% of sampled worker scheduler stacks in plain mode and 35% in arena mode on macOS arm64. The corresponding samples after optimization were 30% and 23%. These are approximate shares from individual profiles.
+
+Each request builds 64 arrays. Previously, finite `repeat` grew a vector and converted it to a list, then the array constructor called `vec` to realize the list. The compiler can now fill a fresh local reference array directly when the original functions are in use. A JVM array forces an arena commit, so committing at the allocation allows later allocations to reuse swept slots. Workers use adaptive GC with an 8 MiB allocation threshold per domain.
+
+To distinguish automatic collections from explicit ones, measure the change in `(jolt.host/gc-count)` inside each worker between warm-up and completion in a separate diagnostic run. In the 1,024-request latency case, the count fell from 261 to 8 per worker in plain mode and from 256 to 8 with arenas. The periodic case still collected 32 times per worker.
+
+### Threaded results
+
+Five-process medians from two consecutive `bb benchmarks/chez-gaps.bb threaded` runs on a shared macOS arm64 VM with Blood 0.0.26 and Chez Jolt 0.8.34. The first run used `980ea44e4`. Both runs measured Chez to show host variability. The request bodies and checksums were unchanged.
+
+| Runtime | Sustained req/s | Latency req/s | p99 ms | Periodic GC req/s | GC p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Blood before | 22,654 | 21,781 | 0.595 | 21,722 | 0.627 |
+| Blood after | 154,174 | 146,410 | 0.056 | 126,685 | 0.330 |
+| Blood arena before | 13,515 | 14,415 | 0.530 | 14,830 | 0.668 |
+| Blood arena after | 151,870 | 142,540 | 0.055 | 123,459 | 0.334 |
+| Chez, first run | 33,466 | 28,560 | 0.444 | 15,057 | 1.906 |
+| Chez, second run | 36,268 | 35,520 | 0.331 | 15,682 | 1.714 |
+
 ## Build & Run
 
 Requires **Blood `0.0.26`** and Babashka (`bb`):

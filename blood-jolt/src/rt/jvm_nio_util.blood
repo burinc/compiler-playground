@@ -9778,11 +9778,15 @@ pub fn make_bool_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i6
 
 pub fn make_object_array(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, len: i64, class_id: u32) -> Result<jolt.vm.value.JVal, str> {
     if len < 0 { return .Err("NegativeArraySizeException") }
-    let n = len.to_u64()
-    let data: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
-    for _ in 0..n { data.push(jolt.vm.value.JVal.nil()) }
+    .Ok(make_filled_object_array(mut heap, mut store, len.to_u64(), jolt.vm.value.JVal.nil(), class_id))
+}
+
+pub fn make_filled_object_array(
+    mut heap: jolt.vm.heap.Heap, mut store: JvmStore, n: u64, value: jolt.vm.value.JVal, class_id: u32
+) -> jolt.vm.value.JVal {
+    let data = Vec.filled(n, value)
     let pidx = alloc_obj_array_slot(mut store, move data)
-    .Ok(alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx))
+    alloc_jvm_obj(mut heap, class_id, JVM_KIND_OBJ_ARRAY, pidx)
 }
 
 pub fn make_object_array_from(mut heap: jolt.vm.heap.Heap, mut store: JvmStore, items: [jolt.vm.value.JVal], class_id: u32) -> jolt.vm.value.JVal {

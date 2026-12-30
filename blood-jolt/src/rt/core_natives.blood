@@ -3295,6 +3295,32 @@ priv fn array_source(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, name: str, ar
     .Ok(.Some(eval_var_call(mut vm, mut rt, "clojure.core", "take", [args[0], init])?))
 }
 
+// Each domain installs its own core closures. Compare against those roots,
+// never against a closure ID embedded by a different domain. The normal
+// array constructor realizes a list via the current vec binding.
+priv fn try_repeat_array(
+    mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, args: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if args.len() != 4 || !args[0].is_host_fn() || !args[2].is_fixnum() { return miss }
+    let n = args[2].as_fixnum()
+    // Keep large producers interruptible in the usual repeat loop.
+    if n > 1024 { return miss }
+    let hid = args[0].as_host_fn_id().to_u64()
+    if hid >= vm.host_fns.len() { return miss }
+    match vm.host_fns[hid].name {
+        "clojure.core/object-array" | "clojure.core/to-array" | "clojure.core/into-array" => ()
+        _ => return miss
+    }
+    let .Some(rid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "repeat") else { return miss }
+    if vm.env.vars[rid.to_u64()].name != "repeat" || jolt.vm.var_ns.guarded_root(vm.env, rid) != .Some(args[1]) { return miss }
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "vec") else { return miss }
+    let .Some(vec) = jolt.vm.var_ns.guarded_root(vm.env, vid) else { return miss }
+    if vm.env.vars[vid.to_u64()].name != "vec" || jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vid) != vec { return miss }
+    let len = if n > 0 { n.to_u64() } else { 0u64 }
+    jolt.rt.jvm_nio_util.make_filled_object_array(mut vm.heap, mut rt.jvm, len, args[3], jolt.rt.jvm_classes.CLS_OBJECT)
+}
+
 priv fn construct_array(
     mut vm: jolt.vm.eval.Vm,
     mut rt: RuntimeHost,
@@ -6932,6 +6958,7 @@ priv fn dispatch_rt_internal(
     args: [jolt.vm.value.JVal]
 ) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let nil_v = jolt.vm.value.JVal.nil()
+    if name == "try-repeat-array" { return .Ok(try_repeat_array(mut vm, mut rt, args)) }
     if name == "apply-eq-lazy" {
         if args.len() != 5 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "apply-eq-lazy expects 5 args")) }
         let eq_mode = jolt.vm.value.is_truthy(args[0])
@@ -12625,7 +12652,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "try-alter-meta",
         "set-var-root", "mm-parts", "mm-resolve",
         "ex-info", "push-thread-bindings", "get-thread-bindings",
-        "proto-mark-meta!", "alts-extract-default", "apply-eq-lazy"
+        "proto-mark-meta!", "alts-extract-default", "apply-eq-lazy", "try-repeat-array"
     ]
     for nm in rt_internal {
         let _ = jolt.vm.eval.register_host_fn(mut vm, "__rt/$nm")
