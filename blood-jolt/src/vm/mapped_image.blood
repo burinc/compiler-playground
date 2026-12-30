@@ -511,7 +511,8 @@ priv fn classify_heap_obj(obj: jolt.vm.heap.HeapObj) -> u8 {
     match obj {
         .Free => OBJ_CLASS_FREE
         .MutCell { .. } | .Atom { .. } | .Volatile { .. } | .Delay { .. }
-        | .LazySeq { .. } | .Promise { .. } | .Future(_) | .DeftypeInstance { .. } => OBJ_CLASS_MUTABLE
+        | .LazySeq { .. } | .Promise { .. } | .Future(_) | .DeftypeInstance { .. }
+        | .SchemeVec { .. } => OBJ_CLASS_MUTABLE
         .Protocol(_) | .Multimethod(_) => OBJ_CLASS_PROTOCOL_MM
         _ => OBJ_CLASS_IMMUTABLE
     }
@@ -520,7 +521,7 @@ priv fn classify_heap_obj(obj: jolt.vm.heap.HeapObj) -> u8 {
 priv fn tag_is_mutable(tag: u8) -> bool {
     tag == OBJ_MUT_CELL || tag == OBJ_ATOM || tag == OBJ_VOLATILE
         || tag == OBJ_DELAY || tag == OBJ_LAZY_SEQ || tag == OBJ_PROMISE
-        || tag == OBJ_FUTURE || tag == OBJ_DEFTYPE
+        || tag == OBJ_FUTURE || tag == OBJ_DEFTYPE || tag == OBJ_SCHEME_VEC
 }
 
 priv fn tag_is_protocol_mm(tag: u8) -> bool {
@@ -1937,6 +1938,7 @@ priv fn validate_string_pool_slice(sec: [u8], expected_item_count: u64) -> Resul
     if expected_len != sec.len() {
         return .Err("SEC_IMM_STRING_POOL length mismatch: expected $expected_len, got ${sec.len()}")
     }
+    let next_blob_off: u64 = 0
     for i in 0..slot_count {
         let off = STR_POOL_HDR_SIZE + i * STR_SLOT_SIZE
         let flags = le_u32(sec, off)
@@ -1951,6 +1953,9 @@ priv fn validate_string_pool_slice(sec: [u8], expected_item_count: u64) -> Resul
                 return .Err("dead string pool slot $i has non-zero span metadata")
             }
         } else {
+            if blob_off != next_blob_off {
+                return .Err("string pool slot $i non-contiguous blob_off $blob_off != expected $next_blob_off")
+            }
             if cp_len > byte_len {
                 return .Err("string pool slot $i cp_len $cp_len > byte_len $byte_len")
             }
@@ -1962,7 +1967,11 @@ priv fn validate_string_pool_slice(sec: [u8], expected_item_count: u64) -> Resul
             std.bytes.validate_utf8(sec[s_start..s_end]) catch {
                 std.Malformed { .. } => return .Err("invalid UTF-8 bytes in string pool slot $i")
             }
+            next_blob_off += byte_len
         }
+    }
+    if next_blob_off != blob_bytes {
+        return .Err("SEC_IMM_STRING_POOL unconsumed UTF-8 blob bytes ($next_blob_off != $blob_bytes)")
     }
     .Ok(())
 }
@@ -2351,14 +2360,22 @@ priv fn decode_string_pool_section(sec: [u8]) -> Result<(jolt.vm.intern.StringPo
             let text = std.text.from_utf8_slice(sec[s_start..(s_start + byte_len)]) catch {
                 std.Malformed { .. } => return .Err("invalid UTF-8 in string pool slot $i")
             }
+            let (actual_java_hash, actual_cp_len) = jolt.vm.intern.hash_and_cp_len(text)
+            let actual_hasheq = jolt.vm.intern.hash_int(actual_java_hash)
+            if cp_len != actual_cp_len {
+                return .Err("string pool slot $i cp_len mismatch: stored=$cp_len actual=$actual_cp_len")
+            }
+            if java_hash != actual_java_hash || hasheq != actual_hasheq {
+                return .Err("string pool slot $i hash mismatch")
+            }
             copied_string_bytes += byte_len
             entries.push(jolt.vm.intern.StringEntry {
                 alive: true
                 gen
                 text: move text
-                cp_len
-                java_hash
-                hasheq
+                cp_len: actual_cp_len
+                java_hash: actual_java_hash
+                hasheq: actual_hasheq
             })
             jolt.vm.intern.bit_set(mut alive_bits, i)
             live_count += 1
@@ -3099,8 +3116,8 @@ priv fn decode_one_heap_obj(
             let err = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
             let r = sec[at + 16]
             let c = sec[at + 17]
-            if r > 1u8 || c > 1u8 {
-                return .Err("invalid Future flags at slot $slot_idx")
+            if r != 1u8 || c > 1u8 {
+                return .Err("invalid or unrealized Future flags at slot $slot_idx (r=$r c=$c)")
             }
             at += 18
             .Ok(.Future(std.Box.new(jolt.vm.heap.FutureData {
@@ -3642,6 +3659,8 @@ priv fn decode_protos_and_ics(
     let protos: Vec<jolt.vm.bytecode.FnProto> = Vec.with_capacity(n)
     let proto_has_host_meta: Vec<bool> = Vec.with_capacity(n)
     let copied_code_bytes: u64 = 0
+    let next_bc_off: u64 = 0
+    let next_const_off: u64 = 0
 
     for i in 0..n {
         let name = read_str(sec_meta, mut at, "proto.name")?
@@ -3654,12 +3673,20 @@ priv fn decode_protos_and_ics(
         let const_off = read_u32(sec_meta, mut at, "proto.const_offset")?.to_u64()
         let const_len = read_u32(sec_meta, mut at, "proto.const_len")?.to_u64()
 
+        if code_off != next_bc_off {
+            return .Err("proto[$i] non-contiguous bytecode offset $code_off != expected $next_bc_off")
+        }
+        if const_off != next_const_off {
+            return .Err("proto[$i] non-contiguous const offset $const_off != expected $next_const_off")
+        }
         if code_off > total_bc_words || code_len > total_bc_words - code_off {
             return .Err("proto[$i] bytecode slice [$code_off..+$code_len) exceeds SEC_IMM_BYTECODE ($total_bc_words words)")
         }
         if const_off > const_pool.len() || const_len > const_pool.len() - const_off {
             return .Err("proto[$i] const slice [$const_off..+$const_len) exceeds const pool (${const_pool.len()})")
         }
+        next_bc_off += code_len
+        next_const_off += const_len
 
         // Owned reconstruction of FnProto.code from mapped SEC_IMM_BYTECODE view.
         // Never construct a fake owned Vec<u32> aliasing mapped pages.
@@ -3815,6 +3842,12 @@ priv fn decode_protos_and_ics(
     let im_ids = read_u32_vec(sec_meta, mut at, "ics.invoke_method")?
     if at != sec_meta.len() {
         return .Err("trailing bytes in SEC_IMM_PROTO_META")
+    }
+    if next_bc_off != total_bc_words {
+        return .Err("SEC_IMM_BYTECODE unconsumed words ($next_bc_off != $total_bc_words)")
+    }
+    if next_const_off != const_pool.len() {
+        return .Err("proto const pool unconsumed entries ($next_const_off != ${const_pool.len()})")
     }
 
     let unb = jolt.vm.value.JVal.unbound()
@@ -4715,6 +4748,23 @@ priv fn validate_and_remap_heap_objs(
             if tail_len > 32u8 {
                 return .Err("Vector[$i].tail_len $tail_len exceeds 32")
             }
+            if tail_len.to_u32() > count {
+                return .Err("Vector[$i].tail_len $tail_len exceeds count $count")
+            }
+            if count == 0u32 {
+                if tail_len != 0u8 || root != jolt.vm.value.NO_ID {
+                    return .Err("empty Vector[$i] must have tail_len=0 and root=NO_ID")
+                }
+            } else {
+                let tree_count = count - tail_len.to_u32()
+                if tree_count > 0u32 {
+                    if root == jolt.vm.value.NO_ID || shift < 5u8 || shift > 30u8 || (shift % 5u8) != 0u8 {
+                        return .Err("Vector[$i] inconsistent tree state (count=$count tail_len=$tail_len root=$root shift=$shift)")
+                    }
+                } else if root != jolt.vm.value.NO_ID {
+                    return .Err("tail-only Vector[$i] has non-NO_ID root $root")
+                }
+            }
             let base = tail_off.to_u64()
             let n = tail_len.to_u64()
             if base + n > heap.jval_slab.len() {
@@ -4789,8 +4839,32 @@ priv fn validate_and_remap_heap_objs(
             if offset > len {
                 return .Err("ChunkedSeq[$i] offset $offset > len $len")
             }
-        } else if heap.objs[i].obj is .SubVec { vec_val, .. } {
-            // Walk SubVec chain bounded by a small step cap to reject cyclic SubVecs.
+        } else if heap.objs[i].obj is .SubVec { vec_val, start, end, .. } {
+            if start > end {
+                return .Err("SubVec[$i] start $start > end $end")
+            }
+            if !vec_val.is_obj() {
+                return .Err("SubVec[$i].vec_val is not an ObjId")
+            }
+            // Walk SubVec chain bounded by a small step cap to reject cyclic SubVecs
+            // and verify slice bounds against the backing Vector or parent SubVec.
+            let parent_u = vec_val.as_obj_id().to_u64()
+            if parent_u >= heap.objs.len() || !heap.objs[parent_u].alive {
+                return .Err("SubVec[$i].vec_val $parent_u out of bounds or dead")
+            }
+            match heap.objs[parent_u].obj {
+                .Vector { count, .. } => {
+                    if end > count {
+                        return .Err("SubVec[$i] end $end exceeds Vector count $count")
+                    }
+                }
+                .SubVec { start: pstart, end: pend, .. } => {
+                    if pstart > pend || end > pend - pstart {
+                        return .Err("SubVec[$i] end $end exceeds parent SubVec len")
+                    }
+                }
+                _ => return .Err("SubVec[$i].vec_val $parent_u is not a Vector or SubVec")
+            }
             let cur = vec_val
             let hops: u64 = 0
             while cur.is_obj() {
@@ -4798,11 +4872,16 @@ priv fn validate_and_remap_heap_objs(
                 if cu == i || hops > 64u64 {
                     return .Err("corrupted cyclic SubVec chain at slot $i")
                 }
-                if heap.objs[cu].obj is .SubVec { vec_val: next_v, .. } {
-                    cur = next_v
-                    hops += 1u64
-                } else {
-                    break
+                if cu >= heap.objs.len() || !heap.objs[cu].alive {
+                    return .Err("SubVec[$i] ancestor $cu out of bounds or dead")
+                }
+                match heap.objs[cu].obj {
+                    .SubVec { vec_val: next_v, .. } => {
+                        cur = next_v
+                        hops += 1u64
+                    }
+                    .Vector { .. } => break
+                    _ => return .Err("SubVec[$i] ancestor $cu is not a Vector or SubVec")
                 }
             }
         }
@@ -5371,7 +5450,122 @@ priv fn thaw_mapped_image_impl(
         host_rewritten_sites
         zero_copy_inspected_bytes: bytes.len()
     }
+    for i in 0..vm.protos.len() {
+        verify_thawed_proto_in_vm(vm, vm.protos[i])?
+    }
     .Ok((move vm, move stats))
+}
+
+priv fn verify_thawed_inner_op_in_vm(
+    vm: jolt.vm.eval.Vm,
+    proto: jolt.vm.bytecode.FnProto,
+    pc: u32,
+    op: u8,
+    b: u32,
+    c: u32,
+    bx: u32
+) -> Result<(), str> {
+    match op {
+        jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_SET_VAR
+        | jolt.vm.bytecode.OP_DEF_VAR | jolt.vm.bytecode.OP_DEF_ONCE => {
+            if bx.to_u64() >= vm.env.vars.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: var id $bx out of bounds (${vm.env.vars.len()})")
+            }
+        }
+        jolt.vm.bytecode.OP_GET_VAR_IC => {
+            let ic_u = bx.to_u64()
+            if ic_u >= vm.ics.get_var.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: GetVarIC idx $bx out of bounds (${vm.ics.get_var.len()})")
+            }
+            let vid = vm.ics.get_var[ic_u].var_id.to_u64()
+            if vid >= vm.env.vars.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: GetVarIC[$bx] var id $vid out of bounds (${vm.env.vars.len()})")
+            }
+        }
+        jolt.vm.bytecode.OP_CALL_DIRECT_IC => {
+            let ic_u = b.to_u64()
+            if ic_u >= vm.ics.call_direct.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: CallDirectIC idx $b out of bounds (${vm.ics.call_direct.len()})")
+            }
+            let vid = vm.ics.call_direct[ic_u].var_id.to_u64()
+            if vid >= vm.env.vars.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: CallDirectIC[$b] var id $vid out of bounds (${vm.env.vars.len()})")
+            }
+        }
+        jolt.vm.bytecode.OP_GET_KEYWORD_IC => {
+            if c.to_u64() >= vm.ics.get_keyword.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: GetKeywordIC idx $c out of bounds (${vm.ics.get_keyword.len()})")
+            }
+        }
+        jolt.vm.bytecode.OP_PROTOCOL_CALL_IC => {
+            let ic_u = b.to_u64()
+            if ic_u >= vm.ics.protocol_call.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: ProtocolCallIC idx $b out of bounds (${vm.ics.protocol_call.len()})")
+            }
+            let pid = vm.ics.protocol_call[ic_u].proto_id.to_u64()
+            if pid >= vm.env.protocols.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: ProtocolCallIC[$b] proto id $pid out of bounds (${vm.env.protocols.len()})")
+            }
+        }
+        jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+            let child_pu = bx.to_u64()
+            if child_pu >= vm.protos.len() {
+                return .Err("verify_thawed_proto_in_vm pc=$pc: closure proto id $bx out of bounds (${vm.protos.len()})")
+            }
+            let child = vm.protos[child_pu]
+            for i in 0..child.upvalues.len() {
+                let spec = child.upvalues[i]
+                if spec.is_local {
+                    if spec.index.to_u32() >= proto.max_regs.to_u32() {
+                        return .Err("verify_thawed_proto_in_vm pc=$pc: closure proto $bx local capture ${spec.index} out of bounds (max_regs=${proto.max_regs})")
+                    }
+                } else if spec.index.to_u64() >= proto.upvalues.len() {
+                    return .Err("verify_thawed_proto_in_vm pc=$pc: closure proto $bx upvalue capture ${spec.index} out of bounds (parent upvalues=${proto.upvalues.len()})")
+                }
+            }
+        }
+        _ => ()
+    }
+    .Ok(())
+}
+
+priv fn verify_thawed_proto_in_vm(
+    vm: jolt.vm.eval.Vm,
+    proto: jolt.vm.bytecode.FnProto
+) -> Result<(), str> {
+    let pc: u64 = 0
+    while pc < proto.code.len() {
+        let word = proto.code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        let pc32 = pc.to_u32()
+        match op {
+            jolt.vm.bytecode.OP_WIDE_CONST | jolt.vm.bytecode.OP_WIDE_JUMP | jolt.vm.bytecode.OP_WIDE_ARG => {
+                pc += 2
+            }
+            jolt.vm.bytecode.OP_WIDE_REG => {
+                let inner_op = jolt.vm.bytecode.dec_a(word)
+                let w1 = proto.code[pc + 1]
+                let w2 = proto.code[pc + 2]
+                let wb = jolt.vm.bytecode.dec_u16_lo(w1).to_u32()
+                let wc = jolt.vm.bytecode.dec_u16_lo(w2).to_u32()
+                verify_thawed_inner_op_in_vm(vm, proto, pc32, inner_op, wb, wc, w2)?
+                pc += 3
+            }
+            _ => {
+                verify_thawed_inner_op_in_vm(
+                    vm,
+                    proto,
+                    pc32,
+                    op,
+                    jolt.vm.bytecode.dec_b(word).to_u32(),
+                    jolt.vm.bytecode.dec_c(word).to_u32(),
+                    jolt.vm.bytecode.dec_bx(word).to_u32()
+                )?
+                pc += 1
+            }
+        }
+    }
+    .Ok(())
 }
 
 priv fn format_thaw_stats_impl(s: MappedThawStats) -> str {
