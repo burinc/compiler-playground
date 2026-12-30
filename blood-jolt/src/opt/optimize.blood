@@ -30,7 +30,7 @@ pub fn OptConfig.default_cfg() -> OptConfig {
     }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct OptPassTimings {
     pub cfg_ns: u64
     pub canon_ns: u64
@@ -40,6 +40,7 @@ pub struct OptPassTimings {
     pub gvn_dce_ns: u64
     pub loop_ns: u64
     pub rep_ns: u64
+    pub lifted_closures: u64
 }
 
 pub fn OptPassTimings.empty() -> OptPassTimings {
@@ -52,6 +53,7 @@ pub fn OptPassTimings.empty() -> OptPassTimings {
         gvn_dce_ns: 0u64
         loop_ns: 0u64
         rep_ns: 0u64
+        lifted_closures: 0u64
     }
 }
 
@@ -75,24 +77,31 @@ pub fn optimize_graph_with_inliner(
     ensure_apply_fwd(mut w)
     timings.canon_ns += (std.perf.now_ns() - t_c1)
 
-    // Pass 2: bounded inlining & closed-world protocol devirtualization
-    let t_inl = std.perf.now_ns()
-    let did_inline = pass_inline_and_devirt(m, vm, mut w, cfg, lift_callee)
-    ensure_apply_fwd(mut w)
-    timings.inline_ns += (std.perf.now_ns() - t_inl)
-    if did_inline {
+    // Pass 2: bounded multi-round inlining & closed-world protocol devirtualization
+    let max_rounds = if cfg.max_inline_depth > 0u32 { cfg.max_inline_depth } else { 1u32 }
+    let round: u32 = 0u32
+    while round < max_rounds {
+        let t_inl = std.perf.now_ns()
+        let round_inlined = pass_inline_and_devirt(m, vm, mut w, cfg, mut timings, lift_callee)
+        ensure_apply_fwd(mut w)
+        timings.inline_ns += (std.perf.now_ns() - t_inl)
+        if !round_inlined {
+            break
+        }
         let t_c2 = std.perf.now_ns()
         pass_canonicalize(m, vm, mut w)
         ensure_apply_fwd(mut w)
         timings.canon_ns += (std.perf.now_ns() - t_c2)
+        round += 1u32
     }
 
-    // Pass 3: scalar replacement for non-escaping MakeVec(1..=8) and NewRecord
+    // Pass 3: scalar replacement for non-escaping MakeVec(1..=8), NewRecord, and MakeClosure PEA
     let t_sr = std.perf.now_ns()
     let did_sr = pass_scalar_replace(m, vm, mut w)
     ensure_apply_fwd(mut w)
+    let did_cl_pea = virtualize_nonescaping_closures(vm, mut w)
     timings.sr_ns += (std.perf.now_ns() - t_sr)
-    if did_sr {
+    if did_sr || did_cl_pea {
         let t_c3 = std.perf.now_ns()
         pass_canonicalize(m, vm, mut w)
         ensure_apply_fwd(mut w)
@@ -112,7 +121,7 @@ pub fn optimize_graph_with_inliner(
 
     // Pass 5: dominator-scoped GVN, guard simplification, DCE
     let t_gvn = std.perf.now_ns()
-    pass_gvn_dce(mut w)
+    pass_gvn_dce(vm, mut w)
     ensure_apply_fwd(mut w)
     timings.gvn_dce_ns += (std.perf.now_ns() - t_gvn)
 
@@ -135,7 +144,7 @@ pub fn optimize_graph_with_inliner(
     timings.rep_ns += (std.perf.now_ns() - t_rep)
 
     let t_dce1 = std.perf.now_ns()
-    pass_dce(mut w, false)
+    pass_dce(vm, mut w, false)
     timings.gvn_dce_ns += (std.perf.now_ns() - t_dce1)
 
     let t_mat = std.perf.now_ns()
@@ -143,7 +152,7 @@ pub fn optimize_graph_with_inliner(
     timings.rep_ns += (std.perf.now_ns() - t_mat)
     if did_mat {
         let t_dce2 = std.perf.now_ns()
-        pass_dce(mut w, false)
+        pass_dce(vm, mut w, false)
         timings.gvn_dce_ns += (std.perf.now_ns() - t_dce2)
     }
     ensure_cfg(mut w, mut timings)
@@ -202,6 +211,7 @@ struct WorkIr {
     pub arr_bind_cache: Map<u64, u32>
     pub arr_ptr_node: Map<u32, u32>
     pub arr_len_node: Map<u32, u32>
+    pub next_vclosure_id: u32
     pub cfg_dirty: bool
     pub fwd_dirty: bool
 }
@@ -288,6 +298,17 @@ priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
         }
     }
 
+    let max_vc_id: u32 = 0u32
+    for ri in 0..g.recovery.len() {
+        let rec = g.recovery[ri]
+        if rec.kind is .VirtualClosure {
+            let sp = rec.value_id.to_u64()
+            if sp + 1u64 < g.operands.len() && g.operands[sp + 1u64] > max_vc_id {
+                max_vc_id = g.operands[sp + 1u64]
+            }
+        }
+    }
+
     WorkIr {
         kind: g.kind
         proto_id: g.proto_id
@@ -329,6 +350,7 @@ priv fn work_from_graph_owned(move g: jolt.opt.ir.Graph) -> WorkIr {
         arr_bind_cache: Map.new()
         arr_ptr_node: Map.new()
         arr_len_node: Map.new()
+        next_vclosure_id: max_vc_id + 1u32
         cfg_dirty: true
         fwd_dirty: false
     }
@@ -467,6 +489,23 @@ priv fn w_fwd_flat(w: WorkIr, id: u32) -> u32 {
     if u < w.fwd.len() { w.fwd[u] } else { id }
 }
 
+priv fn apply_fwd_vclosure(mut w: WorkIr, start: u64, cnt: u64, depth: u32) {
+    if depth > 16u32 || start + 3u64 + cnt > w.operands.len() { return }
+    for k in 0..cnt {
+        let oi = start + 3u64 + k
+        let entry = w.operands[oi]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= w.operands.len() {
+                let child_cnt = w.operands[child_sp + 2u64].to_u64()
+                apply_fwd_vclosure(mut w, child_sp, child_cnt, depth + 1u32)
+            }
+        } else {
+            w.operands[oi] = w_fwd_flat(w, entry)
+        }
+    }
+}
+
 priv fn apply_fwd(mut w: WorkIr) {
     // Flatten redirect chains first.
     for i in 0..w.fwd.len() {
@@ -520,6 +559,8 @@ priv fn apply_fwd(mut w: WorkIr) {
                     w.operands[start + 1u64 + k] = w_fwd_flat(w, w.operands[start + 1u64 + k])
                 }
             }
+        } else if rec.kind is .VirtualClosure {
+            apply_fwd_vclosure(mut w, rec.value_id.to_u64(), rec.aux.to_u64(), 0u32)
         }
     }
 }
@@ -747,6 +788,59 @@ priv fn compute_def_blocks(w: WorkIr) -> Vec<u32> {
     move out
 }
 
+priv fn collect_vclosure_raw_slots(
+    operands: [u32],
+    start: u64,
+    cnt: u64,
+    mut raw_slots: Set<u64>,
+    depth: u32
+) {
+    if depth > 16u32 || start + 3u64 + cnt > operands.len() { return }
+    let _ = raw_slots.insert(start)
+    let _ = raw_slots.insert(start + 1u64)
+    let _ = raw_slots.insert(start + 2u64)
+    for k in 0..cnt {
+        let oi = start + 3u64 + k
+        let entry = operands[oi]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let _ = raw_slots.insert(oi)
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= operands.len() {
+                let child_cnt = operands[child_sp + 2u64].to_u64()
+                collect_vclosure_raw_slots(operands, child_sp, child_cnt, mut raw_slots, depth + 1u32)
+            }
+        }
+    }
+}
+
+priv fn remap_vclosure_operands(
+    w_operands: [u32],
+    old_to_new_node: [u32],
+    start: u64,
+    cnt: u64,
+    mut remapped_op: Vec<bool>,
+    mut g_operands: Vec<u32>,
+    depth: u32
+) {
+    if depth > 16u32 || start + 3u64 + cnt > w_operands.len() || start + 3u64 + cnt > g_operands.len() { return }
+    for k in 0..cnt {
+        let oi = start + 3u64 + k
+        let entry = w_operands[oi]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= w_operands.len() {
+                let child_cnt = w_operands[child_sp + 2u64].to_u64()
+                remap_vclosure_operands(w_operands, old_to_new_node, child_sp, child_cnt, mut remapped_op, mut g_operands, depth + 1u32)
+            }
+        } else if !remapped_op[oi] {
+            remapped_op[oi] = true
+            if entry != jolt.opt.ir.NO_ID && entry.to_u64() < old_to_new_node.len() {
+                g_operands[oi] = old_to_new_node[entry.to_u64()]
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Compact back to flat jolt.opt.ir.Graph
 // ---------------------------------------------------------------------------
@@ -834,12 +928,14 @@ priv fn work_to_graph(move w: WorkIr) -> jolt.opt.ir.Graph {
         g.operands.push(w.operands[i])
     }
 
-    // Remap node operands (leaving VirtualRecord's type_id slot untouched via recovery scan).
+    // Remap node operands (leaving VirtualRecord/VirtualClosure raw metadata slots untouched).
     let raw_type_slots: Set<u64> = Set.new()
     for ri in 0..w.recovery.len() {
         let rec = w.recovery[ri]
         if rec.kind is .VirtualRecord {
-            raw_type_slots.insert(rec.value_id.to_u64())
+            let _ = raw_type_slots.insert(rec.value_id.to_u64())
+        } else if rec.kind is .VirtualClosure {
+            collect_vclosure_raw_slots(w.operands.view_of(), rec.value_id.to_u64(), rec.aux.to_u64(), mut raw_type_slots, 0u32)
         }
     }
     let has_vrec = !raw_type_slots.is_empty()
@@ -934,6 +1030,16 @@ priv fn work_to_graph(move w: WorkIr) -> jolt.opt.ir.Graph {
                     }
                 }
             }
+        } else if rec.kind is .VirtualClosure {
+            remap_vclosure_operands(
+                w.operands.view_of(),
+                old_to_new_node.view_of(),
+                rec.value_id.to_u64(),
+                rec.aux.to_u64(),
+                mut remapped_op,
+                mut g.operands,
+                0u32
+            )
         }
         g.recovery.push(jolt.opt.ir.RecoveryEntry {
             vm_reg: rec.vm_reg
@@ -2355,6 +2461,14 @@ priv fn pass_canonicalize(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm, m
                 w.facts[i] = fact_array_len()
             }
             .MakeClosure => {
+                w.facts[i] = jolt.opt.ir.Fact {
+                    tag: .Closure
+                    shape_id: jolt.opt.ir.NO_ID
+                    range: jolt.opt.ir.IntRange.unknown()
+                    known_const: false
+                    const_bits: 0u64
+                    non_nil: true
+                }
                 if n.aux.to_u64() < vm.protos.len() && vm.protos[n.aux.to_u64()].upvalues.is_empty() {
                     w.nodes[i].b = 0u32
                 }
@@ -2665,9 +2779,11 @@ pub fn is_inlineable_callee_template(callee: jolt.opt.ir.Graph, max_inline_nodes
     if inlineable_linear_body_blk(callee).is_none() || !callee.entry_binds.is_empty() { return false }
     if callee.nodes.len().to_u32() > max_inline_nodes { return false }
     for i in 0..callee.nodes.len() {
-        let op = callee.nodes[i].op
-        if op is .BailUnsupported || op is .Deopt {
-            return false
+        let n = callee.nodes[i]
+        if is_dead(n) { continue }
+        match n.op {
+            .BailUnsupported | .Deopt | .MakeMutCell | .LoadMutCell | .StoreMutCell => return false
+            _ => ()
         }
     }
     true
@@ -2676,6 +2792,58 @@ pub fn is_inlineable_callee_template(callee: jolt.opt.ir.Graph, max_inline_nodes
 priv fn can_inline_callee_budget(callee: jolt.opt.ir.Graph, cur_live: u32, cfg: OptConfig) -> bool {
     if cur_live + callee.nodes.len().to_u32() > cfg.max_region_nodes { return false }
     is_inlineable_callee_template(callee, cfg.max_inline_nodes)
+}
+
+priv fn can_inline_callee_with_caps(
+    callee: jolt.opt.ir.Graph,
+    cur_live: u32,
+    cfg: OptConfig,
+    call_argc: u64,
+    cap_argc: u64
+) -> bool {
+    if !can_inline_callee_budget(callee, cur_live, cfg) {
+        return false
+    }
+    for i in 0..callee.nodes.len() {
+        let n = callee.nodes[i]
+        if is_dead(n) { continue }
+        if n.op is .EntryReg {
+            if n.aux.to_u64() >= call_argc { return false }
+        } else if n.op is .GetUpval {
+            if n.aux.to_u64() >= cap_argc { return false }
+        }
+    }
+    true
+}
+
+priv fn is_immutable_make_closure(w: WorkIr, vm: jolt.vm.eval.Vm, cn_obj: jolt.opt.ir.Node) -> bool {
+    if !is_varargs(cn_obj) { return false }
+    if cn_obj.a.to_u64() + cn_obj.b.to_u64() > w.operands.len() { return false }
+    let pid = cn_obj.aux.to_u64()
+    if pid >= vm.protos.len() { return false }
+    let child = vm.protos[pid]
+    if cn_obj.b.to_u64() != child.upvalues.len() { return false }
+    if jolt.opt.decode.proto_has_mutable_upval_ops(child, vm.protos.view_of()) {
+        return false
+    }
+    for k in 0..cn_obj.b.to_u64() {
+        let cv = w_canon(w, w.operands[cn_obj.a.to_u64() + k])
+        if cv == jolt.opt.ir.NO_ID || cv.to_u64() >= w.nodes.len() { return false }
+        if w.nodes[cv.to_u64()].op is .MakeMutCell { return false }
+    }
+    true
+}
+
+priv fn proto_in_inline_chain(w: WorkIr, orig_idx: u32, target_pid: u32) -> bool {
+    let cur = orig_idx
+    let steps: u32 = 0u32
+    while cur != jolt.opt.ir.NO_ID && cur.to_u64() < w.origins.len() && steps < 16u32 {
+        let o = w.origins[cur.to_u64()]
+        if o.proto_id == target_pid { return true }
+        cur = o.inline_parent
+        steps += 1u32
+    }
+    false
 }
 
 priv fn inlineable_linear_body_blk(callee: jolt.opt.ir.Graph) -> Option<u32> {
@@ -2709,6 +2877,7 @@ priv fn splice_single_block_callee(
     mut w: WorkIr,
     callee: jolt.opt.ir.Graph,
     call_args: [u32],
+    cap_args: [u32],
     call_orig: u32,
     call_snap: u32,
     mut out_list: Vec<u32>
@@ -2767,12 +2936,23 @@ priv fn splice_single_block_callee(
             }
             return .None
         }
+        if n.op is .GetUpval {
+            let u = n.aux.to_u64()
+            if u < cap_args.len() {
+                map[oid.to_u64()] = cap_args[u]
+                continue
+            }
+            return .None
+        }
         if n.op is .Return {
             ret_val = if n.a != jolt.opt.ir.NO_ID && n.a.to_u64() < map.len() { map[n.a.to_u64()] } else { jolt.opt.ir.NO_ID }
             continue
         }
         if n.op is .Jump { continue }
         let new_n = n
+        if new_n.op is .TailCall {
+            new_n.op = .Call
+        }
         if is_varargs(n) {
             let start = w.operands.len().to_u32()
             for k in 0..n.b.to_u64() {
@@ -2828,6 +3008,7 @@ priv fn pass_inline_and_devirt(
     vm: jolt.vm.eval.Vm,
     mut w: WorkIr,
     cfg: OptConfig,
+    mut timings: OptPassTimings,
     lift_callee: (u32, u16) -> Option<jolt.opt.ir.Graph>
 ) -> bool {
     let did_inline = false
@@ -2899,11 +3080,11 @@ priv fn pass_inline_and_devirt(
                                 cargs.push(w_canon(w, w.operands[start + k]))
                             }
                             // Try bounded inlining first if depth allows.
-                            if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id {
+                            if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id && !proto_in_inline_chain(w, orig, impl_pid) {
                                 if lift_callee(impl_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                                    if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), 0u64) {
                                         let before_out = out_list.len()
-                                        if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                                        if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                             cur_live += (out_list.len() - before_out).to_u32()
                                             cur_live_opt = .Some(cur_live)
                                             w_replace(mut w, nid, rv)
@@ -2923,24 +3104,31 @@ priv fn pass_inline_and_devirt(
                 }
             }
 
-            // Case B0: Local capture-free MakeClosure call/tail-call inlining
+            // Case B0: Local MakeClosure call/tail-call inlining (capture-free or immutable captures)
             if (n.op is .Call || n.op is .TailCall) && is_varargs(n) && n.b >= 1u32 && cfg.max_inline_depth > 0u32 {
                 let callee_n = w_canon(w, w.operands[n.a.to_u64()])
                 let cn_obj = w.nodes[callee_n.to_u64()]
-                if (cn_obj.op is .MakeClosure) && cn_obj.b == 0u32 && cn_obj.aux != w.proto_id {
+                if (cn_obj.op is .MakeClosure) && cn_obj.aux != w.proto_id
+                    && !proto_in_inline_chain(w, orig, cn_obj.aux)
+                    && is_immutable_make_closure(w, vm, cn_obj) {
                     let target_pid = cn_obj.aux
                     let cargs: Vec<u32> = Vec.with_capacity((n.b - 1u32).to_u64())
                     for k in 1..n.b.to_u64() {
                         cargs.push(w_canon(w, w.operands[n.a.to_u64() + k]))
                     }
+                    let cap_args: Vec<u32> = Vec.with_capacity(cn_obj.b.to_u64())
+                    for k in 0..cn_obj.b.to_u64() {
+                        cap_args.push(w_canon(w, w.operands[cn_obj.a.to_u64() + k]))
+                    }
                     if lift_callee(target_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                        if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                        if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), cap_args.len()) {
                             let before_out = out_list.len()
-                            if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                            if splice_single_block_callee(mut w, callee_g, cargs, cap_args, orig, snap, mut out_list) is .Some(rv) {
                                 cur_live += (out_list.len() - before_out).to_u32()
                                 cur_live_opt = .Some(cur_live)
                                 w_replace(mut w, nid, rv)
                                 did_inline = true
+                                timings.lifted_closures += 1u64
                                 continue
                             }
                         }
@@ -2994,11 +3182,11 @@ priv fn pass_inline_and_devirt(
                                                     cargs[0] = gn
                                                 }
                                             }
-                                            if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id {
+                                            if cfg.max_inline_depth > 0u32 && impl_pid != w.proto_id && !proto_in_inline_chain(w, orig, impl_pid) {
                                                 if lift_callee(impl_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                                                    if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), 0u64) {
                                                         let before_out = out_list.len()
-                                                        if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                                                        if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                                             cur_live += (out_list.len() - before_out).to_u32()
                                                             cur_live_opt = .Some(cur_live)
                                                             w_replace(mut w, nid, rv)
@@ -3020,11 +3208,11 @@ priv fn pass_inline_and_devirt(
                                 // Direct-link ordinary user closure (recursive calls like fib/tak or small helpers).
                                 w_add_dep_once(mut w, jolt.opt.ir.Dep { kind: .VarDep, id0: vid, id1: 0u32, version: vinfo.root_version, expected: vinfo.root.word })
                                 w_add_dep_once(mut w, jolt.opt.ir.Dep { kind: .ProtoDep, id0: target_pid, id1: cargs.len().to_u32(), version: 0u64, expected: 0u64 })
-                                if cfg.max_inline_depth > 0u32 && target_pid != w.proto_id {
+                                if cfg.max_inline_depth > 0u32 && target_pid != w.proto_id && !proto_in_inline_chain(w, orig, target_pid) {
                                     if lift_callee(target_pid, cargs.len().to_u16()) is .Some(callee_g) {
-                                        if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                                        if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), 0u64) {
                                             let before_out = out_list.len()
-                                            if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                                            if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                                                 cur_live += (out_list.len() - before_out).to_u32()
                                                 cur_live_opt = .Some(cur_live)
                                                 w_replace(mut w, nid, rv)
@@ -3046,15 +3234,15 @@ priv fn pass_inline_and_devirt(
             }
 
             // Case C: Already-direct CallDirectNative -> try bounded inline if not self-recursive
-            if n.op is .CallDirectNative && is_varargs(n) && cfg.max_inline_depth > 0u32 && n.aux != w.proto_id {
+            if n.op is .CallDirectNative && is_varargs(n) && cfg.max_inline_depth > 0u32 && n.aux != w.proto_id && !proto_in_inline_chain(w, orig, n.aux) {
                 let cargs: Vec<u32> = Vec.with_capacity(n.b.to_u64())
                 for k in 0..n.b.to_u64() {
                     cargs.push(w_canon(w, w.operands[n.a.to_u64() + k]))
                 }
                 if lift_callee(n.aux, cargs.len().to_u16()) is .Some(callee_g) {
-                    if inlineable_linear_body_blk(callee_g).is_some() && can_inline_callee_budget(callee_g, cur_live, cfg) {
+                    if can_inline_callee_with_caps(callee_g, cur_live, cfg, cargs.len(), 0u64) {
                         let before_out = out_list.len()
-                        if splice_single_block_callee(mut w, callee_g, cargs, orig, snap, mut out_list) is .Some(rv) {
+                        if splice_single_block_callee(mut w, callee_g, cargs, [], orig, snap, mut out_list) is .Some(rv) {
                             cur_live += (out_list.len() - before_out).to_u32()
                             cur_live_opt = .Some(cur_live)
                             w_replace(mut w, nid, rv)
@@ -3143,8 +3331,14 @@ priv fn pass_scalar_replace(m: jolt.opt.module.ModuleIndex, vm: jolt.vm.eval.Vm,
         }
         for ei in 0..w.blk_edges[bi].len() {
             for ai in 0..w.blk_edges[bi][ei].args.len() {
-                edge_used.insert(w_canon(w, w.blk_edges[bi][ei].args[ai]))
+                let _ = edge_used.insert(w_canon(w, w.blk_edges[bi][ei].args[ai]))
             }
+        }
+    }
+    for ri in 0..w.recovery.len() {
+        let rec = w.recovery[ri]
+        if rec.kind is .VirtualClosure {
+            mark_vclosure_cap_set(w, rec.value_id.to_u64(), rec.aux.to_u64(), mut edge_used, 0u32)
         }
     }
 
@@ -4277,41 +4471,140 @@ priv fn scrub_var_root_snapshots(mut w: WorkIr) {
     }
 }
 
-priv fn scrub_dead_closure_snapshots(mut w: WorkIr) {
-    if w.recovery.is_empty() { return }
+priv fn mark_vclosure_cap_set(w: WorkIr, start: u64, cnt: u64, mut out: Set<u32>, depth: u32) {
+    if depth > 16u32 || start + 3u64 + cnt > w.operands.len() { return }
+    for k in 0..cnt {
+        let entry = w.operands[start + 3u64 + k]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= w.operands.len() {
+                let child_cnt = w.operands[child_sp + 2u64].to_u64()
+                mark_vclosure_cap_set(w, child_sp, child_cnt, mut out, depth + 1u32)
+            }
+        } else {
+            let _ = out.insert(w_canon(w, entry))
+        }
+    }
+}
+
+priv fn vclosure_nesting_depth(w: WorkIr, v: u32, escaping: [bool], depth: u32) -> u32 {
+    if depth > 8u32 { return 9u32 }
+    let n = w.nodes[v.to_u64()]
+    if !is_varargs(n) || n.a.to_u64() + n.b.to_u64() > w.operands.len() { return 9u32 }
+    let max_d = depth
+    for k in 0..n.b.to_u64() {
+        let cap = w_canon(w, w.operands[n.a.to_u64() + k])
+        if cap != jolt.opt.ir.NO_ID && cap.to_u64() < w.nodes.len() {
+            let cn = w.nodes[cap.to_u64()]
+            if !is_dead(cn) && (cn.op is .MakeClosure) && !escaping[cap.to_u64()] {
+                let cd = vclosure_nesting_depth(w, cap, escaping, depth + 1u32)
+                if cd > max_d { max_d = cd }
+            }
+        }
+    }
+    max_d
+}
+
+priv fn ensure_vclosure_span(
+    mut w: WorkIr,
+    v: u32,
+    escaping: [bool],
+    mut v_to_span: Map<u32, u32>,
+    depth: u32
+) -> Option<u32> {
+    if v_to_span.get_view(v) is .Some(sp) {
+        return .Some(sp)
+    }
+    if depth > 8u32 || v.to_u64() >= w.nodes.len() {
+        return .None
+    }
+    let n = w.nodes[v.to_u64()]
+    if !(n.op is .MakeClosure) || !is_varargs(n) || n.a.to_u64() + n.b.to_u64() > w.operands.len() {
+        return .None
+    }
+    let cnt = n.b.to_u64()
+    let cap_entries: Vec<u32> = Vec.with_capacity(cnt)
+    for k in 0..cnt {
+        let cap = w_canon(w, w.operands[n.a.to_u64() + k])
+        if cap != jolt.opt.ir.NO_ID && cap.to_u64() < w.nodes.len()
+            && !is_dead(w.nodes[cap.to_u64()])
+            && (w.nodes[cap.to_u64()].op is .MakeClosure)
+            && !escaping[cap.to_u64()] {
+            let .Some(child_sp) = ensure_vclosure_span(mut w, cap, escaping, mut v_to_span, depth + 1u32) else {
+                return .None
+            }
+            if (child_sp & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+                return .None
+            }
+            cap_entries.push(jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT | child_sp)
+        } else {
+            cap_entries.push(cap)
+        }
+    }
+    let span = w.operands.len().to_u32()
+    let id_key = w.next_vclosure_id
+    w.next_vclosure_id += 1u32
+    w.operands.push(n.aux)
+    w.operands.push(id_key)
+    w.operands.push(n.b)
+    for ci in 0..cap_entries.len() {
+        w.operands.push(cap_entries[ci])
+    }
+    v_to_span.insert(v, span)
+    .Some(span)
+}
+
+// Partial escape analysis & snapshot virtualization for non-escaping closures.
+// Eliminates MakeClosure nodes whose captures are immutable and that have no
+// escaping IR/edge/virtual-collection uses, rewriting snapshot references into
+// VirtualClosure descriptors keyed by a unique per-allocation identity_key.
+priv fn virtualize_nonescaping_closures(vm: jolt.vm.eval.Vm, mut w: WorkIr) -> bool {
     let n_nodes = w.nodes.len()
+    let candidates: Vec<u32> = []
     for i in 0..n_nodes {
         let n = w.nodes[i]
-        if !is_dead(n) && (n.op is .MakeClosure) && n.b == 0u32 {
-            break
+        if !is_dead(n) && (n.op is .MakeClosure) {
+            candidates.push(i.to_u32())
         }
-    } else {
-        return
     }
-    let non_snap_used: Vec<bool> = Vec.with_capacity(n_nodes)
-    for _ in 0..n_nodes { non_snap_used.push(false) }
+    if candidates.is_empty() { return false }
+
+    let escaping: Vec<bool> = Vec.with_capacity(n_nodes)
+    for _ in 0..n_nodes { escaping.push(false) }
+
+    // Reject closures with mutable captures or invalid proto/operand metadata.
+    for ci in 0..candidates.len() {
+        let v = candidates[ci]
+        let n = w.nodes[v.to_u64()]
+        if !is_immutable_make_closure(w, vm, n) {
+            escaping[v.to_u64()] = true
+        }
+    }
+
+    // Any use by a live non-MakeClosure instruction or block edge marks the value escaping.
     for bi in 0..w.blk_nodes.len() {
         for ni in 0..w.blk_nodes[bi].len() {
-            let n = w.nodes[w.blk_nodes[bi][ni].to_u64()]
-            if is_dead(n) { continue }
+            let uid = w.blk_nodes[bi][ni]
+            let n = w.nodes[uid.to_u64()]
+            if is_dead(n) || (n.op is .MakeClosure) { continue }
             if is_varargs(n) {
                 for k in 0..n.b.to_u64() {
                     let oi = n.a.to_u64() + k
                     if oi < w.operands.len() {
                         let v = w_canon(w, w.operands[oi])
                         if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes {
-                            non_snap_used[v.to_u64()] = true
+                            escaping[v.to_u64()] = true
                         }
                     }
                 }
             } else {
                 if is_node_ref_a(n.op) && n.a != jolt.opt.ir.NO_ID {
                     let v = w_canon(w, n.a)
-                    if v.to_u64() < n_nodes { non_snap_used[v.to_u64()] = true }
+                    if v.to_u64() < n_nodes { escaping[v.to_u64()] = true }
                 }
                 if is_node_ref_b(n.op) && n.b != jolt.opt.ir.NO_ID {
                     let v = w_canon(w, n.b)
-                    if v.to_u64() < n_nodes { non_snap_used[v.to_u64()] = true }
+                    if v.to_u64() < n_nodes { escaping[v.to_u64()] = true }
                 }
             }
         }
@@ -4319,23 +4612,183 @@ priv fn scrub_dead_closure_snapshots(mut w: WorkIr) {
             for ai in 0..w.blk_edges[bi][ei].args.len() {
                 let v = w_canon(w, w.blk_edges[bi][ei].args[ai])
                 if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes {
-                    non_snap_used[v.to_u64()] = true
+                    escaping[v.to_u64()] = true
                 }
             }
         }
     }
+
+    // Any closure referenced inside a VirtualVec3 or VirtualRecord cannot be virtualized away.
+    for ri in 0..w.recovery.len() {
+        let rec = w.recovery[ri]
+        if rec.kind is .VirtualVec3 {
+            let start = rec.value_id.to_u64()
+            for k in 0..rec.aux.to_u64() {
+                if start + k < w.operands.len() {
+                    let v = w_canon(w, w.operands[start + k])
+                    if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes {
+                        escaping[v.to_u64()] = true
+                    }
+                }
+            }
+        } else if rec.kind is .VirtualRecord {
+            let start = rec.value_id.to_u64()
+            for k in 0..rec.aux.to_u64() {
+                if start + 1u64 + k < w.operands.len() {
+                    let v = w_canon(w, w.operands[start + 1u64 + k])
+                    if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes {
+                        escaping[v.to_u64()] = true
+                    }
+                }
+            }
+        } else if rec.kind is .VirtualClosure {
+            let used_set: Set<u32> = Set.new()
+            mark_vclosure_cap_set(w, rec.value_id.to_u64(), rec.aux.to_u64(), mut used_set, 0u32)
+            for ci in 0..candidates.len() {
+                let v = candidates[ci]
+                if used_set.contains(v) {
+                    escaping[v.to_u64()] = true
+                }
+            }
+        }
+    }
+
+    // Propagate escaping status through captures of escaping MakeClosures.
+    let changed = true
+    while changed {
+        changed = false
+        for ci in 0..candidates.len() {
+            let v = candidates[ci]
+            if !escaping[v.to_u64()] { continue }
+            let n = w.nodes[v.to_u64()]
+            if is_varargs(n) && n.a.to_u64() + n.b.to_u64() <= w.operands.len() {
+                for k in 0..n.b.to_u64() {
+                    let cap = w_canon(w, w.operands[n.a.to_u64() + k])
+                    if cap != jolt.opt.ir.NO_ID && cap.to_u64() < n_nodes && !escaping[cap.to_u64()] {
+                        escaping[cap.to_u64()] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Reject excessively deep nested closure chains (> 8 levels).
+    let depth_changed = true
+    while depth_changed {
+        depth_changed = false
+        for ci in 0..candidates.len() {
+            let v = candidates[ci]
+            if escaping[v.to_u64()] { continue }
+            if vclosure_nesting_depth(w, v, escaping.view_of(), 0u32) > 8u32 {
+                escaping[v.to_u64()] = true
+                depth_changed = true
+            }
+        }
+        if depth_changed {
+            let p_changed = true
+            while p_changed {
+                p_changed = false
+                for ci in 0..candidates.len() {
+                    let v = candidates[ci]
+                    if !escaping[v.to_u64()] { continue }
+                    let n = w.nodes[v.to_u64()]
+                    if is_varargs(n) && n.a.to_u64() + n.b.to_u64() <= w.operands.len() {
+                        for k in 0..n.b.to_u64() {
+                            let cap = w_canon(w, w.operands[n.a.to_u64() + k])
+                            if cap != jolt.opt.ir.NO_ID && cap.to_u64() < n_nodes && !escaping[cap.to_u64()] {
+                                escaping[cap.to_u64()] = true
+                                p_changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ci in 0..candidates.len() {
+        if !escaping[candidates[ci].to_u64()] {
+            break
+        }
+    } else {
+        return false
+    }
+
+    let v_to_span: Map<u32, u32> = Map.new()
     for ri in 0..w.recovery.len() {
         let rec = w.recovery[ri]
         if !(rec.kind is .NodeVal) { continue }
         let v = w_canon(w, rec.value_id)
         if v == jolt.opt.ir.NO_ID || v.to_u64() >= n_nodes { continue }
         let n = w.nodes[v.to_u64()]
-        if (n.op is .MakeClosure) && n.b == 0u32 && !non_snap_used[v.to_u64()] {
-            w.recovery[ri] = jolt.opt.ir.RecoveryEntry {
-                vm_reg: rec.vm_reg
-                kind: .VirtualClosure
-                value_id: n.aux
-                aux: 0u32
+        if !is_dead(n) && (n.op is .MakeClosure) && !escaping[v.to_u64()] {
+            if ensure_vclosure_span(mut w, v, escaping.view_of(), mut v_to_span, 0u32) is .Some(span) {
+                w.recovery[ri] = jolt.opt.ir.RecoveryEntry {
+                    vm_reg: rec.vm_reg
+                    kind: .VirtualClosure
+                    value_id: span
+                    aux: n.b
+                }
+            }
+        }
+    }
+
+    let did_elim = false
+    for ci in 0..candidates.len() {
+        let v = candidates[ci]
+        if !escaping[v.to_u64()] {
+            w.nodes[v.to_u64()].flags = w.nodes[v.to_u64()].flags | jolt.opt.ir.NODE_FLAG_DEAD
+            did_elim = true
+        }
+    }
+    did_elim
+}
+
+priv fn scrub_dead_closure_snapshots(vm: jolt.vm.eval.Vm, mut w: WorkIr) {
+    let _ = virtualize_nonescaping_closures(vm, mut w)
+}
+
+priv fn peel_box_vclosure(mut w: WorkIr, start: u64, cnt: u64, depth: u32) {
+    if depth > 16u32 || start + 3u64 + cnt > w.operands.len() { return }
+    for k in 0..cnt {
+        let oi = start + 3u64 + k
+        let entry = w.operands[oi]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= w.operands.len() {
+                let child_cnt = w.operands[child_sp + 2u64].to_u64()
+                peel_box_vclosure(mut w, child_sp, child_cnt, depth + 1u32)
+            }
+        } else {
+            w.operands[oi] = unwrap_box_node(w, entry)
+        }
+    }
+}
+
+priv fn mark_live_vclosure(
+    w: WorkIr,
+    start: u64,
+    cnt: u64,
+    n_nodes: u64,
+    mut live: Vec<bool>,
+    mut work: Vec<u32>,
+    depth: u32
+) {
+    if depth > 16u32 || start + 3u64 + cnt > w.operands.len() { return }
+    for k in 0..cnt {
+        let entry = w.operands[start + 3u64 + k]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= w.operands.len() {
+                let child_cnt = w.operands[child_sp + 2u64].to_u64()
+                mark_live_vclosure(w, child_sp, child_cnt, n_nodes, mut live, mut work, depth + 1u32)
+            }
+        } else {
+            let v = w_canon(w, entry)
+            if v != jolt.opt.ir.NO_ID && v.to_u64() < n_nodes && !live[v.to_u64()] {
+                live[v.to_u64()] = true
+                work.push(v)
             }
         }
     }
@@ -4389,14 +4842,16 @@ priv fn peel_box_in_snapshots(mut w: WorkIr) {
                     w.operands[start + 1u64 + k] = unwrap_box_node(w, w.operands[start + 1u64 + k])
                 }
             }
+        } else if rec.kind is .VirtualClosure {
+            peel_box_vclosure(mut w, rec.value_id.to_u64(), rec.aux.to_u64(), 0u32)
         }
     }
 }
 
-priv fn pass_dce(mut w: WorkIr, scrub_snapshots: bool) {
+priv fn pass_dce(vm: jolt.vm.eval.Vm, mut w: WorkIr, scrub_snapshots: bool) {
     if scrub_snapshots {
         scrub_var_root_snapshots(mut w)
-        scrub_dead_closure_snapshots(mut w)
+        scrub_dead_closure_snapshots(vm, mut w)
     }
     peel_box_in_snapshots(mut w)
     let n_nodes = w.nodes.len()
@@ -4459,6 +4914,8 @@ priv fn pass_dce(mut w: WorkIr, scrub_snapshots: bool) {
                     }
                 }
             }
+        } else if rec.kind is .VirtualClosure {
+            mark_live_vclosure(w, rec.value_id.to_u64(), rec.aux.to_u64(), n_nodes, mut live, mut work, 0u32)
         }
     }
 
@@ -4504,7 +4961,7 @@ priv fn pass_dce(mut w: WorkIr, scrub_snapshots: bool) {
     }
 }
 
-priv fn pass_gvn_dce(mut w: WorkIr) {
+priv fn pass_gvn_dce(vm: jolt.vm.eval.Vm, mut w: WorkIr) {
     let n = w.blk_nodes.len()
     if n == 0u64 { return }
     let dom_children: Vec<Vec<u32>> = Vec.with_capacity(n)
@@ -4520,7 +4977,7 @@ priv fn pass_gvn_dce(mut w: WorkIr) {
     let undo_keys: Vec<GvnKey> = []
     gvn_dfs_block(mut w, 0u32, dom_children, mut table, mut undo_keys, 0u16)
     ensure_apply_fwd(mut w)
-    pass_dce(mut w, true)
+    pass_dce(vm, mut w, true)
 }
 
 // ---------------------------------------------------------------------------

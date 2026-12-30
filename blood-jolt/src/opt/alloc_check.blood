@@ -231,6 +231,39 @@ priv fn check_recompute_liveness(
     (live_in, live_out)
 }
 
+priv fn check_vclosure_resolved_stream(
+    recs: [jolt.opt.regalloc.ResolvedRec],
+    rec_start: u64,
+    rec_count: u64,
+    k: u64,
+    depth: u32
+) -> Option<u64> {
+    if depth > 16u32 || k >= rec_count { return .None }
+    let rec = recs[rec_start + k]
+    if !(rec.kind is .VirtualClosure) || !(rec.loc is .Unassigned) || (rec.const_bits >> 32u64) == 0u64 {
+        return .None
+    }
+    let cnt = rec.aux.to_u64()
+    let cur = k + 1u64
+    for _ in 0u64..cnt {
+        if cur >= rec_count { return .None }
+        let crec = recs[rec_start + cur]
+        if crec.vm_reg != 0xFFFFu16 { return .None }
+        if crec.kind is .VirtualClosure {
+            let .Some(nk) = check_vclosure_resolved_stream(recs, rec_start, rec_count, cur, depth + 1u32) else {
+                return .None
+            }
+            cur = nk
+        } else if crec.kind is .NodeVal {
+            if crec.loc is .Unassigned { return .None }
+            cur += 1u64
+        } else {
+            return .None
+        }
+    }
+    .Some(cur)
+}
+
 pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), str> {
     let lir = alloc.lir
     let nv = lir.vreg_class.len()
@@ -327,6 +360,35 @@ pub fn verify_allocation(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<(), st
     }
 
     // 4. Validate all exit recovery records.
+    for ei in 0..lir.exits.len() {
+        let ex = lir.exits[ei]
+        let rs = ex.rec_start.to_u64()
+        let rc = ex.rec_count.to_u64()
+        if rs + rc > alloc.exit_recs_resolved.len() {
+            return .Err("alloc_check: exit $ei recovery slice out of bounds")
+        }
+        let k: u64 = 0u64
+        while k < rc {
+            let rec = alloc.exit_recs_resolved[rs + k]
+            if rec.kind is .VirtualClosure {
+                let .Some(nk) = check_vclosure_resolved_stream(alloc.exit_recs_resolved.view_of(), rs, rc, k, 0u32) else {
+                    return .Err("alloc_check: exit $ei malformed VirtualClosure stream")
+                }
+                k = nk
+            } else if rec.kind is .VirtualVec3 || rec.kind is .VirtualRecord {
+                if !(rec.loc is .Unassigned) {
+                    return .Err("alloc_check: exit $ei virtual aggregate header must be Unassigned")
+                }
+                let cnt = rec.aux.to_u64()
+                if k + cnt >= rc {
+                    return .Err("alloc_check: exit $ei virtual aggregate span out of bounds")
+                }
+                k += 1u64 + cnt
+            } else {
+                k += 1u64
+            }
+        }
+    }
     for ri in 0..alloc.exit_recs_resolved.len() {
         let rec = alloc.exit_recs_resolved[ri]
         if rec.kind is .NodeVal {

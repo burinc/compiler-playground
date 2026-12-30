@@ -1696,3 +1696,172 @@ test "opt_diff_live_unit_retirement" {
     }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 10. Issue #16: Lifted closure captures differential parity (normal, deopt,
+//     preemption, identity, nested callbacks, transitive captures, GC, escape)
+// ---------------------------------------------------------------------------
+
+test "opt_diff_lifted_closure_captures_preempt_deopt_gc_and_escape" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+
+            let _ = eval_clj(mut vm, mut rt, """
+(defn ex-addk [k n]
+  (let [add-k (fn [x] (+ x k))]
+    (add-k n)))
+(defn trans-2 [a b n]
+  (let [f (fn [y]
+            (let [g (fn [z] (+ a b y z))]
+              (g y)))]
+    (f n)))
+(defn trans-3 [a b c n]
+  (let [f (fn [x]
+            (let [g (fn [y]
+                      (let [h (fn [z] (+ a b c x y z))]
+                        (h y)))]
+              (g x)))]
+    (f n)))
+(defn apply-cb [f x] (f x))
+(defn cb-top [k n]
+  (let [add-k (fn [x] (+ x k))]
+    (apply-cb add-k n)))
+(defn cb-local [k m n]
+  (let [f (fn [x] (+ x k))
+        g (fn [h y] (+ (h y) m))]
+    (g f n)))
+(defn cap-cl-chain [k n]
+  (let [f (fn [x] (+ x k))
+        g (fn [y] (+ (f y) 1))]
+    (g n)))
+(defn multi-cap [k n]
+  (let [f (fn ([x] (+ x k))
+              ([x y] (+ x y k)))]
+    (+ (f n) (f n 10))))
+(defn alias-preempt [k n]
+  (let [f (fn [x] (+ x k))
+        g f]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (recur (+ i 1) (+ acc (f i) (g i)))
+        (try [(identical? f g) acc (f n)] (catch Exception _ [false acc 0]))))))
+(defn distinct-preempt [k n]
+  (let [f (fn [x] (+ x k))
+        g (fn [x] (+ x k))]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (recur (+ i 1) (+ acc (f i) (g i)))
+        (try [(identical? f g) acc (f n)] (catch Exception _ [true acc 0]))))))
+(defn try-outer-loop-cap [k n]
+  (let [base (try (+ k 1) (catch Exception _ 0))]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (let [f (fn [x] (+ x base))]
+          (recur (+ i 1) (+ acc (f i))))
+        acc))))
+(defn esc-ret-call [k n]
+  (let [f ((fn [c] (fn [x] (+ x c))) k)]
+    (f n)))
+(defn esc-vec-call [k n]
+  (let [f (fn [x] (+ x k))
+        v [f n]]
+    [(identical? (nth v 0) f) ((nth v 0) (nth v 1))]))
+(defn unk-caller [h k n]
+  (let [f (fn [x] (+ x k))]
+    (h f n)))
+(defn mut-letfn-sum [k n]
+  (letfn [(step [i acc]
+            (if (<= i 0)
+              acc
+              (step (- i 1) (+ acc i k))))]
+    (step n 0)))
+(defn boxed-cap-preempt [a b n]
+  (let [c (+ (double a) 0.25)
+        d (* b 100000000)
+        f (fn [x] (+ (double x) c))
+        h (fn [y] (+ y d))
+        g f]
+    (loop [i 0 acc 0.0]
+      (if (< i n)
+        (recur (+ i 1) (+ acc (f (double i))))
+        (try [(identical? f g) acc (f 1.0) (h 3)] (catch Exception _ [false acc 0.0 0]))))))
+""")
+
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            opts.profitability_gate = true
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else {
+                assert false
+                return
+            }
+            defer opt.destroy()
+            let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else {
+                assert false
+                return
+            }
+            assert n_comp >= 8u64
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let v1 = mk_i(mut vm, 1i64)
+            let v2 = mk_i(mut vm, 2i64)
+            let v3 = mk_i(mut vm, 3i64)
+            let v7 = mk_i(mut vm, 7i64)
+            let v10 = mk_i(mut vm, 10i64)
+            let v40 = mk_i(mut vm, 40i64)
+            let v_neg = mk_i(mut vm, -15i64)
+            let fx_max = mk_i(mut vm, jolt.opt.abi.JVAL_FIXNUM_MAX)
+            let d15 = jolt.vm.ops.make_double(mut vm.heap, 1.5f64)
+            jolt.vm.heap.push_root(mut vm.heap, d15)
+
+            // 1. Immutable local captures: normal, negative, overflow deopt, double type-guard deopt.
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "ex-addk", [v7, v10], 100_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "ex-addk", [v_neg, v10], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "ex-addk overflow", "user", "ex-addk", [v7, fx_max], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "ex-addk double", "user", "ex-addk", [d15, v10], 100_000u64)
+
+            // 2. Transitive nested captures (2-level & 3-level), nested callbacks, closure capturing closure, multi-arity.
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "trans-2", [v1, v2, v10], 100_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "trans-3", [v1, v2, v3, v10], 100_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "cb-top", [v7, v10], 100_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "cb-local", [v3, v7, v10], 100_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "cap-cl-chain", [v7, v10], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "cap-cl-chain overflow", "user", "cap-cl-chain", [v7, fx_max], 100_000u64)
+            assert_opt_entered_diff(mut opt, mut vm, mut rt, "user", "multi-cap", [v7, v10], 100_000u64)
+
+            // 3. Forced preemption (budget=5) preserving captured values and observable closure identity.
+            let pre0 = opt.stats.exits_preempt
+            let p_al = assert_diff_call(mut opt, mut vm, mut rt, "alias-preempt(7,40)", "user", "alias-preempt", [v7, v40], 5u64)
+            let p_di = assert_diff_call(mut opt, mut vm, mut rt, "distinct-preempt(7,40)", "user", "distinct-preempt", [v7, v40], 5u64)
+            assert p_al >= 1u64
+            assert p_di >= 1u64
+            assert opt.stats.exits_preempt >= pre0 + 2u64
+
+            // 4. Natural loop (lift_loop via outer try) with capturing closure + forced preemption.
+            let p_lp = assert_diff_call(mut opt, mut vm, mut rt, "try-outer-loop-cap(7,40)", "user", "try-outer-loop-cap", [v7, v40], 5u64)
+            assert p_lp >= 1u64
+
+            // 5. Escaping closures, unknown callers, mutable letfn: exact interpreter parity.
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "esc-ret-call", "user", "esc-ret-call", [v7, v10], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "esc-vec-call", "user", "esc-vec-call", [v7, v10], 100_000u64)
+            let apply_fn = eval_clj(mut vm, mut rt, "(fn [f x] (f x))")
+            jolt.vm.heap.push_root(mut vm.heap, apply_fn)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "unk-caller", "user", "unk-caller", [apply_fn, v7, v10], 100_000u64)
+            let _ = assert_diff_call(mut opt, mut vm, mut rt, "mut-letfn-sum", "user", "mut-letfn-sum", [v3, v10], 100_000u64)
+
+            // 6. GC triggered during exit recovery with boxed captures + forced preemption + identity check.
+            let _ = eval_clj(mut vm, mut rt, "(vec (range 300))")
+            let v30 = mk_i(mut vm, 30i64)
+            let vbig = mk_i(mut vm, 100_000_000i64)
+            vm.gc_requested = true
+            let p_gc = assert_diff_call(mut opt, mut vm, mut rt, "boxed-cap-preempt(1.5,100M,30)", "user", "boxed-cap-preempt", [d15, vbig, v30], 5u64)
+            assert p_gc >= 1u64
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        }
+    }
+    }
+}

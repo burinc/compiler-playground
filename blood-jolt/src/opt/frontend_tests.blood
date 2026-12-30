@@ -89,7 +89,7 @@ test "opt_frontend_sum_squares_loop_lift_and_verify" {
     assert loops[0u64].exit_pcs.len() == 1u64
     assert loops[0u64].exit_pcs[0u64] == 7u32
 
-    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16, []) else {
         assert false
         return
     }
@@ -110,7 +110,7 @@ test "opt_frontend_sum_squares_loop_lift_and_verify" {
     assert fdumped.contains("step_poll")
     assert fdumped.contains("dyn.mul")
 
-    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 0u32) else {
+    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 0u32, []) else {
         assert false
         return
     }
@@ -162,7 +162,7 @@ test "opt_frontend_fib_and_arithmetic_distinctions" {
         jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 12u16 }
     ]
     let proto = mk_proto(2u32, "fib-arith", arities, 12u16, code, [], [])
-    let .Ok(g) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+    let .Ok(g) = jolt.opt.ssa.lift_function(proto, 0u16, []) else {
         assert false
         return
     }
@@ -198,7 +198,7 @@ test "opt_frontend_fib_and_arithmetic_distinctions" {
         jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 9u16 }
     ]
     let p2 = mk_proto(3u32, "arith-all", ar2, 9u16, code2, [], [])
-    let .Ok(g2) = jolt.opt.ssa.lift_function(p2, 0u16) else {
+    let .Ok(g2) = jolt.opt.ssa.lift_function(p2, 0u16, []) else {
         assert false
         return
     }
@@ -253,7 +253,7 @@ test "opt_frontend_double_array_ic_call_invoke_static" {
     assert loops[0u64].exit_pcs.len() == 1u64
     assert loops[0u64].exit_pcs[0u64] == 2u32
 
-    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16, []) else {
         assert false
         return
     }
@@ -286,7 +286,7 @@ test "opt_frontend_double_array_ic_call_invoke_static" {
     let isnap = fg.snapshots[fg.node_snapshot[isi].to_u64()]
     assert isnap.dst_reg == 5u16
 
-    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 1u32) else {
+    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 1u32, []) else {
         assert false
         return
     }
@@ -341,7 +341,7 @@ test "opt_frontend_wide_const_jump_reg_and_large_bitset" {
     assert loops[0u64].header_pc == 0u32
     assert loops[0u64].is_reducible
 
-    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16, []) else {
         assert false
         return
     }
@@ -352,7 +352,7 @@ test "opt_frontend_wide_const_jump_reg_and_large_bitset" {
     assert count_op(fg, .DynAdd) == 1u64
     assert count_op(fg, .StepPoll) == 1u64
 
-    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 0u32) else {
+    let .Ok(lg) = jolt.opt.ssa.lift_loop(proto, 0u32, []) else {
         assert false
         return
     }
@@ -399,9 +399,9 @@ test "opt_frontend_irreducible_loop_rejected" {
         }
     }
     assert saw_irred
-    assert jolt.opt.ssa.lift_loop(proto, irred_hdr).is_err()
+    assert jolt.opt.ssa.lift_loop(proto, irred_hdr, []).is_err()
     // lift_function still handles irreducible CFGs cleanly via Braun et al.
-    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16, []) else {
         assert false
         return
     }
@@ -448,10 +448,10 @@ test "opt_frontend_handler_overlap_detected" {
     assert loops.len() == 1u64
     assert loops[0u64].header_pc == 1u32
     assert loops[0u64].has_handler
-    assert jolt.opt.ssa.lift_loop(proto, 1u32).is_err()
+    assert jolt.opt.ssa.lift_loop(proto, 1u32, []).is_err()
 
     // lift_function bails cleanly on OP_PUSH_HANDLER and stays valid.
-    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16) else {
+    let .Ok(fg) = jolt.opt.ssa.lift_function(proto, 0u16, []) else {
         assert false
         return
     }
@@ -703,8 +703,8 @@ test "opt_frontend_prescreen_arity_reachable_and_loop_body" {
         assert false
         return
     }
-    assert jolt.opt.decode.prescreen_loop_body(insns_ok, [0u32, 1u32], vm.protos.view_of())
-    assert !jolt.opt.decode.prescreen_loop_body(insns_ok, [0u32, 1u32, 2u32], vm.protos.view_of())
+    assert jolt.opt.decode.prescreen_loop_body(p_loop_ok, insns_ok, [0u32, 1u32], vm.protos.view_of())
+    assert !jolt.opt.decode.prescreen_loop_body(p_loop_ok, insns_ok, [0u32, 1u32, 2u32], vm.protos.view_of())
 
     let p_loop_cl = mk_proto(47u32, "loop-cl", ar1, 4u16, [
         jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, pid_pure.to_u16()),
@@ -715,7 +715,7 @@ test "opt_frontend_prescreen_arity_reachable_and_loop_body" {
         assert false
         return
     }
-    assert !jolt.opt.decode.prescreen_loop_body(insns_cl, [0u32, 1u32], vm.protos.view_of())
+    assert !jolt.opt.decode.prescreen_loop_body(p_loop_cl, insns_cl, [0u32, 1u32], vm.protos.view_of())
 }
 
 test "opt_frontend_prescreen_profitability_precheck" {
@@ -1186,4 +1186,244 @@ test "opt_frontend_prescreen_live_module_dataflow_and_differential" {
     assert !jolt.opt.decode.prescreen_arity_reachable(p_wide_call, 0u16, m2, vm, true)
     assert !jolt.opt.decode.prescreen_arity_reachable(p_wdic_ok, 0u16, m2, vm, true)
     assert jolt.opt.decode.prescreen_arity_reachable(p_wide_call, 0u16, m2, vm, false)
+}
+
+test "opt_frontend_closure_capture_prescreen_and_precise_ssa" {
+    let vm = jolt.vm.eval.Vm.new()
+    let ar1: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 1u16, is_variadic: false, entry_pc: 0u32, max_regs: 6u16 }
+    ]
+    let ar2: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 2u16, is_variadic: false, entry_pc: 0u32, max_regs: 8u16 }
+    ]
+    let ar3: Vec<jolt.vm.bytecode.FnArity> = [
+        jolt.vm.bytecode.FnArity { param_count: 3u16, is_variadic: false, entry_pc: 0u32, max_regs: 10u16 }
+    ]
+
+    // 1. Immutable local capture callee: add-k(x) = x + upval[0] (captures parent r0).
+    let p_addk = mk_proto(0u32, "add-k", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 2u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [], [])
+    p_addk.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 })
+    let pid_addk = vm.protos.len().to_u32()
+    p_addk.id = pid_addk
+    vm.protos.push(move p_addk)
+
+    // 2. Transitive nested closure pair: outer -> f (captures r0) -> g (captures f's upval[0] + f's r0).
+    let p_g = mk_proto(0u32, "inner-g", ar1, 6u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 3u8, 0u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4u8, 3u8, 2u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    ], [], [])
+    p_g.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local: false, index: 0u16 })
+    p_g.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 })
+    let pid_g = vm.protos.len().to_u32()
+    p_g.id = pid_g
+    vm.protos.push(move p_g)
+
+    let p_f = mk_proto(0u32, "mid-f", ar1, 6u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1u8, pid_g.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 1u8)
+    ], [], [])
+    p_f.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 })
+    let pid_f = vm.protos.len().to_u32()
+    p_f.id = pid_f
+    vm.protos.push(move p_f)
+
+    // 3. Mutable capture child (OP_SET_UPVAL) & mut-cell child (OP_LOAD_MUT_CELL).
+    let p_set_uv = mk_proto(0u32, "mut-uv", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_SET_UPVAL, 0u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    ], [], [])
+    p_set_uv.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 })
+    let pid_set_uv = vm.protos.len().to_u32()
+    p_set_uv.id = pid_set_uv
+    vm.protos.push(move p_set_uv)
+
+    let p_mut_cell = mk_proto(0u32, "mut-cell", ar1, 4u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 2u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [], [])
+    p_mut_cell.upvalues.push(jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0u16 })
+    let pid_mut_cell = vm.protos.len().to_u32()
+    p_mut_cell.id = pid_mut_cell
+    vm.protos.push(move p_mut_cell)
+
+    // 4. Nested callback helper: apply2(f, x) = (f x).
+    let p_apply = mk_proto(0u32, "apply-local", ar2, 6u16, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 1u8)
+    ], [], [])
+    let pid_apply = vm.protos.len().to_u32()
+    p_apply.id = pid_apply
+    vm.protos.push(move p_apply)
+
+    let m = jolt.opt.module.ModuleIndex.build(vm)
+
+    // A. Nonescaping local capture (add-k): accepted gated & ungated.
+    let p_ok = mk_proto(900u32, "ex-ok", ar2, 8u16, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 99i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, pid_addk.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_ok, 0u16, m, vm, false)
+    assert jolt.opt.decode.prescreen_arity_reachable(p_ok, 0u16, m, vm, true)
+
+    // Verify precise SSA lifting: MakeClosure captures ONLY r0 (1 operand), NOT unrelated r5!
+    let .Ok(g_ok) = jolt.opt.ssa.lift_function(p_ok, 0u16, vm.protos.view_of()) else {
+        assert false
+        return
+    }
+    assert jolt.opt.verify.verify_graph(g_ok).is_ok()
+    let found_mc = false
+    for i in 0u64..g_ok.nodes.len() {
+        let n = g_ok.nodes[i]
+        if n.op is .MakeClosure {
+            found_mc = true
+            assert n.aux == pid_addk
+            assert n.b == 1u32
+            let cap_id = g_ok.operands[n.a.to_u64()]
+            assert g_ok.nodes[cap_id.to_u64()].op is .EntryReg
+            assert g_ok.nodes[cap_id.to_u64()].aux == 0u32
+        }
+    }
+    assert found_mc
+
+    // B. Transitive nested closure lifting: mid-f captures upval[0] via GetUpval #0 and local r0!
+    let .Ok(g_mid) = jolt.opt.ssa.lift_function(vm.protos[pid_f.to_u64()], 0u16, vm.protos.view_of()) else {
+        assert false
+        return
+    }
+    assert jolt.opt.verify.verify_graph(g_mid).is_ok()
+    let found_trans_mc = false
+    for i in 0u64..g_mid.nodes.len() {
+        let n = g_mid.nodes[i]
+        if n.op is .MakeClosure {
+            found_trans_mc = true
+            assert n.aux == pid_g
+            assert n.b == 2u32
+            let c0 = g_mid.operands[n.a.to_u64()]
+            let c1 = g_mid.operands[n.a.to_u64() + 1u64]
+            assert g_mid.nodes[c0.to_u64()].op is .GetUpval
+            assert g_mid.nodes[c0.to_u64()].aux == 0u32
+            assert g_mid.nodes[c1.to_u64()].op is .EntryReg
+            assert g_mid.nodes[c1.to_u64()].aux == 0u32
+        }
+    }
+    assert found_trans_mc
+
+    let p_trans_outer = mk_proto(901u32, "trans-outer", ar2, 8u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, pid_f.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 1u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_trans_outer, 0u16, m, vm, true)
+
+    // C. Nested callback: local apply-local called with add-k as arg.
+    let p_nested_cb = mk_proto(902u32, "nested-cb", ar2, 8u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, pid_addk.to_u16()),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, pid_apply.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 2u8)
+    ], [], [])
+    assert jolt.opt.decode.prescreen_arity_reachable(p_nested_cb, 0u16, m, vm, true)
+
+    // D. Negative prescreen cases: mutable capture, escaping return/vec/identical/unknown-caller.
+    let p_bad_set = mk_proto(903u32, "bad-set-uv", ar2, 6u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, pid_set_uv.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_set, 0u16, m, vm, false)
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_set, 0u16, m, vm, true)
+
+    let p_bad_cell = mk_proto(904u32, "bad-mut-cell", ar2, 6u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, pid_mut_cell.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_cell, 0u16, m, vm, false)
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_cell, 0u16, m, vm, true)
+
+    let p_bad_id = mk_proto(905u32, "bad-identical", ar2, 6u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, pid_addk.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_IDENTICAL, 3u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_id, 0u16, m, vm, false)
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_id, 0u16, m, vm, true)
+
+    let p_bad_unk = mk_proto(906u32, "bad-unknown-caller", ar3, 8u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, pid_addk.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5u8, 3u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_unk, 0u16, m, vm, false)
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_unk, 0u16, m, vm, true)
+
+    let p_bad_vec = mk_proto(907u32, "bad-heap-store", ar2, 6u16, [
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2u8, pid_addk.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 3u8, 2u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    ], [], [])
+    assert !jolt.opt.decode.prescreen_arity_reachable(p_bad_vec, 0u16, m, vm, false)
+
+    // E. Natural loop with nonescaping capturing closure: accepted by prescreen_loop_body & lift_loop!
+    // r0 = k (only read by add-k!), r1 = n, r2 = i, r5 = unrelated dead local.
+    let p_loop_cap = mk_proto(908u32, "loop-cap", ar2, 8u16, [
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 0i16),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 5u8, 123i16),
+        jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, pid_addk.to_u16()),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_JUMP_IF_LT, 2u8, 1u8, 252u8),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    ], [], [])
+    let .Ok(insns_lcap) = jolt.opt.decode.decode_proto(p_loop_cap) else {
+        assert false
+        return
+    }
+    assert jolt.opt.decode.prescreen_loop_body(p_loop_cap, insns_lcap, [2u32, 3u32, 4u32, 5u32], vm.protos.view_of())
+    let .Ok(lg_cap) = jolt.opt.ssa.lift_loop(p_loop_cap, 2u32, vm.protos.view_of()) else {
+        assert false
+        return
+    }
+    assert jolt.opt.verify.verify_graph(lg_cap).is_ok()
+    // Precise liveness: r0 (captured by add-k), r1 (bound), r2 (loop var) are in loop_header_regs,
+    // while unrelated dead r5 is NOT!
+    let has_r0 = false
+    let has_r5 = false
+    for hi in 0u64..lg_cap.loop_header_regs.len() {
+        if lg_cap.loop_header_regs[hi] == 0u16 { has_r0 = true }
+        if lg_cap.loop_header_regs[hi] == 5u16 { has_r5 = true }
+    }
+    assert has_r0
+    assert !has_r5
+
+    // F. Verifier rejects malformed VirtualClosure (zero identity_key).
+    let g_bad_vc = g_ok.clone()
+    let sp = g_bad_vc.operands.len().to_u32()
+    g_bad_vc.operands.push(pid_addk)
+    g_bad_vc.operands.push(0u32) // invalid zero identity_key!
+    g_bad_vc.operands.push(0u32)
+    let r_start = g_bad_vc.recovery.len().to_u32()
+    g_bad_vc.recovery.push(jolt.opt.ir.RecoveryEntry {
+        vm_reg: 2u16
+        kind: .VirtualClosure
+        value_id: sp
+        aux: 0u32
+    })
+    g_bad_vc.snapshots[0u64].entry_start = r_start
+    g_bad_vc.snapshots[0u64].entry_count = 1u16
+    assert jolt.opt.verify.verify_graph(g_bad_vc).is_err()
 }

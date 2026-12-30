@@ -1037,12 +1037,24 @@ priv fn is_pure_unlowerable_op(op: u8) -> bool {
     }
 }
 
-priv fn insn_reads_reg(insn: DecodedInsn, reg: u64) -> bool {
+priv fn insn_reads_reg(insn: DecodedInsn, reg: u64, protos: [jolt.vm.bytecode.FnProto]) -> bool {
     let op = insn.op
     let a = insn.a.to_u64()
     let b = insn.b.to_u64()
     let c = insn.c.to_u64()
     match op {
+        jolt.vm.bytecode.OP_MAKE_CLOSURE => {
+            if insn.bx.to_u64() < protos.len() {
+                let child = protos[insn.bx.to_u64()]
+                for ui in 0u64..child.upvalues.len() {
+                    let spec = child.upvalues[ui]
+                    if spec.is_local && spec.index.to_u64() == reg {
+                        return true
+                    }
+                }
+            }
+            false
+        }
         jolt.vm.bytecode.OP_MOVE
         | jolt.vm.bytecode.OP_INC | jolt.vm.bytecode.OP_DEC | jolt.vm.bytecode.OP_NEG
         | jolt.vm.bytecode.OP_BIT_NOT | jolt.vm.bytecode.OP_COUNT | jolt.vm.bytecode.OP_FIRST
@@ -1145,7 +1157,7 @@ priv fn has_live_unlowerable_op(
             let dst = insn.a.to_u64()
             for jj in (ii + 1u64)..e_i {
                 let next_i = reach_insns[jj]
-                if insn_reads_reg(next_i, dst) {
+                if insn_reads_reg(next_i, dst, vm.protos.view_of()) {
                     return true
                 }
                 if insn_kills_reg(next_i, dst) {
@@ -1169,7 +1181,7 @@ priv fn has_live_unlowerable_op(
                     let be = cfg.blks[bu].end_i.to_u64()
                     for jj in bs..be {
                         let next_i = reach_insns[jj]
-                        if insn_reads_reg(next_i, dst) {
+                        if insn_reads_reg(next_i, dst, vm.protos.view_of()) {
                             return true
                         }
                         if insn_kills_reg(next_i, dst) {
@@ -1291,6 +1303,78 @@ priv fn find_fixed_arity_idx(proto: jolt.vm.bytecode.FnProto, argc: u16) -> Opti
     .None
 }
 
+// Returns true if `proto` (or any nested closure proto it constructs, bounded by `depth`)
+// uses OP_SET_UPVAL or mutable capture cell ops, or fails to decode.
+pub fn proto_has_mutable_upval_ops(
+    proto: jolt.vm.bytecode.FnProto,
+    protos: [jolt.vm.bytecode.FnProto]
+) -> bool {
+    proto_has_mutable_upval_ops_depth(proto, protos, 4u32)
+}
+
+priv fn proto_has_mutable_upval_ops_depth(
+    proto: jolt.vm.bytecode.FnProto,
+    protos: [jolt.vm.bytecode.FnProto],
+    depth: u32
+) -> bool {
+    let code_len = proto.code.len()
+    let pc: u64 = 0u64
+    while pc < code_len {
+        let .Some(insn) = decode_at_pc(proto.code, pc) else {
+            return true
+        }
+        let op = insn.op
+        if op == jolt.vm.bytecode.OP_SET_UPVAL
+            || op == jolt.vm.bytecode.OP_MAKE_MUT_CELL
+            || op == jolt.vm.bytecode.OP_LOAD_MUT_CELL
+            || op == jolt.vm.bytecode.OP_STORE_MUT_CELL {
+            return true
+        }
+        if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+            let cid = insn.bx.to_u64()
+            if cid >= protos.len() {
+                return true
+            }
+            if depth == 0u32 {
+                if !protos[cid].upvalues.is_empty() {
+                    return true
+                }
+            } else if cid != proto.id.to_u64() && proto_has_mutable_upval_ops_depth(protos[cid], protos, depth - 1u32) {
+                return true
+            }
+        }
+        pc += insn.word_len.to_u64()
+    }
+    false
+}
+
+priv fn closure_specs_valid_in_parent(
+    parent: jolt.vm.bytecode.FnProto,
+    child: jolt.vm.bytecode.FnProto,
+    protos: [jolt.vm.bytecode.FnProto],
+    allow_parent_upvals: bool
+) -> bool {
+    if child.jit_disabled || child.code.is_empty() {
+        return false
+    }
+    if proto_has_mutable_upval_ops(child, protos) {
+        return false
+    }
+    for i in 0u64..child.upvalues.len() {
+        let spec = child.upvalues[i]
+        if spec.is_local {
+            if spec.index.to_u64() >= parent.max_regs.to_u64() {
+                return false
+            }
+        } else {
+            if !allow_parent_upvals || spec.index.to_u64() >= parent.upvalues.len() {
+                return false
+            }
+        }
+    }
+    true
+}
+
 // Fast structural check for whether `proto` at `arity_idx` can form a single-block
 // linear inlineable callee (matches `inlineable_linear_body_blk` + `can_inline_callee`).
 pub fn prescreen_inline_linear_candidate(
@@ -1299,8 +1383,22 @@ pub fn prescreen_inline_linear_candidate(
     protos: [jolt.vm.bytecode.FnProto],
     max_insns: u32
 ) -> bool {
+    prescreen_inline_linear_candidate_impl(proto, arity_idx, protos, max_insns, !proto.upvalues.is_empty(), 4u32)
+}
+
+priv fn prescreen_inline_linear_candidate_impl(
+    proto: jolt.vm.bytecode.FnProto,
+    arity_idx: u16,
+    protos: [jolt.vm.bytecode.FnProto],
+    max_insns: u32,
+    allow_upvals: bool,
+    depth: u32
+) -> bool {
     let code_len = proto.code.len()
     if code_len == 0u64 || arity_idx.to_u64() >= proto.arities.len() || proto.jit_disabled {
+        return false
+    }
+    if allow_upvals && proto_has_mutable_upval_ops(proto, protos) {
         return false
     }
     let pc = proto.arities[arity_idx.to_u64()].entry_pc.to_u64()
@@ -1314,12 +1412,21 @@ pub fn prescreen_inline_linear_candidate(
             return false
         }
         let op = insn.op
-        if is_prescreen_rejected_op(op) || is_ssa_bail_op(op) {
+        if op == jolt.vm.bytecode.OP_GET_UPVAL {
+            if !allow_upvals || insn.bx.to_u64() >= proto.upvalues.len() {
+                return false
+            }
+        } else if op == jolt.vm.bytecode.OP_MAKE_MUT_CELL || op == jolt.vm.bytecode.OP_LOAD_MUT_CELL {
+            return false
+        } else if is_prescreen_rejected_op(op) || is_ssa_bail_op(op) {
             return false
         }
         if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
             let child_idx = insn.bx.to_u64()
-            if child_idx >= protos.len() || !protos[child_idx].upvalues.is_empty() {
+            if child_idx >= protos.len() || child_idx == proto.id.to_u64() || depth == 0u32 {
+                return false
+            }
+            if !closure_specs_valid_in_parent(proto, protos[child_idx], protos, allow_upvals) {
                 return false
             }
         }
@@ -1358,9 +1465,11 @@ pub fn prescreen_inline_linear_candidate(
 priv fn prescreen_structural_only(
     proto: jolt.vm.bytecode.FnProto,
     arity_idx: u16,
-    protos: [jolt.vm.bytecode.FnProto],
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
     reject_entry_bail: bool
 ) -> bool {
+    let protos = vm.protos.view_of()
     let code_len = proto.code.len()
     if code_len == 0u64 || arity_idx.to_u64() >= proto.arities.len() {
         return false
@@ -1369,8 +1478,10 @@ priv fn prescreen_structural_only(
     if entry_pc.to_u64() >= code_len {
         return false
     }
+    let has_capturing_closure = false
     let visited = make_bool_filled(code_len, false)
     let work: Vec<u32> = [entry_pc]
+    let reach_insns: Vec<DecodedInsn> = []
     visited[entry_pc.to_u64()] = true
     while !work.is_empty() {
         let pc = work.pop() ?? 0u32
@@ -1386,10 +1497,18 @@ priv fn prescreen_structural_only(
         }
         if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
             let child_idx = insn.bx.to_u64()
-            if child_idx >= protos.len() || !protos[child_idx].upvalues.is_empty() {
+            if child_idx >= protos.len() {
                 return false
             }
+            let child = protos[child_idx]
+            if !child.upvalues.is_empty() {
+                if child_idx == proto.id.to_u64() || !closure_specs_valid_in_parent(proto, child, protos, false) {
+                    return false
+                }
+                has_capturing_closure = true
+            }
         }
+        reach_insns.push(insn)
         if op == jolt.vm.bytecode.OP_RETURN
             || op == jolt.vm.bytecode.OP_TAIL_CALL
             || is_ssa_bail_op(op) {
@@ -1432,6 +1551,12 @@ priv fn prescreen_structural_only(
             }
         }
     }
+    if has_capturing_closure {
+        reach_insns.sort_by { a, b =>
+            if a.pc < b.pc { .Less } else if a.pc > b.pc { .Greater } else { .Equal }
+        }
+        return prescreen_closures_nonescaping(proto, entry_pc, reach_insns.view_of(), m, vm)
+    }
     true
 }
 
@@ -1441,6 +1566,7 @@ priv fn callee_cache_key(pid: u32, arity_idx: u16) -> u64 {
 }
 
 priv fn is_viable_direct_or_inline_target(
+    m: jolt.opt.module.ModuleIndex,
     vm: jolt.vm.eval.Vm,
     caller_proto_id: u32,
     caller_argc: u16,
@@ -1470,27 +1596,72 @@ priv fn is_viable_direct_or_inline_target(
     let ok = if target_pid < min_direct_proto_id {
         prescreen_inline_linear_candidate(cproto, ai, vm.protos.view_of(), 128u32)
     } else {
-        prescreen_structural_only(cproto, ai, vm.protos.view_of(), true)
+        prescreen_structural_only(cproto, ai, m, vm, true)
     }
     callee_cache.insert(ck, ok)
     ok
 }
 
-priv fn is_viable_local_closure_inline(
-    vm: jolt.vm.eval.Vm,
-    caller_proto_id: u32,
+priv fn is_viable_local_closure_inline_protos(
+    protos: [jolt.vm.bytecode.FnProto],
+    caller_proto: jolt.vm.bytecode.FnProto,
     target_pid: u32,
     argc: u16
 ) -> bool {
-    if target_pid == caller_proto_id {
+    if target_pid == caller_proto.id {
         return false
     }
     let tu = target_pid.to_u64()
-    if tu >= vm.protos.len() {
+    if tu >= protos.len() {
         return false
     }
-    let cproto = vm.protos[tu]
-    if cproto.jit_disabled || !cproto.upvalues.is_empty() || cproto.code.is_empty() {
+    let cproto = protos[tu]
+    if !closure_specs_valid_in_parent(caller_proto, cproto, protos, false) {
+        return false
+    }
+    let .Some(ai) = find_fixed_arity_idx(cproto, argc) else {
+        return false
+    }
+    prescreen_inline_linear_candidate(cproto, ai, protos, 128u32)
+}
+
+priv fn is_viable_local_closure_inline(
+    vm: jolt.vm.eval.Vm,
+    caller_proto: jolt.vm.bytecode.FnProto,
+    target_pid: u32,
+    argc: u16
+) -> bool {
+    is_viable_local_closure_inline_protos(vm.protos.view_of(), caller_proto, target_pid, argc)
+}
+
+priv fn is_known_inlineable_var_callee(
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm,
+    caller_proto_id: u32,
+    vid: u32,
+    argc: u16
+) -> bool {
+    let .Some(vinfo) = jolt.opt.module.lookup_var(m, vid) else {
+        return false
+    }
+    if !vinfo.direct_linkable {
+        return false
+    }
+    let cop = jolt.opt.module.recognize_core_op(m, vid)
+    if !(cop is .None) {
+        return false
+    }
+    let .Some(target_pid) = jolt.opt.module.closure_proto_if_no_upvals(vm, vinfo.root) else {
+        return false
+    }
+    if target_pid == caller_proto_id || target_pid.to_u64() >= vm.protos.len() {
+        return false
+    }
+    if jolt.opt.module.lookup_proto_wrapper(m, target_pid).is_some() {
+        return false
+    }
+    let cproto = vm.protos[target_pid.to_u64()]
+    if cproto.jit_disabled || cproto.code.is_empty() {
         return false
     }
     let .Some(ai) = find_fixed_arity_idx(cproto, argc) else {
@@ -1533,7 +1704,7 @@ priv fn classify_var_call_profit(
         }
         if winfo.impl_count == 1u32 {
             if winfo.single_impl_proto_id != jolt.opt.ir.NO_ID
-                && is_viable_direct_or_inline_target(vm, caller_proto_id, caller_argc, winfo.single_impl_proto_id, argc, min_direct_proto_id, mut callee_cache) {
+                && is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, winfo.single_impl_proto_id, argc, min_direct_proto_id, mut callee_cache) {
                 return .Profitable
             }
             return .None
@@ -1543,7 +1714,7 @@ priv fn classify_var_call_profit(
         }
         return .None
     }
-    if is_viable_direct_or_inline_target(vm, caller_proto_id, caller_argc, target_pid, argc, min_direct_proto_id, mut callee_cache) {
+    if is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, target_pid, argc, min_direct_proto_id, mut callee_cache) {
         .Profitable
     } else {
         .None
@@ -1572,14 +1743,14 @@ priv fn classify_protocol_ic_profit(
     }
     if ic.type_id != jolt.opt.ir.NO_ID {
         if jolt.opt.module.resolve_mono_proto_impl(m, vm, winfo.wrapper_proto_id, ic.type_id) is .Some((impl_pid, _poid, _pver)) {
-            if is_viable_direct_or_inline_target(vm, caller_proto_id, caller_argc, impl_pid, argc, min_direct_proto_id, mut callee_cache) {
+            if is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, impl_pid, argc, min_direct_proto_id, mut callee_cache) {
                 return .Profitable
             }
         }
     }
     if winfo.impl_count == 1u32 {
         if winfo.single_impl_proto_id != jolt.opt.ir.NO_ID
-            && is_viable_direct_or_inline_target(vm, caller_proto_id, caller_argc, winfo.single_impl_proto_id, argc, min_direct_proto_id, mut callee_cache) {
+            && is_viable_direct_or_inline_target(m, vm, caller_proto_id, caller_argc, winfo.single_impl_proto_id, argc, min_direct_proto_id, mut callee_cache) {
             return .Profitable
         }
         return .None
@@ -1829,6 +2000,246 @@ priv fn build_screen_cfg(
     .Some(ScreenCfg { blks: move blks, entry_blk: insn_to_blk[entry_i_u32.to_u64()] })
 }
 
+priv fn step_closure_track(
+    insn: DecodedInsn,
+    protos: [jolt.vm.bytecode.FnProto],
+    track_capture_free: bool,
+    mut may_cl: Vec<bool>
+) {
+    let op = insn.op
+    let nregs = may_cl.len()
+    if op == jolt.vm.bytecode.OP_MOVE {
+        let src = if insn.b.to_u64() < nregs { may_cl[insn.b.to_u64()] } else { false }
+        if insn.a.to_u64() < nregs {
+            may_cl[insn.a.to_u64()] = src
+        }
+    } else if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+        let tracked = if insn.bx.to_u64() < protos.len() {
+            track_capture_free || !protos[insn.bx.to_u64()].upvalues.is_empty()
+        } else {
+            true
+        }
+        if insn.a.to_u64() < nregs {
+            may_cl[insn.a.to_u64()] = tracked
+        }
+    } else if op == jolt.vm.bytecode.OP_RECUR {
+        let cnt = insn.b.to_u64()
+        let base = insn.a.to_u64()
+        let tmp: Vec<bool> = Vec.with_capacity(cnt)
+        for k in 0u64..cnt {
+            tmp.push(if base + k < nregs { may_cl[base + k] } else { false })
+        }
+        for k in 0u64..cnt {
+            if k < nregs {
+                may_cl[k] = tmp[k]
+            }
+        }
+    } else if op_writes_reg_a(op) {
+        if insn.a.to_u64() < nregs {
+            may_cl[insn.a.to_u64()] = false
+        }
+    }
+}
+
+priv fn compute_screen_nregs(proto: jolt.vm.bytecode.FnProto, reach_insns: [DecodedInsn]) -> u64 {
+    let nregs = proto.max_regs.to_u64()
+    for i in 0u64..reach_insns.len() {
+        let insn = reach_insns[i]
+        let rmax = insn.a.to_u64() + 1u64
+        if insn.op == jolt.vm.bytecode.OP_MOVE && insn.b.to_u64() + 1u64 > rmax {
+            rmax = insn.b.to_u64() + 1u64
+        } else if (insn.op == jolt.vm.bytecode.OP_CALL || insn.op == jolt.vm.bytecode.OP_TAIL_CALL)
+            && insn.b.to_u64() + insn.c.to_u64() + 1u64 > rmax {
+            rmax = insn.b.to_u64() + insn.c.to_u64() + 1u64
+        } else if insn.op == jolt.vm.bytecode.OP_INVOKE_STATIC && insn.a.to_u64() + 3u64 > rmax {
+            rmax = insn.a.to_u64() + 3u64
+        } else if insn.op == jolt.vm.bytecode.OP_CALL_DIRECT_IC && insn.a.to_u64() + insn.c.to_u64() + 1u64 > rmax {
+            rmax = insn.a.to_u64() + insn.c.to_u64() + 1u64
+        }
+        if rmax > nregs {
+            nregs = rmax
+        }
+    }
+    nregs
+}
+
+// Sound bytecode-level escape & identity check for capturing closures in reachable CFG.
+// Proves every tracked capturing closure is only copied (OP_MOVE), captured by another
+// tracked local closure, directly called via a known inlineable arity, or passed as a
+// callback argument to a known inlineable linear callee. Rejects returns, unknown callers,
+// heap stores, identity observation (OP_IDENTICAL/OP_EQ), OP_RECUR loops, and ambiguous joins.
+priv fn has_closure_arg(mc: [bool], base_r: u64, argc: u64) -> bool {
+    let nregs = mc.len()
+    for k in 1u64..(argc + 1u64) {
+        let ar = base_r + k
+        if ar < nregs && mc[ar] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn prescreen_closures_nonescaping(
+    proto: jolt.vm.bytecode.FnProto,
+    entry_pc: u32,
+    reach_insns: [DecodedInsn],
+    m: jolt.opt.module.ModuleIndex,
+    vm: jolt.vm.eval.Vm
+) -> bool {
+    let .Some(cfg) = build_screen_cfg(proto, entry_pc, reach_insns) else {
+        return false
+    }
+    let protos = vm.protos.view_of()
+    let blks = cfg.blks
+    let nb = blks.len()
+    let nregs = compute_screen_nregs(proto, reach_insns)
+    let entry_blk = cfg.entry_blk
+
+    let in_defs: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    let in_may_cl: Vec<Vec<bool>> = Vec.with_capacity(nb)
+    let in_queue = make_bool_filled(nb, false)
+    for bi in 0u64..nb {
+        let init_v = if bi == entry_blk.to_u64() { REG_UNKNOWN } else { REG_UNINIT }
+        let st: Vec<u64> = Vec.with_capacity(nregs)
+        let mc: Vec<bool> = Vec.with_capacity(nregs)
+        for _ in 0u64..nregs {
+            st.push(init_v)
+            mc.push(false)
+        }
+        in_defs.push(move st)
+        in_may_cl.push(move mc)
+    }
+
+    let queue: Vec<u32> = [entry_blk]
+    in_queue[entry_blk.to_u64()] = true
+    let qhead: u64 = 0u64
+    let max_visits = (nb + 1u64) * 8u64
+    let visits: u64 = 0u64
+    while qhead < queue.len() && visits < max_visits {
+        let b = queue[qhead]
+        qhead += 1u64
+        let bu = b.to_u64()
+        in_queue[bu] = false
+        visits += 1u64
+
+        let st = in_defs[bu].clone()
+        let mc = in_may_cl[bu].clone()
+        let s_i = blks[bu].start_i.to_u64()
+        let e_i = blks[bu].end_i.to_u64()
+        for ii in s_i..e_i {
+            step_reg_def(reach_insns[ii], vm, mut st)
+            step_closure_track(reach_insns[ii], protos, false, mut mc)
+        }
+        for si_idx in 0u64..blks[bu].succs.len() {
+            let succ = blks[bu].succs[si_idx]
+            let su = succ.to_u64()
+            let changed = false
+            for r in 0u64..nregs {
+                let merged = join_reg_def(in_defs[su][r], st[r])
+                if merged != in_defs[su][r] {
+                    in_defs[su][r] = merged
+                    changed = true
+                }
+                if mc[r] && !in_may_cl[su][r] {
+                    in_may_cl[su][r] = true
+                    changed = true
+                }
+            }
+            if changed && !in_queue[su] {
+                queue.push(succ)
+                in_queue[su] = true
+            }
+        }
+    }
+    if qhead < queue.len() {
+        return false
+    }
+
+    // Validate every instruction reading a tracked closure register.
+    for bi in 0u64..nb {
+        if nregs > 0u64 && in_defs[bi][0u64] == REG_UNINIT {
+            continue
+        }
+        let st = in_defs[bi].clone()
+        let mc = in_may_cl[bi].clone()
+        let s_i = blks[bi].start_i.to_u64()
+        let e_i = blks[bi].end_i.to_u64()
+        for ii in s_i..e_i {
+            let insn = reach_insns[ii]
+            let op = insn.op
+            if op == jolt.vm.bytecode.OP_MOVE {
+                // Non-escaping alias copy is allowed.
+            } else if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+                // Capturing an inner closure inside another valid local closure is allowed
+                // because the outer closure itself is tracked in `mc` (it must have upvalues).
+            } else if op == jolt.vm.bytecode.OP_CALL || op == jolt.vm.bytecode.OP_TAIL_CALL {
+                let base_r = insn.b.to_u64()
+                let argc = insn.c
+                let callee_ok = false
+                if base_r < nregs && mc[base_r] {
+                    let cdef = st[base_r]
+                    if reg_def_tag(cdef) != REG_TAG_CLOSURE {
+                        return false
+                    }
+                    let pid = reg_def_payload(cdef)
+                    if !is_viable_local_closure_inline(vm, proto, pid, argc) {
+                        return false
+                    }
+                    callee_ok = true
+                }
+                if has_closure_arg(mc.view_of(), base_r, argc.to_u64()) {
+                    if !callee_ok {
+                        if base_r >= nregs {
+                            return false
+                        }
+                        let cdef = st[base_r]
+                        let tag = reg_def_tag(cdef)
+                        if tag == REG_TAG_CLOSURE {
+                            let pid = reg_def_payload(cdef)
+                            if !is_viable_local_closure_inline(vm, proto, pid, argc) {
+                                return false
+                            }
+                        } else if tag == REG_TAG_VAR {
+                            let vid = reg_def_payload(cdef)
+                            if !is_known_inlineable_var_callee(m, vm, proto.id, vid, argc) {
+                                return false
+                            }
+                        } else {
+                            return false
+                        }
+                    }
+                }
+            } else if op == jolt.vm.bytecode.OP_CALL_DIRECT_IC {
+                if has_closure_arg(mc.view_of(), insn.a.to_u64(), insn.c.to_u64()) {
+                    if insn.b.to_u64() >= vm.ics.call_direct.len() {
+                        return false
+                    }
+                    let vid = vm.ics.call_direct[insn.b.to_u64()].var_id
+                    if !is_known_inlineable_var_callee(m, vm, proto.id, vid, insn.c) {
+                        return false
+                    }
+                }
+            } else if op == jolt.vm.bytecode.OP_RECUR {
+                for k in 0u64..insn.b.to_u64() {
+                    let ar = insn.a.to_u64() + k
+                    if ar < nregs && mc[ar] {
+                        return false
+                    }
+                }
+            } else if !is_ssa_bail_op(op) {
+                for r in 0u64..nregs {
+                    if mc[r] && insn_reads_reg(insn, r, protos) {
+                        return false
+                    }
+                }
+            }
+            step_reg_def(insn, vm, mut st)
+            step_closure_track(insn, protos, false, mut mc)
+        }
+    }
+    true
+}
+
 priv fn prescreen_reaching_calls_profitable(
     proto: jolt.vm.bytecode.FnProto,
     arity_idx: u16,
@@ -1840,30 +2251,13 @@ priv fn prescreen_reaching_calls_profitable(
     min_direct_proto_id: u32,
     mut callee_cache: Map<u64, bool>
 ) -> bool {
-    let n = reach_insns.len()
     let .Some(cfg) = build_screen_cfg(proto, entry_pc, reach_insns) else {
         return false
     }
     let caller_argc = proto.arities[arity_idx.to_u64()].param_count
     let blks = cfg.blks
     let nb = blks.len()
-
-    let nregs = proto.max_regs.to_u64()
-    for i in 0u64..n {
-        let insn = reach_insns[i]
-        let rmax = insn.a.to_u64() + 1u64
-        if insn.op == jolt.vm.bytecode.OP_MOVE && insn.b.to_u64() + 1u64 > rmax {
-            rmax = insn.b.to_u64() + 1u64
-        } else if (insn.op == jolt.vm.bytecode.OP_CALL || insn.op == jolt.vm.bytecode.OP_TAIL_CALL)
-            && insn.b.to_u64() + 1u64 > rmax {
-            rmax = insn.b.to_u64() + 1u64
-        } else if insn.op == jolt.vm.bytecode.OP_INVOKE_STATIC && insn.a.to_u64() + 3u64 > rmax {
-            rmax = insn.a.to_u64() + 3u64
-        }
-        if rmax > nregs {
-            nregs = rmax
-        }
-    }
+    let nregs = compute_screen_nregs(proto, reach_insns)
 
     let entry_blk = cfg.entry_blk
     let in_states: Vec<Vec<u64>> = Vec.with_capacity(nb)
@@ -1944,7 +2338,7 @@ priv fn prescreen_reaching_calls_profitable(
                         }
                     } else if tag == REG_TAG_CLOSURE {
                         let pid = reg_def_payload(cdef)
-                        if is_viable_local_closure_inline(vm, proto.id, pid, insn.c) {
+                        if is_viable_local_closure_inline(vm, proto, pid, insn.c) {
                             return true
                         }
                     }
@@ -1986,7 +2380,7 @@ pub fn prescreen_arity_reachable_cached(
     mut callee_cache: Map<u64, bool>
 ) -> bool {
     if !require_profitable {
-        return prescreen_structural_only(proto, arity_idx, vm.protos.view_of(), false)
+        return prescreen_structural_only(proto, arity_idx, m, vm, false)
     }
     let code_len = proto.code.len()
     if code_len == 0u64 || arity_idx.to_u64() >= proto.arities.len() {
@@ -1999,6 +2393,7 @@ pub fn prescreen_arity_reachable_cached(
     }
     let has_profitable_signal = false
     let saw_reg_tracked_call = false
+    let has_capturing_closure = false
     let arith_count: u64 = 0u64
     let visited = make_bool_filled(code_len, false)
     let work: Vec<u32> = [entry_pc]
@@ -2015,8 +2410,15 @@ pub fn prescreen_arity_reachable_cached(
         }
         if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
             let child_idx = insn.bx.to_u64()
-            if child_idx >= vm.protos.len() || !vm.protos[child_idx].upvalues.is_empty() {
+            if child_idx >= vm.protos.len() {
                 return false
+            }
+            let child = vm.protos[child_idx]
+            if !child.upvalues.is_empty() {
+                if child_idx == proto.id.to_u64() || !closure_specs_valid_in_parent(proto, child, vm.protos.view_of(), false) {
+                    return false
+                }
+                has_capturing_closure = true
             }
         }
         reach_insns.push(insn)
@@ -2111,24 +2513,111 @@ pub fn prescreen_arity_reachable_cached(
     if has_live_unlowerable_op(proto, entry_pc, mut reach_insns, m, vm) {
         return false
     }
+    if has_capturing_closure {
+        reach_insns.sort_by { a, b =>
+            if a.pc < b.pc { .Less } else if a.pc > b.pc { .Greater } else { .Equal }
+        }
+        if !prescreen_closures_nonescaping(proto, entry_pc, reach_insns.view_of(), m, vm) {
+            return false
+        }
+    }
     if has_profitable_signal {
         return true
     }
     if !saw_reg_tracked_call {
         return false
     }
-    reach_insns.sort_by { a, b =>
-        if a.pc < b.pc { .Less } else if a.pc > b.pc { .Greater } else { .Equal }
+    if !has_capturing_closure {
+        reach_insns.sort_by { a, b =>
+            if a.pc < b.pc { .Less } else if a.pc > b.pc { .Greater } else { .Equal }
+        }
     }
     prescreen_reaching_calls_profitable(proto, arity_idx, entry_pc, reach_insns.view_of(), m, vm, arith_count, min_direct_proto_id, mut callee_cache)
 }
 
+priv fn step_reg_def_no_vm(insn: DecodedInsn, mut state: Vec<u64>) {
+    let op = insn.op
+    let nregs = state.len()
+    if op == jolt.vm.bytecode.OP_MOVE {
+        let src = if insn.b.to_u64() < nregs { state[insn.b.to_u64()] } else { REG_UNKNOWN }
+        if insn.a.to_u64() < nregs {
+            state[insn.a.to_u64()] = src
+        }
+    } else if op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+        if insn.a.to_u64() < nregs {
+            state[insn.a.to_u64()] = pack_reg_def(REG_TAG_CLOSURE, insn.bx)
+        }
+    } else if op == jolt.vm.bytecode.OP_RECUR {
+        let cnt = insn.b.to_u64()
+        let base = insn.a.to_u64()
+        let tmp: Vec<u64> = Vec.with_capacity(cnt)
+        for k in 0u64..cnt {
+            tmp.push(if base + k < nregs { state[base + k] } else { REG_UNKNOWN })
+        }
+        for k in 0u64..cnt {
+            if k < nregs {
+                state[k] = tmp[k]
+            }
+        }
+    } else if op_writes_reg_a(op) {
+        if insn.a.to_u64() < nregs {
+            state[insn.a.to_u64()] = REG_UNKNOWN
+        }
+    }
+}
+
+priv fn reg_live_outside_loop(
+    insns: [DecodedInsn],
+    blocks: [CfgBlock],
+    in_body_blk: [bool],
+    exit_blks: [u32],
+    reg: u64,
+    protos: [jolt.vm.bytecode.FnProto]
+) -> bool {
+    let nb = blocks.len()
+    let visited = make_bool_filled(nb, false)
+    let work: Vec<u32> = []
+    for i in 0u64..exit_blks.len() {
+        let eb = exit_blks[i]
+        let eu = eb.to_u64()
+        if eu < nb && !in_body_blk[eu] && !visited[eu] {
+            visited[eu] = true
+            work.push(eb)
+        }
+    }
+    while !work.is_empty() {
+        let b = work.pop() ?? 0u32
+        let bu = b.to_u64()
+        let s_i = blocks[bu].start_i.to_u64()
+        let e_i = blocks[bu].end_i.to_u64()
+        for ii in s_i..e_i {
+            let insn = insns[ii]
+            if insn_reads_reg(insn, reg, protos) {
+                return true
+            }
+            if insn_kills_reg(insn, reg) {
+                break
+            }
+        } else {
+            for si in 0u64..blocks[bu].succs.len() {
+                let s = blocks[bu].succs[si]
+                let su = s.to_u64()
+                if su < nb && !visited[su] {
+                    visited[su] = true
+                    work.push(s)
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn prescreen_loop_body(
+    proto: jolt.vm.bytecode.FnProto,
     insns: [DecodedInsn],
     body_pcs: [u32],
     protos: [jolt.vm.bytecode.FnProto]
 ) -> bool {
-    let _ = protos
     if body_pcs.is_empty() {
         return true
     }
@@ -2136,13 +2625,182 @@ pub fn prescreen_loop_body(
     for i in 0u64..body_pcs.len() {
         let _ = body_set.insert(body_pcs[i])
     }
+    let has_closure = false
     for i in 0u64..insns.len() {
         let insn = insns[i]
         if body_set.contains(insn.pc) {
-            if is_prescreen_rejected_op(insn.op) || insn.op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+            if is_prescreen_rejected_op(insn.op) || is_ssa_bail_op(insn.op) {
                 return false
+            }
+            if insn.op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+                let cid = insn.bx.to_u64()
+                if cid >= protos.len() || cid == proto.id.to_u64() {
+                    return false
+                }
+                if !closure_specs_valid_in_parent(proto, protos[cid], protos, false) {
+                    return false
+                }
+                has_closure = true
             }
         }
     }
-    true
+    if !has_closure {
+        return true
+    }
+    let pc_to_idx: Map<u32, u32> = Map.new()
+    for i in 0u64..insns.len() {
+        pc_to_idx.insert(insns[i].pc, i.to_u32())
+    }
+    let (blocks, _entry_blks) = build_cfg(insns, proto, pc_to_idx)
+    let nb = blocks.len()
+    let in_body_blk = make_bool_filled(nb, false)
+    let header_blk = jolt.opt.ir.NO_ID
+    let min_body_pc = 0xFFFF_FFFFu32
+    for bi in 0u64..nb {
+        if body_set.contains(blocks[bi].start_pc) {
+            in_body_blk[bi] = true
+            if blocks[bi].start_pc < min_body_pc {
+                min_body_pc = blocks[bi].start_pc
+                header_blk = bi.to_u32()
+            }
+        }
+    }
+    if header_blk == jolt.opt.ir.NO_ID {
+        return false
+    }
+
+    let nregs = compute_screen_nregs(proto, insns)
+    let in_defs: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    let in_may_cl: Vec<Vec<bool>> = Vec.with_capacity(nb)
+    let in_queue = make_bool_filled(nb, false)
+    for bi in 0u64..nb {
+        let init_v = if bi == header_blk.to_u64() { REG_UNKNOWN } else { REG_UNINIT }
+        let st: Vec<u64> = Vec.with_capacity(nregs)
+        let mc: Vec<bool> = Vec.with_capacity(nregs)
+        for _ in 0u64..nregs {
+            st.push(init_v)
+            mc.push(false)
+        }
+        in_defs.push(move st)
+        in_may_cl.push(move mc)
+    }
+
+    let queue: Vec<u32> = [header_blk]
+    in_queue[header_blk.to_u64()] = true
+    let qhead: u64 = 0u64
+    let max_visits = (nb + 1u64) * 8u64
+    let visits: u64 = 0u64
+    while qhead < queue.len() && visits < max_visits {
+        let b = queue[qhead]
+        qhead += 1u64
+        let bu = b.to_u64()
+        in_queue[bu] = false
+        visits += 1u64
+
+        let st = in_defs[bu].clone()
+        let mc = in_may_cl[bu].clone()
+        let s_i = blocks[bu].start_i.to_u64()
+        let e_i = blocks[bu].end_i.to_u64()
+        for ii in s_i..e_i {
+            step_reg_def_no_vm(insns[ii], mut st)
+            step_closure_track(insns[ii], protos, true, mut mc)
+        }
+        for si_idx in 0u64..blocks[bu].succs.len() {
+            let succ = blocks[bu].succs[si_idx]
+            let su = succ.to_u64()
+            if !in_body_blk[su] {
+                continue
+            }
+            let changed = false
+            for r in 0u64..nregs {
+                let merged = join_reg_def(in_defs[su][r], st[r])
+                if merged != in_defs[su][r] {
+                    in_defs[su][r] = merged
+                    changed = true
+                }
+                if mc[r] && !in_may_cl[su][r] {
+                    in_may_cl[su][r] = true
+                    changed = true
+                }
+            }
+            if changed && !in_queue[su] {
+                queue.push(succ)
+                in_queue[su] = true
+            }
+        }
+    }
+    if qhead < queue.len() {
+        return false
+    }
+
+    let saw_direct_cl_call = false
+    for bi in 0u64..nb {
+        if !in_body_blk[bi] {
+            continue
+        }
+        if nregs > 0u64 && in_defs[bi][0u64] == REG_UNINIT {
+            continue
+        }
+        let st = in_defs[bi].clone()
+        let mc = in_may_cl[bi].clone()
+        let s_i = blocks[bi].start_i.to_u64()
+        let e_i = blocks[bi].end_i.to_u64()
+        for ii in s_i..e_i {
+            let insn = insns[ii]
+            let op = insn.op
+            if op == jolt.vm.bytecode.OP_MOVE || op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+                // Allowed alias or nested local closure capture.
+            } else if op == jolt.vm.bytecode.OP_CALL || op == jolt.vm.bytecode.OP_TAIL_CALL {
+                let base_r = insn.b.to_u64()
+                let argc = insn.c
+                let callee_ok = false
+                if base_r < nregs && mc[base_r] {
+                    let cdef = st[base_r]
+                    if reg_def_tag(cdef) != REG_TAG_CLOSURE {
+                        return false
+                    }
+                    let pid = reg_def_payload(cdef)
+                    if !is_viable_local_closure_inline_protos(protos, proto, pid, argc) {
+                        return false
+                    }
+                    callee_ok = true
+                    saw_direct_cl_call = true
+                }
+                if has_closure_arg(mc.view_of(), base_r, argc.to_u64()) && !callee_ok {
+                    return false
+                }
+            } else if op == jolt.vm.bytecode.OP_RECUR {
+                for k in 0u64..insn.b.to_u64() {
+                    let ar = insn.a.to_u64() + k
+                    if ar < nregs && mc[ar] {
+                        return false
+                    }
+                }
+            } else {
+                for r in 0u64..nregs {
+                    if mc[r] && insn_reads_reg(insn, r, protos) {
+                        return false
+                    }
+                }
+            }
+            step_reg_def_no_vm(insn, mut st)
+            step_closure_track(insn, protos, true, mut mc)
+        }
+        // Reject any tracked closure register live at a loop exit.
+        let exits: Vec<u32> = []
+        for si in 0u64..blocks[bi].succs.len() {
+            let s = blocks[bi].succs[si]
+            if !in_body_blk[s.to_u64()] {
+                exits.push(s)
+            }
+        }
+        if !exits.is_empty() {
+            for r in 0u64..nregs {
+                if mc[r] && reg_live_outside_loop(insns, blocks.view_of(), in_body_blk.view_of(), exits.view_of(), r, protos) {
+                    return false
+                }
+            }
+        }
+    }
+    saw_direct_cl_call
 }

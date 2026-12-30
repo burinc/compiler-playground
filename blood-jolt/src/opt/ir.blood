@@ -6,6 +6,15 @@ namespace jolt.opt.ir
 
 pub const NO_ID: u32 = 0xFFFF_FFFFu32
 
+// VirtualClosure descriptor layout in `Graph.operands[span .. span + 3 + cap_count]`:
+//   [0] = proto_id (u32)
+//   [1] = identity_key (u32, non-zero, unique per virtualized closure allocation site)
+//   [2] = cap_count (u32, matches RecoveryEntry.aux)
+//   [3 + k] = capture k: either a live SSA node_id (< VCAP_NESTED_CLOSURE_BIT)
+//             or (VCAP_NESTED_CLOSURE_BIT | child_span_start) for a nested VirtualClosure.
+pub const VCAP_NESTED_CLOSURE_BIT: u32 = 0x8000_0000u32
+pub const VCAP_NESTED_CLOSURE_MASK: u32 = 0x7FFF_FFFFu32
+
 // ---------------------------------------------------------------------------
 // Region kind & physical representation
 // ---------------------------------------------------------------------------

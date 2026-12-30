@@ -27,7 +27,17 @@ priv fn eval_clj(
     }
 }
 
-priv fn run_var_with_opt_raw(
+priv fn count_closure_objs(heap: jolt.vm.heap.Heap) -> u64 {
+    let n: u64 = 0u64
+    for s in heap.objs {
+        if s.alive && (s.obj is .Closure { .. }) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn run_var_with_opt_impl(
     mut opt: jolt.opt.runtime.OptEngine,
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
@@ -35,10 +45,10 @@ priv fn run_var_with_opt_raw(
     var_name: str,
     args: [jolt.vm.value.JVal],
     quantum: u64
-) -> (Result<jolt.vm.value.JVal, jolt.vm.value.JVal>, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> (Result<jolt.vm.value.JVal, jolt.vm.value.JVal>, u64, u64, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, var_name) else {
         assert false
-        return (.Err(jolt.vm.value.JVal.nil()), 0u64)
+        return (.Err(jolt.vm.value.JVal.nil()), 0u64, 0u64, 0u64)
     }
     let fn_val = vm.env.vars[vid.to_u64()].root
     assert fn_val.is_obj()
@@ -47,7 +57,7 @@ priv fn run_var_with_opt_raw(
         .Closure { proto_id, .. } => proto_id
         _ => {
             assert false
-            return (.Err(jolt.vm.value.JVal.nil()), 0u64)
+            return (.Err(jolt.vm.value.JVal.nil()), 0u64, 0u64, 0u64)
         }
     }
     let proto = vm.protos[proto_id.to_u64()]
@@ -93,6 +103,8 @@ priv fn run_var_with_opt_raw(
     let prev_cur = vm.cur_fiber_slot
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
 
+    let body_allocs0 = vm.heap.total_allocs
+    let body_objs0 = vm.heap.objs.len()
     let preempt_count: u64 = 0u64
     let jit_engine = jolt.jit.runtime.JitEngine.new()
     defer jit_engine.destroy()
@@ -126,6 +138,8 @@ priv fn run_var_with_opt_raw(
             .Return(jolt.vm.value.JVal.nil())
         }
     }
+    let body_allocs = vm.heap.total_allocs - body_allocs0
+    let body_objs = if vm.heap.objs.len() >= body_objs0 { vm.heap.objs.len() - body_objs0 } else { 0u64 }
     let result: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
         .Done => .Ok(vm.fibers[su].result)
         .Dead => .Err(vm.fibers[su].error)
@@ -136,7 +150,40 @@ priv fn run_var_with_opt_raw(
     }
     vm.cur_fiber_slot = prev_cur
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
-    (result, preempt_count)
+    (result, preempt_count, body_allocs, body_objs)
+}
+
+priv fn run_var_with_opt_raw(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal],
+    quantum: u64
+) -> (Result<jolt.vm.value.JVal, jolt.vm.value.JVal>, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let (res, preempt_count, _, _) = run_var_with_opt_impl(mut opt, mut vm, mut rt, ns_name, var_name, args, quantum)
+    (res, preempt_count)
+}
+
+priv fn run_var_with_opt_body_allocs(
+    mut opt: jolt.opt.runtime.OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    ns_name: str,
+    var_name: str,
+    args: [jolt.vm.value.JVal],
+    quantum: u64
+) -> (jolt.vm.value.JVal, u64, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let (res, _, body_allocs, body_objs) = run_var_with_opt_impl(mut opt, mut vm, mut rt, ns_name, var_name, args, quantum)
+    match res {
+        .Ok(v) => (v, body_allocs, body_objs)
+        .Err(e) => {
+            let _ = jolt.vm.eval.throwable_message(vm.heap, e)
+            assert false
+            (jolt.vm.value.JVal.nil(), body_allocs, body_objs)
+        }
+    }
 }
 
 priv fn run_var_with_opt(
@@ -1257,6 +1304,272 @@ test "opt_runtime_protocol_ic_stale_type_falls_through_in_prescreen" {
             // Populate/verify IC caches BadRec whose impl has DEF_VAR (non-viable),
             // yet GoodRec has a viable capture-free impl so prescreen must fall through and accept.
             assert jolt.opt.decode.prescreen_arity_reachable(vm.protos[pid.to_u64()], 0u16, m, vm, true)
+        }
+    }
+    }
+}
+
+test "opt_runtime_lifted_closure_zero_alloc_identity_and_gc_recovery" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+            let target = jolt.jit.host.detect_target()
+            if !(target.arch is .Arm64) || !target.is_supported() { return }
+            let (vm, rt) = boot_vm()
+            let first_user = vm.protos.len().to_u32()
+            let _ = eval_clj(mut vm, mut rt, """
+(defn example [k n]
+  (let [add-k (fn [x] (+ x k))]
+    (add-k n)))
+(defn loop-capture [k n]
+  (let [add-k (fn [x] (+ x k))]
+    (loop [i 0 acc 0]
+      (if (< i n)
+        (recur (+ i 1) (+ acc (add-k i)))
+        acc))))
+(defn loop-local-capture [k n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (let [f (fn [x] (+ x k i))]
+        (recur (+ i 1) (+ acc (f i))))
+      acc)))
+(defn transitive-cap [a b n]
+  (let [f (fn [y]
+            (let [g (fn [z] (+ a b y z))]
+              (g y)))]
+    (f n)))
+(defn nested-cb [k n]
+  (let [add-k (fn [x] (+ x k))
+        twice (fn [f v] (f (f v)))]
+    (twice add-k n)))
+(defn closure-captures-closure [k n]
+  (let [f (fn [x] (+ x k))
+        g (fn [y] (+ (f y) 1))]
+    (g n)))
+(defn alias-identity [k n flag]
+  (let [f (fn [x] (+ x k))
+        g f]
+    (if flag
+      (try [(identical? f g) (f n) (g n)] (catch Exception _ [false 0 0]))
+      (+ (f n) (g n)))))
+(defn distinct-identity [k n flag]
+  (let [f (fn [x] (+ x k))
+        g (fn [x] (+ x k))]
+    (if flag
+      (try [(identical? f g) (f n) (g n)] (catch Exception _ [true 0 0]))
+      (+ (f n) (g n)))))
+(defn gc-boxed-cap [a b n flag]
+  (let [c (+ (double a) 0.5)
+        d (* b 100000000)
+        f (fn [x] (+ (double x) c))
+        h (fn [y] (+ y d))
+        g f]
+    (if flag
+      (try [(identical? f g) (f n) (h 7)] (catch Exception _ [false 0.0 0]))
+      (+ (f n) (g n) (double (h 1))))))
+(defn esc-return [k]
+  (fn [x] (+ x k)))
+(defn esc-vec [k n]
+  (let [f (fn [x] (+ x k))]
+    [(f n) f]))
+(defn esc-unknown [h k n]
+  (let [f (fn [x] (+ x k))]
+    (h f n)))
+(defn esc-identical [k ext]
+  (let [f (fn [x] (+ x k))]
+    (identical? f ext)))
+(defn mut-letfn [k n]
+  (letfn [(f [x] (if (<= x 0) k (f (- x 1))))]
+    (f n)))
+""")
+            let pid_example = find_var_proto_id(vm, "user", "example")
+            let pid_loop_cap = find_var_proto_id(vm, "user", "loop-capture")
+            let pid_loop_loc = find_var_proto_id(vm, "user", "loop-local-capture")
+            let pid_trans = find_var_proto_id(vm, "user", "transitive-cap")
+            let pid_nested = find_var_proto_id(vm, "user", "nested-cb")
+            let pid_clcap = find_var_proto_id(vm, "user", "closure-captures-closure")
+            let pid_alias = find_var_proto_id(vm, "user", "alias-identity")
+            let pid_distinct = find_var_proto_id(vm, "user", "distinct-identity")
+            let pid_gc = find_var_proto_id(vm, "user", "gc-boxed-cap")
+            let pid_esc_ret = find_var_proto_id(vm, "user", "esc-return")
+            let pid_esc_vec = find_var_proto_id(vm, "user", "esc-vec")
+            let pid_esc_unk = find_var_proto_id(vm, "user", "esc-unknown")
+            let pid_esc_id = find_var_proto_id(vm, "user", "esc-identical")
+            let pid_mut = find_var_proto_id(vm, "user", "mut-letfn")
+
+            // Compile with profitability_gate = true to verify small lifted helpers stay eligible.
+            let opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+            opts.profitability_gate = true
+            let .Ok(opt) = jolt.opt.runtime.OptEngine.new(opts) else {
+                assert false
+                return
+            }
+            defer opt.destroy()
+            let .Ok(n_comp) = jolt.opt.runtime.compile_all_reachable(mut opt, vm) else {
+                assert false
+                return
+            }
+            // Eligible nonescaping immutable-capture helpers are compiled natively.
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_example)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_loop_cap)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_loop_loc)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_trans)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_nested)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_clcap)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_alias)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_distinct)
+            assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_gc)
+            assert n_comp >= 9u64
+
+            // Escaping closures, unknown callers, identity-observed, and mutable letfn stay on ordinary semantics.
+            assert !jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_esc_ret)
+            assert !jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_esc_vec)
+            assert !jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_esc_unk)
+            assert !jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_esc_id)
+            assert !jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid_mut)
+
+            let saved = jolt.vm.heap.root_mark(vm.heap)
+            let v3 = jolt.vm.value.JVal.fixnum(3i64)
+            let v4 = jolt.vm.value.JVal.fixnum(4i64)
+            let v5 = jolt.vm.value.JVal.fixnum(5i64)
+            let v7 = jolt.vm.value.JVal.fixnum(7i64)
+            let v9 = jolt.vm.value.JVal.fixnum(9i64)
+            let v10 = jolt.vm.value.JVal.fixnum(10i64)
+            let v11 = jolt.vm.value.JVal.fixnum(11i64)
+            let v32 = jolt.vm.value.JVal.fixnum(32i64)
+            let v500 = jolt.vm.value.JVal.fixnum(500i64)
+            let v1000 = jolt.vm.value.JVal.fixnum(1000i64)
+            let f_false = jolt.vm.value.JVal.false_val()
+            let f_true = jolt.vm.value.JVal.true_val()
+
+            // Warm up once and collect any compile-time garbage so live closure counts are exact,
+            // then prove ZERO heap/closure allocations on every eligible native path.
+            let (g_ex, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "example", [v10, v32], 100_000u64)
+            assert g_ex.is_fixnum() && g_ex.as_fixnum() == 42i64
+            let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+
+            let closures0 = count_closure_objs(vm.heap)
+            let entries0 = opt.stats.entries
+            let (r_ex, a_ex, o_ex) = run_var_with_opt_body_allocs(mut opt, mut vm, mut rt, "user", "example", [v10, v32], 100_000u64)
+            let (r_lc, a_lc, o_lc) = run_var_with_opt_body_allocs(mut opt, mut vm, mut rt, "user", "loop-capture", [v7, v1000], 1_000_000u64)
+            let (r_ll, a_ll, o_ll) = run_var_with_opt_body_allocs(mut opt, mut vm, mut rt, "user", "loop-local-capture", [v7, v500], 1_000_000u64)
+            let (r_tr, a_tr, o_tr) = run_var_with_opt_body_allocs(mut opt, mut vm, mut rt, "user", "transitive-cap", [v3, v5, v10], 100_000u64)
+            let (r_cb, a_cb, o_cb) = run_var_with_opt_body_allocs(mut opt, mut vm, mut rt, "user", "nested-cb", [v4, v10], 100_000u64)
+            let (r_cc, a_cc, o_cc) = run_var_with_opt_body_allocs(mut opt, mut vm, mut rt, "user", "closure-captures-closure", [v9, v11], 100_000u64)
+            let (r_al0, a_al0, o_al0) = run_var_with_opt_body_allocs(mut opt, mut vm, mut rt, "user", "alias-identity", [v7, v10, f_false], 100_000u64)
+            assert a_ex == 0u64 && o_ex == 0u64
+            assert a_lc == 0u64 && o_lc == 0u64
+            assert a_ll == 0u64 && o_ll == 0u64
+            assert a_tr == 0u64 && o_tr == 0u64
+            assert a_cb == 0u64 && o_cb == 0u64
+            assert a_cc == 0u64 && o_cc == 0u64
+            assert a_al0 == 0u64 && o_al0 == 0u64
+            assert count_closure_objs(vm.heap) == closures0
+            assert opt.stats.entries >= entries0 + 7u64
+            assert r_ex.is_fixnum() && r_ex.as_fixnum() == 42i64
+            assert r_lc.is_fixnum() && r_lc.as_fixnum() == 506_500i64
+            assert r_ll.is_fixnum() && r_ll.as_fixnum() == 253_000i64
+            assert r_tr.is_fixnum() && r_tr.as_fixnum() == 28i64
+            assert r_cb.is_fixnum() && r_cb.as_fixnum() == 18i64
+            assert r_cc.is_fixnum() && r_cc.as_fixnum() == 21i64
+            assert r_al0.is_fixnum() && r_al0.as_fixnum() == 34i64
+
+            // Contrast with Tier 0 interpreter: `loop-local-capture(7, 500)` allocates >= 500 closures
+            // (and a 50-iter call without mid-loop GC leaves >= 50 new `.Closure` objects in the heap).
+            let interp_allocs0 = vm.heap.total_allocs
+            let exp_ll = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "loop-local-capture", [v7, v500]) {
+                .Ok(v) => v
+                .Err(_) => { jolt.vm.heap.pop_roots(mut vm.heap, saved); assert false; return }
+            }
+            assert exp_ll.is_fixnum() && exp_ll.as_fixnum() == 253_000i64
+            assert vm.heap.total_allocs >= interp_allocs0 + 500u64
+            let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+            let interp_closures0 = count_closure_objs(vm.heap)
+            let v50 = jolt.vm.value.JVal.fixnum(50i64)
+            let exp_ll50 = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "loop-local-capture", [v7, v50]) {
+                .Ok(v) => v
+                .Err(_) => { jolt.vm.heap.pop_roots(mut vm.heap, saved); assert false; return }
+            }
+            assert exp_ll50.is_fixnum() && exp_ll50.as_fixnum() == 2800i64
+            assert count_closure_objs(vm.heap) >= interp_closures0 + 50u64
+
+            // Observable closure identity on forced deopt:
+            // aliases share ONE materialized closure (identical? -> true);
+            // distinct allocations get DISTINCT closures (identical? -> false).
+            let exp_alias = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "alias-identity", [v7, v10, f_true]) {
+                .Ok(v) => v
+                .Err(_) => { jolt.vm.heap.pop_roots(mut vm.heap, saved); assert false; return }
+            }
+            jolt.vm.heap.push_root(mut vm.heap, exp_alias)
+            let exp_distinct = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "distinct-identity", [v7, v10, f_true]) {
+                .Ok(v) => v
+                .Err(_) => { jolt.vm.heap.pop_roots(mut vm.heap, saved); assert false; return }
+            }
+            jolt.vm.heap.push_root(mut vm.heap, exp_distinct)
+
+            let deopt0 = opt.stats.exits_deopt
+            let (got_alias, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "alias-identity", [v7, v10, f_true], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, got_alias)
+            let (got_distinct, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "distinct-identity", [v7, v10, f_true], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, got_distinct)
+            assert opt.stats.exits_deopt >= deopt0 + 2u64
+            assert jolt.vm.ops.equiv(vm.heap, got_alias, exp_alias)
+            assert jolt.vm.ops.equiv(vm.heap, got_distinct, exp_distinct)
+
+            // Forced fixnum overflow & type-guard deopt on `example`.
+            let fx_max = jolt.vm.value.JVal.fixnum(jolt.opt.abi.JVAL_FIXNUM_MAX)
+            let exp_ovf = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "example", [v7, fx_max]) {
+                .Ok(v) => v
+                .Err(_) => { jolt.vm.heap.pop_roots(mut vm.heap, saved); assert false; return }
+            }
+            jolt.vm.heap.push_root(mut vm.heap, exp_ovf)
+            let (got_ovf, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "example", [v7, fx_max], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, got_ovf)
+            assert jolt.vm.ops.equiv(vm.heap, got_ovf, exp_ovf)
+
+            let d15 = jolt.vm.ops.make_double(mut vm.heap, 1.5f64)
+            jolt.vm.heap.push_root(mut vm.heap, d15)
+            let exp_dbl = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "example", [d15, v10]) {
+                .Ok(v) => v
+                .Err(_) => { jolt.vm.heap.pop_roots(mut vm.heap, saved); assert false; return }
+            }
+            jolt.vm.heap.push_root(mut vm.heap, exp_dbl)
+            let (got_dbl, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "example", [d15, v10], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, got_dbl)
+            assert jolt.vm.ops.equiv(vm.heap, got_dbl, exp_dbl)
+
+            // GC triggered DURING exit recovery with boxed captures (RawDouble + Long64 + aliased closure).
+            let d225 = jolt.vm.ops.make_double(mut vm.heap, 2.25f64)
+            let d10 = jolt.vm.ops.make_double(mut vm.heap, 10.0f64)
+            let vbig = jolt.vm.value.JVal.fixnum(100_000_000i64)
+            jolt.vm.heap.push_root(mut vm.heap, d225)
+            jolt.vm.heap.push_root(mut vm.heap, d10)
+            let exp_gc = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "gc-boxed-cap", [d225, vbig, d10, f_true]) {
+                .Ok(v) => v
+                .Err(_) => { jolt.vm.heap.pop_roots(mut vm.heap, saved); assert false; return }
+            }
+            jolt.vm.heap.push_root(mut vm.heap, exp_gc)
+
+            let _ = eval_clj(mut vm, mut rt, "(vec (range 300))")
+            let gc_before = rt.jvm.gc_count
+            vm.gc_requested = true
+            let (got_gc, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "gc-boxed-cap", [d225, vbig, d10, f_true], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, got_gc)
+            assert rt.jvm.gc_count > gc_before
+            assert jolt.vm.ops.equiv(vm.heap, got_gc, exp_gc)
+
+            // Also verify GC triggered via low heap threshold during exit recovery.
+            let _ = eval_clj(mut vm, mut rt, "(vec (range 300))")
+            let saved_thresh = vm.heap.next_gc_threshold
+            vm.heap.next_gc_threshold = 1u64
+            let gc_before2 = rt.jvm.gc_count
+            let (got_gc2, _) = run_var_with_opt(mut opt, mut vm, mut rt, "user", "gc-boxed-cap", [d225, vbig, d10, f_true], 100_000u64)
+            jolt.vm.heap.push_root(mut vm.heap, got_gc2)
+            vm.heap.next_gc_threshold = saved_thresh
+            assert rt.jvm.gc_count > gc_before2
+            assert jolt.vm.ops.equiv(vm.heap, got_gc2, exp_gc)
+
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
         }
     }
     }

@@ -276,6 +276,85 @@ priv fn note_ptr_use(val_id: u32, node_to_ptr: [u32], mut use_acc: Vec<u64>) {
     }
 }
 
+priv fn note_vclosure_ptr_uses(
+    g: jolt.opt.ir.Graph,
+    start: u64,
+    cnt: u64,
+    node_to_ptr: [u32],
+    mut use_acc: Vec<u64>,
+    depth: u32
+) {
+    if depth > 16u32 || start + 3u64 + cnt > g.operands.len() {
+        return
+    }
+    for k in 0u64..cnt {
+        let entry = g.operands[start + 3u64 + k]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 <= g.operands.len() {
+                let child_cnt = g.operands[child_sp + 2u64].to_u64()
+                note_vclosure_ptr_uses(g, child_sp, child_cnt, node_to_ptr, mut use_acc, depth + 1u32)
+            }
+        } else {
+            note_ptr_use(entry, node_to_ptr, mut use_acc)
+        }
+    }
+}
+
+priv fn verify_vclosure_rec(
+    g: jolt.opt.ir.Graph,
+    sidx: u32,
+    id: u32,
+    bi: u32,
+    ni_pos: u32,
+    start: u64,
+    cnt: u64,
+    nn: u64,
+    node_block: [u32],
+    node_pos: [u32],
+    idom: [u32],
+    depth: u32
+) -> Result<(), str> {
+    if depth > 16u32 {
+        return .Err("verify_graph: snapshot $sidx VirtualClosure nesting depth exceeded")
+    }
+    if start + 3u64 + cnt > g.operands.len() {
+        return .Err("verify_graph: snapshot $sidx VirtualClosure operand span [$start..+3+$cnt] out of bounds (${g.operands.len()})")
+    }
+    if g.operands[start + 1u64] == 0u32 {
+        return .Err("verify_graph: snapshot $sidx VirtualClosure has zero identity_key")
+    }
+    if g.operands[start + 2u64].to_u64() != cnt {
+        return .Err("verify_graph: snapshot $sidx VirtualClosure cap_count header mismatch")
+    }
+    for k in 0u64..cnt {
+        let entry = g.operands[start + 3u64 + k]
+        if (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_BIT) != 0u32 {
+            let child_sp = (entry & jolt.opt.ir.VCAP_NESTED_CLOSURE_MASK).to_u64()
+            if child_sp + 3u64 > g.operands.len() {
+                return .Err("verify_graph: snapshot $sidx nested VirtualClosure span $child_sp out of bounds")
+            }
+            let child_cnt = g.operands[child_sp + 2u64].to_u64()
+            verify_vclosure_rec(g, sidx, id, bi, ni_pos, child_sp, child_cnt, nn, node_block, node_pos, idom, depth + 1u32)?
+        } else {
+            if entry.to_u64() >= nn {
+                return .Err("verify_graph: snapshot $sidx VirtualClosure cap v$entry out of bounds")
+            }
+            let vn = g.nodes[entry.to_u64()]
+            if (vn.flags & jolt.opt.ir.NODE_FLAG_DEAD) != 0u8 {
+                return .Err("verify_graph: snapshot $sidx VirtualClosure references dead value v$entry")
+            }
+            if is_raw_ptr_rep(vn.rep) {
+                return .Err("verify_graph: snapshot $sidx VirtualClosure references raw ptr v$entry")
+            }
+            if !def_dominates_use(entry, bi, ni_pos, node_block, node_pos, idom) {
+                return .Err("verify_graph: snapshot $sidx VirtualClosure cap v$entry does not dominate v$id in b$bi")
+            }
+        }
+    }
+    .Ok(())
+}
+
 priv fn note_recovery_ptr_uses(
     g: jolt.opt.ir.Graph,
     re: jolt.opt.ir.RecoveryEntry,
@@ -298,6 +377,8 @@ priv fn note_recovery_ptr_uses(
                 note_ptr_use(g.operands[start + 1u64 + k], node_to_ptr, mut use_acc)
             }
         }
+    } else if re.kind is .VirtualClosure {
+        note_vclosure_ptr_uses(g, re.value_id.to_u64(), re.aux.to_u64(), node_to_ptr, mut use_acc, 0u32)
     }
 }
 
@@ -705,6 +786,21 @@ pub fn verify_graph(g: jolt.opt.ir.Graph) -> Result<(), str> {
                                 return .Err("verify_graph: snapshot $sidx VirtualRecord field v$vid does not dominate v$id in b$bi")
                             }
                         }
+                    } else if re.kind is .VirtualClosure {
+                        verify_vclosure_rec(
+                            g,
+                            sidx,
+                            id,
+                            bi,
+                            ni.to_u32(),
+                            re.value_id.to_u64(),
+                            re.aux.to_u64(),
+                            nn,
+                            node_block,
+                            node_pos,
+                            idom,
+                            0u32
+                        )?
                     }
                 }
             }

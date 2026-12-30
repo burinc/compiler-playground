@@ -496,7 +496,10 @@ priv fn sort_and_dedup_entry_pairs(mut keys: Vec<u64>, mut units: Vec<u32>) {
     units = move out_units
 }
 
-priv fn is_graph_profitable(g: jolt.opt.ir.Graph) -> bool {
+priv fn is_graph_profitable(g: jolt.opt.ir.Graph, has_lifted_closures: bool) -> bool {
+    if has_lifted_closures {
+        return true
+    }
     let arith_ops: u64 = 0u64
     for oi in 0u64..g.block_order.len() {
         let bi = g.block_order[oi].to_u64()
@@ -581,7 +584,7 @@ priv fn lift_callee_for_inliner(
                 return .None
             }
             let t0 = std.perf.now_ns()
-            let lifted = jolt.opt.ssa.lift_function(proto, ai.to_u16())
+            let lifted = jolt.opt.ssa.lift_function(proto, ai.to_u16(), vm.protos.view_of())
             opt.stats.inline_lift_ns += (std.perf.now_ns() - t0)
             match lifted {
                 .Ok(g) => {
@@ -729,7 +732,7 @@ priv fn compile_graph_to_unit(
         return .Err("immediate bailout")
     }
     let has_bail_unsupported = graph_has_bail_unsupported(g_opt)
-    if require_profitable && !is_graph_profitable(g_opt) {
+    if require_profitable && !is_graph_profitable(g_opt, pass_timings.lifted_closures > 0u64) {
         return .Err("unprofitable leaf")
     }
 
@@ -1010,7 +1013,7 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
             }
 
             let t_ssa0 = std.perf.now_ns()
-            let lifted_res = jolt.opt.ssa.lift_function(proto, ai.to_u16())
+            let lifted_res = jolt.opt.ssa.lift_function(proto, ai.to_u16(), vm.protos.view_of())
             opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa0)
             match lifted_res {
                 .Ok(g) => {
@@ -1065,14 +1068,14 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                         continue
                     }
                     let t_lscr = std.perf.now_ns()
-                    let lp_ok = jolt.opt.decode.prescreen_loop_body(insns.view_of(), lp.body_pcs.view_of(), vm.protos.view_of())
+                    let lp_ok = jolt.opt.decode.prescreen_loop_body(proto, insns.view_of(), lp.body_pcs.view_of(), vm.protos.view_of())
                     opt.stats.screen_ns += (std.perf.now_ns() - t_lscr)
                     if !lp_ok {
                         opt.stats.skipped_regions += 1u64
                         continue
                     }
                     let t_ssa1 = std.perf.now_ns()
-                    let lg_res = jolt.opt.ssa.lift_loop(proto, lp.header_pc)
+                    let lg_res = jolt.opt.ssa.lift_loop(proto, lp.header_pc, vm.protos.view_of())
                     opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa1)
                     match lg_res {
                         .Ok(lg) => {
@@ -1155,7 +1158,7 @@ pub fn compile_new_protos(mut opt: OptEngine, vm: jolt.vm.eval.Vm) -> Result<u64
                         break
                     }
                     let t_ssa2 = std.perf.now_ns()
-                    let clift = jolt.opt.ssa.lift_function(cproto, ai.to_u16())
+                    let clift = jolt.opt.ssa.lift_function(cproto, ai.to_u16(), vm.protos.view_of())
                     opt.stats.ssa_ns += (std.perf.now_ns() - t_ssa2)
                     match clift {
                         .Ok(cg) => {
@@ -1749,6 +1752,121 @@ priv fn bump_exit_stat(mut stats: OptStats, rc: i64) {
     }
 }
 
+priv fn skip_virtual_closure_recs(
+    exit_recs: [jolt.opt.regalloc.ResolvedRec],
+    rec_start: u64,
+    rec_count: u64,
+    k: u64,
+    depth: u32
+) -> Option<u64> {
+    if depth > 16u32 || k >= rec_count {
+        return .None
+    }
+    let rec = exit_recs[rec_start + k]
+    if !(rec.kind is .VirtualClosure) {
+        return .None
+    }
+    let cnt = rec.aux.to_u64()
+    let cur = k + 1u64
+    for _ in 0u64..cnt {
+        if cur >= rec_count {
+            return .None
+        }
+        let crec = exit_recs[rec_start + cur]
+        if crec.kind is .VirtualClosure {
+            let .Some(next_cur) = skip_virtual_closure_recs(exit_recs, rec_start, rec_count, cur, depth + 1u32) else {
+                return .None
+            }
+            cur = next_cur
+        } else if crec.kind is .NodeVal {
+            cur += 1u64
+        } else {
+            return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn materialize_virtual_closure(
+    exit_recs: [jolt.opt.regalloc.ResolvedRec],
+    rec_start: u64,
+    rec_count: u64,
+    slot_vals: [jolt.vm.value.JVal],
+    mut virtual_cache: Map<u64, jolt.vm.value.JVal>,
+    mut vm: jolt.vm.eval.Vm,
+    k: u64,
+    depth: u32
+) -> Option<(jolt.vm.value.JVal, u64)> {
+    if depth > 16u32 || k >= rec_count {
+        return .None
+    }
+    let rec = exit_recs[rec_start + k]
+    if !(rec.kind is .VirtualClosure) {
+        return .None
+    }
+    let pid = (rec.const_bits & 0xFFFF_FFFFu64).to_u32()
+    let id_key = rec.const_bits >> 32u64
+    if id_key == 0u64 || pid.to_u64() >= vm.protos.len() {
+        return .None
+    }
+    let vkey = (1u64 << 62u64) | id_key
+    let cnt = rec.aux.to_u64()
+    if virtual_cache.get_cloned(vkey) is .Some(existing) {
+        let .Some(next_k) = skip_virtual_closure_recs(exit_recs, rec_start, rec_count, k, depth) else {
+            return .None
+        }
+        return .Some((existing, next_k))
+    }
+    let cap_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
+    let cur = k + 1u64
+    for _ in 0u64..cnt {
+        if cur >= rec_count {
+            return .None
+        }
+        let crec = exit_recs[rec_start + cur]
+        if crec.kind is .VirtualClosure {
+            let .Some((cval, next_cur)) = materialize_virtual_closure(
+                exit_recs,
+                rec_start,
+                rec_count,
+                slot_vals,
+                mut virtual_cache,
+                mut vm,
+                cur,
+                depth + 1u32
+            ) else {
+                return .None
+            }
+            jolt.vm.heap.push_root(mut vm.heap, cval)
+            cap_vals.push(cval)
+            cur = next_cur
+        } else if crec.kind is .NodeVal {
+            // Already boxed and rooted in Phase 2 before any Captures or virtual object allocation.
+            cap_vals.push(slot_vals[cur])
+            cur += 1u64
+        } else {
+            return .None
+        }
+    }
+    let uvs = if cnt == 0u64 {
+        jolt.vm.heap.Captures.Empty
+    } else {
+        let c = jolt.vm.heap.Captures.with_capacity(cnt)
+        for ci in 0u64..cnt {
+            c.push(cap_vals[ci])
+        }
+        move c
+    }
+    let cl_val = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: pid
+        upvalues: move uvs
+        meta: jolt.vm.value.JVal.nil()
+    })
+    jolt.vm.heap.push_root(mut vm.heap, cl_val)
+    virtual_cache.insert(vkey, cl_val)
+    .Some((cl_val, cur))
+}
+
 priv fn restore_exit_snapshot(
     opt: OptEngine,
     uidx: u64,
@@ -1756,7 +1874,8 @@ priv fn restore_exit_snapshot(
     mut vm: jolt.vm.eval.Vm,
     su: u64,
     top: u64,
-    base: u64
+    base: u64,
+    on_recovery_gc: (mut jolt.vm.eval.Vm) -> ()
 ) -> bool needs { std.Unsafe } {
     if exit_id >= opt.units[uidx].exits.len() {
         return false
@@ -1774,13 +1893,31 @@ priv fn restore_exit_snapshot(
     let ep = std.ffi.Ptr.from_raw<u64>(opt.exit_buf.addr)
     let rmark = jolt.vm.heap.root_mark(vm.heap)
 
-    // ROOT FIRST: root every raw JVal word from exit_buf before any heap allocation.
+    // Phase 1 (ROOT FIRST): root every raw JVal word from exit_buf before any heap allocation.
     for k in 0u64..rec_count {
         let rec = opt.units[uidx].exit_recs[rec_start + k]
         if (rec.kind is .NodeVal) && (rec.rep is .JVal) {
             jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal { word: ep.read_at(k) })
         }
     }
+
+    // Phase 2: box and root ALL NodeVal slots (including all virtual object captures/elements)
+    // BEFORE allocating Captures or materializing any virtual objects.
+    let slot_vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(rec_count)
+    for k in 0u64..rec_count {
+        let rec = opt.units[uidx].exit_recs[rec_start + k]
+        if rec.kind is .NodeVal {
+            let v = box_word_by_rep(mut vm, ep.read_at(k), rec.rep)
+            jolt.vm.heap.push_root(mut vm.heap, v)
+            slot_vals.push(v)
+        } else {
+            slot_vals.push(jolt.vm.value.JVal.nil())
+        }
+    }
+
+    // Phase 2.5: allow full host GC right after boxing & rooting all captures
+    // and before allocating Captures / virtual heap objects.
+    on_recovery_gc(mut vm)
 
     let restored: Vec<(u16, jolt.vm.value.JVal)> = Vec.with_capacity(rec_count)
     let virtual_cache: Map<u64, jolt.vm.value.JVal> = Map.new()
@@ -1791,7 +1928,7 @@ priv fn restore_exit_snapshot(
         let rec = opt.units[uidx].exit_recs[rec_start + k]
         let step: u64 = 1u64
         let val: jolt.vm.value.JVal = match rec.kind {
-            .NodeVal => box_word_by_rep(mut vm, ep.read_at(k), rec.rep)
+            .NodeVal => slot_vals[k]
             .ConstWord => jolt.vm.value.JVal { word: rec.const_bits }
             .EntryReg => {
                 let src_slot = if rec.aux != 0u32 { rec.aux.to_u64() } else { rec.const_bits }
@@ -1817,10 +1954,7 @@ priv fn restore_exit_snapshot(
                         let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
                         for vi in 0u64..cnt {
                             let slot = k + 1u64 + vi
-                            let erec = opt.units[uidx].exit_recs[rec_start + slot]
-                            let elem = box_word_by_rep(mut vm, ep.read_at(slot), erec.rep)
-                            jolt.vm.heap.push_root(mut vm.heap, elem)
-                            items.push(elem)
+                            items.push(slot_vals[slot])
                         }
                         let vec_val = jolt.vm.ops.vec_from_slice(mut vm.heap, items.view_of())
                         virtual_cache.insert(vkey, vec_val)
@@ -1843,10 +1977,7 @@ priv fn restore_exit_snapshot(
                         let fields: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
                         for vi in 0u64..cnt {
                             let slot = k + 1u64 + vi
-                            let erec = opt.units[uidx].exit_recs[rec_start + slot]
-                            let fval = box_word_by_rep(mut vm, ep.read_at(slot), erec.rep)
-                            jolt.vm.heap.push_root(mut vm.heap, fval)
-                            fields.push(fval)
+                            fields.push(slot_vals[slot])
                         }
                         let rec_val = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
                             type_id: tid
@@ -1860,17 +1991,34 @@ priv fn restore_exit_snapshot(
                 }
             }
             .VirtualClosure => {
-                jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
-                    proto_id: rec.const_bits.to_u32()
-                    upvalues: .Empty
-                    meta: jolt.vm.value.JVal.nil()
-                })
+                match materialize_virtual_closure(
+                    opt.units[uidx].exit_recs.view_of(),
+                    rec_start,
+                    rec_count,
+                    slot_vals.view_of(),
+                    mut virtual_cache,
+                    mut vm,
+                    k,
+                    0u32
+                ) {
+                    .Some((cl_val, next_k)) => {
+                        step = next_k - k
+                        cl_val
+                    }
+                    .None => {
+                        ok = false
+                        jolt.vm.value.JVal.nil()
+                    }
+                }
             }
         }
         if !ok {
             break
         }
         jolt.vm.heap.push_root(mut vm.heap, val)
+        if !(rec.kind is .NodeVal) && !(rec.kind is .ConstWord) && !(rec.kind is .EntryReg) {
+            on_recovery_gc(mut vm)
+        }
         if rec.vm_reg.to_u64() + 1u64 > max_reg {
             max_reg = rec.vm_reg.to_u64() + 1u64
         }
@@ -1899,7 +2047,21 @@ priv fn restore_exit_snapshot(
 // Execution entry point
 // ---------------------------------------------------------------------------
 
-pub fn try_enter_opt_hinted(
+@derive(Copy)
+priv enum OptNativeCall {
+    Early(OptRunOutcome)
+    Ran {
+        uidx: u64
+        slot: u32
+        su: u64
+        top: u64
+        base: u64
+        rc: i64
+        steps_used: u64
+    }
+}
+
+priv fn enter_and_run_opt_native(
     mut opt: OptEngine,
     mut vm: jolt.vm.eval.Vm,
     mut jvm: jolt.rt.jvm_nio_util.JvmStore,
@@ -1907,17 +2069,17 @@ pub fn try_enter_opt_hinted(
     pc: u32,
     budget: u64,
     hint_uidx: u32
-) -> OptRunOutcome needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> OptNativeCall needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     opt.last_enter_disabled = false
     if !opt.enabled || opt.ctx.addr == 0u64 {
-        return .NotEntered
+        return .Early(.NotEntered)
     }
     if opt.compiled_proto_cache_epoch != 0u64 && vm.proto_cache_epoch != opt.compiled_proto_cache_epoch {
         invalidate_all_units(mut opt)
         opt.compiled_proto_cache_epoch = vm.proto_cache_epoch
         opt.last_enter_disabled = true
         opt.stats.exits_dep_invalid += 1u64
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
     let uidx: u64 = if hint_uidx != jolt.opt.ir.NO_ID
         && hint_uidx.to_u64() < opt.units.len()
@@ -1928,43 +2090,43 @@ pub fn try_enter_opt_hinted(
     } else {
         let key = entry_key(proto_id, pc)
         let .Some(uidx_u32) = opt.entry_map.get_view(key) else {
-            return .NotEntered
+            return .Early(.NotEntered)
         }
         uidx_u32.to_u64()
     }
     if uidx >= opt.units.len() || opt.units[uidx].disabled {
         opt.last_enter_disabled = true
-        return .NotEntered
+        return .Early(.NotEntered)
     }
     let .Some(pool) = opt.pool else {
-        return .NotEntered
+        return .Early(.NotEntered)
     }
     if !pool.is_chunk_active(opt.units[uidx].chunk_id) {
         retire_unit(mut opt, uidx)
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
 
     // Active fiber & frame precondition checks.
     let slot = vm.cur_fiber_slot
     let su = slot.to_u64()
     if su >= vm.fibers.len() || vm.fibers[su].frames.is_empty() {
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
     let top = vm.fibers[su].frames.len() - 1u64
     let frame = vm.fibers[su].frames[top]
     if frame.proto_id != proto_id || frame.pc != pc {
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
     if frame.extent_base.to_u64() != vm.fibers[su].extents.len() {
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
     if proto_id.to_u64() >= vm.protos.len() || vm.protos[proto_id.to_u64()].jit_disabled {
         retire_unit(mut opt, uidx)
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
     if opt.units[uidx].kind is .Function {
         if frame.argc != opt.units[uidx].param_count {
-            return .FallbackOne { steps_used: 0u64 }
+            return .Early(.FallbackOne { steps_used: 0u64 })
         }
     }
 
@@ -1972,12 +2134,12 @@ pub fn try_enter_opt_hinted(
     if !validate_unit_deps(mut opt, uidx, vm) {
         retire_unit(mut opt, uidx)
         opt.stats.exits_dep_invalid += 1u64
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
 
     // Validate direct native call targets and select call_table pointer.
     let .Some(call_tbl_ptr) = prepare_call_table_for_unit(mut opt, uidx, vm) else {
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
     let call_tbl_len: u64 = opt.units[uidx].call_target_protos.len()
 
@@ -1987,17 +2149,17 @@ pub fn try_enter_opt_hinted(
         .None => 0u64
     }
     if !resolve_entry_binds(mut opt, uidx, vm, mut jvm, su, base, stub) {
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
     if !populate_entry_buf(mut opt, uidx, vm, su, base) {
-        return .FallbackOne { steps_used: 0u64 }
+        return .Early(.FallbackOne { steps_used: 0u64 })
     }
 
     // Ensure exit_buf holds enough slots for the largest exit snapshot across this unit and its callees.
     let max_exit_recs = opt.units[uidx].effective_max_exit_recs
     if max_exit_recs > opt.exit_buf.slot_count {
         if !opt.exit_buf.grow_copy(max_exit_recs) {
-            return .FallbackOne { steps_used: 0u64 }
+            return .Early(.FallbackOne { steps_used: 0u64 })
         }
         opt.ctx_static_ready = false
     }
@@ -2042,7 +2204,22 @@ pub fn try_enter_opt_hinted(
     vm.step_count += steps_used
     opt.stats.entries += 1u64
     opt.stats.native_steps += steps_used
+    .Ran { uidx, slot, su, top, base, rc, steps_used }
+}
 
+priv fn finish_opt_native_call(
+    mut opt: OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    uidx: u64,
+    slot: u32,
+    su: u64,
+    top: u64,
+    base: u64,
+    rc: i64,
+    steps_used: u64,
+    on_recovery_gc: (mut jolt.vm.eval.Vm) -> ()
+) -> OptRunOutcome needs { std.Unsafe } {
+    let cp = std.ffi.Ptr.from_raw<u64>(opt.ctx.addr)
     if rc == jolt.opt.abi.EXIT_OK {
         opt.stats.exits_ok += 1u64
         if opt.units[uidx].kind is .Function {
@@ -2088,7 +2265,7 @@ pub fn try_enter_opt_hinted(
         && exit_id < opt.units[uidx].exits.len()
         && opt.units[uidx].exits[exit_id].is_normal_loop_exit
 
-    if !restore_exit_snapshot(opt, uidx, exit_id, mut vm, su, top, base) {
+    if !restore_exit_snapshot(opt, uidx, exit_id, mut vm, su, top, base, on_recovery_gc) {
         retire_unit(mut opt, uidx)
         return .FallbackOne { steps_used }
     }
@@ -2109,4 +2286,159 @@ pub fn try_enter_opt_hinted(
         return .Preempt { steps_used }
     }
     .FallbackOne { steps_used }
+}
+
+pub fn try_enter_opt_hinted(
+    mut opt: OptEngine,
+    mut vm: jolt.vm.eval.Vm,
+    mut jvm: jolt.rt.jvm_nio_util.JvmStore,
+    proto_id: u32,
+    pc: u32,
+    budget: u64,
+    hint_uidx: u32
+) -> OptRunOutcome needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    match enter_and_run_opt_native(mut opt, mut vm, mut jvm, proto_id, pc, budget, hint_uidx) {
+        .Early(out) => out
+        .Ran { uidx, slot, su, top, base, rc, steps_used } => {
+            finish_opt_native_call(mut opt, mut vm, uidx, slot, su, top, base, rc, steps_used, { _ => () })
+        }
+    }
+}
+
+test "opt_runtime_gc_mid_recovery_boxed_captures" {
+    provide { std.sys.SystemStdio } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys, jolt.opt.math.OptMath } {
+        let target = jolt.jit.host.detect_target()
+        if !(target.arch is .Arm64) || !target.is_supported() { return }
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+        let first_user = vm.protos.len().to_u32()
+
+        let src = """
+        (defn gc-mid-cap [a b n trigger]
+          (let [d (+ (double a) 0.5)
+                big (* b 100000000)
+                inner (fn [x] (+ (double x) d))
+                f (fn [x] (+ (inner x) 1.0))
+                h (fn [y] (+ y big))
+                g f]
+            (if trigger
+              (try [(identical? f g) (f n) (g n) (h 7)] (catch Exception _ [false 0.0 0.0 0]))
+              (+ (f n) (g n) (double (h 1))))))
+        """
+        let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+        assert jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]).is_ok()
+
+        let opts = OptCompileOpts.default_opts(first_user)
+        opts.profitability_gate = true
+        let .Ok(opt) = OptEngine.new(opts) else { assert false; return }
+        defer opt.destroy()
+        let .Ok(_) = compile_all_reachable(mut opt, vm) else { assert false; return }
+
+        let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "user", "gc-mid-cap") else { assert false; return }
+        let fn_val = vm.env.vars[vid.to_u64()].root
+        let pid = match vm.heap.objs[fn_val.as_obj_id().to_u64()].obj {
+            .Closure { proto_id, .. } => proto_id
+            _ => { assert false; return }
+        }
+        assert jolt.jit.runtime.opt_owns_proto(opt.owned_protos.view_of(), pid)
+
+        let saved = jolt.vm.heap.root_mark(vm.heap)
+        let d225 = jolt.vm.ops.make_double(mut vm.heap, 2.25f64)
+        let d10 = jolt.vm.ops.make_double(mut vm.heap, 10.0f64)
+        let vbig = jolt.vm.value.JVal.fixnum(100_000_000i64)
+        let f_true = jolt.vm.value.JVal.true_val()
+        jolt.vm.heap.push_root(mut vm.heap, d225)
+        jolt.vm.heap.push_root(mut vm.heap, d10)
+
+        let .Ok(exp) = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "user", "gc-mid-cap", [d225, vbig, d10, f_true]) else {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+            assert false
+            return
+        }
+        jolt.vm.heap.push_root(mut vm.heap, exp)
+
+        // Allocate garbage so GC actually sweeps unrooted objects during recovery.
+        let gsrc = jolt.vm.heap.alloc_string(mut vm.heap, "(vec (range 300))")
+        let _ = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [gsrc])
+
+        // Run gc-mid-cap with full `gc_collect(mut vm, mut rt)` triggered LITERALLY INSIDE
+        // `restore_exit_snapshot` between Phase 2 (capture boxing/rooting) and Phase 3
+        // (`Captures`/`.Closure` materialization) AND between each virtual object.
+        let proto = vm.protos[pid.to_u64()]
+        let entry_pc = proto.arities[0u64].entry_pc
+        let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+        jolt.vm.heap.push_root(mut vm.heap, hval)
+        let su = slot.to_u64()
+        let regs: Vec<jolt.vm.value.JVal> = [d225, vbig, d10, f_true]
+        while regs.len() < proto.max_regs.to_u64() {
+            regs.push(jolt.vm.value.JVal.nil())
+        }
+        vm.fibers[su].regs = move regs
+        vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+            proto_id: pid
+            closure_val: fn_val
+            pc: entry_pc
+            base: 0u32
+            ret_reg: 0u16
+            argc: 4u16
+            extent_base: 0u32
+            flags: jolt.vm.stack.FRAME_NONE
+        }]
+        vm.fibers[su].state = .Ready
+        let prev_cur = vm.cur_fiber_slot
+        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+        let mid_recovery_gcs: u64 = 0u64
+        let jit_engine = jolt.jit.runtime.JitEngine.new()
+        defer jit_engine.destroy()
+        let owned_snap = opt.owned_protos.clone()
+        let entry_keys_snap = opt.entry_keys.clone()
+        let entry_units_snap = opt.entry_units.clone()
+        jolt.jit.runtime.jit_run_scheduler_with_opt_ex(mut jit_engine, mut vm, owned_snap.view_of(), entry_keys_snap.view_of(), entry_units_snap.view_of(), false) { mut vm2, ev, hid, hargs, ri =>
+            if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
+                let out = match enter_and_run_opt_native(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, 100_000u64, ri.step) {
+                    .Early(o) => o
+                    .Ran { uidx, slot: s, su: s_u, top, base, rc, steps_used } => {
+                        finish_opt_native_call(mut opt, mut vm2, uidx, s, s_u, top, base, rc, steps_used, { mut vm3 =>
+                            mid_recovery_gcs += 1u64
+                            let _ = jolt.rt.core_natives.gc_collect(mut vm3, mut rt)
+                        })
+                    }
+                }
+                let packed = match out {
+                    .Continue { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_CONTINUE, steps_used, opt.last_enter_disabled)
+                    .Preempt { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_PREEMPT, steps_used, opt.last_enter_disabled)
+                    .FallbackOne { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, steps_used, opt.last_enter_disabled)
+                    .NotEntered => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FALLBACK_ONE, 0u64, opt.last_enter_disabled)
+                    .Finish { steps_used } => jolt.jit.runtime.pack_opt_result_flags(jolt.jit.runtime.OPT_RES_FINISH, steps_used, opt.last_enter_disabled)
+                }
+                .Return(packed)
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Return(jolt.vm.value.JVal.nil())
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+                jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+                jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+                jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+            } else {
+                .Return(jolt.vm.value.JVal.nil())
+            }
+        }
+        vm.cur_fiber_slot = prev_cur
+        assert vm.fibers[su].state is .Done
+        let got = vm.fibers[su].result
+        jolt.vm.heap.push_root(mut vm.heap, got)
+        // Must have fired FULL GC at least twice inside `restore_exit_snapshot`
+        // (Phase 2.5 before Captures allocation, plus after materializing each VirtualClosure).
+        assert mid_recovery_gcs >= 2u64
+        assert jolt.vm.ops.equiv(vm.heap, got, exp)
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    }
+    }
+    }
 }

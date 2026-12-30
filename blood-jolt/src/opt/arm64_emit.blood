@@ -1943,6 +1943,10 @@ pub fn emit_arm64(alloc: jolt.opt.regalloc.AllocatedLir) -> Result<EmittedCode, 
                     if rec.kind is .ConstWord {
                         a.mov_imm64(x16, rec.const_bits)
                         a.str_x_imm(x16, x17, slot_off)
+                    } else if rec.kind is .VirtualClosure {
+                        if (rec.const_bits >> 32u64) == 0u64 {
+                            return .Err("arm64_emit: VirtualClosure exit rec missing identity_key")
+                        }
                     }
                 }
             }

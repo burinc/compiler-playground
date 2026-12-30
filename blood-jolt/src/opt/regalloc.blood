@@ -1430,8 +1430,28 @@ pub fn allocate_registers(lir_in: jolt.opt.lir.LirGraph) -> Result<AllocatedLir,
     // Resolve all LirExit recovery records to their final PhysLoc.
     for ei in 0..lir.exits.len() {
         let ex = lir.exits[ei]
-        if ex.rec_start.to_u64() + ex.rec_count.to_u64() > lir.exit_recs.len() {
+        let rs = ex.rec_start.to_u64()
+        let rc = ex.rec_count.to_u64()
+        if rs + rc > lir.exit_recs.len() {
             return .Err("regalloc: exit $ei recovery slice out of bounds")
+        }
+        let k: u64 = 0u64
+        while k < rc {
+            let rec = lir.exit_recs[rs + k]
+            if rec.kind is .VirtualClosure {
+                let .Some(next_k) = validate_lir_vclosure_stream(lir.exit_recs.view_of(), rs, rc, k, 0u32) else {
+                    return .Err("regalloc: exit $ei malformed VirtualClosure stream")
+                }
+                k = next_k
+            } else if rec.kind is .VirtualVec3 || rec.kind is .VirtualRecord {
+                let cnt = rec.aux.to_u64()
+                if k + cnt >= rc {
+                    return .Err("regalloc: exit $ei malformed virtual aggregate stream")
+                }
+                k += 1u64 + cnt
+            } else {
+                k += 1u64
+            }
         }
     }
     let exit_recs_resolved: Vec<ResolvedRec> = Vec.with_capacity(lir.exit_recs.len())
@@ -1476,6 +1496,38 @@ pub fn allocate_registers(lir_in: jolt.opt.lir.LirGraph) -> Result<AllocatedLir,
 // ---------------------------------------------------------------------------
 // Human-readable LIR dumper (--dump-ir=lir)
 // ---------------------------------------------------------------------------
+
+priv fn validate_lir_vclosure_stream(
+    recs: [jolt.opt.lir.LirExitRec],
+    rec_start: u64,
+    rec_count: u64,
+    k: u64,
+    depth: u32
+) -> Option<u64> {
+    if depth > 16u32 || k >= rec_count { return .None }
+    let rec = recs[rec_start + k]
+    if !(rec.kind is .VirtualClosure) || (rec.const_bits >> 32u64) == 0u64 {
+        return .None
+    }
+    let cnt = rec.aux.to_u64()
+    let cur = k + 1u64
+    for _ in 0u64..cnt {
+        if cur >= rec_count { return .None }
+        let crec = recs[rec_start + cur]
+        if crec.vm_reg != 0xFFFFu16 { return .None }
+        if crec.kind is .VirtualClosure {
+            let .Some(nk) = validate_lir_vclosure_stream(recs, rec_start, rec_count, cur, depth + 1u32) else {
+                return .None
+            }
+            cur = nk
+        } else if crec.kind is .NodeVal {
+            cur += 1u64
+        } else {
+            return .None
+        }
+    }
+    .Some(cur)
+}
 
 pub fn dump_lir(alloc: AllocatedLir) -> str {
     let lir = alloc.lir
@@ -1552,7 +1604,13 @@ pub fn dump_lir(alloc: AllocatedLir) -> str {
             out.push("    exit $ei pc=${ex.exit_pc} status=${ex.exit_status} recs=${ex.rec_count}")
             for ri in 0..ex.rec_count.to_u64() {
                 let rec = alloc.exit_recs_resolved[ex.rec_start.to_u64() + ri]
-                out.push(" [r${rec.vm_reg}:${loc_name(rec.loc)}]")
+                if rec.kind is .VirtualClosure {
+                    let pid = (rec.const_bits & 0xFFFF_FFFFu64).to_u32()
+                    let id_key = rec.const_bits >> 32u64
+                    out.push(" [r${rec.vm_reg}:vclosure(p=$pid,id=$id_key,n=${rec.aux})]")
+                } else {
+                    out.push(" [r${rec.vm_reg}:${loc_name(rec.loc)}]")
+                }
             }
             out.push("\n")
         }
