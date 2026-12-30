@@ -147,6 +147,7 @@ pub struct SnapshotMeta {
     pub loaded_ns_count: u64
     pub restore_hook_count: u64
     pub policy_version: u32
+    pub gensym_counter: u64
 }
 
 @derive(Eq, Show)
@@ -1202,7 +1203,7 @@ priv fn is_sequential_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bo
         return false
     }
     match heap.objs[u].obj {
-        .Vector { .. } | .SubVec { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. } => true
+        .Vector { .. } | .SubVec { .. } | .VecSeq { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. } => true
         .LazySeq { realized: true, .. } => true
         _ => false
     }
@@ -1219,23 +1220,101 @@ priv fn is_map_coll(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. }
 }
 
-priv fn collect_sequential_items(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
-    if v.is_obj() {
-        let u = v.as_obj_id().to_u64()
-        if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .SubVec { .. } {
-                let n = jolt.vm.ops.coll_count(heap, v)
-                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n.to_u64())
+priv fn collect_sequential_items(
+    heap: jolt.vm.heap.Heap,
+    v: jolt.vm.value.JVal
+) -> Result<Vec<jolt.vm.value.JVal>, SnapshotError> {
+    let out: Vec<jolt.vm.value.JVal> = []
+    let cur = v
+    let steps: u64 = 0u64
+    while steps < 65_536u64 {
+        steps += 1u64
+        if cur.is_nil() {
+            return .Ok(move out)
+        }
+        if !cur.is_obj() {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR contains non-sequential tail"
+            })
+        }
+        let u = cur.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive {
+            return .Err(.PolicyViolation {
+                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR contains invalid or dead sequential tail"
+            })
+        }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => {
+                return .Ok(move out)
+            }
+            .List { first, rest, .. } => {
+                out.push(first)
+                cur = rest
+            }
+            .Cons { first, more, .. } => {
+                out.push(first)
+                cur = more
+            }
+            .Vector { .. } | .SubVec { .. } => {
+                let n = jolt.vm.ops.coll_count(heap, cur)
                 for i in 0u32..n {
-                    if jolt.vm.ops.vec_nth(heap, v, i) is .Ok(el) {
-                        out.push(el)
+                    match jolt.vm.ops.vec_nth(heap, cur, i) {
+                        .Ok(el) => out.push(el)
+                        .Err(_) => {
+                            return .Err(.PolicyViolation {
+                                detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR failed to index vector element $i"
+                            })
+                        }
                     }
                 }
-                return move out
+                return .Ok(move out)
+            }
+            .VecSeq { vec_val, idx, end, rev, .. } => {
+                if !rev {
+                    for i in idx..end {
+                        match jolt.vm.ops.vec_nth(heap, vec_val, i) {
+                            .Ok(el) => out.push(el)
+                            .Err(_) => {
+                                return .Err(.PolicyViolation {
+                                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR failed to index VecSeq element $i"
+                                })
+                            }
+                        }
+                    }
+                } else {
+                    let rem = end
+                    while rem > idx {
+                        rem -= 1u32
+                        match jolt.vm.ops.vec_nth(heap, vec_val, rem) {
+                            .Ok(el) => out.push(el)
+                            .Err(_) => {
+                                return .Err(.PolicyViolation {
+                                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR failed to index reversed VecSeq element $rem"
+                                })
+                            }
+                        }
+                    }
+                }
+                return .Ok(move out)
+            }
+            .LazySeq { realized, seq_val, .. } => {
+                if !realized {
+                    return .Err(.PolicyViolation {
+                        detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR contains unrealized lazy-seq tail"
+                    })
+                }
+                cur = seq_val
+            }
+            _ => {
+                return .Err(.PolicyViolation {
+                    detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR contains unsupported sequential tail"
+                })
             }
         }
     }
-    jolt.comp.form.seq_items(heap, v)
+    .Err(.PolicyViolation {
+        detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR exceeded sequential traversal limit (65536)"
+    })
 }
 
 priv fn parse_hook_entry(
@@ -1354,7 +1433,7 @@ priv fn parse_hook_entry(
 
     // Form 3: Tuple `[ns var]`, `[ns var order]`, or `[ns var order description]`.
     if is_sequential_coll(vm.heap, item) {
-        let parts = collect_sequential_items(vm.heap, item)
+        let parts = collect_sequential_items(vm.heap, item)?
         if parts.len() < 2u64 || parts.len() > 4u64 {
             return .Err(.PolicyViolation {
                 detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR[$idx] vector entry must have 2..=4 elements (got ${parts.len()})"
@@ -1421,7 +1500,7 @@ priv fn discover_restore_hooks_impl(vm: jolt.vm.eval.Vm) -> Result<Vec<RestoreHo
             detail: "$RESTORE_HOOKS_NS/$RESTORE_HOOKS_VAR must be nil or a sequential collection"
         })
     }
-    let raw_items = collect_sequential_items(vm.heap, cell.root)
+    let raw_items = collect_sequential_items(vm.heap, cell.root)?
     let out: Vec<RestoreHookSpec> = Vec.with_capacity(raw_items.len())
     for i in 0u64..raw_items.len() {
         let spec = parse_hook_entry(vm, raw_items[i], i)?
@@ -1523,6 +1602,7 @@ priv fn encode_sec_meta(meta: SnapshotMeta) -> Result<Vec<u8>, SnapshotError> {
     out.push_u64_le(meta.training_trace_count)
     out.push_u64_le(meta.loaded_ns_count)
     out.push_u64_le(meta.restore_hook_count)
+    out.push_u64_le(meta.gensym_counter)
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
@@ -1549,6 +1629,13 @@ priv fn decode_sec_meta(sec: [u8]) -> Result<SnapshotMeta, SnapshotError> {
     let training_trace_count = read_u64(sec, mut at, SEC_META, "training_trace_count")?
     let loaded_ns_count = read_u64(sec, mut at, SEC_META, "loaded_ns_count")?
     let restore_hook_count = read_u64(sec, mut at, SEC_META, "restore_hook_count")?
+    let gensym_counter = read_u64(sec, mut at, SEC_META, "gensym_counter")?
+    if gensym_counter == 0u64 {
+        return .Err(.CorruptSection {
+            section_id: SEC_META
+            detail: "invalid gensym_counter 0 (must be >= 1)"
+        })
+    }
     if at != sec.len() {
         return .Err(.CorruptSection {
             section_id: SEC_META
@@ -1564,6 +1651,7 @@ priv fn decode_sec_meta(sec: [u8]) -> Result<SnapshotMeta, SnapshotError> {
         loaded_ns_count
         restore_hook_count
         policy_version
+        gensym_counter
     })
 }
 
@@ -2293,6 +2381,11 @@ priv fn freeze_app_snapshot_core(
     let (load_state_bytes, loaded_ns_count) = encode_sec_load_state(vm.load_state)?
     let hooks_bytes = encode_sec_restore_hooks(hooks.view_of())?
 
+    if rt.gensym_counter == 0u64 {
+        return .Err(.PolicyViolation {
+            detail: "RuntimeHost.gensym_counter must be >= 1"
+        })
+    }
     let meta = SnapshotMeta {
         app_name: opts.app_name.clone()
         main_ns: opts.main_ns.clone()
@@ -2302,6 +2395,7 @@ priv fn freeze_app_snapshot_core(
         loaded_ns_count
         restore_hook_count: hooks.len()
         policy_version: SAVEABLE_POLICY_VERSION
+        gensym_counter: rt.gensym_counter
     }
     let meta_bytes = encode_sec_meta(meta)?
 
@@ -2717,6 +2811,7 @@ priv fn thaw_core_before_hooks(
         .Ok(()) => ()
         .Err(msg) => return .Err(.RehydrateError { detail: move msg })
     }
+    rt.gensym_counter = meta.gensym_counter
 
     .Ok((move vm, move rt, move header, move meta, move hooks, move native_manifest, pre_restore_init_events))
 }
@@ -2759,6 +2854,31 @@ priv fn thaw_app_snapshot_impl(
     })
 }
 
+priv fn cleanup_io_fds(mut rt: jolt.rt.core_natives.RuntimeHost) needs { std.sys.Fs } {
+    for i in 0u64..rt.jvm.fis_list.len() {
+        let raw = rt.jvm.fis_list[i].raw_fd
+        if raw >= 0i32 {
+            rt.jvm.deferred_close_fds.push(raw)
+            rt.jvm.fis_list[i].raw_fd = -1i32
+            rt.jvm.fis_list[i].fd_backed = false
+            rt.jvm.fis_list[i].closed = true
+        }
+    }
+    for i in 0u64..rt.jvm.fos_list.len() {
+        let raw = rt.jvm.fos_list[i].raw_fd
+        if raw >= 0i32 {
+            rt.jvm.deferred_close_fds.push(raw)
+            rt.jvm.fos_list[i].raw_fd = -1i32
+            rt.jvm.fos_list[i].fd_backed = false
+            rt.jvm.fos_list[i].closed = true
+        }
+    }
+    jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
+}
+
+// TODO(#21b): fold into `jolt.rt.core_natives.exec_proto_with_host_io` once `jolt_cli.blood`
+// wires `thaw_app_snapshot_io` as a production caller (calling it from a test-only module
+// triggers `blood lint` `unwired_export` on `src/rt/core_natives.blood:4302`).
 priv fn call_hook_io(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
@@ -2856,11 +2976,18 @@ priv fn thaw_app_snapshot_io_impl(
     let executed: Vec<RestoreHookSpec> = []
     if run_hooks {
         for hook in hooks {
-            let callee = resolve_callable_hook(vm, hook)?
+            let callee = match resolve_callable_hook(vm, hook) {
+                .Ok(c) => c
+                .Err(e) => {
+                    cleanup_io_fds(mut rt)
+                    return .Err(move e)
+                }
+            }
             match call_hook_io(mut vm, mut rt, callee) {
                 .Ok(_) => executed.push(clone_hook(hook))
                 .Err(exc) => {
                     let msg = format_thrown_hook_error(vm, rt, exc)
+                    cleanup_io_fds(mut rt)
                     return .Err(.RestoreHookFailed {
                         ns_name: hook.ns_name.clone()
                         var_name: hook.var_name.clone()

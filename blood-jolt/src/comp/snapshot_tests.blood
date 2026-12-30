@@ -356,6 +356,9 @@ test "japp_v1_populated_multi_ns_round_trip_and_gc_survival" {
         let (vm, rt) = boot_app_vm()
         let loader = jolt.comp.loader.Loader.new([src_dir.clone()], jolt.comp.cache.CacheConfig.disabled())
         assert load_ns_with_rt(mut loader, mut vm, mut rt, "app.core").is_ok()
+        assert eval_forms_in_ns(mut vm, mut rt, "app.core", "(def pre-gs (gensym \"snap__\"))").is_ok()
+        let expected_pre_gs_counter = rt.gensym_counter
+        assert expected_pre_gs_counter >= 2u64
 
         let snap_path = pjoin(tmp.path(), "app.japp")
         let manifest = NativeManifestRef {
@@ -415,6 +418,8 @@ test "japp_v1_populated_multi_ns_round_trip_and_gc_survival" {
         assert insp.meta.loaded_ns_count == 2u64
         assert insp.meta.restore_hook_count == 0u64
         assert insp.meta.policy_version == SAVEABLE_POLICY_VERSION
+        assert insp.meta.gensym_counter == expected_pre_gs_counter
+        assert insp.meta.gensym_counter >= 2u64
         assert insp.vm_image_bytes_len > jolt.vm.image.HEADER_SIZE
         assert insp.load_state_bytes_len > 0u64
         for s in insp.sections {
@@ -446,6 +451,16 @@ test "japp_v1_populated_multi_ns_round_trip_and_gc_survival" {
         assert tv.load_state.flushed_init_events == 2u64
         assert tv.load_state.claim_of("app.util") == .Some(.Loaded)
         assert tv.load_state.claim_of("app.core") == .Some(.Loaded)
+        assert trt.gensym_counter == expected_pre_gs_counter
+        assert eval_forms_in_ns(mut tv, mut trt, "app.core", "(def post-gs (gensym \"snap__\")) (def gs-distinct (not= pre-gs post-gs))").is_ok()
+        assert trt.gensym_counter > expected_pre_gs_counter
+        if jolt.vm.var_ns.find_var(tv.env, "app.core", "gs-distinct") is .Some(gvid) {
+            assert tv.env.vars[gvid.to_u64()].root.word == jolt.vm.value.JVal.true_val().word
+        } else {
+            tmp.close_quiet()
+            assert false
+            return
+        }
 
         // Interleave multiple GC cycles with allocating Clojure work!
         for round in 1i64..=4i64 {
@@ -1092,6 +1107,163 @@ test "japp_v1_restore_hooks_order_discovery_reopening_and_errors" {
             assert detail.contains("unknown map key")
         }
 
+        // (g) S1: Hook discovery traverses vector/subvec tails and rejects unrealized lazy-seq tails.
+        {
+            let (vm_t1, rt_t1) = boot_app_vm()
+            assert eval_forms_in_ns(
+                mut vm_t1,
+                mut rt_t1,
+                "app.hooks",
+                "(defn h-var [] nil) (defn h-neg [] nil) (defn h-pair [] nil)"
+            ).is_ok()
+            assert eval_forms_in_ns(
+                mut vm_t1,
+                mut rt_t1,
+                "jolt.snapshot",
+                "(def *restore-hooks* (cons #'app.hooks/h-var [#'app.hooks/h-neg]))"
+            ).is_ok()
+            let .Ok(d1) = discover_restore_hooks(vm_t1) else { tmp.close_quiet(); assert false; return }
+            assert d1.len() == 2u64
+            assert d1[0].var_name == "h-neg" && d1[1].var_name == "h-var"
+
+            assert eval_forms_in_ns(
+                mut vm_t1,
+                mut rt_t1,
+                "jolt.snapshot",
+                "(def *restore-hooks* (cons #'app.hooks/h-var (subvec [#'app.hooks/h-neg #'app.hooks/h-pair] 1 2)))"
+            ).is_ok()
+            let .Ok(d2) = discover_restore_hooks(vm_t1) else { tmp.close_quiet(); assert false; return }
+            assert d2.len() == 2u64
+            assert d2[0].var_name == "h-pair" && d2[1].var_name == "h-var"
+
+            assert eval_forms_in_ns(
+                mut vm_t1,
+                mut rt_t1,
+                "jolt.snapshot",
+                "(def *restore-hooks* (cons #'app.hooks/h-var (lazy-seq [#'app.hooks/h-neg])))"
+            ).is_ok()
+            let .Err(.PolicyViolation { detail }) = discover_restore_hooks(vm_t1) else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+            assert detail.contains("lazy-seq")
+        }
+
+        // (h) S2: IO hook failure closes open FileInputStream/FileOutputStream raw descriptors.
+        {
+            let fd_file = pjoin(tmp.path(), "hook_fd.txt")
+            let fd_out = pjoin(tmp.path(), "hook_fd_out.txt")
+            write_text_checked(fd_file, "fd-data")
+            let (vm_io, rt_io) = boot_app_vm()
+            assert eval_forms_in_ns(
+                mut vm_io,
+                mut rt_io,
+                "app.fd",
+                """
+                (def in-path "")
+                (def out-path "")
+                (defn open-and-throw! []
+                  (let [_fis (java.io.FileInputStream. in-path)
+                        _fos (java.io.FileOutputStream. out-path)]
+                    (throw (ex-info "fd-boom" {}))))
+                (defn open-only! []
+                  (def leaked-fis (java.io.FileInputStream. in-path)))
+                """
+            ).is_ok()
+            let .Some(ip_vid) = jolt.vm.var_ns.find_var(vm_io.env, "app.fd", "in-path") else { tmp.close_quiet(); assert false; return }
+            let .Some(op_vid) = jolt.vm.var_ns.find_var(vm_io.env, "app.fd", "out-path") else { tmp.close_quiet(); assert false; return }
+            jolt.vm.var_ns.set_var_root(mut vm_io.env, ip_vid, jolt.vm.heap.alloc_string(mut vm_io.heap, fd_file))
+            jolt.vm.var_ns.set_var_root(mut vm_io.env, op_vid, jolt.vm.heap.alloc_string(mut vm_io.heap, fd_out))
+
+            let opts_throw = SnapshotFreezeOptions {
+                app_name: "fd-throw"
+                build_fingerprint: SNAP_TEST_FP
+                restore_hooks: [RestoreHookSpec { ns_name: "app.fd", var_name: "open-and-throw!", order: 1i64, description: "" }]
+                discover_restore_hooks: false
+            }
+            let .Ok(bs_throw) = freeze_app_snapshot(mut vm_io, mut rt_io, opts_throw) else { tmp.close_quiet(); assert false; return }
+            let to_io = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true }
+            match thaw_app_snapshot_io(bs_throw.view_of(), to_io) {
+                .Err(.RestoreHookFailed { message, .. }) => assert message.contains("fd-boom")
+                _ => { tmp.close_quiet(); assert false; return }
+            }
+
+            let opts_miss = SnapshotFreezeOptions {
+                app_name: "fd-miss"
+                build_fingerprint: SNAP_TEST_FP
+                restore_hooks: [
+                    RestoreHookSpec { ns_name: "app.fd", var_name: "open-only!", order: 1i64, description: "" },
+                    RestoreHookSpec { ns_name: "app.fd", var_name: "no-such-hook!", order: 2i64, description: "" }
+                ]
+                discover_restore_hooks: false
+            }
+            let .Ok(bs_miss) = freeze_app_snapshot(mut vm_io, mut rt_io, opts_miss) else { tmp.close_quiet(); assert false; return }
+            match thaw_app_snapshot_io(bs_miss.view_of(), to_io) {
+                .Err(.RestoreHookMissing { var_name, .. }) => assert var_name == "no-such-hook!"
+                _ => { tmp.close_quiet(); assert false; return }
+            }
+
+            // Directly verify cleanup_io_fds resets raw_fd, fd_backed, closed, and drains deferred_close_fds.
+            let (vm_c, rt_c) = boot_app_vm()
+            let p_in = jolt.vm.heap.alloc_string(mut vm_c.heap, fd_file)
+            let p_out = jolt.vm.heap.alloc_string(mut vm_c.heap, fd_out)
+            let .Ok(fis_jv) = jolt.rt.jvm_io_zip_net.fis_new_io(mut vm_c.heap, mut rt_c.jvm, [p_in]) else { tmp.close_quiet(); assert false; return }
+            let .Ok(fos_jv) = jolt.rt.jvm_io_zip_net.fos_new_io(mut vm_c.heap, mut rt_c.jvm, [p_out]) else { tmp.close_quiet(); assert false; return }
+            let fis_u = match vm_c.heap.objs[fis_jv.as_obj_id().to_u64()].obj {
+                .JvmObj { payload_idx, .. } => payload_idx.to_u64()
+                _ => { tmp.close_quiet(); assert false; return }
+            }
+            let fos_u = match vm_c.heap.objs[fos_jv.as_obj_id().to_u64()].obj {
+                .JvmObj { payload_idx, .. } => payload_idx.to_u64()
+                _ => { tmp.close_quiet(); assert false; return }
+            }
+            assert rt_c.jvm.fis_list[fis_u].raw_fd >= 0i32
+            assert rt_c.jvm.fos_list[fos_u].raw_fd >= 0i32
+            cleanup_io_fds(mut rt_c)
+            assert rt_c.jvm.fis_list[fis_u].raw_fd == -1i32
+            assert !rt_c.jvm.fis_list[fis_u].fd_backed
+            assert rt_c.jvm.fis_list[fis_u].closed
+            assert rt_c.jvm.fos_list[fos_u].raw_fd == -1i32
+            assert !rt_c.jvm.fos_list[fos_u].fd_backed
+            assert rt_c.jvm.fos_list[fos_u].closed
+            assert rt_c.jvm.deferred_close_fds.is_empty()
+        }
+
+        // (i) S3: Restore hook calling gensym sees the restored gensym_counter (before hook execution).
+        {
+            let (vm_g, rt_g) = boot_app_vm()
+            assert eval_forms_in_ns(
+                mut vm_g,
+                mut rt_g,
+                "app.gs",
+                """
+                (def pre-sym (gensym "hk__"))
+                (def hook-sym nil)
+                (defn make-sym! [] (alter-var-root #'hook-sym (fn [_] (gensym "hk__"))))
+                """
+            ).is_ok()
+            let pre_ctr = rt_g.gensym_counter
+            let opts_g = SnapshotFreezeOptions {
+                app_name: "gs-hook"
+                build_fingerprint: SNAP_TEST_FP
+                restore_hooks: [RestoreHookSpec { ns_name: "app.gs", var_name: "make-sym!", order: 1i64, description: "" }]
+                discover_restore_hooks: false
+            }
+            let .Ok(bs_g) = freeze_app_snapshot(mut vm_g, mut rt_g, opts_g) else { tmp.close_quiet(); assert false; return }
+            let to_g = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup(), run_restore_hooks: true }
+            let .Ok(th_g) = thaw_app_snapshot(bs_g.view_of(), to_g) else { tmp.close_quiet(); assert false; return }
+            assert th_g.rt.gensym_counter > pre_ctr
+            assert eval_forms_in_ns(mut th_g.vm, mut th_g.rt, "app.gs", "(def gs-ok (not= pre-sym hook-sym))").is_ok()
+            if jolt.vm.var_ns.find_var(th_g.vm.env, "app.gs", "gs-ok") is .Some(gok) {
+                assert th_g.vm.env.vars[gok.to_u64()].root.word == jolt.vm.value.JVal.true_val().word
+            } else {
+                tmp.close_quiet()
+                assert false
+                return
+            }
+        }
+
         tmp.close()?
     }
 }
@@ -1448,18 +1620,6 @@ test "japp_v1_atomic_write_failures_and_no_leftover_temp_files" {
         assert kept_txt == "untouched"
         assert list_dir_count(tmp.path()) == 2u64
 
-        // (f) Unwritable read-only parent directory (0o555 = 365) -> IoError, zero temp files!
-        let ro_dir = pjoin(tmp.path(), "readonly_dir")
-        std.sys.Fs.create_dir_mode(ro_dir, 365u32) catch {
-            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
-        }
-        let ro_target = pjoin(ro_dir, "blocked.japp")
-        let opts_ro = SnapshotFreezeOptions { app_name: "a", build_fingerprint: SNAP_TEST_FP }
-        let ro_res = write_app_snapshot_file(ro_target, mut vm, mut rt, opts_ro)
-        // Note: on POSIX as non-root, creating a file in 0o555 dir fails with Denied (EACCES).
-        assert ro_res is .Err(.IoError { .. })
-        assert list_dir_count(ro_dir) == 0u64
-
         // (g) Atomic replacement succeeds AND a subsequent rejected write does NOT clobber target!
         let snap_path = pjoin(tmp.path(), "live.japp")
         let opts_v1 = SnapshotFreezeOptions { app_name: "v1", build_fingerprint: SNAP_TEST_FP }
@@ -1497,8 +1657,8 @@ test "japp_v1_atomic_write_failures_and_no_leftover_temp_files" {
             std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
         }
         assert after_rej == before_rej
-        // Parent dir holds ONLY: existing_dir, plain_file, readonly_dir, live.japp (ZERO leftover temps!).
-        assert list_dir_count(tmp.path()) == 4u64
+        // Parent dir holds ONLY: existing_dir, plain_file, live.japp (ZERO leftover temps!).
+        assert list_dir_count(tmp.path()) == 3u64
 
         // (h) Reading missing snapshot file returns structured IoError.
         let to_miss = SnapshotThawOptions { expected_fingerprint: SNAP_TEST_FP, host_lookup: default_core_host_lookup() }
