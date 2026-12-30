@@ -10394,7 +10394,7 @@ priv fn fast_sp_other_leaf(
             if vu >= vm.env.vars.len() || !vm.env.vars[vu].is_dynamic || !vm.env.vars[vu].validator.is_nil() { return 0u8 }
             let val = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1] }
             let frame_idx = (base_frame_idx + cur_fp_idx / NF_WORDS).to_u32()
-            if jolt.vm.eval.push_binding_pairs(mut vm, slot, frame_idx, [(vid, val)]).is_err() { return 0u8 }
+            let _ = jolt.vm.eval.push_validated_binding_pairs(mut vm, slot, frame_idx, [(vid, val)])
             engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[slot.to_u64()].extents.len()
             // Publish the newly allocated frame and any first-bound Var.
             return 2u8
