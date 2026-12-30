@@ -74,6 +74,8 @@ jobs:
           fi
           make light-cljs-wasm
 
+  # macOS links against the SDK's libffi and maps JIT code with MAP_JIT,
+  # so build both compilers and run compiled code there as well.
   blood-jolt-macos:
     name: Blood Jolt (macOS 26, ARM64)
     runs-on: macos-26
@@ -101,9 +103,13 @@ jobs:
           persist-credentials: false
       - name: Install Blood 0.0.26
         run: ci/install-blood.sh
-      - name: Test Blood Jolt
-        run: make bloodtest
+      - name: Build and exercise both compilers
+        run: make katamari-smoke
       - name: Smoke test the Tier 1 JIT
         run: |
-          make bloodbuild
-          test "$(./target/blood-jolt/jolt -e '(count [1 2 3])')" = "3"
+          count=$(./target/blood-jolt/jolt -e '(count [1 2 3])')
+          test "$count" = "3"
+          sum=$(./target/blood-jolt/jolt -e '(reduce + (range 100000))')
+          test "$sum" = "4999950000"
+      - name: Test Blood Jolt
+        run: make bloodtest
