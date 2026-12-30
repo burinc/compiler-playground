@@ -204,15 +204,9 @@ priv fn ParsedTrees.new() -> ParsedTrees {
 }
 
 priv fn tree_bytes_one(source: str, syntax: katamari.syntax.SyntaxTree) -> u64 {
-    let owned: u64 = 0
-    for i in 0..syntax.nodes.len() {
-        match syntax.nodes[i].kind {
-            .Collection { children, .. } => { owned += children.len() * 8 }
-            .String(.Decoded(units)) => { owned += units.len() * 2 }
-            _ => ()
-        }
-    }
-    source.len() + syntax.nodes.len() * 48 + syntax.roots.len() * 8 + owned
+    source.len() + syntax.nodes.len() * std.mem.size_of<katamari.syntax.Node>()
+        + (syntax.roots.len() + syntax.children.len()) * std.mem.size_of<katamari.syntax.NodeId>()
+        + syntax.strings.len() * std.mem.size_of<u16>()
 }
 
 priv fn tree_bytes(f: NamespaceSource) -> u64 {
@@ -248,9 +242,9 @@ priv fn ParsedTrees.released(mut p: ParsedTrees, index: u64) {
 priv fn release_namespace_tree(mut ordered: [NamespaceSource], index: u64, mut parsed_trees: ParsedTrees) {
     if index >= ordered.len() { return }
     if ordered[index].tree_released { return }
-    ordered[index].syntax = katamari.syntax.SyntaxTree { nodes: [], roots: [] }
+    ordered[index].syntax = katamari.syntax.SyntaxTree.new()
     if std.mem.replace(mut ordered[index].compile_half, .None) is .Some(ch) {
-        ch.syntax = katamari.syntax.SyntaxTree { nodes: [], roots: [] }
+        ch.syntax = katamari.syntax.SyntaxTree.new()
         ordered[index].compile_half = .Some(move ch)
     }
     ordered[index].tree_released = true
@@ -589,7 +583,8 @@ priv fn NamespaceSource.half_collection_in(
     if half == .CompileTime {
         if f.compile_half is .Some(ch) {
             match ch.syntax.nodes[node.index].kind {
-                .Collection { kind, children } => {
+                .Collection { kind, children: range } => {
+                    let children = ch.syntax.child_slice(range)
                     if kind == expected { return .Some(clone_node_ids(children)) }
                 }
                 _ => ()
@@ -598,7 +593,8 @@ priv fn NamespaceSource.half_collection_in(
         }
     }
     match f.syntax.nodes[node.index].kind {
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = f.syntax.child_slice(range)
             if kind == expected { return .Some(clone_node_ids(children)) }
         }
         _ => ()
@@ -656,7 +652,8 @@ priv fn spells_loadable_tree(tree: katamari.syntax.SyntaxTree, source: str) -> O
                     return .Some(sp)
                 }
             }
-            .Collection { kind, children } => {
+            .Collection { kind, children: range } => {
+                let children = tree.child_slice(range)
                 let quoted = kind == .List && children.len() > 0 && match tree.nodes[children[0].index].kind {
                     .Symbol => {
                         let fsp = tree.nodes[children[0].index].span
@@ -760,28 +757,14 @@ priv fn decode_package_string(
     if !f.half_is_string(half, node) {
         return .None
     }
-    let (sv_opt, src): (Option<katamari.literals.StringValue>, str) = if half == .CompileTime {
-        if f.compile_half is .Some(ch) {
-            let k: Option<katamari.literals.StringValue> = match ch.syntax.nodes[node.index].kind {
-                .String(sv) => .Some(sv.clone())
-                _ => .None
-            }
-            (k, ch.source.clone())
-        } else {
-            (.None, "")
-        }
+    let u16s = if half == .CompileTime {
+        let .Some(ch) = f.compile_half else { return .None }
+        let .String(sv) = ch.syntax.nodes[node.index].kind else { return .None }
+        sv.to_utf16(ch.source, ch.syntax.strings)
     } else {
-        let k: Option<katamari.literals.StringValue> = match f.syntax.nodes[node.index].kind {
-            .String(sv) => .Some(sv.clone())
-            _ => .None
-        }
-        (k, f.source.clone())
+        let .String(sv) = f.syntax.nodes[node.index].kind else { return .None }
+        sv.to_utf16(f.source, f.syntax.strings)
     }
-    let .Some(sv) = sv_opt else {
-        return .None
-    }
-    let bytes: [u8] = src
-    let u16s = sv.to_utf16(bytes)
     let .Some(name) = utf16_to_utf8_strict(u16s.view_of()) else {
         fail f.error_in(half, node, "JavaScript package name must be a nonempty string without whitespace")
     }
@@ -2063,7 +2046,7 @@ priv fn make_discovery_source(
         .Some(ch) => .Some(CompileTimeHalf {
             path: ch.file.clone()
             source: ch.source.clone()
-            syntax: katamari.syntax.SyntaxTree { nodes: [], roots: [] }
+            syntax: katamari.syntax.SyntaxTree.new()
             inert_packages: []
             reader_warnings: []
         })
@@ -2084,7 +2067,7 @@ priv fn make_discovery_source(
         path: item.path.clone()
         source: item.source.clone()
         signatures: []
-        syntax: katamari.syntax.SyntaxTree { nodes: [], roots: [] }
+        syntax: katamari.syntax.SyntaxTree.new()
         compile_half: move compile_half
         aliases: []
         reqs: move meta.reqs
@@ -2166,7 +2149,8 @@ priv fn defn_signature(
     node: katamari.syntax.Node
     mut spans: Vec<katamari.tokenizer.Span>
 ) -> bool {
-    let .Collection { kind: .List, children } = node.kind else { return false }
+    let .Collection { kind: .List, children: range } = node.kind else { return false }
+    let children = tree.child_slice(range)
     if children.len() < 3 { return false }
     let head = tree.nodes[children[0].index].span
     let sym: view str = source[head.start..head.end]
@@ -2183,7 +2167,8 @@ priv fn defn_signature(
     } else {
         for i in pos..children.len() {
             let part = tree.nodes[children[i].index]
-            if part.kind is .Collection { kind: .List, children: method } {
+            if part.kind is .Collection { kind: .List, children: range } {
+                let method = tree.child_slice(range)
                 if !method.is_empty() && tree.nodes[method[0].index].kind is .Collection { kind: .Vector, .. } {
                     spans.push(tree.nodes[method[0].index].span)
                     continue
@@ -3792,10 +3777,7 @@ priv fn build_namespace_input_for(
         .Some(ch) => .Some(light_cljs.analyzer.CompileHalfInput {
             path: ch.path.clone()
             source: ch.source.clone()
-            syntax: katamari.syntax.SyntaxTree {
-                nodes: clone_parser_nodes(ch.syntax.nodes.view_of())
-                roots: clone_node_ids(ch.syntax.roots.view_of())
-            }
+            syntax: ch.syntax.clone()
         })
         .None => .None
     }
@@ -3809,10 +3791,7 @@ priv fn build_namespace_input_for(
     light_cljs.analyzer.NamespaceInput {
         name: f.name.clone()
         source: f.source.clone()
-        syntax: katamari.syntax.SyntaxTree {
-            nodes: clone_parser_nodes(f.syntax.nodes.view_of())
-            roots: clone_node_ids(f.syntax.roots.view_of())
-        }
+        syntax: f.syntax.clone()
         compile_half: move ch_in
         aliases: move aliases_c
         r#requires: clone_strs(f.reqs.view_of())
@@ -4456,35 +4435,6 @@ priv fn collect_independent_macro_indices(
     move eligible
 }
 
-priv fn clone_syntax_tree(syn: katamari.syntax.SyntaxTree) -> katamari.syntax.SyntaxTree {
-    let nodes: Vec<katamari.syntax.Node> = Vec.with_capacity(syn.nodes.len())
-    for i in 0..syn.nodes.len() {
-        let nd = syn.nodes[i]
-        let kind: katamari.syntax.NodeKind = match nd.kind {
-            .Nil => .Nil
-            .Boolean(b) => .Boolean(b)
-            .Symbol => .Symbol
-            .Keyword { auto_resolve } => .Keyword { auto_resolve }
-            .Number(nk) => .Number(nk)
-            .String(sv) => .String(sv.clone())
-            .Regex => .Regex
-            .Character(c) => .Character(c)
-            .SymbolicValue(s) => .SymbolicValue(s)
-            .Collection { kind: ck, children } => .Collection { kind: ck, children: clone_node_ids(children.view_of()) }
-            .Prefix { kind: pk, form } => .Prefix { kind: pk, form }
-            .Metadata { metadata, target } => .Metadata { metadata, target }
-            .Discard { form } => .Discard { form }
-            .ReadEval { form } => .ReadEval { form }
-            .Tagged { tag, form } => .Tagged { tag, form }
-            .Conditional { splicing, branches } => .Conditional { splicing, branches }
-            .NamespacedMap { auto_resolve, namespace_span, map } => .NamespacedMap { auto_resolve, namespace_span, map }
-            .Argument { rest, index } => .Argument { rest, index }
-        }
-        nodes.push(katamari.syntax.Node { kind, span: nd.span })
-    }
-    katamari.syntax.SyntaxTree { nodes, roots: clone_node_ids(syn.roots.view_of()) }
-}
-
 priv fn build_namespace_input_cloned(
     f: NamespaceSource
     index: u64
@@ -4500,7 +4450,7 @@ priv fn build_namespace_input_cloned(
     light_cljs.analyzer.NamespaceInput {
         name: f.name.clone()
         source: f.source.clone()
-        syntax: clone_syntax_tree(f.syntax)
+        syntax: f.syntax.clone()
         compile_half: .None
         aliases: move aliases_c
         r#requires: clone_strs(f.reqs.view_of())
@@ -6130,7 +6080,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 f_cur.syntax,
                                 false,
                                 "",
-                                katamari.syntax.SyntaxTree { nodes: [], roots: [] },
+                                katamari.syntax.SyntaxTree.new(),
                                 f_cur.aliases.view_of(),
                                 f_cur.resolution.refers.view_of()
                             )
@@ -6788,12 +6738,6 @@ priv fn analyze_entry_with_backend_config_with_blockers_sh(
     }
 }
 
-priv fn clone_parser_nodes(src: [katamari.syntax.Node]) -> Vec<katamari.syntax.Node> {
-    let out: Vec<katamari.syntax.Node> = Vec.with_capacity(src.len())
-    for i in 0..src.len() { out.push(src[i].clone()) }
-    out
-}
-
 pub fn analyze_namespace_entry_from_roots(
     entry: str,
     roots: [str],
@@ -6904,7 +6848,8 @@ priv fn node_has_defmacro(syntax: katamari.syntax.SyntaxTree, source: str, nid: 
         .Metadata { target, .. } => node_has_defmacro(syntax, source, target)
         .Conditional { branches, .. } => {
             if branches.index >= syntax.nodes.len() { return false }
-            if syntax.nodes[branches.index].kind is .Collection { children, .. } {
+            if syntax.nodes[branches.index].kind is .Collection { children: range, .. } {
+                let children = syntax.child_slice(range)
                 let i: u64 = 1
                 while i < children.len() {
                     if node_has_defmacro(syntax, source, children[i]) { return true }
@@ -6913,7 +6858,8 @@ priv fn node_has_defmacro(syntax: katamari.syntax.SyntaxTree, source: str, nid: 
             }
             false
         }
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = syntax.child_slice(range)
             if children.is_empty() { return false }
             let h_id = children[0]
             if h_id.index >= syntax.nodes.len() { return false }
@@ -7041,7 +6987,7 @@ priv fn build_namespace_input_owned(
 ) -> light_cljs.analyzer.NamespaceInput {
     let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match std.mem.replace(mut f.compile_half, .None) {
         .Some(ch) => {
-            let ch_syn = std.mem.replace(mut ch.syntax, katamari.syntax.SyntaxTree { nodes: [], roots: [] })
+            let ch_syn = std.mem.replace(mut ch.syntax, katamari.syntax.SyntaxTree.new())
             let out = light_cljs.analyzer.CompileHalfInput {
                 path: ch.path.clone()
                 source: ch.source.clone()
@@ -7059,7 +7005,7 @@ priv fn build_namespace_input_owned(
             target: f.aliases[ai].target.clone()
         })
     }
-    let rt_syntax = std.mem.replace(mut f.syntax, katamari.syntax.SyntaxTree { nodes: [], roots: [] })
+    let rt_syntax = std.mem.replace(mut f.syntax, katamari.syntax.SyntaxTree.new())
     f.tree_released = true
     light_cljs.analyzer.NamespaceInput {
         name: f.name.clone()
@@ -8982,7 +8928,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 f_cur.syntax,
                                 false,
                                 "",
-                                katamari.syntax.SyntaxTree { nodes: [], roots: [] },
+                                katamari.syntax.SyntaxTree.new(),
                                 f_cur.aliases.view_of(),
                                 f_cur.resolution.refers.view_of()
                             )

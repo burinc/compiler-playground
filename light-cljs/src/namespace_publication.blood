@@ -69,7 +69,7 @@ pub linear struct NamespaceJob {
 }
 
 pub struct WorkerScratch {
-    nodes: Vec<katamari.syntax.Node>
+    syntax: katamari.syntax.SyntaxTree
     generated: Vec<Option<GeneratedRef>>
     generated_forms: Vec<light_cljs.compiler_data.Form>
     spellings: Vec<Option<str>>
@@ -98,7 +98,7 @@ pub struct WorkerScratch {
 
 pub fn WorkerScratch.new() -> WorkerScratch {
     WorkerScratch {
-        nodes: []
+        syntax: katamari.syntax.SyntaxTree.new()
         generated: []
         generated_forms: []
         spellings: []
@@ -178,7 +178,7 @@ priv fn ws_reclaim_worker_maps(mut ws: WorkerScratch, mut a: Analyzer) {
 }
 
 priv fn WorkerScratch.install_into(mut ws: WorkerScratch, mut a: Analyzer) {
-    a.nodes = std.mem.take(mut ws.nodes)
+    a.syntax = std.mem.replace(mut ws.syntax, katamari.syntax.SyntaxTree.new())
     a.generated = std.mem.take(mut ws.generated)
     a.generated_forms = std.mem.take(mut ws.generated_forms)
     a.spellings = std.mem.take(mut ws.spellings)
@@ -192,8 +192,8 @@ priv fn WorkerScratch.install_into(mut ws: WorkerScratch, mut a: Analyzer) {
 }
 
 priv fn WorkerScratch.reclaim_from(mut ws: WorkerScratch, mut a: Analyzer) {
-    let peak_nodes = a.nodes.len()
-    a.nodes.clear()
+    let peak_nodes = a.syntax.nodes.len()
+    a.syntax.clear()
     a.generated.clear()
     a.spellings.clear()
     a.numbers.clear()
@@ -201,12 +201,12 @@ priv fn WorkerScratch.reclaim_from(mut ws: WorkerScratch, mut a: Analyzer) {
     a.scopes.clear()
     a.local_kinds.clear()
     if peak_nodes <= 32768 {
-        ws.nodes = std.mem.take(mut a.nodes)
+        ws.syntax = std.mem.replace(mut a.syntax, katamari.syntax.SyntaxTree.new())
         ws.generated = std.mem.take(mut a.generated)
         ws.spellings = std.mem.take(mut a.spellings)
         ws.numbers = std.mem.take(mut a.numbers)
     } else {
-        ws.nodes = []
+        ws.syntax = katamari.syntax.SyntaxTree.new()
         ws.generated = []
         ws.spellings = []
         ws.numbers = []
@@ -231,7 +231,7 @@ priv fn WorkerScratch.reclaim_from(mut ws: WorkerScratch, mut a: Analyzer) {
 }
 
 priv fn ws_install_preserving_gen_forms(mut ws: WorkerScratch, mut a: Analyzer) {
-    a.nodes = std.mem.take(mut ws.nodes)
+    a.syntax = std.mem.replace(mut ws.syntax, katamari.syntax.SyntaxTree.new())
     a.generated = std.mem.take(mut ws.generated)
     a.spellings = std.mem.take(mut ws.spellings)
     a.numbers = std.mem.take(mut ws.numbers)
@@ -244,8 +244,8 @@ priv fn ws_install_preserving_gen_forms(mut ws: WorkerScratch, mut a: Analyzer) 
 }
 
 priv fn ws_reclaim_preserving_gen_forms(mut ws: WorkerScratch, mut a: Analyzer) {
-    let peak_nodes = a.nodes.len()
-    a.nodes.clear()
+    let peak_nodes = a.syntax.nodes.len()
+    a.syntax.clear()
     a.generated.clear()
     a.spellings.clear()
     a.numbers.clear()
@@ -253,12 +253,12 @@ priv fn ws_reclaim_preserving_gen_forms(mut ws: WorkerScratch, mut a: Analyzer) 
     a.scopes.clear()
     a.local_kinds.clear()
     if peak_nodes <= 32768 {
-        ws.nodes = std.mem.take(mut a.nodes)
+        ws.syntax = std.mem.replace(mut a.syntax, katamari.syntax.SyntaxTree.new())
         ws.generated = std.mem.take(mut a.generated)
         ws.spellings = std.mem.take(mut a.spellings)
         ws.numbers = std.mem.take(mut a.numbers)
     } else {
-        ws.nodes = []
+        ws.syntax = katamari.syntax.SyntaxTree.new()
         ws.generated = []
         ws.spellings = []
         ws.numbers = []
@@ -1828,12 +1828,7 @@ priv fn analyze_overlay_impl(
 
     let rt_prepared = compiler_syntax_owned(rt_source, move inp.syntax)
     if inp_res.reader_conditionals {
-        let sel_tree = katamari.syntax.SyntaxTree {
-            nodes: move rt_prepared.nodes
-            roots: move rt_prepared.roots
-        }
-        let sel_discards = move rt_prepared.discards
-        match try light_cljs.compiler_reader.select_cljs(rt_source, mut sel_tree, mut sel_discards) {
+        match try light_cljs.compiler_reader.select_cljs(rt_source, mut rt_prepared.tree, mut rt_prepared.discards) {
             .Ok(_) => ()
             .Err(e) => {
                 release_compact_snap(move base_shared)
@@ -1855,11 +1850,6 @@ priv fn analyze_overlay_impl(
                 }), move mh_opt, false, false)
             }
         }
-        rt_prepared = CompilerSyntaxOut {
-            nodes: move sel_tree.nodes
-            roots: move sel_tree.roots
-            discards: move sel_discards
-        }
     }
 
     let ctx: light_cljs.ir.ExprContext = if is_entry_result { .Return } else { .Discard }
@@ -1877,12 +1867,7 @@ priv fn analyze_overlay_impl(
         match inp.compile_half {
             .Some(cljc) => {
                 let cljc_prep = compiler_syntax_owned(cljc.source, move cljc.syntax)
-                let cljc_sel = katamari.syntax.SyntaxTree {
-                    nodes: move cljc_prep.nodes
-                    roots: move cljc_prep.roots
-                }
-                let cljc_sel_discards = move cljc_prep.discards
-                let cljc_sel_res = try light_cljs.compiler_reader.select_cljs(cljc.source, mut cljc_sel, mut cljc_sel_discards)
+                let cljc_sel_res = try light_cljs.compiler_reader.select_cljs(cljc.source, mut cljc_prep.tree, mut cljc_prep.discards)
                 if cljc_sel_res is .Err(e) {
                     err_out = .Some(LocatedAnalysisError {
                         source_index: src_index
@@ -1893,11 +1878,6 @@ priv fn analyze_overlay_impl(
                         }
                     })
                 } else {
-                    cljc_prep = CompilerSyntaxOut {
-                        nodes: move cljc_sel.nodes
-                        roots: move cljc_sel.roots
-                        discards: move cljc_sel_discards
-                    }
                     let rt_source_name = inp_res.source_name.clone()
                     let rt_rc = inp_res.reader_conditionals
                     let rt_path = rt_source_name.clone() ?? ns_name.clone()
@@ -1905,7 +1885,7 @@ priv fn analyze_overlay_impl(
                     inp_res.reader_conditionals = true
                     let a = new_analyzer(
                         cljc.source,
-                        move cljc_prep.nodes,
+                        move cljc_prep.tree,
                         move cljc_prep.discards,
                         ns_name,
                         move aliases_c,
@@ -1942,8 +1922,8 @@ priv fn analyze_overlay_impl(
                     a.two_file_compile_source = cljc.source.clone()
                     a.two_file_runtime_path = move rt_path
                     register_namespace_context(mut a)
-                    let cljc_body_roots = skip_ns_header_roots(a.nodes.view_of(), cljc.source, cljc_prep.roots.view_of())
-                    let rt_body_roots = skip_ns_header_roots(rt_prepared.nodes.view_of(), rt_source, rt_prepared.roots.view_of())
+                    let cljc_body_roots = skip_ns_header_roots(a.syntax, cljc.source)
+                    let rt_body_roots = skip_ns_header_roots(rt_prepared.tree, rt_source)
                     let cljc_ctx: light_cljs.ir.ExprContext = if rt_body_roots.len() > 0 { .Discard } else { ctx }
                     let cljc_res = provide { light_cljs.host_evaluator.ScriptHost.None } {
                         try {
@@ -1957,11 +1937,11 @@ priv fn analyze_overlay_impl(
                             err_out = .Some(LocatedAnalysisError { source_index: src_index, half: .CompileTime, error: e })
                         }
                         .Ok(cljc_root) => {
-                            let has_cljc_forms = cljc_prep.roots.len() > 1
+                            let has_cljc_forms = a.syntax.roots.len() > 1
                             a.two_file_in_runtime = true
                             a.compile_half = false
                             a.source = rt_source.clone()
-                            a.nodes = move rt_prepared.nodes
+                            a.syntax = move rt_prepared.tree
                             a.discards = move rt_prepared.discards
                             a.next_discard = 0
                             a.generated = []
@@ -2012,7 +1992,7 @@ priv fn analyze_overlay_impl(
             .None => {
                 let a = new_analyzer(
                     rt_source,
-                    move rt_prepared.nodes,
+                    move rt_prepared.tree,
                     move rt_prepared.discards,
                     ns_name,
                     move aliases_c,
@@ -2043,7 +2023,7 @@ priv fn analyze_overlay_impl(
                 a.scopes = std.mem.take(mut ws.scopes)
                 a.local_kinds = std.mem.replace(mut ws.local_kinds, Map.new())
                 register_namespace_context(mut a)
-                let body_roots = skip_ns_header_roots(a.nodes.view_of(), rt_source, rt_prepared.roots.view_of())
+                let body_roots = skip_ns_header_roots(a.syntax, rt_source)
                 let body_res = try {
                     provide { light_cljs.host_evaluator.ScriptHost.None } {
                         let r = an_body(mut a, body_roots, katamari.tokenizer.Span { start: 0, end: rt_source.len() }, ctx)?
@@ -3836,7 +3816,7 @@ pub fn NamespaceAnalysis.publish_precompiled_macro_top(
     index_deftypes_range(na.program, start, mut na.record_field_counts)
     na.roots.push(root)
     na.ns_requires.push(move r#requires)
-    let dummy_a = new_analyzer("", [], [], ns_name, [], [], NamespaceResolution.empty(), _src_idx, na.options, light_cljs.ir.Program.new(), light_cljs.name_index.NameIndexStore.new(), light_cljs.name_index.NameIndex.new(), light_cljs.compiler_reader.CoreBindings.empty(), na.scope_override)
+    let dummy_a = new_analyzer("", katamari.syntax.SyntaxTree.new(), [], ns_name, [], [], NamespaceResolution.empty(), _src_idx, na.options, light_cljs.ir.Program.new(), light_cljs.name_index.NameIndexStore.new(), light_cljs.name_index.NameIndex.new(), light_cljs.compiler_reader.CoreBindings.empty(), na.scope_override)
     let pre_b: Option<PreCompiledBody> = .Some(PreCompiledBody {
         program: move body_prog
         shared: move body_shared
@@ -5311,7 +5291,7 @@ priv fn analyze_deferred_unit_job_impl(
     }
     let a = new_analyzer(
         job_source,
-        [],
+        katamari.syntax.SyntaxTree.new(),
         [],
         job_ns,
         move job_aliases,
@@ -5635,7 +5615,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
 
     let a = new_analyzer(
         ctx_source,
-        [],
+        katamari.syntax.SyntaxTree.new(),
         [],
         ctx_ns,
         move ctx_aliases,
@@ -5649,7 +5629,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
         move core_bindings,
         ctx_scope
     )
-    a.nodes = std.mem.take(mut ws.nodes)
+    a.syntax = std.mem.replace(mut ws.syntax, katamari.syntax.SyntaxTree.new())
     a.generated = std.mem.take(mut ws.generated)
     a.generated_forms = std.mem.take(mut ws.generated_forms)
     a.spellings = std.mem.take(mut ws.spellings)
@@ -5797,7 +5777,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                     set_macro_gensym_scope_io(mut a.macro_host, d, item_sub)
                 }
             }
-            a.nodes.clear()
+            a.syntax.clear()
             a.generated.clear()
             a.generated_forms.clear()
             a.spellings.clear()

@@ -59,10 +59,10 @@ test "stage10 frontend fast paths preserve exact UTF-16, parser, reader, name_in
     // StringValue.to_utf16 ASCII and non-ASCII fast paths.
     let src_bytes: [u8] = "abc😀xyz"
     let sv_ascii = katamari.literals.StringValue.Source(katamari.tokenizer.Span { start: 0, end: 3 })
-    let u_ascii = sv_ascii.to_utf16(src_bytes)
+    let u_ascii = sv_ascii.to_utf16(src_bytes, [])
     assert light_cljs.compiler_data.u16_eq_ascii(u_ascii.view_of(), "abc")
     let sv_full = katamari.literals.StringValue.Source(katamari.tokenizer.Span { start: 0, end: src_bytes.len() })
-    let u_full = sv_full.to_utf16(src_bytes)
+    let u_full = sv_full.to_utf16(src_bytes, [])
     assert u_full.len() == 8
     assert !light_cljs.compiler_data.has_lone_surrogate(u_full.view_of())
 

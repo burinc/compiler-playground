@@ -63,13 +63,15 @@ test "stage4a literals hot-cold split edge cases" {
     let plain: str = "hello world"
     let pbs: [u8] = plain
     let psp = katamari.tokenizer.Span { start: 0, end: pbs.len() }
-    assert katamari.literals.string(pbs, psp)? == .Source(psp)
+    let strings: Vec<u16> = []
+    assert katamari.literals.string(pbs, psp, mut strings)? == .Source(psp)
 
     let esc: str = "a\\nb\\r\\t\\u0041"
     let ebs: [u8] = esc
     let esp = katamari.tokenizer.Span { start: 0, end: ebs.len() }
-    match katamari.literals.string(ebs, esp)? {
-        .Decoded(us) => {
+    match katamari.literals.string(ebs, esp, mut strings)? {
+        .Decoded(range) => {
+            let us = strings.view_of()[range.start..range.end]
             assert us.len() == 6
             assert us[0] == 'a'
             assert us[1] == '\n'

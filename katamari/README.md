@@ -27,7 +27,8 @@ Keep the source alongside its tree. Spans are UTF-8 byte ranges, and the
 tree retains the exact numeric kind and token spelling. Decoding escaped
 strings to UTF-16 preserves lone surrogates. Convert to UTF-8 only after
 choosing strict or replacement behavior. After a failed incremental read,
-the parser rolls back nodes and retained discards for that form and stops.
+the parser rolls back nodes, child IDs, decoded units and retained discards
+for that form and stops.
 Jolt owns its optional digit-separator retry.
 
 ### Using the primitives
