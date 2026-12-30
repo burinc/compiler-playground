@@ -2250,7 +2250,7 @@ priv fn parse_ns_require_clause(
                 let .Some(an) = datum_sym_text(arena, val) else {
                     return .Err(":as alias must be a supported namespace symbol; js is reserved")
                 }
-                if !light_cljs.source_provider.valid_namespace(an) && !(warning_mode && an == "js") {
+                if !light_cljs.source_provider.valid_alias(an) && !(warning_mode && an == "js") {
                     return .Err(":as alias must be a supported namespace symbol; js is reserved")
                 }
                 alias_opt = .Some(move an)
