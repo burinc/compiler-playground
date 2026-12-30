@@ -399,10 +399,6 @@ impl verify.Sut<PromoObs, PromoAction> for PromoDriver {
                     }
                     .InFlightOther { owner_fiber, .. } => {
                         if owner_fiber == caller_fid { fail verify.Refused {} }
-                        if d.fault == .DoublePublishSameGen {
-                            d.pub_count_cur_gen += 1u8
-                            d.visible_entry = true
-                        }
                         d.last_tier = .Sparkplug
                     }
                     .ReentrantSameFiber { owner_fiber, .. } => {
@@ -438,6 +434,9 @@ impl verify.Sut<PromoObs, PromoAction> for PromoDriver {
                         if gen != d.active_gen { fail verify.Refused {} }
                         d.visible_entry = true
                         d.pub_count_cur_gen += 1u8
+                        if d.fault == .DoublePublishSameGen {
+                            d.pub_count_cur_gen += 1u8
+                        }
                         d.active_owner = 0u64
                         d.last_tier = .OptReady
                         if a == .CompleteCompileMiss {

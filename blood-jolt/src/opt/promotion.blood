@@ -344,15 +344,6 @@ priv fn commit_ready_impl(
     let st: EntryState = .Ready { uidx, entry_pc, kind, gen: expected_gen }
     mgr.entries.insert(mk, st)
     mgr.published_gens.insert(mk, expected_gen)
-    if entry_pc != key.entry_pc {
-        let canonical_key = RegionKey { proto_id: key.proto_id, entry_pc, kind }
-        let cmk = to_map_key(canonical_key)
-        let prev_cgen = gen_of(mgr, canonical_key)
-        let eff_cgen = if expected_gen > prev_cgen { expected_gen } else { prev_cgen }
-        mgr.entry_gens.insert(cmk, eff_cgen)
-        mgr.entries.insert(cmk, .Ready { uidx, entry_pc, kind, gen: eff_cgen })
-        mgr.published_gens.insert(cmk, eff_cgen)
-    }
     if record_compile_stats {
         mgr.stats.promote_compiled += 1u64
         mgr.stats.promote_compile_ns += compile_ns
@@ -703,8 +694,14 @@ priv fn try_materialize_one_region_with(
     owner_fiber: u64,
     start_epochs: EpochStamp,
     compile_fn: (mut PromotionManager, mut jolt.opt.runtime.OptEngine, mut jolt.vm.eval.Vm, jolt.opt.runtime.RegionRequest, EpochStamp) -> jolt.opt.runtime.RegionCompileOutcome
-) -> RegionAttemptResult needs { std.Unsafe } {
-    let key = RegionKey { proto_id: req.proto_id, entry_pc: req.entry_pc, kind: req.kind }
+) -> RegionAttemptResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let eff_req = req
+    if (eff_req.kind is .NaturalLoop) && eff_req.proto_id.to_u64() < vm.protos.len() {
+        if resolve_loop_header_pc(vm.protos[eff_req.proto_id.to_u64()], eff_req.entry_pc) is .Some(hdr_pc) {
+            eff_req.entry_pc = hdr_pc
+        }
+    }
+    let key = RegionKey { proto_id: eff_req.proto_id, entry_pc: eff_req.entry_pc, kind: eff_req.kind }
     let gen = match begin_resolve(mut mgr, key, owner_fiber, start_epochs) {
         .Acquired { gen } => gen
         .AlreadyReady { .. } => return .AlreadyReady
@@ -726,7 +723,7 @@ priv fn try_materialize_one_region_with(
     opt.epoch_guard_ve = start_epochs.var_epoch
     opt.epoch_guard_pe = start_epochs.proto_epoch
     let t0 = std.perf.now_ns()
-    let res = compile_fn(mut mgr, mut opt, mut vm, req, start_epochs)
+    let res = compile_fn(mut mgr, mut opt, mut vm, eff_req, start_epochs)
     let total_dt = std.perf.now_ns() - t0
     opt.epoch_guard_active = prev_eg_active
     opt.epoch_guard_pce = prev_eg_pce
@@ -755,7 +752,7 @@ priv fn try_materialize_one_region_with(
                         jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
                     }
                     .Published {
-                        key: jolt.opt.runtime.entry_key(req.proto_id, entry_pc)
+                        key: jolt.opt.runtime.entry_key(eff_req.proto_id, entry_pc)
                         uidx
                         kind_u8
                     }
@@ -779,7 +776,7 @@ priv fn try_materialize_one_region_with(
                         jolt.opt.runtime.OPT_ENTRY_KIND_LOOP
                     }
                     .Published {
-                        key: jolt.opt.runtime.entry_key(req.proto_id, entry_pc)
+                        key: jolt.opt.runtime.entry_key(eff_req.proto_id, entry_pc)
                         uidx
                         kind_u8
                     }
@@ -788,9 +785,7 @@ priv fn try_materialize_one_region_with(
             }
         }
         .Rejected { code } => {
-            if opt.units.len() > snap.units_len || opt.const_pool_len > snap.const_pool_len {
-                jolt.opt.runtime.rollback_opt_publish(mut opt, snap)
-            }
+            jolt.opt.runtime.rollback_opt_publish(mut opt, snap)
             if (code is .EpochDrift) || end_epochs != start_epochs {
                 let _ = abort_stale_resolve(mut mgr, key, owner_fiber, gen)
                 return .RolledBackStaleEpoch
@@ -828,7 +823,7 @@ priv fn handle_promote_request_with(
     argc: u32,
     promote_flags: u64,
     compile_fn: (mut PromotionManager, mut jolt.opt.runtime.OptEngine, mut jolt.vm.eval.Vm, jolt.opt.runtime.RegionRequest, EpochStamp) -> jolt.opt.runtime.RegionCompileOutcome
-) -> u64 needs { std.Unsafe } {
+) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !mgr.enabled || !mgr.host_supported || proto_id < mgr.first_user_proto_id {
         return PROMOTE_RESULT_NONE
     }

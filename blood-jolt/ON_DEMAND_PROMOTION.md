@@ -38,8 +38,8 @@ Blood Jolt keeps cold functions and loops on Tier 0 / Tier 1 Sparkplug with zero
 2. **Epoch-drift detection & batch-atomic zero-leak rollback (`opt/runtime.blood`, `opt/promotion.blood`)**:
    - `try_materialize_one_region_with` enables `OptEngine`'s epoch guard (`epoch_guard_active`) and captures an `OptPublishSnapshot` before invoking `compile_region` / `compile_region_cached`.
    - `finalize_emitted_batch` stages constant-pool allocations and relocations for all units in a region/group, re-verifies VM epochs **before** invoking `CodePool.publish_code_batch`, and aborts with `RegionRejectCode.EpochDrift` if any epoch drifted — leaving `CodePool` bytes, `opt.units`, `const_pool`, `gc_roots`, and `pending_cache_records` untouched.
-   - If epochs drift after compile/restore and before `commit_ready`, `rollback_opt_publish` retires and truncates the staged units and restores `OptEngine` tables and counters, resetting the entry to `.Cold` (preserving monotonic `gen`) and returning `PROMOTE_RESULT_STALE_ABORT`.
-   - On failed loads, corrupt/truncated `.jnc1` artifacts, or `CodePool` budget exhaustion (`PublishFailed`), `CodePool.publish_code_batch` / `rollback_restore_txn` unwind cleanly without leaking units or executable bytes, and the entry transitions to `.Failed { reason, epochs }` (retryable once any epoch advances).
+   - If epochs drift after compile/restore and before `commit_ready`, `rollback_opt_publish` retires and truncates the staged units, rolls back `CodePool` allocations/accounting via `CodePoolCheckpoint`, releases any reserved unit IDs / call slots / constant-pool entries / GC roots, and resets the entry to `.Cold` (preserving monotonic `gen`) while returning `PROMOTE_RESULT_STALE_ABORT`.
+   - Corrupt or truncated `.jnc1` artifacts are rejected by `try_restore_cached_unit` / `rollback_restore_txn` as cache misses (`ncache_misses += 1`, zero partial exposure or unit/byte leak) and fall back cleanly to ordinary on-demand compilation. If compilation itself is rejected or `CodePool` budget exhaustion triggers `PublishFailed`, `CodePool.publish_code_batch` and `rollback_opt_publish` unwind all staged units, reservations, and `CodePool` chunks/accounting without leaks, and the entry transitions to `.Failed { reason, epochs }` (retryable once any epoch advances).
 3. **Var identity, namespace init order, and loop-header handoff (`jit/runtime.blood`, `opt/promotion.blood`)**:
    - Promotion never mutates Clojure Var objects or root bindings (`identical?` holds on both Vars and function values across cold execution, cache miss, cache hit, invalidation, and failure), nor does it reorder namespace initialization.
    - Natural loop-header entries (`OPT_ENTRY_KIND_LOOP`) coexist with Sparkplug: while `Cold`, `Resolving`, or `Failed`, Sparkplug runs with no `opt_loop_headers` for the proto; upon publication, `apply_opt_sync_entries` updates `opt_loop_headers` and invalidates the old Sparkplug stub so Sparkplug recompiles with `BAIL_OPT_HEADER` -> `OptHeaderHandoff` into Tier 2; upon epoch invalidation, retirement clears `opt_loop_headers` and hands control back cleanly to Sparkplug.
@@ -72,7 +72,7 @@ Using the `verify` test package (`verify.Model`, `verify.Named`, `verify.Tempora
 
 ### Runtime & Integration Tests (`blood-jolt/src/opt/promotion_tests.blood`)
 
-12 targeted runtime/integration tests covering disabled zero-allocation, full ABCL state machine + monotonic `gen`, core proto exclusion & unsupported host, telemetry formatting, cold-path non-materialization below threshold, JNC1 cache miss vs warm hit (`opt_ssa_lifts == 0`, shifted `proto_id`s), concurrent multi-fiber first use (`jit_run_scheduler_with_opt_ex`), reentrant same-fiber resolution, mid-promotion `var_epoch` & `protocol_epoch` invalidation with rollback, corrupt `.jnc1` & `CodePool` budget exhaustion (`PublishFailed`) with zero unit/byte leaks, namespace initialization order + `identical?` Var identity, and Sparkplug fallback + natural loop-header OSR handoff across `Cold -> Resolving -> Ready -> Invalidated -> Re-promoted -> Failed`.
+12 targeted runtime/integration tests covering disabled zero-allocation, full ABCL state machine + monotonic `gen` (including canonical loop-header claiming without overwriting unrelated `Resolving` entries), core proto exclusion & unsupported host, telemetry formatting, cold-path non-materialization below threshold, JNC1 cache miss vs warm hit (`opt_ssa_lifts == 0`, shifted `proto_id`s), concurrent multi-fiber first use (`jit_run_scheduler_with_opt_ex` with empty pre-publication snapshots proving `vm.opt_sync_entries` drains published entries), reentrant same-fiber resolution, mid-promotion `var_epoch` & `protocol_epoch` invalidation with full `CodePool.stats()` rollback (across fresh pools, live-unit pools, and post-JNC1-restore drift), corrupt `.jnc1` cache-miss fallback & `CodePool` budget exhaustion (`PublishFailed`) with zero unit, reservation (`next_unit_id`, `next_call_slot`, `sig_call_slot`, `proto_call_slot`), or `CodePool` leaks, namespace initialization order + `identical?` Var identity, and Sparkplug fallback + natural loop-header OSR handoff across `Cold -> Resolving -> Ready -> Invalidated -> Re-promoted -> Failed`.
 
 ---
 
@@ -119,6 +119,8 @@ Minimal `--stats` telemetry confirms zero Tier 2 work on cold startup:
 ### 4.2 First Promoted Call & Isolated Materialization Latency
 
 #### A. Isolated Single-Function Promotion (`poly-step 50000` on call #1024 crossing `tier2_threshold = 1024`, `n = 20`, checksum `41669166950000`)
+
+The probe warms `poly-step` with 1,023 calls of `(poly-step 0)` (where `(< 0 0)` is false, executing zero loop backedges so only `call_count` advances to `1023`), then times call #1024 `(poly-step 50000)` as it crosses `call_count == 1024` right at function entry, followed by a repeated call `(poly-step 50000)` (full inline source in Section 5).
 
 | Mode | First Promoted Call Median | First Call `[min, p95, max]` | Repeated Median | Materialize (`promote_compile_ns`) | `opt_ssa_lifts` | `ncache` (`hits/misses/writes`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -195,10 +197,97 @@ bb benchmarks/opt-spike/bench.bb --blood ./target/blood-jolt/jolt
 /usr/bin/time -l ./target/blood-jolt/jolt run --no-tier2 -e '(+ 20 22)'
 /usr/bin/time -l ./target/blood-jolt/jolt run --tier2 -e '(+ 20 22)'
 
-# 4. Lazy Tier 2 miss vs warm JNC1 cache hit & peak RSS on opt-spike kernels
-NC_DIR=$(mktemp -d /tmp/jolt-nc-repro.XXXXXX)
-trap 'rm -rf "$NC_DIR"' EXIT
+# 4. Isolated single-function promotion probe (`poly-step`, Section 4.2 A)
+# Warmup runs 1,023 calls of `(poly-step 0)` (zero loop backedges), so call #1024
+# `(poly-step 50000)` crosses `call_count == 1024` right at function entry.
+PROBE_DIR=$(mktemp -d /tmp/jolt-promo-probes.XXXXXX)
+trap 'rm -rf "$PROBE_DIR"' EXIT
+cat <<'EOF' > "$PROBE_DIR/poly_step.clj"
+(defn poly-step [n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (recur (+ i 1) (+ acc (* i i) (* 3 i) 7))
+      acc)))
+
+(dotimes [_ 1023] (poly-step 0))
+(let [t0 (System/nanoTime)
+      r1 (poly-step 50000)
+      t1 (System/nanoTime)
+      r2 (poly-step 50000)
+      t2 (System/nanoTime)]
+  (println (str "POLY|" (- t1 t0) "|" (- t2 t1) "|" r1 "|" (= r1 r2))))
+EOF
+./target/blood-jolt/jolt run --no-tier2 "$PROBE_DIR/poly_step.clj"
+./target/blood-jolt/jolt run --tier2 "$PROBE_DIR/poly_step.clj"
+mkdir -p "$PROBE_DIR/nc_poly"
+./target/blood-jolt/jolt run --stats --tier2 --native-cache "$PROBE_DIR/nc_poly" "$PROBE_DIR/poly_step.clj"
+./target/blood-jolt/jolt run --stats --tier2 --native-cache "$PROBE_DIR/nc_poly" "$PROBE_DIR/poly_step.clj"
+
+# 5. Multi-kernel mixed workload probe (`probe.clj`, Section 4.2 B & 4.4)
+cat <<'EOF' > "$PROBE_DIR/probe.clj"
+(ns probe)
+
+(def MOD 1000000007)
+
+(defn sum-sq [n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (recur (+ i 1) (mod (+ acc (* i i)) MOD))
+      acc)))
+
+(defprotocol Valued (pval [this dx]))
+(defrecord Point [x y]
+  Valued
+  (pval [this dx] (+ (:x this) (:y this) dx)))
+
+(def pt (->Point 13 29))
+
+(defn proto-sum [n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (recur (+ i 1) (+ acc (pval pt i)))
+      acc)))
+
+(defn fill-doubles [^doubles a n]
+  (loop [i 0]
+    (when (< i n)
+      (aset a i (+ 0.1 (* 0.0001 (double i))))
+      (recur (+ i 1)))))
+
+(defn gamma-kern [^doubles src ^doubles dst n]
+  (loop [i 0 acc 0.0]
+    (if (< i n)
+      (let [x (aget src i)
+            y (Math/sqrt (Math/pow (+ x 0.25) 1.8))]
+        (aset dst i y)
+        (recur (+ i 1) (+ acc y)))
+      acc)))
+
+(let [n-arr 65536
+      src (double-array n-arr)
+      dst (double-array n-arr)
+      _ (fill-doubles src n-arr)
+      run-once (fn []
+                 (+ (sum-sq 200000)
+                    (proto-sum 200000)
+                    (long (Math/floor (+ (* (gamma-kern src dst n-arr) 1000.0) 0.5)))))
+      times (loop [k 0 out [] chk 0]
+              (if (< k 10)
+                (let [t0 (System/nanoTime)
+                      v (run-once)
+                      dt (- (System/nanoTime) t0)]
+                  (recur (+ k 1) (conj out dt) v))
+                [out chk]))]
+  (println (str "PROBE|" (first (first times)) "|" (nth (sort (rest (first times))) 4) "|" (second times))))
+EOF
+mkdir -p "$PROBE_DIR/nc_probe"
+/usr/bin/time -l ./target/blood-jolt/jolt run --no-tier2 "$PROBE_DIR/probe.clj"
+/usr/bin/time -l ./target/blood-jolt/jolt run --stats --tier2 --native-cache "$PROBE_DIR/nc_probe" "$PROBE_DIR/probe.clj"
+/usr/bin/time -l ./target/blood-jolt/jolt run --stats --tier2 --native-cache "$PROBE_DIR/nc_probe" "$PROBE_DIR/probe.clj"
+
+# 6. Lazy Tier 2 miss vs warm JNC1 cache hit & peak RSS on opt-spike kernels
+mkdir -p "$PROBE_DIR/nc_kernels"
 (cd benchmarks/opt-spike && /usr/bin/time -l ../../target/blood-jolt/jolt run --no-tier2 -m kernels)
-(cd benchmarks/opt-spike && /usr/bin/time -l ../../target/blood-jolt/jolt run --stats --tier2 --native-cache "$NC_DIR" -m kernels)
-(cd benchmarks/opt-spike && /usr/bin/time -l ../../target/blood-jolt/jolt run --stats --tier2 --native-cache "$NC_DIR" -m kernels)
+(cd benchmarks/opt-spike && /usr/bin/time -l ../../target/blood-jolt/jolt run --stats --tier2 --native-cache "$PROBE_DIR/nc_kernels" -m kernels)
+(cd benchmarks/opt-spike && /usr/bin/time -l ../../target/blood-jolt/jolt run --stats --tier2 --native-cache "$PROBE_DIR/nc_kernels" -m kernels)
 ```

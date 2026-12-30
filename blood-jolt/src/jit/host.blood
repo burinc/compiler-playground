@@ -614,6 +614,73 @@ pub fn CodePool.publish_code_with_chunk(mut pool: CodePool, bytes: [u8]) -> (u64
     (0, 0)
 }
 
+@derive(Eq, Show)
+pub struct CodePoolCheckpoint {
+    pub chunks_len: u64
+    pub last_chunk: Option<CodeChunk>
+    pub last_emitted: u64
+    pub next_chunk_id: u64
+    pub chunk_active_len: u64
+    pub stats_cache: CodePoolStats
+}
+
+pub fn CodePoolCheckpoint.empty() -> CodePoolCheckpoint {
+    CodePoolCheckpoint {
+        chunks_len: 0u64
+        last_chunk: .None
+        last_emitted: 0u64
+        next_chunk_id: 1u64
+        chunk_active_len: 1u64
+        stats_cache: CodePoolStats.empty()
+    }
+}
+
+pub fn CodePool.checkpoint(pool: CodePool) -> CodePoolCheckpoint {
+    let chunks_len = pool.chunks.len()
+    let last_chunk: Option<CodeChunk> = if chunks_len > 0u64 {
+        .Some(pool.chunks[chunks_len - 1u64])
+    } else {
+        .None
+    }
+    let last_emitted: u64 = if chunks_len > 0u64 {
+        pool.chunk_emitted[chunks_len - 1u64]
+    } else {
+        0u64
+    }
+    CodePoolCheckpoint {
+        chunks_len
+        last_chunk
+        last_emitted
+        next_chunk_id: pool.next_chunk_id
+        chunk_active_len: pool.chunk_active.len()
+        stats_cache: pool.stats_cache
+    }
+}
+
+pub fn CodePool.rollback_to(mut pool: CodePool, cp: CodePoolCheckpoint) needs { bbp.host.sys.BbpHostSys } {
+    if cp.chunks_len < pool.chunks.len() {
+        for ci in cp.chunks_len..pool.chunks.len() {
+            let ch = pool.chunks[ci]
+            if ch.addr != 0u64 && ch.size > 0u64 {
+                let _ = bbp.host.sys.BbpHostSys.munmap(ch.addr, ch.size)
+            }
+        }
+        pool.chunks.truncate(cp.chunks_len)
+        pool.chunk_emitted.truncate(cp.chunks_len)
+    }
+    if cp.chunks_len > 0u64 && cp.chunks_len <= pool.chunks.len() {
+        if cp.last_chunk is .Some(prev_ch) {
+            pool.chunks[cp.chunks_len - 1u64] = prev_ch
+            pool.chunk_emitted[cp.chunks_len - 1u64] = cp.last_emitted
+        }
+    }
+    pool.next_chunk_id = cp.next_chunk_id
+    if cp.chunk_active_len < pool.chunk_active.len() {
+        pool.chunk_active.truncate(cp.chunk_active_len)
+    }
+    pool.stats_cache = cp.stats_cache
+}
+
 /// Transactionally publish a batch of executable code slices.
 /// If any slice fails to allocate or publish, unmaps every newly created chunk and
 /// restores pool accounting to the exact pre-batch state before returning `.None`.
@@ -625,39 +692,12 @@ pub fn CodePool.publish_code_batch(
     if slices.is_empty() {
         return .Some(move out)
     }
-    let saved_chunks_len = pool.chunks.len()
-    let saved_last_chunk: Option<CodeChunk> = if saved_chunks_len > 0u64 {
-        .Some(pool.chunks[saved_chunks_len - 1u64])
-    } else {
-        .None
-    }
-    let saved_last_emitted: u64 = if saved_chunks_len > 0u64 {
-        pool.chunk_emitted[saved_chunks_len - 1u64]
-    } else {
-        0u64
-    }
-    let saved_next_chunk_id = pool.next_chunk_id
-    let saved_chunk_active_len = pool.chunk_active.len()
-    let saved_stats = pool.stats_cache
+    let cp = pool.checkpoint()
 
     for i in 0u64..slices.len() {
         let (base_addr, chunk_id) = pool.publish_code_with_chunk(slices[i].view_of())
         if base_addr == 0u64 {
-            for ci in saved_chunks_len..pool.chunks.len() {
-                let ch = pool.chunks[ci]
-                if ch.addr != 0u64 && ch.size > 0u64 {
-                    let _ = bbp.host.sys.BbpHostSys.munmap(ch.addr, ch.size)
-                }
-            }
-            pool.chunks.truncate(saved_chunks_len)
-            pool.chunk_emitted.truncate(saved_chunks_len)
-            if saved_last_chunk is .Some(prev_ch) {
-                pool.chunks[saved_chunks_len - 1u64] = prev_ch
-                pool.chunk_emitted[saved_chunks_len - 1u64] = saved_last_emitted
-            }
-            pool.next_chunk_id = saved_next_chunk_id
-            pool.chunk_active.truncate(saved_chunk_active_len)
-            pool.stats_cache = saved_stats
+            pool.rollback_to(cp)
             return .None
         }
         out.push((base_addr, chunk_id))

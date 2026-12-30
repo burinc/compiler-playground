@@ -312,6 +312,8 @@ pub struct RestoreTxn {
 
 @derive(Eq, Show)
 pub struct OptPublishSnapshot {
+    pub pool_cp: Option<jolt.jit.host.CodePoolCheckpoint>
+    pub sig_call_slot_len: u64
     pub units_len: u64
     pub next_unit_id: u32
     pub next_call_slot: u32
@@ -862,7 +864,13 @@ pub fn begin_restore_txn(opt: OptEngine) -> RestoreTxn {
 }
 
 pub fn snapshot_opt_publish(opt: OptEngine) -> OptPublishSnapshot {
+    let pool_cp: Option<jolt.jit.host.CodePoolCheckpoint> = match opt.pool {
+        .Some(p) => .Some(p.checkpoint())
+        .None => .None
+    }
     OptPublishSnapshot {
+        pool_cp
+        sig_call_slot_len: opt.sig_call_slot.len()
         units_len: opt.units.len()
         next_unit_id: opt.next_unit_id
         next_call_slot: opt.next_call_slot
@@ -886,7 +894,7 @@ pub fn snapshot_opt_publish(opt: OptEngine) -> OptPublishSnapshot {
 pub fn rollback_opt_publish(
     mut opt: OptEngine,
     snap: OptPublishSnapshot
-) needs { std.Unsafe } {
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if opt.units.len() > snap.units_len {
         let ui = opt.units.len()
         while ui > snap.units_len {
@@ -894,6 +902,11 @@ pub fn rollback_opt_publish(
             retire_single_unit(mut opt, ui)
         }
         opt.units.truncate(snap.units_len)
+    }
+    if std.mem.replace(mut opt.pool, .None) is .Some(p) {
+        let cp = snap.pool_cp ?? jolt.jit.host.CodePoolCheckpoint.empty()
+        p.rollback_to(cp)
+        opt.pool = .Some(move p)
     }
     rollback_const_pool_to(mut opt, snap.const_pool_len)
     if opt.gc_roots.len() > snap.gc_roots_len {
@@ -932,14 +945,20 @@ pub fn rollback_opt_publish(
             }
         }
     }
-    opt.next_unit_id = snap.next_unit_id
-    opt.next_call_slot = snap.next_call_slot
-    opt.next_group_id = snap.next_group_id
-    let su_uid = snap.next_unit_id.to_u64()
+    if opt.next_unit_id > snap.next_unit_id {
+        opt.next_unit_id = snap.next_unit_id
+    }
+    if opt.next_call_slot > snap.next_call_slot {
+        opt.next_call_slot = snap.next_call_slot
+    }
+    if opt.next_group_id > snap.next_group_id {
+        opt.next_group_id = snap.next_group_id
+    }
+    let su_uid = opt.next_unit_id.to_u64()
     if opt.unit_id_to_uidx.len() > su_uid {
         opt.unit_id_to_uidx.truncate(su_uid)
     }
-    let su_slot = snap.next_call_slot.to_u64()
+    let su_slot = opt.next_call_slot.to_u64()
     if opt.call_slot_to_unit.len() > su_slot {
         opt.call_slot_to_unit.truncate(su_slot)
     }

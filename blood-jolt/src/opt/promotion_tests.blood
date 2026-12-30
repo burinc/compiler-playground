@@ -228,20 +228,20 @@ test "opt_promotion_abcl_state_machine_and_monotonic_gen" {
     mgr.host_supported = true
 
     let ep0 = EpochStamp { proto_cache_epoch: 2u64, var_epoch: 5u64, proto_epoch: 7u64 }
-    let loop_req_key = RegionKey { proto_id: 12u32, entry_pc: 20u32, kind: .NaturalLoop }
     let loop_hdr_key = RegionKey { proto_id: 12u32, entry_pc: 12u32, kind: .NaturalLoop }
+    let loop_other_key = RegionKey { proto_id: 12u32, entry_pc: 20u32, kind: .NaturalLoop }
 
     // 1. Cold -> Resolving -> Ready with single-flight concurrent & reentrant rejection.
-    assert entry_state_of(mgr, loop_req_key) is .Cold
-    assert gen_of(mgr, loop_req_key) == 0u64
-    assert can_consider(mgr, loop_req_key, ep0)
+    assert entry_state_of(mgr, loop_hdr_key) is .Cold
+    assert gen_of(mgr, loop_hdr_key) == 0u64
+    assert can_consider(mgr, loop_hdr_key, ep0)
 
-    let c1 = begin_resolve(mut mgr, loop_req_key, 101u64, ep0)
+    let c1 = begin_resolve(mut mgr, loop_hdr_key, 101u64, ep0)
     assert c1 is .Acquired { gen: 1u64 }
     assert mgr.stats.promote_attempts == 1u64
-    assert gen_of(mgr, loop_req_key) == 1u64
-    assert !can_consider(mgr, loop_req_key, ep0)
-    match entry_state_of(mgr, loop_req_key) {
+    assert gen_of(mgr, loop_hdr_key) == 1u64
+    assert !can_consider(mgr, loop_hdr_key, ep0)
+    match entry_state_of(mgr, loop_hdr_key) {
         .Resolving { owner_fiber, gen, epochs } => {
             assert owner_fiber == 101u64
             assert gen == 1u64
@@ -251,53 +251,58 @@ test "opt_promotion_abcl_state_machine_and_monotonic_gen" {
     }
 
     // Concurrent other fiber -> InFlightOther (no duplicate compile, no gen bump).
-    assert begin_resolve(mut mgr, loop_req_key, 202u64, ep0) is .InFlightOther { owner_fiber: 101u64, gen: 1u64 }
+    assert begin_resolve(mut mgr, loop_hdr_key, 202u64, ep0) is .InFlightOther { owner_fiber: 101u64, gen: 1u64 }
     assert mgr.stats.promote_concurrent_skips == 1u64
-    assert gen_of(mgr, loop_req_key) == 1u64
+    assert gen_of(mgr, loop_hdr_key) == 1u64
 
     // Same fiber re-entry -> ReentrantSameFiber (no deadlock, no gen bump).
-    assert begin_resolve(mut mgr, loop_req_key, 101u64, ep0) is .ReentrantSameFiber { owner_fiber: 101u64, gen: 1u64 }
+    assert begin_resolve(mut mgr, loop_hdr_key, 101u64, ep0) is .ReentrantSameFiber { owner_fiber: 101u64, gen: 1u64 }
     assert mgr.stats.promote_reentrant_skips == 1u64
-    assert gen_of(mgr, loop_req_key) == 1u64
+    assert gen_of(mgr, loop_hdr_key) == 1u64
 
     // Non-owner or stale gen cannot commit.
-    assert commit_ready(mut mgr, loop_req_key, 202u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
-    assert commit_ready(mut mgr, loop_req_key, 101u64, 2u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
+    assert commit_ready(mut mgr, loop_hdr_key, 202u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
+    assert commit_ready(mut mgr, loop_hdr_key, 101u64, 2u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
 
-    // Owner commits Ready (including canonical header alias).
-    assert commit_ready(mut mgr, loop_req_key, 101u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 150_000u64) is .Published { gen: 1u64 }
-    assert mgr.stats.promote_compiled == 1u64
-    assert mgr.stats.promote_compile_ns == 150_000u64
-    assert published_gen_of(mgr, loop_req_key) == 1u64
-    assert !can_consider(mgr, loop_req_key, ep0)
+    // Committing a different key with matching entry_pc MUST NOT overwrite an active Resolving canonical owner.
+    assert begin_resolve(mut mgr, loop_other_key, 202u64, ep0) is .Acquired { gen: 1u64 }
+    assert commit_ready(mut mgr, loop_other_key, 202u64, 1u64, 99u32, 12u32, .NaturalLoop, ep0, 10u64) is .Published { gen: 1u64 }
+    assert entry_state_of(mgr, loop_hdr_key) == .Resolving { owner_fiber: 101u64, gen: 1u64, epochs: ep0 }
+    invalidate_ready_entry(mut mgr, 12u32, 12u32)
+    assert entry_state_of(mgr, loop_other_key) is .Cold
+    assert entry_state_of(mgr, loop_hdr_key) == .Resolving { owner_fiber: 101u64, gen: 1u64, epochs: ep0 }
+
+    // Owner commits Ready on the canonical header key.
+    assert commit_ready(mut mgr, loop_hdr_key, 101u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 150_000u64) is .Published { gen: 1u64 }
+    assert mgr.stats.promote_compiled == 2u64
+    assert mgr.stats.promote_compile_ns == 150_010u64
+    assert published_gen_of(mgr, loop_hdr_key) == 1u64
     assert !can_consider(mgr, loop_hdr_key, ep0)
-    assert entry_state_of(mgr, loop_req_key) is .Ready { uidx: 3u32, entry_pc: 12u32, kind: .NaturalLoop, gen: 1u64 }
     assert entry_state_of(mgr, loop_hdr_key) is .Ready { uidx: 3u32, entry_pc: 12u32, kind: .NaturalLoop, gen: 1u64 }
 
     // Duplicate commit after Ready is refused; begin_resolve returns AlreadyReady.
-    assert commit_ready(mut mgr, loop_req_key, 101u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
-    assert begin_resolve(mut mgr, loop_req_key, 202u64, ep0) is .AlreadyReady { uidx: 3u32, entry_pc: 12u32, kind: .NaturalLoop, gen: 1u64 }
+    assert commit_ready(mut mgr, loop_hdr_key, 101u64, 1u64, 3u32, 12u32, .NaturalLoop, ep0, 100u64) is .NotOwnerOrStaleGen
+    assert begin_resolve(mut mgr, loop_hdr_key, 202u64, ep0) is .AlreadyReady { uidx: 3u32, entry_pc: 12u32, kind: .NaturalLoop, gen: 1u64 }
 
     // Invalidate Ready -> resets to Cold while keeping monotonic gen == 1 -> next resolve gets gen == 2!
     invalidate_ready_entry(mut mgr, 12u32, 12u32)
-    assert entry_state_of(mgr, loop_req_key) is .Cold
     assert entry_state_of(mgr, loop_hdr_key) is .Cold
-    assert gen_of(mgr, loop_req_key) == 1u64
+    assert gen_of(mgr, loop_hdr_key) == 1u64
     let ep1 = EpochStamp { proto_cache_epoch: 2u64, var_epoch: 6u64, proto_epoch: 7u64 }
-    assert begin_resolve(mut mgr, loop_req_key, 202u64, ep1) is .Acquired { gen: 2u64 }
+    assert begin_resolve(mut mgr, loop_hdr_key, 202u64, ep1) is .Acquired { gen: 2u64 }
 
     // Epoch drift before commit -> StaleEpochRolledBack, resets to Cold, monotonic gen == 2!
     let ep2 = EpochStamp { proto_cache_epoch: 2u64, var_epoch: 7u64, proto_epoch: 7u64 }
-    assert commit_ready(mut mgr, loop_req_key, 202u64, 2u64, 4u32, 12u32, .NaturalLoop, ep2, 90_000u64) is .StaleEpochRolledBack { gen: 2u64 }
+    assert commit_ready(mut mgr, loop_hdr_key, 202u64, 2u64, 4u32, 12u32, .NaturalLoop, ep2, 90_000u64) is .StaleEpochRolledBack { gen: 2u64 }
     assert mgr.stats.promote_stale_rollbacks == 1u64
-    assert entry_state_of(mgr, loop_req_key) is .Cold
-    assert published_gen_of(mgr, loop_req_key) == 1u64
-    assert gen_of(mgr, loop_req_key) == 2u64
+    assert entry_state_of(mgr, loop_hdr_key) is .Cold
+    assert published_gen_of(mgr, loop_hdr_key) == 1u64
+    assert gen_of(mgr, loop_hdr_key) == 2u64
 
     // Next attempt acquires gen == 3 and publishes cleanly at ep2.
-    assert begin_resolve(mut mgr, loop_req_key, 101u64, ep2) is .Acquired { gen: 3u64 }
-    assert commit_ready(mut mgr, loop_req_key, 101u64, 3u64, 5u32, 12u32, .NaturalLoop, ep2, 80_000u64) is .Published { gen: 3u64 }
-    assert published_gen_of(mgr, loop_req_key) == 3u64
+    assert begin_resolve(mut mgr, loop_hdr_key, 101u64, ep2) is .Acquired { gen: 3u64 }
+    assert commit_ready(mut mgr, loop_hdr_key, 101u64, 3u64, 5u32, 12u32, .NaturalLoop, ep2, 80_000u64) is .Published { gen: 3u64 }
+    assert published_gen_of(mgr, loop_hdr_key) == 3u64
 
     // 2. Cold -> Resolving -> Failed, negative caching per epoch, and retry on epoch advance.
     let fn_key = RegionKey { proto_id: 15u32, entry_pc: 0u32, kind: .Function }
@@ -581,12 +586,14 @@ test "opt_promotion_concurrent_multi_fiber_first_use" {
         jit.tier2_promote_enabled = true
         jit.tier2_threshold = promo.threshold
         jit.tier2_first_user_proto_id = promo.first_user_proto_id
-        let owned_snap = opt.owned_protos.clone()
-        let keys_snap = opt.entry_keys.clone()
-        let units_snap = opt.entry_units.clone()
-        let kinds_snap = opt.entry_kinds.clone()
+        // Pass empty pre-publication snapshots to prove `vm.opt_sync_entries` drains
+        // the newly published entry directly into the scheduler.
+        let empty_owned: Vec<u8> = []
+        let empty_keys: Vec<u64> = []
+        let empty_units: Vec<u32> = []
+        let empty_kinds: Vec<u8> = []
         jolt.jit.runtime.jit_run_scheduler_with_opt_ex(
-            mut jit, mut vm, owned_snap.view_of(), keys_snap.view_of(), units_snap.view_of(), kinds_snap.view_of(), false
+            mut jit, mut vm, empty_owned.view_of(), empty_keys.view_of(), empty_units.view_of(), empty_kinds.view_of(), false
         ) { mut vm2, ev, hid, hargs, ri =>
             if ev == jolt.jit.runtime.DRIVER_EVENT_OPT_ENTER {
                 let out = jolt.opt.runtime.try_enter_opt_hinted(mut opt, mut vm2, mut rt.jvm, hid, ri.cont_kind, ri.val.word, ri.step)
@@ -616,6 +623,7 @@ test "opt_promotion_concurrent_multi_fiber_first_use" {
         assert vm.fibers[slot_c.to_u64()].state is .Done
         assert vm.fibers[slot_a.to_u64()].result.as_fixnum() == 14_400i64
         assert vm.fibers[slot_c.to_u64()].result.as_fixnum() == 14_400i64
+        assert vm.opt_sync_entries.is_empty()
         assert promo.stats.promote_compiled == 1u64
         assert published_gen_of(promo, fn_key) == 1u64
         assert opt.stats.entries >= 2u64
@@ -693,10 +701,18 @@ test "opt_promotion_invalidation_mid_promotion_rollback_and_re_resolve" {
             (if (< i n)
               (recur (+ i 1) (+ acc i mid-k))
               acc)))
+        (defn mid-fn2 [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (+ i 1) (+ acc (* i 2) mid-k))
+              acc)))
         """)
         let pid = test_find_proto(vm, "user", "mid-fn")
         let epc = vm.protos[pid.to_u64()].arities[0].entry_pc
         let fn_key = RegionKey { proto_id: pid, entry_pc: epc, kind: .Function }
+        let pid2 = test_find_proto(vm, "user", "mid-fn2")
+        let epc2 = vm.protos[pid2.to_u64()].arities[0].entry_pc
+        let fn2_key = RegionKey { proto_id: pid2, entry_pc: epc2, kind: .Function }
         let .Some(vid_k) = jolt.vm.var_ns.find_var(vm.env, "user", "mid-k") else { assert false; return }
 
         let opt = jolt.opt.runtime.OptEngine.disabled()
@@ -722,8 +738,8 @@ test "opt_promotion_invalidation_mid_promotion_rollback_and_re_resolve" {
         assert published_gen_of(promo, fn_key) == 0u64
         assert promo.stats.promote_stale_rollbacks == 1u64
 
-        // Part B: Mutate `mid-k` AFTER compile_region_checked compiled (simulating race right before
-        // PromotionManager commit) -> commit_ready rolls back OptEngine units & entry_map cleanly!
+        // Part B: Mutate `mid-k` AFTER compile_region compiled (simulating race right before
+        // PromotionManager commit) -> commit_ready rolls back OptEngine units, entry_map, AND CodePool cleanly!
         let res_post = handle_promote_request_with(mut promo, mut opt, mut vm, pid, epc, 1u32, PROMOTE_FLAG_CALL) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
             let out = jolt.opt.runtime.compile_region(mut opt2, vm2, req2, true)
             jolt.vm.var_ns.set_var_root(mut vm2.env, vid_k, jolt.vm.value.JVal.fixnum(40i64))
@@ -735,6 +751,14 @@ test "opt_promotion_invalidation_mid_promotion_rollback_and_re_resolve" {
         assert opt.entry_map.is_empty()
         assert opt.const_pool_len == 0u64
         assert opt.stats.compiled_regions == 0u64
+        let post_stats = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert post_stats.reserved_bytes == 0u64
+        assert post_stats.committed_bytes == 0u64
+        assert post_stats.emitted_bytes == 0u64
+        assert post_stats.chunk_count == 0u64
         assert vm.opt_sync_entries.is_empty()
         assert entry_state_of(promo, fn_key) is .Cold
         assert gen_of(promo, fn_key) == 2u64
@@ -772,6 +796,80 @@ test "opt_promotion_invalidation_mid_promotion_rollback_and_re_resolve" {
         let got = test_run_lazy_var(mut promo, mut opt, mut jit, mut vm, mut rt, "user", "mid-fn", [jolt.vm.value.JVal.fixnum(10i64)], false)
         assert got.as_fixnum() == 445i64
         assert opt.stats.entries >= 1u64
+
+        // Part E: With a live published unit already in `opt.pool` (`emitted_bytes > 0`, `chunk_count > 0`),
+        // post-compile epoch drift on a second function MUST restore `CodePool.stats()` identically!
+        let live_pool_before = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert live_pool_before.emitted_bytes > 0u64
+        assert live_pool_before.chunk_count > 0u64
+        let units_before_e = opt.units.len()
+        let res_live_drift = handle_promote_request_with(mut promo, mut opt, mut vm, pid2, epc2, 1u32, PROMOTE_FLAG_CALL) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+            let out = jolt.opt.runtime.compile_region(mut opt2, vm2, req2, true)
+            jolt.vm.var_ns.set_var_root(mut vm2.env, vid_k, jolt.vm.value.JVal.fixnum(55i64))
+            out
+        }
+        assert (res_live_drift & PROMOTE_RESULT_STALE_ABORT) != 0u64
+        assert (res_live_drift & PROMOTE_RESULT_PROMOTED) == 0u64
+        assert opt.units.len() == units_before_e
+        assert entry_state_of(promo, fn2_key) is .Cold
+        let live_pool_after = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert live_pool_after.reserved_bytes == live_pool_before.reserved_bytes
+        assert live_pool_after.committed_bytes == live_pool_before.committed_bytes
+        assert live_pool_after.emitted_bytes == live_pool_before.emitted_bytes
+        assert live_pool_after.chunk_count == live_pool_before.chunk_count
+
+        // Part F: Post-JNC1-restore epoch drift MUST also restore `CodePool.stats()` identically!
+        let tmp = std.r#test.TempDir.with_prefix("jolt_promo_jnc1_drift_")?
+        let cache_dir = std.path.join(tmp.path(), "ncache")
+        let seed_opts = jolt.opt.runtime.OptCompileOpts.default_opts(first_user)
+        seed_opts.native_cache_dir = .Some(cache_dir.clone())
+        let seed_opt = jolt.opt.runtime.OptEngine.disabled()
+        defer seed_opt.destroy()
+        let seed_promo = PromotionManager.new(first_user, 32u64, seed_opts)
+        let seed_res = handle_promote_request_cached(mut seed_promo, mut seed_opt, mut vm, pid2, epc2, 1u32, PROMOTE_FLAG_CALL)
+        assert (seed_res & PROMOTE_RESULT_PROMOTED) != 0u64
+        assert seed_opt.stats.ncache_writes >= 1u64
+        vm.opt_sync_entries.clear()
+
+        promo.opts.native_cache_dir = .Some(cache_dir)
+        let jnc1_pool_before = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert jnc1_pool_before.emitted_bytes > 0u64
+        assert jnc1_pool_before.chunk_count > 0u64
+        let units_before_f = opt.units.len()
+        let hits_before_f = opt.stats.ncache_hits
+        let lifts_before_f = opt.stats.opt_ssa_lifts
+        let jnc1_hit_restored = false
+        let res_jnc1_drift = handle_promote_request_with(mut promo, mut opt, mut vm, pid2, epc2, 1u32, PROMOTE_FLAG_CALL) { mut _mgr2, mut opt2, mut vm2, req2, _ep2 =>
+            let out = jolt.opt.runtime.compile_region_cached(mut opt2, mut vm2, req2, true)
+            jnc1_hit_restored = opt2.stats.ncache_hits > hits_before_f && opt2.stats.opt_ssa_lifts == lifts_before_f
+            jolt.vm.var_ns.set_var_root(mut vm2.env, vid_k, jolt.vm.value.JVal.fixnum(70i64))
+            out
+        }
+        assert jnc1_hit_restored
+        assert (res_jnc1_drift & PROMOTE_RESULT_STALE_ABORT) != 0u64
+        assert (res_jnc1_drift & PROMOTE_RESULT_PROMOTED) == 0u64
+        assert opt.units.len() == units_before_f
+        assert opt.stats.ncache_hits == hits_before_f
+        assert entry_state_of(promo, fn2_key) is .Cold
+        let jnc1_pool_after = match opt.pool {
+            .Some(p) => p.stats()
+            .None => jolt.jit.host.CodePoolStats.empty()
+        }
+        assert jnc1_pool_after.reserved_bytes == jnc1_pool_before.reserved_bytes
+        assert jnc1_pool_after.committed_bytes == jnc1_pool_before.committed_bytes
+        assert jnc1_pool_after.emitted_bytes == jnc1_pool_before.emitted_bytes
+        assert jnc1_pool_after.chunk_count == jnc1_pool_before.chunk_count
+
+        tmp.close()?
     } } }
 }
 
@@ -855,6 +953,7 @@ test "opt_promotion_failed_load_and_corrupt_cache_no_leak" {
             p.budget_bytes = 16u64
             opt_bud.pool = .Some(move p)
         }
+        let snap_before = jolt.opt.runtime.snapshot_opt_publish(opt_bud)
         let emitted_before: u64 = match opt_bud.pool {
             .Some(p) => p.stats().emitted_bytes
             .None => 0u64
@@ -866,6 +965,7 @@ test "opt_promotion_failed_load_and_corrupt_cache_no_leak" {
         let promo_bud = PromotionManager.new(first_user, 20u64, opts_bud)
         let bud_key = RegionKey { proto_id: pid_bud, entry_pc: epc_bud, kind: .Function }
         let pr_bud = handle_promote_request_cached(mut promo_bud, mut opt_bud, mut vm, pid_bud, epc_bud, 1u32, PROMOTE_FLAG_CALL)
+        let snap_after = jolt.opt.runtime.snapshot_opt_publish(opt_bud)
         assert (pr_bud & PROMOTE_RESULT_PROMOTED) == 0u64
         assert opt_bud.stats.ncache_hits == 0u64
         assert opt_bud.stats.ncache_misses >= 1u64
@@ -874,6 +974,11 @@ test "opt_promotion_failed_load_and_corrupt_cache_no_leak" {
         assert opt_bud.entry_map.is_empty()
         assert opt_bud.const_pool_len == 0u64
         assert opt_bud.gc_roots.is_empty()
+        assert opt_bud.next_unit_id == snap_before.next_unit_id
+        assert snap_after.next_call_slot == snap_before.next_call_slot
+        assert snap_after.sig_call_slot_len == snap_before.sig_call_slot_len
+        assert opt_bud.proto_call_slot.is_empty()
+        assert snap_after.pool_cp == snap_before.pool_cp
         assert opt_bud.stats.compiled_regions == 0u64
         assert opt_bud.stats.code_bytes == 0u64
         let emitted_after: u64 = match opt_bud.pool {
