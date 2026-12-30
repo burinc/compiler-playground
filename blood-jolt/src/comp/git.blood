@@ -10,6 +10,26 @@ pub struct Coordinate {
     pub root: str
 }
 
+// Match the tools.deps host prefixes used by jolt.deps.git. Only a Git
+// coordinate opts into inference, never a plain Maven library name.
+pub fn infer_url(lib: str) -> str {
+    let parts = lib.split("/")
+    if parts.len() != 2 || parts[1].is_empty() { return "" }
+    for (prefix, host) in [
+        ("io.github.", "github.com"), ("com.github.", "github.com"),
+        ("io.gitlab.", "gitlab.com"), ("com.gitlab.", "gitlab.com"),
+        ("io.bitbucket.", "bitbucket.org"), ("org.bitbucket.", "bitbucket.org"),
+        ("ht.sr.", "git.sr.ht")
+    ] {
+        if lib.starts_with(prefix) && parts[0].len() > prefix.len() {
+            let path = lib[prefix.len()..lib.len()]
+            let suffix = if host == "git.sr.ht" { "" } else { ".git" }
+            return "https://$host/$path$suffix"
+        }
+    }
+    ""
+}
+
 priv fn segment(value: str) -> str {
     let out = std.bytes.Bytes.new()
     for ch in value.chars() {
