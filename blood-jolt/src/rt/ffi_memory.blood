@@ -75,7 +75,9 @@ pub fn read_text(mut heap: jolt.vm.heap.Heap, p: u64, n: u64) -> Result<jolt.vm.
     let bytes: Vec<u8> = Vec.with_capacity(n)
     for _ in 0..n { bytes.push(0u8) }
     bbp.host.sys.BbpHostSys.ffi_transfer_u8(p, mut bytes, 0u64, n, 1i32)
-    let s = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .Err("invalid UTF-8 in native buffer") }
+    let s = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => jolt.rt.jvm_io_zip_net.decode_bytes_charset(bytes, "ISO-8859-1")
+    }
     .Ok(jolt.vm.heap.alloc_string(mut heap, s))
 }
 
@@ -296,8 +298,30 @@ pub fn operation(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
         let size = pointer_size(rt.ffi.sizes, unsigned(vm.heap, args[0])?, .None)
         return .Ok(word_val(mut vm.heap, size))
     }
-    if name == "__string->ptr" && n == 1 {
-        let p = c_string(vm.heap, args[0])?
+    if (name == "__string->ptr" || name == "__utf8-length") && n == 1 {
+        let v = args[0]
+        if v.is_nil() { return .Ok(jolt.vm.value.JVal.fixnum(0)) }
+        // string->ptr copies a value. Unlike a :string call argument, it
+        // accepts arbitrary octets or the str rendering of a non-string.
+        let p = if jolt.rt.jvm_nio_util.is_byte_array(vm.heap, v) {
+            let .JvmObj { shared_array, payload_idx, .. } = vm.heap.objs[v.as_obj_id().to_u64()].obj else { return .Err("expected byte[]") }
+            if name == "__utf8-length" {
+                return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_nio_util.array_length(vm.heap, rt.jvm, v)?))
+            }
+            if shared_array == 0u64 {
+                bbp.host.sys.BbpHostSys.ffi_string(rt.jvm.byte_arrays[payload_idx.to_u64()])
+            } else {
+                let buf = jolt.rt.shared_arrays.claim<u8>(shared_array)
+                let ptr = bbp.host.sys.BbpHostSys.ffi_string(buf)
+                std.hot.box_put(shared_array, move buf)
+                ptr
+            }
+        } else {
+            let text = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, v)
+            if name == "__utf8-length" { return .Ok(word_val(mut vm.heap, text.len())) }
+            bbp.host.sys.BbpHostSys.ffi_string(text)
+        }
+        if p == 0u64 { return .Err("could not allocate C string") }
         return .Ok(word_val(mut vm.heap, p))
     }
     if name == "ptr->string" && (n == 1 || n == 2) {
@@ -305,12 +329,9 @@ pub fn operation(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
         let limit = if n == 2 { unsigned(vm.heap, args[1])? } else { std.u64.MAX }
         return read_string(mut vm.heap, p, limit)
     }
-    if name == "__utf8-length" && n == 1 {
-        let text = jolt.rt.core_natives.get_str_arg(vm.heap, args[0])?
-        return .Ok(word_val(mut vm.heap, text.len()))
-    }
     if name == "__write-bytes" && n == 2 {
-        let text = jolt.rt.core_natives.get_str_arg(vm.heap, args[1])?
+        if args[1].is_nil() { return .Err("cannot write nil") }
+        let text = jolt.rt.core_natives.str_val_with_rt(vm.heap, rt, args[1])
         let dst = address(vm.heap, args[0], 0u64, text.len())?
         bbp.host.sys.BbpHostSys.ffi_write_text(dst, text)
         return .Ok(word_val(mut vm.heap, text.len()))
@@ -335,6 +356,11 @@ pub fn operation(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
     }
     if (name == "__write-array-typed" || name == "__read-into-typed!") && n == 5 {
         let code = scalar(vm.heap, args[1])?
+        if name == "__write-array-typed" && !(jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[2]) is .Some((_, kind, _))
+            && jolt.rt.jvm_nio_util.is_array_kind(kind)) {
+            // Let write-array-typed use its element-wise fallback.
+            return .Ok(jolt.vm.value.JVal.false_val())
+        }
         let start = unsigned(vm.heap, args[3])?
         let count = unsigned(vm.heap, args[4])?
         return transfer(mut vm.heap, mut rt.jvm, args[0], code, args[2], start, count, name == "__read-into-typed!")

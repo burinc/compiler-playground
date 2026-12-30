@@ -301,7 +301,9 @@ priv fn invoke(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost
         rt.ffi.depth += 1u32
         std.hot.box_new(Call {
             vm: std.mem.replace(mut vm, jolt.vm.eval.Vm.new())
-            rt: std.mem.replace(mut rt, jolt.rt.core_natives.RuntimeHost.new())
+            // C can only access the real host in this box. Avoid populating
+            // hundreds of JVM classes in the temporary placeholder.
+            rt: std.mem.replace(mut rt, jolt.rt.core_natives.RuntimeHost.with_classes(jolt.rt.jvm_classes.ClassRegistry.empty()))
             temps: []
             error: .None
         })

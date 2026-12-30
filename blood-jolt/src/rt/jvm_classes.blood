@@ -445,12 +445,12 @@ priv fn add_alias(mut reg: ClassRegistry, alias: str, id: u32) {
     reg.aliases.insert(alias.clone(), id)
 }
 
+pub fn ClassRegistry.empty() -> ClassRegistry {
+    ClassRegistry { classes: [], by_name: Map.new(), aliases: Map.new() }
+}
+
 pub fn ClassRegistry.new() -> ClassRegistry {
-    let reg = ClassRegistry {
-        classes: []
-        by_name: Map.new()
-        aliases: Map.new()
-    }
+    let reg = ClassRegistry.empty()
 
     // Core java.lang & java.util interfaces/types
     reg_pre(mut reg, CLS_OBJECT, "java.lang.Object", false, [])

@@ -167,9 +167,13 @@ pub struct RuntimeHost {
 }
 
 pub fn RuntimeHost.new() -> RuntimeHost {
+    RuntimeHost.with_classes(jolt.rt.jvm_classes.ClassRegistry.new())
+}
+
+pub fn RuntimeHost.with_classes(move classes: jolt.rt.jvm_classes.ClassRegistry) -> RuntimeHost {
     RuntimeHost {
         ffi: jolt.rt.ffi.State.new()
-        classes: jolt.rt.jvm_classes.ClassRegistry.new()
+        classes: move classes
         jvm: jolt.rt.jvm_nio_util.JvmStore.new()
         regex: jolt.rt.regex.RegexCache.new()
         hierarchy: jolt.vm.value.JVal.nil()
