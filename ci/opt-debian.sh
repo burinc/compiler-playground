@@ -31,10 +31,10 @@ fi
 
 echo "=== opt-debian: opt_ & jolt_jit_ release tests ==="
 (
-  cd "$root/blood-jolt"
+  cd "$root"
   blood pkg fetch
-  blood test -k opt_ --release --timeout 60
-  blood test -k jolt_jit_ --release --timeout 60
+  blood test blood-jolt/src/ -k opt_ --release --timeout 60
+  blood test blood-jolt/src/ -k jolt_jit_ --release --timeout 60
 )
 
 if [[ "$skip_lint_build" == false ]]; then
