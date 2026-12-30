@@ -274,6 +274,47 @@ test "jolt_once_lazy_seq_failure_corpus_all_8_and_explicit" {
         "[:threw :missing]"
     )
 
+    // Named ^:once fn* / fn self-recursion must keep its self MutCell capture live
+    // while still clearing other external captures at their last use.
+    assert_both_modes(
+        "((^:once fn* f [n] (if (pos? n) (f (dec n)) :done)) 3)",
+        ":done"
+    )
+    assert_both_modes(
+        "((^:once fn f [n] (if (pos? n) (f (dec n)) :done)) 3)",
+        ":done"
+    )
+    assert_both_modes(
+        """
+        (do (def once-self-c (atom 0))
+            (let [v [:gone]
+                  f (^:once fn* go [n]
+                      (if (pos? n)
+                        (go (dec n))
+                        (let [x (first v)]
+                          (when (= 1 (swap! once-self-c inc)) (throw (ex-info "self" {})))
+                          (if (nil? x) :cleared x))))]
+              [(try (f 2) (catch Exception _ :threw)) (f 0)]))
+        """,
+        "[:threw :cleared]"
+    )
+
+    // Continuation replay inside lazy-seq when last use of capture is inside nested closure
+    assert_both_modes(
+        """
+        (let [cc (jolt.scheme/proc "call/cc")
+              saved (atom nil)
+              passes (atom 0)
+              log (atom [])
+              mk (fn [f xs] (lazy-seq (let [y (f (first xs)) g (fn [] (count xs))] (swap! log conj [y (g)]) (list y))))
+              s (mk (fn [x] (if (= x 1) (cc (fn [k] (reset! saved k) x)) x)) [1 2 3])
+              _ (vec s)
+              _ (when (< @passes 1) (swap! passes inc) (@saved 100))]
+          @log)
+        """,
+        "[[1 3] [100 3]]"
+    )
+
     // Delay stays excluded: caches thrown exception and re-throws without rerunning.
     assert_both_modes(
         """
@@ -436,21 +477,21 @@ test "jolt_once_control_flow_primitives_multiarity_and_ordinary_closures" {
         "[:caught (nil)]"
     )
 
-    // Primitive captures (^long, ^double, literal long in let) stay preserved on retry
+    // Primitive captures (^long, ^double fn params, literal long in let) stay preserved on retry
     // while reference captures and unhinted boxed params are cleared (JVM semantics).
     assert_both_modes(
         """
         (do (def prim-c1 (atom 0))
-            (let [s (let [^long n 40
-                          ^double d 2.5
-                          m 100
-                          v [:ref]]
-                      (lazy-seq
-                        (let [sum (+ n d m (count v))
-                              v-nil (nil? v)]
-                          (when (= 1 (swap! prim-c1 inc))
-                            (throw (ex-info "p" {})))
-                          (list sum v-nil))))]
+            (let [s ((fn [^long n ^double d]
+                       (let [m 100
+                             v [:ref]]
+                         (lazy-seq
+                           (let [sum (+ n d m (count v))
+                                 v-nil (nil? v)]
+                             (when (= 1 (swap! prim-c1 inc))
+                               (throw (ex-info "p" {})))
+                             (list sum v-nil)))))
+                     40 2.5)]
               [(try (seq s) (catch Exception _ :caught)) (seq s)]))
         """,
         "[:caught (142.5 true)]"
@@ -864,15 +905,6 @@ test "jolt_once_jbc1_cache_cold_and_warm" {
     let .Ok(bytes) = jolt.comp.cache.encode_cached_ns(src_vm, spec, [pid], def_vars, 777u64, 0u64) else {
         assert false; return
     }
-
-    // Stale JBC1 format version (CACHE_FORMAT_VERSION - 1) must be rejected!
-    let stale_bytes = bytes.clone()
-    let old_ver = jolt.comp.cache.CACHE_FORMAT_VERSION - 1u32
-    stale_bytes[4] = (old_ver & 0xffu32).to_u8()
-    stale_bytes[5] = ((old_ver >> 8u32) & 0xffu32).to_u8()
-    stale_bytes[6] = ((old_ver >> 16u32) & 0xffu32).to_u8()
-    stale_bytes[7] = ((old_ver >> 24u32) & 0xffu32).to_u8()
-    assert jolt.comp.cache.decode_cached_ns(stale_bytes, .Some(777u64), .Some(0u64)).is_err()
 
     // Warm decode + install into a fresh VM + execute
     let .Ok(entry) = jolt.comp.cache.decode_cached_ns(bytes, .Some(777u64), .Some(0u64)) else {

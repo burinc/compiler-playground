@@ -1056,7 +1056,7 @@ priv fn expand_fn_arity(
     .Ok(mk_list(mut heap, clause))
 }
 
-priv fn meta_has_once(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> bool {
+pub fn meta_has_once(heap: jolt.vm.heap.Heap, meta: jolt.vm.value.JVal) -> bool {
     if meta.is_nil() {
         return false
     }

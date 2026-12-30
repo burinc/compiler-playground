@@ -2360,8 +2360,8 @@ test "jolt_rt_core_nested_for_lazy_modifiers" {
 test "jolt_rt_core_nested_for_retry" {
     let (vm, rt) = boot_vm()
     // Under ^:once lazy-seq semantics, the failing inner step clears its already-consumed
-    // inner sequence capture before :when throws, while preserving the unconsumed shared
-    // outer lazy tail on the else branch so retry continues cleanly into x=2.
+    // inner sequence capture before :when throws. Note: known divergence from JVM 1.12 —
+    // JVM returns false for (realized? xs) and does not revisit [2 0] [2 1] on retry.
     let src = """
     (do
       (def attempts (atom 0))

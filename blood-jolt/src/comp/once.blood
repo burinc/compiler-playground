@@ -611,8 +611,8 @@ pub fn apply_once_clearing(
     mut handlers: Vec<jolt.vm.bytecode.HandlerSpec>,
     mut max_regs: u16,
     upvalues: [jolt.vm.bytecode.UpvalueSpec],
-    upval_is_prim: [bool],
-    protos: [jolt.vm.bytecode.FnProto]
+    upval_no_clear: [bool],
+    mut protos: Vec<jolt.vm.bytecode.FnProto>
 ) -> bool {
     let n_upvals = upvalues.len()
     if code.is_empty() || n_upvals == 0u64 {
@@ -850,7 +850,6 @@ pub fn apply_once_clearing(
         post_uv_clears.push([])
     }
     let uv_is_cleared: Vec<bool> = Vec.filled(n_upvals, false)
-    let uv_has_get: Vec<bool> = Vec.filled(n_upvals, false)
     let any_uv_clear = false
 
     for i in 0..n_insns {
@@ -862,9 +861,8 @@ pub fn apply_once_clearing(
         if ins.op == jolt.vm.bytecode.OP_GET_UPVAL {
             let u = ins.bx.to_u64()
             if u < n_upvals {
-                uv_has_get[u] = true
-                let is_prim = u < upval_is_prim.len() && upval_is_prim[u]
-                if !is_prim && !bs_get(uv_out.view_of(), ubase, u, n_upvals) {
+                let no_clear = u < upval_no_clear.len() && upval_no_clear[u]
+                if !no_clear && !bs_get(uv_out.view_of(), ubase, u, n_upvals) {
                     push_unique_u16(mut post_uv_clears[i], u.to_u16())
                     uv_is_cleared[u] = true
                     any_uv_clear = true
@@ -876,8 +874,8 @@ pub fn apply_once_clearing(
                 for spec in protos[cid].upvalues {
                     if !spec.is_local {
                         let u = spec.index.to_u64()
-                        let is_prim = u < upval_is_prim.len() && upval_is_prim[u]
-                        if u < n_upvals && !is_prim && !bs_get(uv_out.view_of(), ubase, u, n_upvals) {
+                        let no_clear = u < upval_no_clear.len() && upval_no_clear[u]
+                        if u < n_upvals && !no_clear && !bs_get(uv_out.view_of(), ubase, u, n_upvals) {
                             push_unique_u16(mut post_uv_clears[i], u.to_u16())
                             uv_is_cleared[u] = true
                             any_uv_clear = true
@@ -891,12 +889,39 @@ pub fn apply_once_clearing(
     let uv_loc_regs: Vec<u16> = Vec.filled(n_upvals, 0xffffu16)
     let next_reg = max_regs
     for u in 0u64..n_upvals {
-        if uv_is_cleared[u] && uv_has_get[u] {
+        if uv_is_cleared[u] {
             uv_loc_regs[u] = next_reg
             next_reg += 1u16
         }
     }
     let n_regs_live = next_reg.to_u64()
+
+    // Rewrite nested closures that capture cleared upvalues directly (!is_local)
+    // to capture the entry-loaded local register instead, so multishot
+    // continuation replay keeps captured values intact after Closure.upvalues clears.
+    for i in 0..n_insns {
+        if stacks[i].is_empty() {
+            continue
+        }
+        let ins = insns[i]
+        if ins.op == jolt.vm.bytecode.OP_MAKE_CLOSURE {
+            let cid = ins.bx.to_u64()
+            if cid < protos.len() {
+                for si in 0..protos[cid].upvalues.len() {
+                    let spec = protos[cid].upvalues[si]
+                    if !spec.is_local {
+                        let u = spec.index.to_u64()
+                        if u < n_upvals && uv_loc_regs[u] != 0xffffu16 {
+                            protos[cid].upvalues[si] = jolt.vm.bytecode.UpvalueSpec {
+                                is_local: true
+                                index: uv_loc_regs[u]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 2c. Backward liveness fixpoint for registers (including entry-loaded capture locals).
     let reg_words = if n_regs_live == 0u64 { 1u64 } else { (n_regs_live + 63u64) >> 6u64 }
@@ -947,7 +972,7 @@ pub fn apply_once_clearing(
             }
             kill_reg_defs(insns[i], mut tmp_reg_norm, 0u64, n_regs_live)
             for w in 0..reg_words { tmp_reg_norm[w] |= tmp_reg_exc[w] }
-            add_reg_uses(insns[i], protos, uv_loc_regs.view_of(), mut tmp_reg_norm, 0u64, n_regs_live)
+            add_reg_uses(insns[i], protos.view_of(), uv_loc_regs.view_of(), mut tmp_reg_norm, 0u64, n_regs_live)
             for w in 0..reg_words {
                 if reg_in[rbase + w] != tmp_reg_norm[w] {
                     reg_in[rbase + w] = tmp_reg_norm[w]
@@ -977,7 +1002,7 @@ pub fn apply_once_clearing(
         // Post-instruction dead register clears for fallthrough instructions.
         if can_post_clear_regs(ins.op) {
             let before_len = post_reg_clears[i].len()
-            collect_post_dead_regs(ins, protos, uv_loc_regs.view_of(), reg_out.view_of(), rbase, n_regs_live, mut post_reg_clears[i])
+            collect_post_dead_regs(ins, protos.view_of(), uv_loc_regs.view_of(), reg_out.view_of(), rbase, n_regs_live, mut post_reg_clears[i])
             if post_reg_clears[i].len() > before_len {
                 any_reg_clear = true
             }
