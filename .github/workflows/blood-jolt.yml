@@ -33,10 +33,10 @@ jobs:
           persist-credentials: false
       - name: Install Blood 0.0.26
         run: ci/install-blood.sh
-      - uses: DeLaGuardo/setup-clojure@13.4
+      - uses: DeLaGuardo/setup-clojure@13.8.0
         with:
           bb: latest
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '26.12.0'
       - name: Ensure libffi headers are available
